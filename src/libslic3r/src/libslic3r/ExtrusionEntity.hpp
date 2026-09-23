@@ -182,6 +182,9 @@ struct ExtrusionAttributes : ExtrusionFlow
     std::optional<uint16_t> perimeter_index;
     // Set for parts of extrusions printed over specific areas, see split_extrusions_by_speed_limit_region().
     ExtrusionSpeedLimits speed_limits;
+    // Set for bridge extrusions when two_pass_bridge is enabled. pass_index is
+    // 0-based (0 = foundation pass, 1 = final pass).
+    std::optional<uint16_t> pass_index;
 };
 
 inline bool operator==(const ExtrusionAttributes& lhs, const ExtrusionAttributes& rhs)
@@ -189,7 +192,9 @@ inline bool operator==(const ExtrusionAttributes& lhs, const ExtrusionAttributes
     return static_cast<const ExtrusionFlow&>(lhs) == static_cast<const ExtrusionFlow&>(rhs)
         && lhs.role == rhs.role
         && lhs.overhang_attributes == rhs.overhang_attributes
-        && lhs.speed_limits == rhs.speed_limits;
+        && lhs.speed_limits == rhs.speed_limits
+        && lhs.perimeter_index == rhs.perimeter_index
+        && lhs.pass_index == rhs.pass_index;
 }
 
 class ExtrusionPath : public ExtrusionEntity
