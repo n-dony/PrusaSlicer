@@ -206,6 +206,10 @@ public:
                 m_lines_ends.clear();
                 m_lines_cache.clear();
                 m_filename.clear();
+                // a stale cache range makes render() believe the (now empty) cache is still
+                // valid for the new G-code, so the window never repopulates after a reslice
+                m_cache_range = Range{};
+                m_max_line_length = 0;
             }
             void toggle_visibility() { m_visible = !m_visible; }
             void render(float top, float bottom, size_t curr_line_id);
