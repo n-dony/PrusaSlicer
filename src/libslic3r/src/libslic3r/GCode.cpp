@@ -353,8 +353,8 @@ int GCodeGenerator::RegionTemperatureManager::get_temperature_offset(
         return config.get<int>("gap_fill_temperature_offset");
     if (role == ExtrusionRole::Ironing)
         return config.get<int>("ironing_temperature_offset");
-    if (role == ExtrusionRole::InfillOverBridge)
-        return config.get<int>("solid_infill_temperature_offset");
+    // Over-bridge infill is plain SolidInfill since alpha15 (marked by speed_limits), so it
+    // already uses solid_infill_temperature_offset above.
 
     return 0;
 }
