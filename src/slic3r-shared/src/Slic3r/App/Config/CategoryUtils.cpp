@@ -63,6 +63,7 @@ Render::Icon category_render_icon(
     case Domain::ConfigItemDef::Category::Printer_Notes:
         icon = Render::Icon::Notes;
         break;
+    case Domain::ConfigItemDef::Category::Print_TemperatureOffsets: [[fallthrough]];
     case Domain::ConfigItemDef::Category::Filament_MaterialTemperatures:
         icon = Render::Icon::Temperature;
         break;
