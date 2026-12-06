@@ -1888,3 +1888,119 @@ SCENARIO("Fork: combine flush decision keeps every group top and bounds the buff
         CHECK(mixed);
     }
 }
+
+namespace {
+// One uninterrupted run of extruding moves of one ;TYPE: (a loop, possibly with a scarf ramp).
+struct SeamLoopRun {
+    int      layer;
+    bool     external;
+    Vec2d    start;
+    Vec2d    end;
+    int      z_moves; // extruding moves that change Z (scarf ramp)
+};
+
+// Split a G-code into per-layer perimeter runs. Any move without positive extrusion, and any ;TYPE: change, ends a run.
+std::vector<SeamLoopRun> seam_loop_runs(const std::string &gcode)
+{
+    std::vector<SeamLoopRun> runs;
+    std::istringstream in(gcode);
+    std::string        line, role;
+    int                layer = -1;
+    Vec2d              pos = Vec2d::Zero();
+    bool               in_run = false;
+    auto               token = [](const std::string &l, char axis, double &value) {
+        const size_t p = l.find(std::string(" ") + axis);
+        if (p == std::string::npos)
+            return false;
+        value = std::atof(l.c_str() + p + 2);
+        return true;
+    };
+    while (std::getline(in, line)) {
+        if (line.rfind(";LAYER_CHANGE", 0) == 0) {
+            ++ layer;
+            in_run = false;
+        } else if (line.rfind(";TYPE:", 0) == 0) {
+            role = line.substr(6);
+            in_run = false;
+        } else if (line.rfind("G1 ", 0) == 0) {
+            double x = pos.x(), y = pos.y(), z = 0., e = 0.;
+            const bool has_x = token(line, 'X', x), has_y = token(line, 'Y', y), has_z = token(line, 'Z', z);
+            const bool has_e = token(line, 'E', e);
+            const bool is_perimeter = role.find("erimeter") != std::string::npos;
+            if (has_e && e > 0. && (has_x || has_y) && is_perimeter) {
+                if (! in_run) {
+                    runs.push_back({ layer, role == "External perimeter", pos, pos, 0 });
+                    in_run = true;
+                }
+                runs.back().end = Vec2d(x, y);
+                if (has_z)
+                    ++ runs.back().z_moves;
+            } else if (has_x || has_y || has_z || (has_e && e < 0.))
+                in_run = false;
+            pos = Vec2d(x, y);
+        } else if (line.rfind("G0 ", 0) == 0 || line.rfind("G2 ", 0) == 0 || line.rfind("G3 ", 0) == 0)
+            in_run = false;
+    }
+    return runs;
+}
+} // namespace
+
+SCENARIO("Fork: scarf contours mode keeps the inner seam next to the external scarf", "[Perimeters][Seams]")
+{
+    auto runs_of = [](bool external_first) {
+        return seam_loop_runs(Slic3r::Test::slice({ Slic3r::Test::TestMesh::cube_20x20x20 }, {
+            { "skirts",                       0 },
+            { "perimeters",                   3 },
+            { "layer_height",                 0.2 },
+            { "first_layer_height",           0.2 },
+            { "seam_position",                "aligned" },
+            { "scarf_seam_placement",         "contours" },
+            { "scarf_seam_length",            10. },
+            { "scarf_seam_entire_loop",       "0" },
+            { "scarf_seam_on_inner_perimeters", "0" },
+            { "scarf_seam_only_on_smooth",    "0" }, // the box seam sits on a corner
+            { "scarf_seam_start_height",      "0%" },
+            { "external_perimeters_first",    external_first ? "1" : "0" },
+            { "cooling",                      "0" },
+            { "fill_density",                 0 },
+            { "retract_layer_change",         "0" },
+            { "wipe",                         "0" }
+        }));
+    };
+
+    GIVEN("inside-out order") {
+        const auto runs = runs_of(false);
+        size_t     checked = 0;
+        for (size_t i = 0; i + 1 < runs.size(); ++ i) {
+            if (runs[i].layer < 2 || runs[i].layer != runs[i + 1].layer || runs[i].external || ! runs[i + 1].external)
+                continue;
+            ++ checked;
+            CAPTURE(runs[i].layer);
+            // The inner seam sits at the external scarf start, right where the external loop begins.
+            CHECK((runs[i].end - runs[i + 1].start).norm() < 2.);
+        }
+        THEN("the last inner loop ends next to the start of the external loop on every layer") {
+            CHECK(checked > 20);
+        }
+        THEN("inner loops carry no scarf ramp") {
+            for (const SeamLoopRun &run : runs)
+                if (! run.external && run.layer >= 1)
+                    CHECK(run.z_moves == 0);
+        }
+    }
+    GIVEN("external perimeters first") {
+        const auto runs = runs_of(true);
+        size_t     checked = 0;
+        for (size_t i = 0; i + 1 < runs.size(); ++ i) {
+            if (runs[i].layer < 2 || runs[i].layer != runs[i + 1].layer || ! runs[i].external || runs[i + 1].external)
+                continue;
+            ++ checked;
+            CAPTURE(runs[i].layer);
+            // The inner seam moves to the opposite side of the scarf, far from the external seam end.
+            CHECK((runs[i].end - runs[i + 1].start).norm() > 5.);
+        }
+        THEN("the first inner loop starts far from the external seam on every layer") {
+            CHECK(checked > 20);
+        }
+    }
+}
