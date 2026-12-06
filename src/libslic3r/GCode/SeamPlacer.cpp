@@ -505,18 +505,20 @@ boost::variant<Point, Scarf::Scarf> finalize_seam_position(
     }
 
     // Scarf eligibility is decided from the loop itself, never from the matched seam-data
-    // entry (which is always an external perimeter — the entry locates the seam, it does
-    // not identify the loop). "contours" means the non-hole external wall only; inner walls
-    // answer to scarf_seam_on_inner_perimeters in the inner branch below; loops with no
-    // base wall role left (fully overhang-split) get a plain seam.
+    // entry (which is always an external perimeter - the entry locates the seam, it does
+    // not identify the loop). "contours" means the walls of non-hole contours: both the
+    // external and the inner loops of a contour are routed into the branches below (inner
+    // walls answer to scarf_seam_on_inner_perimeters there, and are moved next to the
+    // external scarf otherwise); holes are excluded. Loops with no base wall role left
+    // (fully overhang-split) get a plain seam.
     bool place_scarf_seam {false};
     if (region->config().scarf_seam_placement == ScarfSeamPlacement::everywhere)
         place_scarf_seam = wall_role != LoopWallRole::Unknown;
     else if (region->config().scarf_seam_placement == ScarfSeamPlacement::countours)
-        // "Contours" means the non-hole external wall. Hole-ness comes from the loop's own
-        // polygon orientation (holes are clockwise), not from the matched seam-data entry —
-        // bounding-box matching degenerates on rings, where the outer and hole bboxes nest.
-        place_scarf_seam = wall_role == LoopWallRole::Outer && loop_polygon.is_counter_clockwise();
+        // Hole-ness comes from the loop's own polygon orientation (holes are clockwise), not
+        // from the matched seam-data entry - bounding-box matching degenerates on rings,
+        // where the outer and hole bboxes nest.
+        place_scarf_seam = wall_role != LoopWallRole::Unknown && loop_polygon.is_counter_clockwise();
     const bool is_smooth{
         seam_choice.previous_index != seam_choice.next_index ||
         perimeter.angle_types[seam_choice.previous_index] == Perimeters::AngleType::smooth
@@ -795,15 +797,15 @@ boost::variant<Point, Scarf::Scarf> Placer::place_seam(
         const int perimeter_count{get_perimeter_count(layer)};
         const bool has_2_or_3_perimeters{perimeter_count == 2 || perimeter_count == 3};
         // The 2-or-3 special case exists for the degenerate ring case, where the outer and
-        // hole bounding boxes nest and bbox matching is unreliable. It may only override the
-        // matching for the loop that IS the non-hole external wall — decided from the loop
-        // itself (base wall role + polygon orientation), never from the matching. Feeding
-        // that entry to any other loop (holes, internal walls) locates the seam on foreign
-        // geometry and targets the scarf joint at the wrong loop.
+        // hole bounding boxes nest and bbox matching is unreliable. It feeds the non-hole
+        // seam entry to every external loop (the contour and the hole's external loop, so
+        // their seams line up), decided from the loop itself (base wall role), never from
+        // the matching. Inner and Unknown loops keep their own matching: feeding them that
+        // entry would locate the seam on foreign geometry.
         if (has_2_or_3_perimeters &&
             seams_on_perimeters.size() == 2 &&
             seams_on_perimeters[0].perimeter.is_hole != seams_on_perimeters[1].perimeter.is_hole &&
-            wall_role == LoopWallRole::Outer && loop_polygon.is_counter_clockwise()) {
+            wall_role == LoopWallRole::Outer) {
             const SeamPerimeterChoice &non_hole_seam{
                 seams_on_perimeters[0].perimeter.is_hole ? seams_on_perimeters[1] :
                                                            seams_on_perimeters[0]};
