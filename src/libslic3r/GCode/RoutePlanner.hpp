@@ -4,6 +4,7 @@
 #include <cstddef>
 #include <functional>
 #include <map>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -40,7 +41,8 @@ struct Report
 class Planner
 {
 public:
-    // Stub: plans nothing.
+    // Plans the routes of all objects and forgets those of an earlier call. `seam_placer` must have
+    // been initialized with the same objects. The routes hold pointers to the loops of the objects.
     void init(
         SpanOfConstPtrs<PrintObject> objects,
         const Seams::Placer &seam_placer,
@@ -51,6 +53,8 @@ public:
     const std::map<const PrintObject *, Report> &reports() const { return m_reports; }
 
 private:
+    std::vector<Route> m_routes;
+    std::unordered_map<const ExtrusionEntity *, std::size_t> m_table; // loop -> its route in m_routes
     std::map<const PrintObject *, Report> m_reports;
 };
 
