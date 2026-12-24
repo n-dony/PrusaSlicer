@@ -24,7 +24,10 @@ struct WallSearch
     std::vector<std::pair<const ExtrusionLoop *, WallIssue>> refused;
 };
 
-// Stub: finds nothing.
+// The walls of one island of perimeters, from each external loop inwards while there is exactly one
+// loop that follows it all the way round. Only the geometry of the loops is used. A wall that cannot
+// be taken is reported in `refused` with its reference external. Open lines are ignored.
+// The pointers are those of the loops in `island`.
 WallSearch find_walls(const ExtrusionEntityCollection &island, double layer_height);
 
 } // namespace Slic3r::GCode::Routes
