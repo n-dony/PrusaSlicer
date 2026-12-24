@@ -161,7 +161,8 @@ void check_ramps_fill(
     const std::size_t loops{wall.lengths.size()};
     std::size_t places{0};
     for (std::size_t i = 1; wall.built.samples[i].t <= wall.plan.start + half + 1e-9; ++i) {
-        const double t{(wall.built.samples[i - 1].t + wall.built.samples[i].t) / 2.};
+        // Just off the middle: a vertex of the other ramp can lie exactly there.
+        const double t{(wall.built.samples[i - 1].t + wall.built.samples[i].t) / 2. + 1e-6};
         const std::vector<Pass> passes{passes_at(wall, t, radius)};
         INFO("t " << t);
         // The external is there as well: it is not between low and high.
@@ -325,7 +326,9 @@ TEST_CASE("One crossing: the end ramps fill what the links leave free", "[Routes
             const double inner{25. + (hole ? 1. : -1.) * double(count - 1) * s};
             const double beside{25. + (hole ? s : -s)};
             const double low{std::min(inner, beside) - s / 2.}, high{std::max(inner, beside) + s / 2.};
-            check_ramps_fill(wall, round, low, high, count == 3 ? 0.003 : 0.02);
+            // A ramp and the link beside it merge their short pieces at different points, and the flow is
+            // constant along a piece: up to 0.015 mm between them.
+            check_ramps_fill(wall, round, low, high, count == 3 ? 0.015 : 0.02);
 
             // The path starts half a spacing from the loop beside the external, towards it, and ends
             // half a spacing inside the innermost one: the side its link leaves free.

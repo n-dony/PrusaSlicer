@@ -46,8 +46,10 @@ constexpr double RampVertexTolerance = 0.02;
 // STEP-05, mm: step of the points in links and joints.
 constexpr double LinkStep = 0.2;
 // mm: no segment in or next to a link is shorter, unless it ends on two corners. G-code positions are
-// rounded to 0.001 mm, which bends a segment of a few micrometres by several degrees.
-constexpr double MinLinkStep = 0.05;
+// rounded to 0.001 mm, which bends a segment of a few micrometres by several degrees. And MK4 firmware
+// 6.5.1 and later limits the speed at a bend by the length of the next piece when that is under 1 mm
+// (a model of its planner, not a measurement), so short pieces would make the head brake.
+constexpr double MinLinkStep = 0.15;
 // D18, times the mean spacing: the two loops of a link stay this far apart.
 constexpr double MinLinkSpacing = 0.5;
 constexpr double MaxLinkSpacing = 1.5;

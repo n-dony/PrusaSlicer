@@ -162,17 +162,19 @@ double shortest_step(const std::vector<Sample> &samples)
     return shortest;
 }
 
-// Shortest segment that has an end within `reach` mm of the centre of a link, in the wall coordinate.
+// Within 2.7 mm of the centre of a link of laps(), in the wall coordinate.
+bool in_link(const Sample &sample, const std::size_t loops, const double length)
+{
+    const double lap{std::round(sample.t / length)};
+    return lap >= 1. && lap < double(loops) && std::abs(sample.t - lap * length) < 2.7;
+}
+
+// Shortest segment that has an end in a link.
 double shortest_link_step(const std::vector<Sample> &samples, const std::size_t loops, const double length)
 {
-    constexpr double reach{2.7};
-    const auto in_link = [&](const Sample &sample) {
-        const double lap{std::round(sample.t / length)};
-        return lap >= 1. && lap < double(loops) && std::abs(sample.t - lap * length) < reach;
-    };
     double shortest{1e9};
     for (std::size_t i = 1; i < samples.size(); ++i)
-        if (in_link(samples[i - 1]) || in_link(samples[i]))
+        if (in_link(samples[i - 1], loops, length) || in_link(samples[i], loops, length))
             shortest = std::min(shortest, (samples[i].point - samples[i - 1].point).norm());
     return shortest;
 }
@@ -230,7 +232,7 @@ TEST_CASE("Plain laps round concentric circles keep the circles and the volume",
     CHECK((samples.back().point - Vec2d{25., 0.}).norm() < 1e-6);
     CHECK(samples.front().loop == 0);
     CHECK(samples.back().loop == 2);
-    CHECK(longest_step(samples) < 0.25);
+    CHECK(longest_step(samples) < 0.4); // a step and a short piece merged into it, on a slant
     CHECK(shortest_step(samples) >= 0.002);
     CHECK(t_never_decreases(samples));
     CHECK(samples.front().t == Approx(0.).margin(1e-9));
@@ -338,6 +340,34 @@ TEST_CASE("No segment in or next to a link is short enough to be bent by G-code 
     CHECK(worst_volume < 0.01);
 }
 
+TEST_CASE("No piece in or next to a link makes newer MK4 firmware brake hard", "[Routes][Geometry]")
+{
+    // The 25 mm ring as PrusaSlicer slices it: facets of about 1 mm. Firmware 6.5.1 and later limits the
+    // speed at a bend by the length of the next piece when that is under 1 mm, to about
+    // sqrt(piece * acceleration / turn).
+    constexpr double acceleration{1500.};
+    std::vector<LoopLine> loops;
+    for (std::size_t i = 0; i < 3; ++i)
+        loops.push_back(circle(25. - double(2 - i) * spacing(Width), Width, 157));
+    const double length{loops.back().arc.back()};
+    double shortest{1e9}, slowest{1e9};
+    for (int i = 0; i < 200; ++i) {
+        const std::optional<Built> built{build(loops, laps(3, length), DefaultShape, 0.0137 * i)};
+        REQUIRE(built.has_value());
+        shortest = std::min(shortest, shortest_link_step(built->samples, 3, length));
+        for (std::size_t k = 2; k < built->samples.size(); ++k) {
+            const Vec2d before{built->samples[k - 1].point - built->samples[k - 2].point};
+            const Vec2d after{built->samples[k].point - built->samples[k - 1].point};
+            const double turn{std::abs(std::atan2(cross2(before, after), before.dot(after)))};
+            if (in_link(built->samples[k - 1], 3, length) && turn > 0. && after.norm() < 1.)
+                slowest = std::min(slowest, std::sqrt(after.norm() * acceleration / turn));
+        }
+    }
+    INFO("shortest piece " << shortest << " mm, lowest speed " << slowest << " mm/s");
+    CHECK(shortest >= 0.15);
+    CHECK(slowest >= 55.);
+}
+
 TEST_CASE("A corner of the model next to a link is kept", "[Routes][Geometry]")
 {
     // Two loops of the L, the link beginning or ending within a few hundredths of the corner at (40, 0).
@@ -356,7 +386,7 @@ TEST_CASE("A corner of the model next to a link is kept", "[Routes][Geometry]")
                 to_inner = std::min(to_inner, (sample.point - inner).norm());
                 to_outer = std::min(to_outer, (sample.point - outer).norm());
             }
-            CHECK(std::min(to_inner, to_outer) < MinLinkStep);
+            CHECK(std::min(to_inner, to_outer) < 0.05);
         }
 }
 
@@ -883,7 +913,7 @@ TEST_CASE("Both passes of the external joint complete each other", "[Routes][Geo
         }
         CHECK(measured > 30);
         CHECK(worst < 0.03);
-        CHECK(longest <= LinkStep + MinLinkStep);
+        CHECK(longest <= LinkStep + MinLinkStep + 0.001); // the chord of a merged piece
         // Each pass runs through the whole joint.
         for (const int pass : {0, 1}) {
             INFO("pass " << pass);
