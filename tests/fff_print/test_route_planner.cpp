@@ -24,6 +24,7 @@
 #include "libslic3r/Print.hpp"
 #include "libslic3r/Tesselate.hpp"
 #include "libslic3r/TriangleMesh.hpp"
+#include "route_joint.hpp"
 #include "test_data.hpp"
 
 using namespace Slic3r;
@@ -403,8 +404,7 @@ TEST_CASE("Routes planner: walls that cannot take a route", "[Routes][Planner]")
     }
 }
 
-// Stream A updates this case with STEP-11: it relies on where the plain laps of STEP-05 end.
-TEST_CASE("Routes planner: the path ends on the external at the seam", "[Routes][Planner]")
+TEST_CASE("Routes planner: the joint of the external is centred on the seam", "[Routes][Planner]")
 {
     const std::vector<Items> seams{
         {{"seam_position", "aligned"}},
@@ -430,14 +430,16 @@ TEST_CASE("Routes planner: the path ends on the external at the seam", "[Routes]
                 const auto external{std::find_if(route->members.begin(), route->members.end(),
                     [](const ExtrusionLoop *loop) { return loop->paths.front().role().is_external(); })};
                 REQUIRE(external != route->members.end());
+                const RouteTest::JointPlace joint{RouteTest::joint_of(*route)};
                 const bool flipped{Seams::Offset::prints_reversed(**external, false)};
                 const auto seam{planned.placer.place_seam(
                     island.layer, &island.region->region(), **external, flipped, Point::Zero())};
                 const Seams::Scarf::Scarf *scarf{boost::get<Seams::Scarf::Scarf>(&seam)};
                 scarfs += scarf != nullptr;
                 const Point expected{scarf != nullptr ? scarf->end_point : boost::get<Point>(seam)};
-                REQUIRE_FALSE(route->path.empty());
-                CHECK((points_of(*route).back() - unscaled(expected)).norm() < 0.01);
+                CHECK((joint.centre - unscaled(expected)).norm() < 0.2);
+                // 75 % of the 5 mm link, a little more or less on the external than between the loops.
+                CHECK(joint.overlap == Approx(3.75).margin(0.3));
             }
             CHECK((scarfs > 0) == (variant == 2));
         }
