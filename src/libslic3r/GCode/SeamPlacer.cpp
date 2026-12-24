@@ -768,6 +768,37 @@ const std::vector<SeamChoice> *Placer::sub_pass_choices(
     return nullptr;
 }
 
+// The seam data entry of a loop for the internal seam offset and the continuous routes: the closest to
+// the loop among those of its kind, contour or hole, or among all of them if there is none. The 2-or-3
+// perimeter rule of place_seam() is not used.
+static const SeamPerimeterChoice *match_seam_entry(
+    const std::vector<SeamPerimeterChoice> &layer_seams, const ExtrusionLoop &loop, const bool is_hole
+) {
+    std::vector<const SeamPerimeterChoice *> entries;
+    BoundingBoxes boxes;
+    for (const bool same_kind : {true, false}) {
+        for (const SeamPerimeterChoice &entry : layer_seams) {
+            if (!entry.perimeter.positions.empty() && (!same_kind || entry.perimeter.is_hole == is_hole)) {
+                entries.push_back(&entry);
+                boxes.push_back(entry.bounding_box);
+            }
+        }
+        if (!entries.empty()) {
+            break;
+        }
+    }
+    if (entries.empty()) {
+        return nullptr;
+    }
+    const BoundingBox box{Geometry::to_polygon(loop).bounding_box()};
+    return entries[Geometry::pick_closest_bounding_box(box, boxes).first];
+}
+
+static bool is_painted(const Perimeters::Perimeter &perimeter) {
+    const std::vector<Perimeters::PointType> &types{perimeter.point_types};
+    return std::find(types.begin(), types.end(), Perimeters::PointType::enforcer) != types.end();
+}
+
 Offset::SeamTable Placer::plan_seams(
     const PrintObject &print_object,
     const Offset::Settings &settings,
@@ -778,31 +809,8 @@ Offset::SeamTable Placer::plan_seams(
     const bool thick_bridges{print_object.config().thick_bridges.value};
     const std::optional<double> min_gap{min_seam_gap(print_object)};
 
-    // The seam data entry closest to the loop among those of its kind, contour or hole, or among all of them
-    // if there is none. The 2-or-3 perimeter rule of place_seam() is not used.
     const auto match = [&seams](const std::size_t layer, const Offset::Bead &bead) -> const SeamPerimeterChoice * {
-        if (layer >= seams.size()) {
-            return nullptr;
-        }
-        std::vector<const SeamPerimeterChoice *> entries;
-        BoundingBoxes boxes;
-        for (const bool same_kind : {true, false}) {
-            for (const SeamPerimeterChoice &entry : seams[layer]) {
-                if (!entry.perimeter.positions.empty() &&
-                    (!same_kind || entry.perimeter.is_hole == !bead.contour_side)) {
-                    entries.push_back(&entry);
-                    boxes.push_back(entry.bounding_box);
-                }
-            }
-            if (!entries.empty()) {
-                break;
-            }
-        }
-        if (entries.empty()) {
-            return nullptr;
-        }
-        const BoundingBox box{Geometry::to_polygon(*bead.loop).bounding_box()};
-        return entries[Geometry::pick_closest_bounding_box(box, boxes).first];
+        return layer < seams.size() ? match_seam_entry(seams[layer], *bead.loop, !bead.contour_side) : nullptr;
     };
 
     Offset::Callbacks callbacks;
@@ -821,9 +829,7 @@ Offset::SeamTable Placer::plan_seams(
         // The place of a scarf seam is where it reaches the full height.
         const Point *point{boost::get<Point>(&seam)};
         const Vec2d place{unscaled(point != nullptr ? *point : boost::get<Scarf::Scarf>(seam).end_point)};
-        const std::vector<Perimeters::PointType> &types{entry->perimeter.point_types};
-        const bool painted{std::find(types.begin(), types.end(), Perimeters::PointType::enforcer) != types.end()};
-        return Offset::MethodSeam{std::move(seam), place, painted, &entry->perimeter};
+        return Offset::MethodSeam{std::move(seam), place, is_painted(entry->perimeter), &entry->perimeter};
     };
     callbacks.finalize = [&](const std::size_t layer, const Offset::Bead &bead, const PrintRegion &region,
                              const Offset::LoopPoint &at) -> boost::variant<Point, Scarf::Scarf> {
@@ -839,9 +845,27 @@ Offset::SeamTable Placer::plan_seams(
     return Offset::plan_object(print_object, settings, callbacks, throw_if_canceled, nullptr, &report_without);
 }
 
-std::optional<Point> Placer::painted_seam(const Layer *, const PrintRegion *, const ExtrusionLoop &, bool) const
-{
-    return std::nullopt; // STEP-15
+std::optional<Point> Placer::painted_seam(
+    const Layer *layer, const PrintRegion *region, const ExtrusionLoop &loop, const bool flipped
+) const {
+    const PrintObject *po{layer->object()};
+    // Without an entry: Nearest without the internal seam offset, chosen during the export.
+    const auto seams{this->seams_per_object.find(po)};
+    const std::size_t layer_index{layer->id() - po->slicing_parameters().raft_layers()};
+    if (seams == this->seams_per_object.end() || layer_index >= seams->second.size()) {
+        return std::nullopt;
+    }
+    const SeamPerimeterChoice *entry{match_seam_entry(seams->second[layer_index], loop, loop.is_clockwise())};
+    if (entry == nullptr || !is_painted(entry->perimeter)) {
+        return std::nullopt;
+    }
+    // The method's seam of the loop, as the internal seam offset keeps it for a painted one.
+    const boost::variant<Point, Scarf::Scarf> seam{finalize_seam_position(
+        loop, region, entry->choice, entry->perimeter, false, false, flipped,
+        po->config().thick_bridges.value, min_seam_gap(*po)
+    )};
+    const Point *point{boost::get<Point>(&seam)};
+    return point != nullptr ? *point : boost::get<Scarf::Scarf>(seam).end_point;
 }
 
 std::vector<std::pair<const PrintObject *, Offset::Report>> Placer::offset_reports(const Offset::Joined &joined) const
