@@ -233,6 +233,13 @@ static const t_config_enum_values s_keys_map_StaggeredInnerSeamsMode {
 };
 CONFIG_OPTION_ENUM_DEFINE_STATIC_MAPS(StaggeredInnerSeamsMode)
 
+static const t_config_enum_values s_keys_map_InternalSeamOffsetHoles {
+    { "alternate",      isohAlternate },
+    { "same",           isohSame },
+    { "opposite",       isohOpposite }
+};
+CONFIG_OPTION_ENUM_DEFINE_STATIC_MAPS(InternalSeamOffsetHoles)
+
 static const t_config_enum_values s_keys_map_ScarfSeamPlacement {
     { "nowhere",        static_cast<int>(ScarfSeamPlacement::nowhere) },
     { "contours",       static_cast<int>(ScarfSeamPlacement::countours) },
@@ -3393,6 +3400,45 @@ void PrintConfigDef::init_fff_params()
     def->mode = comAdvanced;
     def->set_default_value(new ConfigOptionEnum<StaggeredInnerSeamsMode>(sismDepth));
 
+    // No ratio_over: a percentage refers to the length of the loop being placed, which is only known per loop.
+    // Do not read this option with get_abs_value().
+    def = this->add("internal_seam_offset", coFloatOrPercent);
+    def->label = L("Internal seam offset");
+    def->category = L("Layers and Perimeters");
+    def->tooltip = L("Distance, measured along the print direction, between the external seam and the seam of the "
+                     "next perimeter. Perimeters alternate through the wall: 0, offset, 0, offset, and so on. "
+                     "A percentage refers to the length of the loop being placed and must be below 100%; 50% puts "
+                     "the seam on the opposite side.\n"
+                     "0 turns the offset off. An offset above 0 replaces 'Staggered inner seams'.\n"
+                     "The slicer never changes the offset: if seams still touch, or a seam falls on an overhang or a "
+                     "painted blocker, it is kept and a warning is issued.\n"
+                     "Open perimeters and gap fill are not controlled. The offset is ignored in Spiral vase mode.");
+    def->sidetext = L("mm or %");
+    def->min = 0;
+    def->mode = comAdvanced;
+    def->set_default_value(new ConfigOptionFloatOrPercent(0., false));
+
+    def = this->add("internal_seam_offset_holes", coEnum);
+    def->label = L("Internal seam offset: holes");
+    def->category = L("Layers and Perimeters");
+    def->tooltip = L("Seam on holes when 'Internal seam offset' is above 0. It replaces 'Seam on holes'.\n"
+                     "Thin wall (the perimeters around the contour and around the hole meet, with no infill in "
+                     "between) - the seam of the hole's external perimeter:\n"
+                     "Alternate: takes its turn in the alternation through the wall.\n"
+                     "Same as outer: at the external seam of the contour.\n"
+                     "Opposite: half of the hole's loop away from the external seam of the contour.\n"
+                     "A painted seam enforcer on the hole wins over this option.\n"
+                     "Wall with infill: the hole side is placed on its own, its external seam by the seam position "
+                     "setting. This option then acts only with the Rotating seam position: Alternate and Same as "
+                     "outer put the hole's seam at the angle of the contour's seam, Opposite adds 180°.");
+    def->set_enum<InternalSeamOffsetHoles>({
+        { "alternate",  L("Alternate") },
+        { "same",       L("Same as outer") },
+        { "opposite",   L("Opposite") }
+    });
+    def->mode = comAdvanced;
+    def->set_default_value(new ConfigOptionEnum<InternalSeamOffsetHoles>(isohAlternate));
+
     def = this->add("seam_rotation_define_by", coEnum);
     def->label = L("Seam rotation defined by");
     def->category = L("Layers and Perimeters");
@@ -6427,6 +6473,12 @@ std::string validate(const FullPrintConfig &cfg)
     // --infill-every-layers
     if (cfg.infill_every_layers < 1)
         return "Invalid value for --infill-every-layers";
+
+    // --internal-seam-offset
+    if (cfg.internal_seam_offset.value < 0)
+        return "Invalid value for --internal-seam-offset";
+    if (cfg.internal_seam_offset.percent && cfg.internal_seam_offset.value >= 100)
+        return "Invalid value for --internal-seam-offset: a percentage must be below 100%";
 
     // --skirt-height
     if (cfg.skirt_height < 0)

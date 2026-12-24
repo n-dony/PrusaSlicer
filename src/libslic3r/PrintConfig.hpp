@@ -144,6 +144,7 @@ enum SeamRotationOrder { sroSpread, sroSequential };
 enum SeamRotationHoleOffset { srhoOpposite, srhoSame };
 enum SeamRotationSublayers { srsGroup, srsLoop };
 enum StaggeredInnerSeamsMode { sismDepth, sismHalfLoop };
+enum InternalSeamOffsetHoles { isohAlternate, isohSame, isohOpposite };
 
 enum SeamPosition {
     spRandom, spNearest, spAligned, spRear, spRotating
@@ -348,6 +349,7 @@ CONFIG_OPTION_ENUM_DECLARE_STATIC_MAPS(SeamRotationOrder)
 CONFIG_OPTION_ENUM_DECLARE_STATIC_MAPS(SeamRotationHoleOffset)
 CONFIG_OPTION_ENUM_DECLARE_STATIC_MAPS(SeamRotationSublayers)
 CONFIG_OPTION_ENUM_DECLARE_STATIC_MAPS(StaggeredInnerSeamsMode)
+CONFIG_OPTION_ENUM_DECLARE_STATIC_MAPS(InternalSeamOffsetHoles)
 CONFIG_OPTION_ENUM_DECLARE_STATIC_MAPS(ScarfSeamPlacement)
 CONFIG_OPTION_ENUM_DECLARE_STATIC_MAPS(SLADisplayOrientation)
 CONFIG_OPTION_ENUM_DECLARE_STATIC_MAPS(SLAPillarConnectionMode)
@@ -758,6 +760,8 @@ PRINT_CONFIG_CLASS_DEFINE(
     ((ConfigOptionFloat,               seam_rotation_drift))
     ((ConfigOptionEnum<SeamRotationHoleOffset>, seam_rotation_hole_offset))
     ((ConfigOptionEnum<SeamRotationSublayers>, seam_rotation_sublayers))
+    ((ConfigOptionFloatOrPercent,      internal_seam_offset))
+    ((ConfigOptionEnum<InternalSeamOffsetHoles>, internal_seam_offset_holes))
 //  ((ConfigOptionFloat,               seam_preferred_direction))
 //  ((ConfigOptionFloat,               seam_preferred_direction_jitter))
     ((ConfigOptionFloat,               slice_closing_radius))
