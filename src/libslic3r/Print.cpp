@@ -528,6 +528,12 @@ std::string Print::validate(std::vector<std::string>* warnings) const
             return _u8L("The Spiral Vase option can only be used when printing single material objects.");
     }
 
+    // Per object: validate() of PrintConfig only sees the command line, not values from the GUI or set on an object.
+    for (const PrintObject *object : m_objects)
+        if (const ConfigOptionFloatOrPercent &offset = object->config().internal_seam_offset;
+            offset.percent && offset.value >= 100)
+            return _u8L("Invalid value for Internal seam offset: a percentage must be below 100%.");
+
     for (const PrintObject *object : m_objects)
         if (object->config().external_perimeter_sublayers.value > 1) {
             if (m_config.spiral_vase)
