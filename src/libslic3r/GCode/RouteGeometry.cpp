@@ -20,6 +20,9 @@ namespace {
 constexpr int BendPoints{200};
 // mm: two places on a loop closer than this are the same.
 constexpr double ArcTolerance{1e-6};
+// An end ramp at a corner of the model goes on only with points this many times further forwards than
+// sideways (14 degrees off the loop at most).
+constexpr double CornerForward{4.};
 
 // A loop prepared for the builder. Places on it are arc lengths in mm, taken modulo its length.
 class Ring
@@ -111,6 +114,44 @@ public:
         return std::abs(m_line->arc[next] - at) <= 2. * ArcTolerance && m_sharp[next % m_sharp.size()];
     }
 
+    // The place beside arc s, `distance` mm to the left of the loop (negative: to the right), on the loop
+    // offset by that distance with mitred corners. `corner`: it is the mitre of a corner of the loop.
+    struct Beside
+    {
+        Vec2d point;
+        bool corner;
+    };
+    Beside beside(const double s, const double distance) const
+    {
+        const std::size_t count{m_line->attributes.size()};
+        const std::size_t i{this->segment(s)};
+        const double length{m_line->arc[i + 1] - m_line->arc[i]};
+        double along{this->wrap(s) - m_line->arc[i]};
+        if (along < -ArcTolerance) // as in point()
+            along += this->length();
+        const auto left = [this](const std::size_t segment) {
+            const Vec2d direction{(m_line->points[segment + 1] - m_line->points[segment]).normalized()};
+            return Vec2d{-direction.y(), direction.x()};
+        };
+        // Where the offset of this segment begins and ends, in mm along the segment: past its ends on
+        // the outer side of a turn, short of them on the inner one.
+        const double low{distance * std::tan(m_turns[i] / 2.)};
+        const double high{length - distance * std::tan(m_turns[(i + 1) % count] / 2.)};
+        std::size_t vertex;
+        if (along <= std::max(low, ArcTolerance))
+            vertex = i;
+        else if (along >= std::min(high, length - ArcTolerance))
+            vertex = (i + 1) % count;
+        else
+            return {m_line->points[i] + (m_line->points[i + 1] - m_line->points[i]) * (along / length) +
+                        left(i) * distance, false};
+        const Vec2d in{left(vertex == 0 ? count - 1 : vertex - 1)};
+        const Vec2d out{left(vertex)};
+        const double spread{1. + in.dot(out)};
+        const Vec2d mitre{spread > 0.1 ? Vec2d{(in + out) / spread} : left(i)}; // else: the loop turns back
+        return {m_line->points[vertex] + mitre * distance, m_sharp[vertex]};
+    }
+
     // Signed curvature of the model here, positive where the loop turns left. Corners are not counted.
     double curvature(const double s) const
     {
@@ -124,7 +165,7 @@ private:
     {
         const std::vector<Vec2d> &points{m_line->points};
         const std::size_t count{m_line->attributes.size()};
-        std::vector<double> turns; // [i]: at points[i], positive to the left
+        std::vector<double> &turns{m_turns};
         for (std::size_t i = 0; i < count; ++i) {
             const Vec2d direction{points[i + 1] - points[i]};
             const Vec2d incoming{points[i == 0 ? count : i] - points[i == 0 ? count - 1 : i - 1]};
@@ -207,6 +248,7 @@ private:
 
     const LoopLine *m_line;
     AABBTreeLines::LinesDistancer<Linef> m_lines;
+    std::vector<double> m_turns;                    // [i]: at points[i], positive to the left
     std::vector<bool> m_sharp;                      // [i]: at points[i]
     std::vector<bool> m_corner;                     // [i]: points[i] is part of a corner
     std::vector<std::pair<double, double>> m_knots; // arc, heading
@@ -510,6 +552,85 @@ void follow(
     }
 }
 
+// Where a station of a trace lies on the loop its link leaves and on the one it goes to.
+struct Sides
+{
+    Vec2d from, to; // points
+    double from_arc, to_arc;
+};
+
+Sides sides(const Trace &way, const Station &at)
+{
+    return way.walks_from ? Sides{at.point, at.partner_point, at.walk, at.partner} :
+                            Sides{at.partner_point, at.point, at.partner, at.walk};
+}
+
+enum class End { Start, Finish };
+
+// The narrowed bead at an end of a path with end ramps (route C of the prototype). `way` is the trace of
+// the plan's link whose place the ramp shares. The start ramp lies on the loop that link leaves, the end
+// ramp on the one it goes to. The bead widens from nothing (start) or narrows to nothing (end) along the
+// sigmoid of the link, on the side of its loop that faces away from the other one, where the pass of
+// the link leaves room for it: half of what is missing to a full bead beside the loop, mitred at the
+// corners of the model. `centre` is the wall coordinate of the middle of the ramp.
+void ramp(
+    Points &points, const Trace &way, const End end, const Ring &ring, const std::size_t loop,
+    const Ring &walked, const double centre, const double span, const Shape &shape
+)
+{
+    const Sides middle{sides(way, way.stations[way.stations.size() / 2])};
+    const Vec2d other{end == End::Start ? middle.to - middle.from : middle.from - middle.to};
+    // Left of the loop if the other one lies to its right.
+    const double away{
+        cross2(ring.direction(end == End::Start ? middle.from_arc : middle.to_arc), other) > 0. ? -1. : 1.};
+
+    double u_before{0.};
+    bool after_corner{false}; // the last point is the mitre of a corner
+    for (std::size_t i = 0; i < way.stations.size(); ++i) {
+        const Station &step{way.stations[i]};
+        const Sides at{sides(way, step)};
+        const double arc{end == End::Start ? at.from_arc : at.to_arc};
+        const double u{step.middle / shape.link};
+        const double weight{sigmoid(u, shape.steepness)};
+        const double across{sigmoid((u_before + u) / 2., shape.steepness)};
+        u_before = u;
+        const ExtrusionAttributes &attributes{ring.attributes(arc)};
+        const double missing{end == End::Start ? 1. - weight : weight};
+        const Ring::Beside beside{ring.beside(arc, away * missing / 2. * spacing(attributes))};
+        // Inside a corner the mitre moves back as the distance grows, and the loop stands still while the
+        // ramp goes on. So at a corner and next after it, only a point that goes mostly forwards along the
+        // loop is taken, and the path does not turn back.
+        if ((beside.corner || after_corner) && !points.samples.empty()) {
+            const Vec2d direction{ring.direction(arc)};
+            const Vec2d way_on{beside.point - points.samples.back().point};
+            if (way_on.dot(direction) < CornerForward * std::abs(cross2(direction, way_on)))
+                continue;
+        }
+        after_corner = beside.corner;
+        const double share{end == End::Start ? across : 1. - across};
+        const Keep keep{walked.at_sharp_vertex(step.walk) ? Keep::Corner :
+            i == 0 || i + 1 == way.stations.size() ? Keep::LinkEnd : Keep::No};
+        points.add({beside.point, centre + (u - 0.5) * span, share * attributes.mm3_per_mm, 1., loop,
+            ring.segment(arc)}, {true, keep});
+    }
+}
+
+// The link of the plan that an end ramp shares its place with: a link between internals, off the first
+// loop at the place of the start, or onto the last loop at the place of the end.
+std::optional<std::size_t> ramp_link(const Plan &plan, const End end, const double length)
+{
+    const std::size_t loop{
+        end == End::Start || plan.links.empty() ? plan.first_loop : plan.links.back().to};
+    const double place{end == End::Start ? plan.start : plan.end};
+    for (std::size_t i = 0; i < plan.links.size(); ++i) {
+        const Link &link{plan.links[i]};
+        if (link.kind == LinkKind::Plain && (end == End::Start ? link.from : link.to) == loop &&
+            std::abs(std::remainder(link.at - place, length)) <= ArcTolerance)
+            return i;
+    }
+    return std::nullopt;
+}
+
 bool is_usable(const std::vector<LoopLine> &loops)
 {
     return !loops.empty() && std::all_of(loops.begin(), loops.end(), [](const LoopLine &loop) {
@@ -520,7 +641,7 @@ bool is_usable(const std::vector<LoopLine> &loops)
 
 bool is_buildable(const Plan &plan, const std::size_t loops)
 {
-    if (plan.end_ramps || plan.first_level != Level::Full || plan.first_loop >= loops)
+    if (plan.first_level != Level::Full || plan.first_loop >= loops)
         return false;
     std::size_t loop{plan.first_loop};
     double at{plan.start};
@@ -650,6 +771,15 @@ std::optional<Built> build(
             shape.steepness};
     }
 
+    // The links beside which the two end ramps lie.
+    std::optional<std::size_t> starts_beside, ends_beside;
+    if (plan.end_ramps) {
+        starts_beside = ramp_link(plan, End::Start, length);
+        ends_beside = ramp_link(plan, End::Finish, length);
+        if (!starts_beside || !ends_beside)
+            return std::nullopt;
+    }
+
     Built built{{}, std::numeric_limits<double>::infinity()};
     Points points;
 
@@ -677,6 +807,23 @@ std::optional<Built> build(
         return true;
     };
 
+    // The ramp at one end, beside the link `index`; returns its length in the wall coordinate.
+    const auto add_ramp = [&](const std::size_t index, const End end) {
+        const Link &link{plan.links[index]};
+        const std::size_t on{end == End::Start ? link.from : link.to};
+        const double span{on_external(shape.link, length, rings[link.from].length(), rings[link.to].length())};
+        ramp(points, ways[index], end, rings[on], on, rings[walks[index]], end == End::Start ? plan.start : plan.end,
+            span, shape);
+        return span;
+    };
+
+    if (starts_beside) {
+        const double span{add_ramp(*starts_beside, End::Start)};
+        const Trace &way{ways[*starts_beside]};
+        from = rings[loop].wrap(sides(way, way.stations.back()).from_arc);
+        t = plan.start + span / 2.;
+    }
+
     for (std::size_t index = 0; index < plan.links.size(); ++index) {
         const Link &link{plan.links[index]};
         const Trace &way{ways[index]};
@@ -684,8 +831,8 @@ std::optional<Built> build(
 
         const Ring &source{rings[link.from]};
         const Ring &target{rings[link.to]};
-        const auto on_source = [&way](const Station &at) { return way.walks_from ? at.walk : at.partner; };
-        const auto on_target = [&way](const Station &at) { return way.walks_from ? at.partner : at.walk; };
+        const auto on_source = [&way](const Station &at) { return sides(way, at).from_arc; };
+        const auto on_target = [&way](const Station &at) { return sides(way, at).to_arc; };
 
         // Length of the link in the wall coordinate.
         const double span{on_external(shape.link, length, source.length(), target.length())};
@@ -709,8 +856,7 @@ std::optional<Built> build(
             const Station &step{way.stations[i]};
             const double u{step.middle / shape.link};
             const double weight{sigmoid(u, shape.steepness)};
-            const Vec2d start{way.walks_from ? step.point : step.partner_point};
-            const Vec2d end{way.walks_from ? step.partner_point : step.point};
+            const auto [start, end, from_arc, to_arc]{sides(way, step)};
             // The full flow goes from the bead of one loop to that of the other.
             const double middle{(u_before + u) / 2.};
             const double share{sigmoid(middle, shape.steepness)};
@@ -741,7 +887,19 @@ std::optional<Built> build(
     }
 
     const double last{place(loop, plan.end)};
-    if (!follow_to(plan.end, last, last, plan.end) || points.samples.size() < 2)
+    // The path ends on the loop at the place of the end, or where its end ramp starts there.
+    double to{last}, to_t{plan.end};
+    if (ends_beside) {
+        const Link &link{plan.links[*ends_beside]};
+        const Trace &way{ways[*ends_beside]};
+        to = rings[loop].wrap(sides(way, way.stations.front()).to_arc);
+        to_t -= on_external(shape.link, length, rings[link.from].length(), rings[link.to].length()) / 2.;
+    }
+    if (!follow_to(plan.end, last, to, to_t))
+        return std::nullopt;
+    if (ends_beside)
+        add_ramp(*ends_beside, End::Finish);
+    if (points.samples.size() < 2)
         return std::nullopt;
     points.marks.front().keep = points.marks.back().keep = Keep::Corner;
     built.samples = merge_short(points);

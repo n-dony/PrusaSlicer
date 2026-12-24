@@ -17,6 +17,7 @@
 
 #include "libslic3r/Flow.hpp"
 #include "libslic3r/GCode/RouteGeometry.hpp"
+#include "libslic3r/GCode/RouteOneCrossing.hpp"
 #include "libslic3r/GCode/RouteTopology.hpp"
 #include "libslic3r/libslic3r.h"
 
@@ -99,7 +100,7 @@ LoopLine circle(const double radius, const ExtrusionAttributes &attributes)
     return make_loop_line(points, std::vector<ExtrusionAttributes>(count, attributes));
 }
 
-// The same ring as the prototype's, with the plan and the points of half_loops() and build().
+// The same ring as the prototype's, with the plan of the reference's route and the points of build().
 Profile built_profile(const std::string &params)
 {
     const double width{number(params, "width")};
@@ -122,7 +123,9 @@ Profile built_profile(const std::string &params)
     const Shape shape{link, link * number(params, "overlap") / 100., 3., number(params, "taper_fraction"),
         number(params, "steepness")};
 
-    const PlanResult planned{half_loops({lengths, number(params, "offset_fraction") * lengths.back(), shape})};
+    const bool crosses_once{params.find("\"continuous_route\": \"one_crossing\"") != std::string::npos};
+    const auto plan_of{crosses_once ? one_crossing : half_loops};
+    const PlanResult planned{plan_of({lengths, number(params, "offset_fraction") * lengths.back(), shape})};
     REQUIRE(planned.plan.has_value());
     const std::optional<Built> built{build(loops, *planned.plan, shape, lengths.back() * seam / (2. * PI))};
     REQUIRE(built.has_value());
@@ -213,11 +216,12 @@ Difference compare(const Profile &built, const Profile &reference, const double 
 
 } // namespace
 
-TEST_CASE("Half loops match the prototype of route A", "[Routes][Prototype]")
+namespace {
+
+// The tolerances of STEP-12.
+void check_references(const std::vector<std::string> &names)
 {
-    // The last one is the reference of the taper on a joint without overlap.
-    for (const char *name : {"half_loops_n2", "half_loops_n3", "half_loops_n4", "half_loops_n4_taper_full",
-             "half_loops_n4_ov0", "half_loops_n4_ov0_taper_full"}) {
+    for (const std::string &name : names) {
         const Reference reference{read_reference(name)};
         const Difference largest{compare(built_profile(reference.params), reference.profile,
             number(reference.params, "radius"), number(reference.params, "bead_area"))};
@@ -231,4 +235,18 @@ TEST_CASE("Half loops match the prototype of route A", "[Routes][Prototype]")
         CHECK(std::abs(largest.start) <= 0.5);
         CHECK(std::abs(largest.end) <= 0.5);
     }
+}
+
+} // namespace
+
+TEST_CASE("Half loops match the prototype of route A", "[Routes][Prototype]")
+{
+    // The last one is the reference of the taper on a joint without overlap.
+    check_references({"half_loops_n2", "half_loops_n3", "half_loops_n4", "half_loops_n4_taper_full",
+        "half_loops_n4_ov0", "half_loops_n4_ov0_taper_full"});
+}
+
+TEST_CASE("One crossing matches the prototype of route C", "[Routes][Prototype]")
+{
+    check_references({"one_crossing_n3", "one_crossing_n4"});
 }

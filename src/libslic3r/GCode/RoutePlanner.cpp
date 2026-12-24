@@ -12,6 +12,7 @@
 #include "libslic3r/AABBTreeLines.hpp"
 #include "libslic3r/GCode/RouteFallback.hpp"
 #include "libslic3r/GCode/RouteGeometry.hpp"
+#include "libslic3r/GCode/RouteOneCrossing.hpp"
 #include "libslic3r/GCode/RouteTopology.hpp"
 #include "libslic3r/GCode/RouteWalls.hpp"
 #include "libslic3r/GCode/SeamOffset.hpp"
@@ -109,7 +110,8 @@ void plan_wall(
 
     const Shape shape{shape_of(config)};
     const double offset{Seams::Offset::Settings::from_config(config).length_on(length)};
-    const PlanResult planned{half_loops({lengths, offset, shape})};
+    const auto plan_of{config.continuous_route.value == ContinuousRoute::OneCrossing ? one_crossing : half_loops};
+    const PlanResult planned{plan_of({lengths, offset, shape})};
     if (!planned.plan) {
         result.reasons.insert(Reason::NoRoom); // a wall has two loops or more
         return;
@@ -189,8 +191,8 @@ void Planner::init(
         if (object_config.continuous_route.value == ContinuousRoute::Off)
             continue;
         const std::vector<Reason> refusals{object_refusals(*object)};
-        // One crossing and Half height are not built yet (STEP-21, STEP-23): their walls stay normal.
-        if (refusals.empty() && object_config.continuous_route.value != ContinuousRoute::HalfLoops)
+        // Half height is not built yet (STEP-23): its walls stay normal.
+        if (refusals.empty() && object_config.continuous_route.value == ContinuousRoute::HalfHeight)
             continue;
 
         // D14: the first layer, which on a raft is the first one above it, is left alone.
