@@ -125,7 +125,10 @@ Params Params::from_config(const ConfigBase &config) {
     p.start_deg = config.opt_float("seam_rotation_start");
     p.order = config.opt_enum<SeamRotationOrder>("seam_rotation_order");
     p.drift_deg = config.opt_float("seam_rotation_drift");
-    p.hole_opposite = config.opt_enum<SeamRotationHoleOffset>("seam_rotation_hole_offset") == srhoOpposite;
+    // With the internal seam offset on, its holes menu replaces seam_rotation_hole_offset.
+    p.hole_opposite = config.option<ConfigOptionFloatOrPercent>("internal_seam_offset")->value > 0.
+        ? config.opt_enum<InternalSeamOffsetHoles>("internal_seam_offset_holes") == isohOpposite
+        : config.opt_enum<SeamRotationHoleOffset>("seam_rotation_hole_offset") == srhoOpposite;
     p.sublayers = config.opt_enum<SeamRotationSublayers>("seam_rotation_sublayers");
     return p;
 }
