@@ -4,6 +4,8 @@
 #include <cstddef>
 #include <functional>
 #include <map>
+#include <mutex>
+#include <set>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -51,11 +53,20 @@ public:
     );
     const Route *find(const ExtrusionEntity *entity) const; // nullptr: not part of a route
     const std::map<const PrintObject *, Report> &reports() const { return m_reports; }
+    // Counts the layer of the route of `entity` in slowed_layers of its object (D27): each layer once,
+    // however often it is called. Thread-safe against other calls of itself; reports() is to be read
+    // when the export is done.
+    void count_slowed(const ExtrusionEntity *entity) const;
 
 private:
     std::vector<Route> m_routes;
     std::unordered_map<const ExtrusionEntity *, std::size_t> m_table; // loop -> its route in m_routes
-    std::map<const PrintObject *, Report> m_reports;
+    // Object and layer index of each route of m_routes.
+    std::vector<std::pair<const PrintObject *, std::size_t>> m_route_layers;
+    // What count_slowed() writes: the layers counted so far, and m_reports.
+    mutable std::set<std::pair<const PrintObject *, std::size_t>> m_slowed;
+    mutable std::map<const PrintObject *, Report> m_reports;
+    mutable std::mutex m_mutex;
 };
 
 } // namespace Slic3r::GCode::Routes
