@@ -3455,7 +3455,9 @@ void PrintConfigDef::init_fff_params()
                      "Thin wall (the perimeters around the contour and around the hole meet, with no infill in "
                      "between) - the seam of the hole's external perimeter:\n"
                      "Alternate: takes its turn in the alternation through the wall. With an even number of internal "
-                     "perimeters this puts the hole's visible seam at the offset, not in line with the contour's seam.\n"
+                     "perimeters this puts the hole's visible seam at the offset, not in line with the contour's seam. "
+                     "In a continuous route it is an odd number of internal perimeters that does this: Alternate then "
+                     "puts the hole's joint at the offset, not in line with the outer seam.\n"
                      "Same as outer: at the external seam of the contour.\n"
                      "Opposite: half of the hole's loop away from the external seam of the contour.\n"
                      "A painted seam enforcer on the hole wins over this option.\n"
@@ -3483,7 +3485,9 @@ void PrintConfigDef::init_fff_params()
                      "perimeters follow one another at the offset. With two perimeters it is the same as Half loops.\n"
                      "Half height: the internal perimeters in the lower half of the layer, a ramp up, the external "
                      "perimeter in one pass of full height, the internal perimeters in the upper half, then infill. "
-                     "The nozzle goes below the layer height, so check your 'Nozzle flat diameter' first.\n"
+                     "The nozzle goes below the layer height, so check your 'Nozzle flat diameter' first. On a printer "
+                     "with several nozzles fixed on one head, the idle nozzle is lowered too and nothing checks that "
+                     "it clears the print.\n"
                      "A route needs 'Internal seam offset' above 0; with 0 the object is printed normally. The slicer "
                      "never changes the offset.\n"
                      "Printed normally: the first layer (also on a raft), walls with a single perimeter, bridges and "
@@ -3546,8 +3550,8 @@ void PrintConfigDef::init_fff_params()
     def->label = L("Continuous route: overlap");
     def->category = L("Layers and Perimeters");
     def->tooltip = L("Length over which the path runs over its own start on the external perimeter, as a percentage of "
-                     "the link length. In Half height the ramp takes its place on the external perimeter of the "
-                     "contour.");
+                     "the link length. A longer overlap leaves a longer hollow behind the outer joint. In Half "
+                     "height the ramp takes the overlap's place on the external perimeter of the contour.");
     def->sidetext = L("%");
     def->min = 0;
     def->max = 100;
