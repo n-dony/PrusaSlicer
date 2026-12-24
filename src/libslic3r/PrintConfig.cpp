@@ -3478,8 +3478,8 @@ void PrintConfigDef::init_fff_params()
     def->category = L("Layers and Perimeters");
     def->tooltip = L("Prints all perimeters of a wall as one unbroken extrusion per layer, always advancing the same way "
                      "round, at one speed.\n"
-                     "'Half height' is not built yet: it prints the object with normal perimeters, and no warning "
-                     "says that it is missing.\n"
+                     "'Half height' is not built yet: it prints the object with normal perimeters, and a warning "
+                     "says so.\n"
                      "Off: normal perimeters.\n"
                      "Half loops: full layer height, the path changes perimeter by crossing its own earlier pass.\n"
                      "One crossing: the external perimeter is joined to the others at a single place, and the internal "

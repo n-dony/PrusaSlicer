@@ -169,8 +169,7 @@ TEST_CASE("Routes warnings: what meets Strict", "[Routes][Warnings]")
 TEST_CASE("Routes warnings: a route that is not built yet says so", "[Routes][Warnings]")
 {
     // Remove a route from this list when RoutePlanner builds it.
-    for (const auto &[route, name] : {std::pair{ContinuousRoute::OneCrossing, std::string{"'One crossing'"}},
-             std::pair{ContinuousRoute::HalfHeight, std::string{"'Half height'"}}}) {
+    for (const auto &[route, name] : {std::pair{ContinuousRoute::HalfHeight, std::string{"'Half height'"}}}) {
         for (const bool refused : {false, true}) {
             Report report;
             if (refused)
@@ -326,7 +325,7 @@ TEST_CASE("Routes warnings: the pressure equalizer", "[Routes][Warnings][Gcode]"
 TEST_CASE("Routes warnings: choosing a route that is not built is not silent", "[Routes][Warnings][Gcode]")
 {
     // Remove a route from this list when RoutePlanner builds it.
-    for (const std::string route : {"one_crossing", "half_height"}) {
+    for (const std::string route : {"half_height"}) {
         INFO(route);
         const std::vector<std::string> warnings{
             export_warnings(cylinders(with(steady, {{"continuous_route", route}}))->print)};
