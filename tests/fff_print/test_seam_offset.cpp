@@ -128,12 +128,26 @@ TEST_CASE("Seam offset: out of range values are handled", "[SeamOffset]")
         CHECK(settings.length_on(40.) == 0.);
     }
 
-    // 100 % and more: whole turns are dropped, the offset stays shorter than the loop.
-    CHECK(offset_of(150., true).length_on(40.) == Approx(20.));
-    CHECK(offset_of(100., true).length_on(40.) == Approx(0.).margin(1e-9));
-    CHECK(offset_of(325., true).length_on(40.) == Approx(10.));
-    // A length in mm is not limited here; the walk along the loop wraps it.
-    CHECK(offset_of(150., false).length_on(40.) == Approx(150.));
+    // A percentage of 100 or more is off, like a negative value.
+    for (const double value : {100., 150., 325.}) {
+        config.internal_seam_offset.value = value;
+        config.internal_seam_offset.percent = true;
+        const Settings settings{Settings::from_config(config)};
+        INFO("value " << value << " %");
+        CHECK_FALSE(settings.enabled);
+        CHECK(settings.length_on(40.) == 0.);
+    }
+    CHECK(offset_of(99., true).length_on(40.) == Approx(39.6));
+
+    // A length in mm is not limited; the walk along the loop wraps it.
+    for (const double value : {100., 150.}) {
+        config.internal_seam_offset.value = value;
+        config.internal_seam_offset.percent = false;
+        const Settings settings{Settings::from_config(config)};
+        INFO("value " << value << " mm");
+        CHECK(settings.enabled);
+        CHECK(settings.length_on(40.) == Approx(value));
+    }
 }
 
 TEST_CASE("Seam offset: arc 0 is the projection of the reference", "[SeamOffset]")

@@ -9,6 +9,7 @@
 #include "format.hpp"
 #include "libslic3r/Model.hpp"
 #include "libslic3r/PresetBundle.hpp"
+#include "libslic3r/GCode/SeamOffset.hpp"
 #include "libslic3r/GCode/SeamRotating.hpp"
 #include "MsgDialog.hpp"
 
@@ -315,8 +316,9 @@ void ConfigManipulation::toggle_print_fff_options(DynamicPrintConfig* config)
         const bool rotating = have_perimeters && config->opt_enum<SeamPosition>("seam_position") == spRotating;
         const bool by_count = config->opt_enum<SeamRotationDefineBy>("seam_rotation_define_by") == srdCount;
         const bool can_offset = have_perimeters && !config->opt_bool("spiral_vase");
-        // An offset above 0 replaces the staggered inner seams and the rotating hole offset.
-        const bool offset_on = can_offset && config->option<ConfigOptionFloatOrPercent>("internal_seam_offset")->value > 0;
+        // An active offset replaces the staggered inner seams and the rotating hole offset.
+        const auto *offset = config->option<ConfigOptionFloatOrPercent>("internal_seam_offset");
+        const bool offset_on = can_offset && Seams::Offset::is_enabled(offset->value, offset->percent);
         toggle_field("internal_seam_offset", can_offset);
         toggle_field("internal_seam_offset_holes", offset_on);
         toggle_field("seam_rotation_define_by", rotating);

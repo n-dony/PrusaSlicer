@@ -11,6 +11,10 @@
 
 namespace Slic3r::Seams::Offset {
 
+// The on/off test of the offset. Per-object overrides are not range-checked: a value not above 0 and a
+// percentage of 100 or more are off.
+inline bool is_enabled(const double value, const bool percent) { return value > 0. && !(percent && value >= 100.); }
+
 // The internal seam offset options of one object.
 struct Settings
 {
@@ -20,9 +24,8 @@ struct Settings
     bool percent{false};
     InternalSeamOffsetHoles holes{isohAlternate};
 
-    static Settings from_config(const PrintObjectConfig &config); // enabled = value > 0
-    // The offset in mm on a loop of `loop_length` mm. 0 when the value is not above 0.
-    // A percentage of 100 or more is taken modulo 100 (whole turns around the loop).
+    static Settings from_config(const PrintObjectConfig &config); // enabled = is_enabled()
+    // The offset in mm on a loop of `loop_length` mm. 0 when off, see is_enabled().
     double length_on(double loop_length) const;
 };
 
