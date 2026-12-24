@@ -68,6 +68,11 @@ public:
         std::optional<std::size_t> sub_pass = std::nullopt
     ) const;
 
+    // What the internal seam offset could not avoid, for every object planned by init(), in its order.
+    const std::vector<std::pair<const PrintObject *, Offset::Report>> &offset_reports() const {
+        return this->reports;
+    }
+
 private:
     // Rotating loop mode: the choices of an external sub-pass, parallel to seams_per_object[object][layer].
     // Null: the sub-pass uses the choices of the layer.
@@ -78,7 +83,8 @@ private:
     Offset::SeamTable plan_seams(
         const PrintObject &print_object,
         const Offset::Settings &settings,
-        const std::function<void(void)> &throw_if_canceled
+        const std::function<void(void)> &throw_if_canceled,
+        Offset::Report &report
     ) const;
 
     Params params;
@@ -89,6 +95,7 @@ private:
     ObjectLayerPerimeters perimeters_per_layer;
     // Final seams of the objects with the internal seam offset on.
     Offset::SeamTable planned_seams;
+    std::vector<std::pair<const PrintObject *, Offset::Report>> reports;
 };
 
 } // namespace Slic3r::Seams
