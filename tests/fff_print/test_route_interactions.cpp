@@ -224,7 +224,8 @@ struct RouteUnderTest
 };
 const std::vector<RouteUnderTest> built_routes{
     {"half_loops", true},
-    {"one_crossing", false},
+    {"one_crossing", true},
+    {"half_height", false, true},
 };
 
 // A tube: outer radius, wall and height in mm.
@@ -549,6 +550,37 @@ double joint_angle(const Output &out, const int layer, const bool thin)
     return in + way / 2.;
 }
 
+// A lowered route joins its external where its ramp starts: at the lower level, on the external loop.
+// From there it climbs to the height of the layer within the ramp length and then goes a full lap.
+double ramp_start_angle(const Output &out, const int layer, const bool thin)
+{
+    REQUIRE(runs_on(out, layer) == 1);
+    const Run &run{out.walls.at({layer, 0}).front()};
+    const auto point = [&out](const std::size_t i) { return Vec2d{out.lines[i].x, out.lines[i].y}; };
+    std::size_t first{0};
+    for (std::size_t i = run.first; i <= run.last && first == 0; ++i)
+        if (on_contour(out, out.lines[i], thin) && out.lines[i].z > out.lines[i - 1].z + 1e-4)
+            first = i;
+    REQUIRE(first > 0);
+    const double top{out.z[layer]};
+    CHECK(out.lines[first - 1].z == Approx(top - 0.1).margin(1e-3));
+    CHECK((point(first - 1) - out.centres.front()).norm() == Approx(9.775).margin(0.05));
+
+    double climbed{0.}, lapped{0.};
+    std::size_t i{first};
+    for (; i <= run.last && out.lines[i - 1].z < top - 1e-4; ++i) {
+        CHECK(out.lines[i].z >= out.lines[i - 1].z);
+        climbed += (point(i) - point(i - 1)).norm();
+    }
+    CHECK(climbed == Approx(out.config.opt_float("continuous_route_ramp_length")).margin(0.15));
+    for (; i <= run.last && on_contour(out, out.lines[i], thin); ++i) {
+        CHECK(out.lines[i].z == Approx(top).margin(1e-3));
+        lapped += (point(i) - point(i - 1)).norm();
+    }
+    CHECK(lapped > 2. * PI * 9.775 - 0.5);
+    return angle_of(out, out.lines[first - 1]);
+}
+
 // Where a normal wall starts its external at the full height of the layer: the seam of the method, of a
 // scarf its full-height point.
 double method_angle(const Output &out, const int layer, const bool thin, bool *scarfed = nullptr)
@@ -590,6 +622,94 @@ void paint_seam(ModelVolume &volume, const double radius)
     }
     REQUIRE(painted > 0);
     REQUIRE(volume.seam_facets.set(selector));
+}
+
+// Read from the G-code with the numbers of D24, not with the slicer's own clearance check: the flat of the
+// nozzle is 1 mm, the margin 0.1 mm, centre to centre.
+struct Bead
+{
+    Vec2d from, to;
+    double z, width;
+    std::size_t line;
+    bool support;
+};
+
+std::vector<Bead> beads_of(const Output &out)
+{
+    std::vector<Bead> beads;
+    double width{0.};
+    for (std::size_t i = 1; i < out.lines.size(); ++i) {
+        const RT::GcodeLine &line{out.lines[i]};
+        if (line.text.rfind(";WIDTH:", 0) == 0)
+            width = std::stod(line.text.substr(7));
+        if (line.kind == RT::MoveKind::Extrusion && line.layer >= 0)
+            beads.push_back({{out.lines[i - 1].x, out.lines[i - 1].y}, {line.x, line.y}, line.z, width, i,
+                             line.type.find("Support") != std::string::npos});
+    }
+    return beads;
+}
+
+bool within_clearance(const Vec2d &point, const Bead &bead)
+{
+    return distance_to_segment(point, bead.from, bead.to) < 0.5 + bead.width / 2. + 0.1 - 0.01;
+}
+
+// Support at the height of this layer, higher than a lowered nozzle would be, beside one of its walls.
+bool support_beside(const Output &off, const int layer)
+{
+    const double top{off.z[layer]};
+    std::vector<Bead> support;
+    for (const Bead &bead : beads_of(off))
+        if (bead.support && bead.z > top - 0.1 + 1e-3 && bead.z < top + 1e-3)
+            support.push_back(bead);
+    for (const RT::GcodeLine &line : off.lines)
+        if (line.layer == layer && RT::is_wall(line))
+            for (const Bead &bead : support)
+                if (within_clearance({line.x, line.y}, bead))
+                    return true;
+    return false;
+}
+
+// The moves of routes below the height of their layer that pass too close to something printed before
+// their wall that stands higher than the nozzle.
+std::size_t lowered_moves_too_close(const Output &out)
+{
+    const std::vector<Bead> beads{beads_of(out)};
+    std::size_t lowered{0}, close{0};
+    for (const auto &[key, runs] : out.walls) {
+        if (runs.size() != 1)
+            continue;
+        const Run &run{runs.front()};
+        const double top{out.z[key.first]};
+        std::vector<const Bead *> higher;
+        for (const Bead &bead : beads)
+            if (bead.line < run.first && bead.z > top - 0.1 + 1e-3)
+                higher.push_back(&bead);
+        for (std::size_t i = run.first; i <= run.last; ++i) {
+            const double nozzle{std::min(out.lines[i - 1].z, out.lines[i].z)};
+            if (out.lines[i].kind != RT::MoveKind::Extrusion || nozzle > top - 1e-3)
+                continue;
+            ++lowered;
+            const Vec2d from{out.lines[i - 1].x, out.lines[i - 1].y}, to{out.lines[i].x, out.lines[i].y};
+            const int steps{std::max(1, int(std::ceil((to - from).norm() / 0.2)))};
+            bool hit{false};
+            for (int step = 0; step <= steps && !hit; ++step)
+                for (const Bead *bead : higher)
+                    hit = hit || (bead->z > nozzle + 1e-3 &&
+                                  within_clearance(from + (to - from) * (double(step) / steps), *bead));
+            close += hit;
+        }
+    }
+    CHECK(lowered > 0);
+    return close;
+}
+
+bool warns_too_close(const Output &out)
+{
+    for (const std::string &warning : route_warnings_of(out))
+        if (warning.find("too close for the lowered nozzle") != std::string::npos)
+            return true;
+    return false;
 }
 
 } // namespace
@@ -678,14 +798,18 @@ TEST_CASE("Routes interactions: no temperature command inside a route", "[Routes
 
 TEST_CASE("Routes interactions: the pressure equalizer", "[Routes][Interactions]")
 {
+    // With the Z jerk of the default limits, 0.2 mm/s, the ramp of a lowered route slows it, which has a
+    // warning of its own. 2 mm/s allows the ramp 60 mm/s.
+    const Items base{{"machine_max_jerk_z", "2"}};
     const Items equalizer{
+        {"machine_max_jerk_z", "2"},
         {"max_volumetric_extrusion_rate_slope_positive", "1.8"},
         {"max_volumetric_extrusion_rate_slope_negative", "1.8"},
     };
     for (const Case &c : cases()) {
         INFO(c.name());
         const Output out{run_slicer(config_of(c, equalizer), *c.part)};
-        const Output without{run_slicer(config_of(c), *c.part)};
+        const Output without{run_slicer(config_of(c, base), *c.part)};
         check_routes(out, *c.route, false);
         CHECK(RT::body_of(out.gcode) != RT::body_of(without.gcode));
         CHECK_FALSE(out.has(";_"));
@@ -776,6 +900,10 @@ void check_tubes_routed(const Items &items, const std::vector<const char *> &gen
                 const Output out{run_slicer(
                     config_of(route.name, generator, items), SeamOffsetTest::ring(wall, 15., 1.6))};
                 const std::size_t walls{wall < 2. ? 1u : 2u};
+                std::string warnings; // why a wall is printed normally
+                for (const std::string &warning : route_warnings_of(out))
+                    warnings += warning;
+                INFO(warnings);
                 for (int layer = 1; layer < out.layers(); ++layer) {
                     INFO("layer " << layer);
                     CHECK(runs_on(out, layer) == walls);
@@ -858,7 +986,8 @@ TEST_CASE("Routes interactions: the external joint is where the seam method puts
             for (int layer = 1; layer < out.layers(); ++layer) {
                 if (runs_on(out, layer) != 1)
                     continue;
-                const double joint{joint_angle(out, layer, c.part->thin)};
+                const double joint{c.route->lowered ? ramp_start_angle(out, layer, c.part->thin) :
+                                                      joint_angle(out, layer, c.part->thin)};
                 const double seam{method_angle(off, layer, c.part->thin, &scarfed)};
                 INFO("layer " << layer << ": joint at " << joint * 180. / PI << " deg, method at "
                               << seam * 180. / PI << " deg");
@@ -900,10 +1029,9 @@ TEST_CASE("Routes interactions: support, brim, raft and skirt", "[Routes][Intera
         }
     }
     // Support under the disk of a mushroom touches the walls of its stem. No route that stays at full
-    // height minds it. The first layer of the disk hangs over and is normal.
+    // height minds it; a lowered one is normal where support stands higher than its nozzle. The first layer
+    // of the disk hangs over and is normal.
     for (const RouteUnderTest &route : built_routes) {
-        if (route.lowered) // beside support it has to be normal, which is not asserted here
-            continue;
         for (const char *generator : {"classic", "arachne"}) {
             for (const char *raft : {"0", "2"}) {
                 INFO(route.name << ", " << generator << ", raft layers " << raft);
@@ -915,6 +1043,7 @@ TEST_CASE("Routes interactions: support, brim, raft and skirt", "[Routes][Intera
                 for (const auto &[key, runs] : out.walls)
                     wall_layers.push_back(key.first);
                 REQUIRE(wall_layers.size() == 15);
+                std::size_t beside{0}, clear{0};
                 for (std::size_t i = 0; i < wall_layers.size(); ++i) {
                     const int layer{wall_layers[i]};
                     INFO("object layer " << i);
@@ -923,12 +1052,45 @@ TEST_CASE("Routes interactions: support, brim, raft and skirt", "[Routes][Intera
                         CHECK(runs_on(out, layer) > 1);
                         if (i == 10)
                             CHECK(moves_of(out, only) == moves_of(off, only));
+                    } else if (route.lowered && support_beside(off, layer)) {
+                        ++beside;
+                        CHECK(runs_on(out, layer) > 1);
                     } else {
+                        ++clear;
                         check_route(out, layer, route);
                     }
                 }
+                if (route.lowered) {
+                    CHECK(beside > 0);
+                    CHECK(clear > 0);
+                    CHECK(warns_too_close(out));
+                    CHECK(lowered_moves_too_close(out) == 0);
+                }
             }
         }
+    }
+}
+
+TEST_CASE("Routes interactions: a lowered route stays away from a close skirt", "[Routes][Interactions]")
+{
+    // A skirt of 3 layers, 0.2 mm from the cylinder: it stands higher than the lowered nozzle on layers 1
+    // and 2 only.
+    for (const Case &c : cases()) {
+        if (!c.route->lowered || c.part->thin)
+            continue;
+        INFO(c.name());
+        const Output out{run_slicer(
+            config_of(c, {{"skirts", "1"}, {"skirt_distance", "0.2"}, {"skirt_height", "3"}}), *c.part)};
+        CHECK(out.has(";TYPE:Skirt/Brim"));
+        for (int layer = 1; layer < out.layers(); ++layer) {
+            INFO("layer " << layer);
+            if (layer < 3)
+                CHECK(runs_on(out, layer) > 1);
+            else
+                check_route(out, layer, *c.route);
+        }
+        CHECK(warns_too_close(out));
+        CHECK(lowered_moves_too_close(out) == 0);
     }
 }
 
@@ -947,7 +1109,9 @@ TEST_CASE("Routes interactions: every wall once with instances, two extruders, w
     };
     for (const Case &c : cases()) {
         // Every wall of every instance on every layer above the first: one route with the planned plastic.
-        const auto check_once = [&c](const Output &out, const std::size_t instances) {
+        // The instance `normal` is printed as with Off, in `off`.
+        const auto check_once = [&c](const Output &out, const std::size_t instances, const int normal = -1,
+                                    const Output *off = nullptr) {
             REQUIRE(out.centres.size() == instances);
             REQUIRE(out.walls.size() == instances * 8);
             const RT::Planned planned{out.sliced->print};
@@ -958,8 +1122,15 @@ TEST_CASE("Routes interactions: every wall once with instances, two extruders, w
                 const int object_layer{seen[instance]++};
                 if (object_layer == 0)
                     continue;
-                check_route(out, layer, *c.route, instance);
                 INFO("layer " << layer << ", instance " << instance);
+                if (instance == normal) {
+                    CHECK(runs_on(out, layer, instance) > 1);
+                    CHECK(runs_on(out, layer, instance) == runs_on(*off, layer, instance));
+                    CHECK(filament_volume(out, layer, instance) ==
+                          Approx(filament_volume(*off, layer, instance)).epsilon(0.005));
+                    continue;
+                }
+                check_route(out, layer, *c.route, instance);
                 CHECK(filament_volume(out, layer, instance) ==
                       Approx(planned_volume(planned, out, object_layer)).epsilon(0.005));
             }
@@ -990,14 +1161,25 @@ TEST_CASE("Routes interactions: every wall once with instances, two extruders, w
             Object purged{mesh, {100., 140.}};
             purged.overrides = {{"wipe_into_objects", "1"}, {"extruder", "1"}};
             const Items wipe{{"wipe_tower", "1"}, {"single_extruder_multi_material", "1"}};
-            const Output out{run_slicer(config_of(c, with(two_extruders, wipe)),
-                {Object{mesh, {60., 100.}}, second, purged})};
-            check_once(out, 3);
-            // The purged object was printed with the other tool on some layer: purging did happen.
+            const std::vector<Object> objects{Object{mesh, {60., 100.}}, second, purged};
+            const Output out{run_slicer(config_of(c, with(two_extruders, wipe)), objects)};
             std::size_t purged_instance{0};
             for (std::size_t i = 0; i < out.centres.size(); ++i)
                 if ((out.centres[i] - Vec2d{100., 140.}).norm() < 1.)
                     purged_instance = i;
+            if (c.route->lowered) {
+                // What is purged into an object may stand beside the lowered nozzle: that object is normal.
+                const Output off{run_slicer(off_of(c, with(two_extruders, wipe)), objects)};
+                check_once(out, 3, int(purged_instance), &off);
+                std::size_t told{0};
+                for (const std::string &warning : route_warnings_of(out))
+                    told += warning.find("Infill can be printed before the perimeters") != std::string::npos &&
+                        warning.find("wiping into the infill or the object") != std::string::npos;
+                CHECK(told == 1);
+            } else {
+                check_once(out, 3);
+            }
+            // The purged object was printed with the other tool on some layer: purging did happen.
             std::size_t with_other_tool{0};
             for (const auto &[key, runs] : out.walls)
                 if (key.second == int(purged_instance) && runs.front().tool == 1)
