@@ -1,10 +1,12 @@
-// Internal seam offset: settings and placement of a point on a loop. Pure geometry.
+// Internal seam offset: settings, placement of a point on a loop and plan of one level. Pure geometry.
 
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/catch_approx.hpp>
 
 #include <algorithm>
 #include <cmath>
+#include <map>
+#include <numeric>
 #include <utility>
 #include <vector>
 
@@ -276,4 +278,435 @@ TEST_CASE("Seam offset: loops printed against their stored order", "[SeamOffset]
     CHECK(prints_reversed(hole, false));
     CHECK(prints_reversed(contour, true));
     CHECK_FALSE(prints_reversed(hole, true));
+}
+
+namespace {
+
+// Spacing of neighbouring beads in the synthetic walls, and their width.
+constexpr double bead_width{0.45};
+constexpr double bead_spacing{0.42};
+
+struct BeadSpec
+{
+    bool external{false};
+    bool contour_side{true};
+    std::size_t perimeter_index{0};
+};
+
+// A bead of one path covering the layer 0 to 0.2 mm. `points` are in stored order.
+Bead make_bead(const std::vector<Vec2d> &points, const BeadSpec &spec, const bool closed = true)
+{
+    static const ExtrusionLoop loop;
+    Linesf lines{closed_chain(points)};
+    if (!closed)
+        lines.pop_back();
+
+    Bead bead;
+    bead.loop = closed ? &loop : nullptr;
+    bead.length = length_of(lines);
+    bead.span_of_line.assign(lines.size(), 0);
+    bead.lines = Distancer{std::move(lines)};
+    bead.spans = {{bead_width, 0., 0.2, false}};
+    bead.external = spec.external;
+    bead.contour_side = spec.contour_side;
+    bead.perimeter_index = spec.perimeter_index;
+    // Counter-clockwise printing: the hole side is stored clockwise and printed reversed.
+    bead.flipped = !spec.contour_side;
+    return bead;
+}
+
+// A circle stored as its wall side is stored, starting at angle 0.
+Bead circle_bead(const double radius, const BeadSpec &spec, const Vec2d &center = Vec2d::Zero(), const bool closed = true)
+{
+    std::vector<Vec2d> points{circle_ccw(radius, 720)};
+    if (!spec.contour_side)
+        std::reverse(points.begin() + 1, points.end());
+    for (Vec2d &point : points)
+        point += center;
+    return make_bead(points, spec, closed);
+}
+
+BeadSpec contour_external() { return {true, true, 0}; }
+BeadSpec hole_external() { return {true, false, 0}; }
+BeadSpec contour_internal(const std::size_t index) { return {false, true, index}; }
+BeadSpec hole_internal(const std::size_t index) { return {false, false, index}; }
+
+// The point of a circle at `turns` of a full counter-clockwise turn.
+Vec2d on_circle(const double radius, const double turns, const Vec2d &center = Vec2d::Zero())
+{
+    return center + radius * Vec2d{std::cos(2. * PI * turns), std::sin(2. * PI * turns)};
+}
+
+// Turns between 0 and 1.
+double turns_of(const Vec2d &point, const Vec2d &center = Vec2d::Zero())
+{
+    const Vec2d v{point - center};
+    const double turns{std::atan2(v.y(), v.x()) / (2. * PI)};
+    return turns < 0. ? turns + 1. : turns;
+}
+
+void check_turns(const Vec2d &point, const double expected, const Vec2d &center = Vec2d::Zero())
+{
+    const double actual{turns_of(point, center)};
+    INFO("point at " << actual << " turns, expected " << expected);
+    CHECK(std::abs(std::remainder(actual - expected, 1.)) < 1e-3);
+}
+
+constexpr double outer_radius{20.};
+
+// A ring wall with no infill: contour external, `internals` internal beads, hole external.
+// The internals nearer the hole belong to the hole side.
+std::vector<Bead> thin_wall(const std::size_t internals)
+{
+    std::vector<Bead> beads{circle_bead(outer_radius, contour_external())};
+    for (std::size_t i{1}; i <= internals; ++i) {
+        const BeadSpec spec{
+            i <= (internals + 1) / 2 ? contour_internal(i) : hole_internal(internals + 1 - i)
+        };
+        beads.push_back(circle_bead(outer_radius - i * bead_spacing, spec));
+    }
+    beads.push_back(circle_bead(outer_radius - (internals + 1) * bead_spacing, hole_external()));
+    return beads;
+}
+
+Settings settings_of(const double value, const bool percent, const InternalSeamOffsetHoles holes = isohAlternate)
+{
+    return Settings{true, value, percent, holes};
+}
+
+const Placement *placement_of(const LevelPlan &plan, const std::size_t bead)
+{
+    const Placement *found{nullptr};
+    for (const Placement &placement : plan.placements)
+        if (placement.bead == bead) {
+            CHECK(found == nullptr); // one start per loop
+            found = &placement;
+        }
+    return found;
+}
+
+const Placement &require_placement(const LevelPlan &plan, const std::size_t bead)
+{
+    INFO("bead " << bead);
+    const Placement *placement{placement_of(plan, bead)};
+    REQUIRE(placement != nullptr);
+    return *placement;
+}
+
+LevelPlan plan_layer(const std::vector<Bead> &beads, const std::map<std::size_t, ExternalSeam> &externals, const Settings &settings)
+{
+    return plan_level(beads, externals, 0., 0.2, settings);
+}
+
+std::vector<std::size_t> walk_layer(const std::vector<Bead> &beads, const Vec2d &seam)
+{
+    return walk_wall(beads, 0, seam, 0., 0.2);
+}
+
+using Walk = std::vector<std::size_t>;
+
+} // namespace
+
+TEST_CASE("Seam offset: the walk crosses a thin wall", "[SeamOffset][Level]")
+{
+    for (std::size_t internals{0}; internals <= 4; ++internals) {
+        INFO("internals " << internals);
+        Walk expected(internals + 2);
+        std::iota(expected.begin(), expected.end(), std::size_t{0});
+        CHECK(walk_layer(thin_wall(internals), {outer_radius, 0.}) == expected);
+    }
+}
+
+TEST_CASE("Seam offset: the walk ends on an external, at infill, and stays in its slice and level", "[SeamOffset][Level]")
+{
+    const Vec2d seam{outer_radius, 0.};
+
+    // A bead touching the hole external from behind is not part of this wall.
+    std::vector<Bead> beyond{thin_wall(0)};
+    beyond.push_back(circle_bead(outer_radius - 2. * bead_spacing, hole_internal(1)));
+    CHECK(walk_layer(beyond, seam) == Walk{0, 1});
+
+    // Infill behind the internal.
+    const std::vector<Bead> infill{
+        circle_bead(outer_radius, contour_external()), circle_bead(outer_radius - bead_spacing, contour_internal(1)),
+        circle_bead(outer_radius - 5., hole_external())
+    };
+    CHECK(walk_layer(infill, seam) == Walk{0, 1});
+
+    std::vector<Bead> other_slice{thin_wall(1)};
+    other_slice[1].slice_index = 1;
+    CHECK(walk_layer(other_slice, seam) == Walk{0});
+
+    // A bead which only touches the level from above is not in the wall.
+    std::vector<Bead> other_level{thin_wall(1)};
+    other_level[1].spans = {{bead_width, 0.2, 0.4, false}};
+    CHECK(walk_layer(other_level, seam) == Walk{0});
+}
+
+TEST_CASE("Seam offset: targets through a thin wall", "[SeamOffset][Level]")
+{
+    const Vec2d seam{outer_radius, 0.};
+    for (std::size_t internals{0}; internals <= 4; ++internals) {
+        const std::vector<Bead> beads{thin_wall(internals)};
+        const std::size_t hole{internals + 1};
+        for (const InternalSeamOffsetHoles holes : {isohAlternate, isohSame, isohOpposite}) {
+            for (const auto &[value, percent] : std::vector<std::pair<double, bool>>{{50., true}, {25., true}, {5., false}}) {
+                INFO("internals " << internals << ", holes " << holes << ", offset " << value << (percent ? " %" : " mm"));
+                const Settings settings{settings_of(value, percent, holes)};
+                const LevelPlan plan{plan_layer(beads, {{0, {seam, false}}, {hole, {on_circle(outer_radius, 0.3), false}}}, settings)};
+                REQUIRE(plan.placements.size() == beads.size());
+
+                const Placement &contour{require_placement(plan, 0)};
+                CHECK(contour.keep_method_seam);
+                check_turns(contour.at.point, 0.);
+
+                // Offset of the loop being placed, in turns.
+                const auto offset_turns = [&](const std::size_t k) {
+                    return percent ? value / 100. : value / beads[k].length;
+                };
+                const auto expected_turns = [&](const std::size_t k) {
+                    if (k == hole && holes == isohSame)
+                        return 0.;
+                    if (k == hole && holes == isohOpposite)
+                        return 0.5;
+                    return k % 2 == 1 ? offset_turns(k) : 0.;
+                };
+                for (std::size_t k{1}; k <= hole; ++k) {
+                    INFO("position " << k);
+                    const Placement &placement{require_placement(plan, k)};
+                    CHECK_FALSE(placement.keep_method_seam);
+                    check_turns(placement.at.point, expected_turns(k));
+                    check_on_line(beads[k].lines, placement.at);
+                    if (holes == isohAlternate)
+                        CHECK(std::abs(std::remainder(
+                            turns_of(placement.at.point) - turns_of(require_placement(plan, k - 1).at.point), 1.
+                        )) > 0.02);
+                }
+
+                const bool conflict{
+                    (holes == isohSame && internals % 2 == 0)
+                    || (holes == isohOpposite && internals % 2 == 1 && percent && value == 50.)
+                };
+                CHECK(plan.hole_choice_conflict == conflict);
+            }
+        }
+    }
+}
+
+TEST_CASE("Seam offset: the offset follows the print direction through the wall", "[SeamOffset][Level]")
+{
+    // Clockwise printing: every bead of the wall the other way round.
+    std::vector<Bead> beads{thin_wall(1)};
+    for (Bead &bead : beads)
+        bead.flipped = !bead.flipped;
+    const LevelPlan plan{plan_layer(beads, {{0, {{outer_radius, 0.}, false}}}, settings_of(25., true))};
+    check_turns(require_placement(plan, 1).at.point, 0.75);
+    check_turns(require_placement(plan, 2).at.point, 0.);
+}
+
+TEST_CASE("Seam offset: infill splits the wall into two groups", "[SeamOffset][Level]")
+{
+    const std::vector<Bead> beads{
+        circle_bead(20., contour_external()),
+        circle_bead(20. - bead_spacing, contour_internal(1)),
+        circle_bead(20. - 2. * bead_spacing, contour_internal(2)),
+        circle_bead(15. + 2. * bead_spacing, hole_internal(2)),
+        circle_bead(15. + bead_spacing, hole_internal(1)),
+        circle_bead(15., hole_external()),
+    };
+    CHECK(walk_layer(beads, {20., 0.}) == Walk{0, 1, 2});
+
+    for (const InternalSeamOffsetHoles holes : {isohAlternate, isohSame, isohOpposite}) {
+        INFO("holes " << holes);
+        const LevelPlan plan{plan_layer(
+            beads, {{0, {{20., 0.}, false}}, {5, {on_circle(15., 0.25), false}}}, settings_of(25., true, holes)
+        )};
+        REQUIRE(plan.placements.size() == beads.size());
+        CHECK_FALSE(plan.hole_choice_conflict);
+        CHECK(require_placement(plan, 0).keep_method_seam);
+        CHECK(require_placement(plan, 5).keep_method_seam);
+        check_turns(require_placement(plan, 0).at.point, 0.);
+        check_turns(require_placement(plan, 1).at.point, 0.25);
+        check_turns(require_placement(plan, 2).at.point, 0.);
+        check_turns(require_placement(plan, 3).at.point, 0.25);
+        check_turns(require_placement(plan, 4).at.point, 0.5);
+        check_turns(require_placement(plan, 5).at.point, 0.25);
+    }
+}
+
+TEST_CASE("Seam offset: on an uneven ring the case follows the side of the seam", "[SeamOffset][Level]")
+{
+    // The hole is moved towards angle 0: the two externals touch there and are far apart opposite.
+    const Vec2d center{2. - bead_spacing, 0.};
+    const std::vector<Bead> beads{
+        circle_bead(20., contour_external()), circle_bead(18., hole_external(), center)
+    };
+    const ExternalSeam hole_seam{on_circle(18., 0.25, center), false};
+
+    const LevelPlan thin{plan_layer(beads, {{0, {{20., 0.}, false}}, {1, hole_seam}}, settings_of(50., true))};
+    CHECK_FALSE(require_placement(thin, 1).keep_method_seam);
+    check_turns(require_placement(thin, 1).at.point, 0.5, center);
+
+    const LevelPlan thick{plan_layer(beads, {{0, {{-20., 0.}, false}}, {1, hole_seam}}, settings_of(50., true))};
+    CHECK(require_placement(thick, 1).keep_method_seam);
+    check_turns(require_placement(thick, 1).at.point, 0.25, center);
+}
+
+TEST_CASE("Seam offset: a corner seam on a square wall", "[SeamOffset][Level]")
+{
+    // Spacing equal to the width: the way in from a corner is longer than the beads are apart.
+    const auto square = [](const double inset, const BeadSpec &spec) {
+        std::vector<Vec2d> points{{inset, inset}, {20. - inset, inset}, {20. - inset, 20. - inset}, {inset, 20. - inset}};
+        if (!spec.contour_side)
+            std::reverse(points.begin() + 1, points.end());
+        return make_bead(points, spec);
+    };
+    const std::vector<Bead> beads{
+        square(0., contour_external()), square(bead_width, contour_internal(1)), square(2. * bead_width, hole_external())
+    };
+    CHECK(walk_layer(beads, {0., 0.}) == Walk{0, 1, 2});
+
+    const LevelPlan plan{plan_layer(beads, {{0, {{0., 0.}, false}}}, settings_of(50., true))};
+    check_point(require_placement(plan, 1).at.point, {20. - bead_width, 20. - bead_width});
+    check_point(require_placement(plan, 2).at.point, {2. * bead_width, 2. * bead_width});
+}
+
+TEST_CASE("Seam offset: a combined bead stored on an upper layer is counted, not placed", "[SeamOffset][Level]")
+{
+    const std::map<std::size_t, ExternalSeam> externals{{0, {{outer_radius, 0.}, false}}};
+    for (const InternalSeamOffsetHoles holes : {isohAlternate, isohSame, isohOpposite}) {
+        INFO("holes " << holes);
+        const Settings settings{settings_of(50., true, holes)};
+        const std::vector<Bead> present{thin_wall(1)};
+        std::vector<Bead> upper{thin_wall(1)};
+        upper[1].on_this_layer = false;
+        upper[1].spans = {{bead_width, 0., 0.4, false}};
+
+        CHECK(walk_layer(upper, {outer_radius, 0.}) == Walk{0, 1, 2});
+        const LevelPlan with_present{plan_layer(present, externals, settings)};
+        const LevelPlan with_upper{plan_layer(upper, externals, settings)};
+        CHECK(placement_of(with_upper, 1) == nullptr);
+        REQUIRE(with_upper.placements.size() == 2);
+        check_point(require_placement(with_upper, 2).at.point, require_placement(with_present, 2).at.point);
+        CHECK(with_upper.hole_choice_conflict == with_present.hole_choice_conflict);
+        check_turns(require_placement(with_upper, 2).at.point, holes == isohOpposite ? 0.5 : 0.);
+    }
+}
+
+TEST_CASE("Seam offset: an open bead is counted", "[SeamOffset][Level]")
+{
+    std::vector<Bead> beads{thin_wall(1)};
+    beads[1] = circle_bead(outer_radius - bead_spacing, contour_internal(1), Vec2d::Zero(), false);
+    REQUIRE(beads[1].loop == nullptr);
+
+    const LevelPlan plan{plan_layer(beads, {{0, {{outer_radius, 0.}, false}}}, settings_of(50., true))};
+    CHECK(placement_of(plan, 1) == nullptr);
+    REQUIRE(plan.placements.size() == 2);
+    // Position 2 in the wall: at the projection, not offset as without the open bead.
+    check_turns(require_placement(plan, 2).at.point, 0.);
+}
+
+TEST_CASE("Seam offset: of two holes only the one behind the seam joins", "[SeamOffset][Level]")
+{
+    const auto rectangle = [](const double x0, const double y0, const double x1, const double y1, const BeadSpec &spec) {
+        std::vector<Vec2d> points{{x0, y0}, {x1, y0}, {x1, y1}, {x0, y1}};
+        if (!spec.contour_side)
+            std::reverse(points.begin() + 1, points.end());
+        return make_bead(points, spec);
+    };
+    const std::vector<Bead> beads{
+        rectangle(0., 0., 20., 10., contour_external()),
+        rectangle(bead_spacing, bead_spacing, 9., 10. - bead_spacing, hole_external()),
+        rectangle(11., bead_spacing, 20. - bead_spacing, 10. - bead_spacing, hole_external()),
+    };
+    CHECK(walk_layer(beads, {4., 0.}) == Walk{0, 1});
+
+    const LevelPlan plan{plan_layer(
+        beads, {{0, {{4., 0.}, false}}, {1, {{9., 5.}, false}}, {2, {{15., 10. - bead_spacing}, false}}},
+        settings_of(2., false)
+    )};
+    REQUIRE(plan.placements.size() == 3);
+    CHECK_FALSE(require_placement(plan, 1).keep_method_seam);
+    check_point(require_placement(plan, 1).at.point, {6., bead_spacing});
+    CHECK(require_placement(plan, 2).keep_method_seam);
+    check_point(require_placement(plan, 2).at.point, {15., 10. - bead_spacing});
+}
+
+TEST_CASE("Seam offset: a painted hole keeps its seam", "[SeamOffset][Level]")
+{
+    const Vec2d center{Vec2d::Zero()};
+    const std::vector<Bead> beads{thin_wall(1)};
+    for (const InternalSeamOffsetHoles holes : {isohAlternate, isohSame, isohOpposite}) {
+        INFO("holes " << holes);
+        const LevelPlan plan{plan_layer(
+            beads, {{0, {{outer_radius, 0.}, false}}, {2, {on_circle(outer_radius - 2. * bead_spacing, 0.3), true}}},
+            settings_of(50., true, holes)
+        )};
+        CHECK_FALSE(plan.hole_choice_conflict);
+        CHECK(require_placement(plan, 2).keep_method_seam);
+        check_turns(require_placement(plan, 2).at.point, 0.3, center);
+        // The internal is still counted from the contour's seam.
+        check_turns(require_placement(plan, 1).at.point, 0.5);
+    }
+}
+
+TEST_CASE("Seam offset: an internal outside the walks follows the closest external of its side", "[SeamOffset][Level]")
+{
+    const Vec2d left{-8., 0.}, right{8., 0.};
+    const std::vector<Bead> beads{
+        circle_bead(20., contour_external()),
+        circle_bead(3., hole_external(), left),
+        circle_bead(3., hole_external(), right),
+        circle_bead(3. + bead_spacing, hole_internal(1), left),
+        circle_bead(3. + bead_spacing, hole_internal(1), right),
+    };
+    const LevelPlan plan{plan_layer(
+        beads,
+        {{0, {{20., 0.}, false}}, {1, {on_circle(3., 0.125, left), false}}, {2, {on_circle(3., 0.75, right), false}}},
+        settings_of(25., true)
+    )};
+    REQUIRE(plan.placements.size() == beads.size());
+    check_turns(require_placement(plan, 3).at.point, 0.375, left);
+    check_turns(require_placement(plan, 4).at.point, 0., right);
+}
+
+TEST_CASE("Seam offset: the reference of an internal is the final place of the external", "[SeamOffset][Level]")
+{
+    // The hole external is moved by the walk; a hole side internal away from the walk follows it.
+    std::vector<Bead> beads{thin_wall(0)};
+    beads.push_back(circle_bead(15., hole_internal(1)));
+    const LevelPlan plan{plan_layer(
+        beads, {{0, {{outer_radius, 0.}, false}}, {1, {on_circle(outer_radius - bead_spacing, 0.3), false}}},
+        settings_of(25., true)
+    )};
+    check_turns(require_placement(plan, 1).at.point, 0.25);
+    check_turns(require_placement(plan, 2).at.point, 0.5);
+}
+
+// As on layer 19 of the pot: pairs of first and second internals with no external perimeter of their own.
+TEST_CASE("Seam offset: internals with no external of their own", "[SeamOffset][Level]")
+{
+    const Vec2d peg{-10., 0.};
+    const std::map<std::size_t, ExternalSeam> externals{{0, {{40., 0.}, false}}};
+    std::vector<Bead> beads{
+        circle_bead(40., contour_external()),
+        circle_bead(3.7, contour_internal(1), peg),
+        circle_bead(3.7 - bead_spacing, contour_internal(2), peg),
+    };
+    CHECK(walk_layer(beads, {40., 0.}) == Walk{0});
+
+    // Same slice and side: measured from the far external, by the perimeter index.
+    const LevelPlan far{plan_layer(beads, externals, settings_of(25., true))};
+    REQUIRE(far.placements.size() == 3);
+    check_turns(require_placement(far, 1).at.point, 0.25, peg);
+    check_turns(require_placement(far, 2).at.point, 0., peg);
+
+    // No external of their side, or none in their slice: left out of the plan.
+    std::vector<Bead> hole_side{beads};
+    hole_side[1].contour_side = hole_side[2].contour_side = false;
+    CHECK(plan_layer(hole_side, externals, settings_of(25., true)).placements.size() == 1);
+
+    std::vector<Bead> other_slice{beads};
+    other_slice[1].slice_index = other_slice[2].slice_index = 1;
+    CHECK(plan_layer(other_slice, externals, settings_of(25., true)).placements.size() == 1);
 }
