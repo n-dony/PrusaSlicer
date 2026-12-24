@@ -215,12 +215,14 @@ std::vector<Reason> object_refusals(const PrintObject &object)
     return reasons;
 }
 
-std::optional<Reason> reason_of(const WallIssue issue)
+std::optional<Reason> reason_of(
+    const WallIssue issue, const std::vector<const ExtrusionLoop *> &externals, const Layer &layer
+)
 {
     switch (issue) {
     case WallIssue::SingleLoop: return std::nullopt; // D15: not reported
     case WallIssue::TwoExternalsOnly: return Reason::TwoExternalsOnly;
-    case WallIssue::NotNested: return Reason::NotNested;
+    case WallIssue::NotNested: return has_fuzzy_skin(externals, layer) ? Reason::FuzzySkin : Reason::NotNested;
     case WallIssue::Overhang: return Reason::Overhang;
     case WallIssue::Height: return Reason::Combined;
     }

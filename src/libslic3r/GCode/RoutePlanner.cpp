@@ -238,12 +238,8 @@ void plan_wall(
             request.thin->painted = nearest_on(lines.back(), point).second - seam_arc;
         }
     }
-    // With one internal or none a thin wall has the same plan in both routes.
     const bool one{config.continuous_route.value == ContinuousRoute::OneCrossing};
-    const PlanResult planned{halves                                  ? half_height(request)
-                             : one && request.thin && lines.size() > 3 ? PlanResult{std::nullopt, Refusal::NoRoom}
-                             : one && !request.thin                  ? one_crossing(request)
-                                                                     : half_loops(request)};
+    const PlanResult planned{halves ? half_height(request) : one ? one_crossing(request) : half_loops(request)};
     if (!planned.plan) {
         result.reasons.insert(Reason::NoRoom); // the walls of two loops or more are taken
         return;
@@ -279,6 +275,8 @@ void plan_wall(
     for (const GCode::SmoothPathElement &element : route.path)
         route.max_mm3_per_mm = std::max(route.max_mm3_per_mm, double(element.path_attributes.mm3_per_mm));
     result.routes.push_back(std::move(route));
+    if (wall.inner_left_out)
+        result.reasons.insert(Reason::OuterOnly); // D16
     result.lined_up = result.lined_up || (!strict && most_joined_pairs(*planned.plan, request) + 1 >= lines.size());
 }
 
@@ -312,8 +310,8 @@ LayerResult plan_layer(
 {
     const Layer &layer{*object.layers()[layer_index]};
     LayerResult result;
-    const auto count = [&result](const WallIssue issue) {
-        if (const std::optional<Reason> reason{reason_of(issue)})
+    const auto count = [&result, &layer](const WallIssue issue, const std::vector<const ExtrusionLoop *> &externals) {
+        if (const std::optional<Reason> reason{reason_of(issue, externals, layer)})
             result.reasons.insert(*reason);
     };
 
@@ -349,7 +347,7 @@ LayerResult plan_layer(
             heads.count(chain.back()) != 0)
             continue;
         thin_loops.insert(chain.begin(), chain.end());
-        count(thin.refused[i].second);
+        count(thin.refused[i].second, {chain.front(), chain.back()});
     }
     for (const Wall &wall : thin.walls) {
         thin_loops.insert(wall.loops.begin(), wall.loops.end());
@@ -369,14 +367,14 @@ LayerResult plan_layer(
         const auto &[island, layer_region]{islands[i]};
         for (const auto &[loop, issue] : searches[i].refused)
             if (!is_thin(loop))
-                count(issue);
+                count(issue, {loop});
         for (const Wall &wall : searches[i].walls) {
             if (std::any_of(wall.loops.begin(), wall.loops.end(), is_thin))
                 continue;
             // Two externals which the wall walk of the seam does not join: it is not a thin wall, and
             // no wall with one visible side either.
             if (wall.two_externals)
-                result.reasons.insert(Reason::NotNested);
+                count(WallIssue::NotNested, {wall.loops.front(), wall.loops.back()});
             else
                 plan_wall(wall, *island, layer, layer_region->region(), seam_placer, prefer_clockwise_movements,
                     lowered, result);

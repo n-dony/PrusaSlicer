@@ -23,6 +23,9 @@ struct Wall
 {
     std::vector<const ExtrusionLoop *> loops; // [0] innermost, back() = reference external
     bool two_externals{};
+    // Of find_walls(): an internal loop beside the innermost member is in no wall, as where the inner
+    // perimeters split up (D16). It is printed normally.
+    bool inner_left_out{};
 };
 
 enum class WallIssue { SingleLoop, TwoExternalsOnly, NotNested, Overhang, Height };

@@ -14,6 +14,10 @@ namespace Slic3r::GCode::Routes {
 // beyond. NoRoom if the offset is closer to 0 than half the overlap and half of the two links that would
 // meet on the loop beside the external, or if two links would meet elsewhere: nothing is moved.
 // With 2 loops there is no other link: the plan is that of half_loops(), without end ramps.
+// A thin wall has a joint on both externals, the hole's at hole_joint_place(): the parallel links join the
+// internals only, and on the internal beside the hole the path goes onto the hole's external and back. The
+// same room is asked there as beside the contour's external. With one internal there is no parallel link:
+// the plan is that of half_loops().
 PlanResult one_crossing(const Request &request);
 
 } // namespace Slic3r::GCode::Routes

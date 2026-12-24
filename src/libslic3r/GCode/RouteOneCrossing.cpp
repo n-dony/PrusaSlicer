@@ -16,7 +16,9 @@ constexpr double Tolerance{1e-9};
 PlanResult one_crossing(const Request &request)
 {
     const std::size_t loops{request.lengths.size()};
-    if (loops <= 2)
+    const bool thin{request.thin.has_value()};
+    // With one internal or none there is no parallel link.
+    if (loops <= (thin ? 3 : 2))
         return half_loops(request);
     const double length{request.lengths.back()};
     if (!(length > 0.) || !(request.shape.link > 0.))
@@ -39,11 +41,23 @@ PlanResult one_crossing(const Request &request)
 
     const std::size_t external{loops - 1};
     const std::size_t beside{loops - 2};
-    const double overlap{on_external(request.shape.overlap, length, request.lengths[external], request.lengths[beside])};
+    // The internal the path ends on; in a thin wall the hole's external lies inside it.
+    const std::size_t last{thin ? std::size_t{1} : std::size_t{0}};
     const double offset{wrap(request.offset)};
-    // On the loop beside the external: the external joint and the first parallel link must not meet,
-    // whichever way round from the seam the offset is.
-    if (std::min(offset, length - offset) < overlap / 2. + half(beside) + half(beside - 1) - tolerance)
+    const auto joint_overlap = [&request, length](const std::size_t of, const std::size_t inside) {
+        return on_external(request.shape.overlap, length, request.lengths[of], request.lengths[inside]);
+    };
+    // On the internal beside an external: its joint at `place` and the parallel link at the offset must
+    // not meet, whichever way round from the joint the offset is. `joint` and `plain` as in half().
+    const auto has_room = [&](const double place, const double overlap, const std::size_t joint,
+                              const std::size_t plain) {
+        const double way{wrap(offset - place)};
+        return std::min(way, length - way) >= overlap / 2. + half(joint) + half(plain) - tolerance;
+    };
+    const double overlap{joint_overlap(external, beside)};
+    const double hole{thin ? hole_joint_place(request) : 0.};
+    const double hole_overlap{thin ? joint_overlap(0, 1) : 0.};
+    if (!has_room(0., overlap, beside, beside - 1) || (thin && !has_room(hole, hole_overlap, 0, 1)))
         return {std::nullopt, Refusal::NoRoom};
 
     Plan plan{offset, 0., beside, Level::Full, {}, true};
@@ -52,9 +66,16 @@ PlanResult one_crossing(const Request &request)
     t += length + overlap;
     plan.links.push_back({t, external, beside, LinkKind::Joint});
     t = after(t, offset);
-    for (std::size_t from = beside; from > 0; --from, t += length)
+    for (std::size_t from = beside; from > last; --from, t += length)
         plan.links.push_back({t, from, from - 1, LinkKind::Plain});
-    plan.end = t; // a lap on the innermost loop after the last link
+    plan.end = t; // a lap on the last internal after the last link
+    if (thin) {
+        // On that lap onto the hole's external and off it again, which costs one lap more.
+        t = after(t - length, hole - hole_overlap / 2.);
+        plan.links.push_back({t, last, 0, LinkKind::Joint});
+        plan.links.push_back({t + length + hole_overlap, 0, last, LinkKind::Joint});
+        plan.end += length;
+    }
 
     // No two links, the end ramps included, meet on one pass.
     double free_from{plan.start + half(beside - 1)};
@@ -64,7 +85,7 @@ PlanResult one_crossing(const Request &request)
             return {std::nullopt, Refusal::NoRoom};
         free_from = link.at + reach;
     }
-    if (free_from > plan.end - half(0) + tolerance)
+    if (free_from > plan.end - half(last) + tolerance)
         return {std::nullopt, Refusal::NoRoom};
     return {std::move(plan), Refusal::None};
 }
