@@ -32,6 +32,7 @@
 #include "libslic3r/GCode/LabelObjects.hpp"
 #include "libslic3r/GCode/PrintExtents.hpp"
 #include "libslic3r/GCode/RouteDefaults.hpp"
+#include "libslic3r/GCode/RouteWarnings.hpp"
 #include "libslic3r/GCode/Thumbnails.hpp"
 #include "libslic3r/GCode/WipeTower.hpp"
 #include "libslic3r/GCode/WipeTowerIntegration.hpp"
@@ -1588,6 +1589,13 @@ void GCodeGenerator::_do_export(Print& print, GCodeOutputStream &file, Thumbnail
         if (m_wipe_tower)
             // Purge the extruder, pull out the active filament.
             file.write(m_wipe_tower->finalize(*this));
+    }
+
+    // Which walls of the continuous routes print normally and why. Only now are the layers counted whose
+    // speed the export lowered.
+    for (const std::string &warning : GCode::Routes::route_warnings(print, m_routes)) {
+        BOOST_LOG_TRIVIAL(warning) << warning;
+        print.active_step_add_warning(PrintStateBase::WarningLevel::NON_CRITICAL, warning);
     }
 
     // Write end commands to file.

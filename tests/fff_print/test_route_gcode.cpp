@@ -267,7 +267,11 @@ TEST_CASE("Routes G-code: the export counts the layers it slows", "[Routes][Gcod
     // At 100 mm/s the bends of every route lower the speed, at 30 mm/s of none.
     for (const bool fast : {true, false}) {
         INFO("fast " << fast);
-        const auto sliced{slice(config_with(fast ? all_at_100 : Items{}))};
+        // Processed, not exported: an export adds its warnings only while its step is not done yet.
+        const auto sliced{std::make_unique<Sliced>()};
+        sliced->config = config_with(fast ? all_at_100 : Items{});
+        Test::init_print({make_cylinder(10., 2.)}, sliced->print, sliced->model, sliced->config);
+        sliced->print.process();
         GCodeGenerator generator{&sliced->print};
         const boost::filesystem::path path{boost::filesystem::unique_path()};
         generator.do_export(&sliced->print, path.string().c_str(), nullptr, nullptr);
