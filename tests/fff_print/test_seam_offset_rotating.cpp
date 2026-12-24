@@ -12,8 +12,8 @@ using Slic3r::Seams::Rotating::Params;
 
 TEST_CASE("Seam offset: holes menu replaces the rotating hole offset", "[SeamOffset][Rotating]")
 {
-    // "20%" covers an offset given as a percentage.
-    for (const std::string offset : {"0", "0.5", "20%"}) {
+    // "20%" covers an offset given as a percentage; 100 % and more is off.
+    for (const std::string offset : {"0", "0.5", "20%", "100%", "150%"}) {
         for (const std::string old_option : {"same", "opposite"}) {
             for (const std::string menu : {"alternate", "same", "opposite"}) {
                 INFO("offset " << offset << ", seam_rotation_hole_offset " << old_option
@@ -25,7 +25,8 @@ TEST_CASE("Seam offset: holes menu replaces the rotating hole offset", "[SeamOff
 
                 // With the offset on only the menu counts (alternate and same turn by the same angle);
                 // with the offset off the menu has no effect.
-                const bool expected{offset == "0" ? old_option == "opposite" : menu == "opposite"};
+                const bool off{offset == "0" || offset == "100%" || offset == "150%"};
+                const bool expected{off ? old_option == "opposite" : menu == "opposite"};
                 CHECK(Params::from_config(config).hole_opposite == expected);
             }
         }

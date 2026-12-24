@@ -1,7 +1,6 @@
 #include "libslic3r/GCode/SeamOffset.hpp"
 
 #include <cassert>
-#include <cmath>
 #include <tuple>
 
 #include "libslic3r/GCode/SeamPlacer.hpp"
@@ -14,18 +13,15 @@ Settings Settings::from_config(const PrintObjectConfig &config)
     settings.value = config.internal_seam_offset.value;
     settings.percent = config.internal_seam_offset.percent;
     settings.holes = config.internal_seam_offset_holes.value;
-    // Per-object overrides are not range-checked: a negative value means off.
-    settings.enabled = settings.value > 0.;
+    settings.enabled = is_enabled(settings.value, settings.percent);
     return settings;
 }
 
 double Settings::length_on(const double loop_length) const
 {
-    if (!(value > 0.))
+    if (!is_enabled(value, percent))
         return 0.;
-    // A percentage of 100 or more (possible in a per-object override) is reduced by whole turns,
-    // which leaves the seam where the walk along the loop would put it anyway.
-    return percent ? loop_length * std::fmod(value, 100.) / 100. : value;
+    return percent ? loop_length * value / 100. : value;
 }
 
 bool prints_reversed(const ExtrusionLoop &loop, const bool prefer_clockwise_movements)

@@ -9,6 +9,7 @@
 #include "libslic3r/BoundingBox.hpp"
 #include "libslic3r/GCode/SeamAligned.hpp"
 #include "libslic3r/GCode/SeamChoice.hpp"
+#include "libslic3r/GCode/SeamOffset.hpp"
 #include "libslic3r/GCode/SeamPerimeters.hpp"
 #include "libslic3r/Geometry.hpp"
 #include "libslic3r/Layer.hpp"
@@ -126,7 +127,8 @@ Params Params::from_config(const ConfigBase &config) {
     p.order = config.opt_enum<SeamRotationOrder>("seam_rotation_order");
     p.drift_deg = config.opt_float("seam_rotation_drift");
     // With the internal seam offset on, its holes menu replaces seam_rotation_hole_offset.
-    p.hole_opposite = config.option<ConfigOptionFloatOrPercent>("internal_seam_offset")->value > 0.
+    const auto *offset = config.option<ConfigOptionFloatOrPercent>("internal_seam_offset");
+    p.hole_opposite = Offset::is_enabled(offset->value, offset->percent)
         ? config.opt_enum<InternalSeamOffsetHoles>("internal_seam_offset_holes") == isohOpposite
         : config.opt_enum<SeamRotationHoleOffset>("seam_rotation_hole_offset") == srhoOpposite;
     p.sublayers = config.opt_enum<SeamRotationSublayers>("seam_rotation_sublayers");
