@@ -443,6 +443,41 @@ TEST_CASE("Seam offset: the walk ends on an external, at infill, and stays in it
     CHECK(walk_layer(other_level, seam) == Walk{0});
 }
 
+TEST_CASE("Seam offset: the walk counts a partly combined wall line once", "[SeamOffset][Level]")
+{
+    // Arc coverage leaves this layer's own half of a line and adds the combined half of an upper layer,
+    // moved by part of a width. A closed internal and the hole lie behind them.
+    const double first{outer_radius - bead_spacing};
+    const std::vector<Vec2d> upper{circle_ccw(first + 0.09, 720)};
+    const std::vector<Vec2d> own{circle_ccw(first, 720)};
+    std::vector<Vec2d> own_half(own.begin() + 360, own.end());
+    own_half.push_back(own.front());
+    std::vector<Bead> beads{
+        circle_bead(outer_radius, contour_external()),
+        make_bead(own_half, contour_internal(1), false),
+        make_bead({upper.begin(), upper.begin() + 361}, contour_internal(1), false),
+        circle_bead(outer_radius - 2. * bead_spacing, contour_internal(2)),
+        circle_bead(outer_radius - 3. * bead_spacing, hole_external()),
+    };
+    beads[2].on_this_layer = false;
+    beads[2].spans = {{bead_width, 0., 0.4, false}};
+
+    // On the combined half, on the own half and at the joint.
+    for (const double turns : {0.01, -0.01, 0.002, 0.}) {
+        INFO("seam at " << turns << " turns");
+        const Vec2d seam{on_circle(outer_radius, turns)};
+        const Walk walk{walk_layer(beads, seam)};
+        REQUIRE(walk.size() == 4);
+        CHECK((walk[1] == 1 || walk[1] == 2));
+        CHECK(walk[2] == 3);
+        CHECK(walk[3] == 4);
+
+        const LevelPlan plan{plan_layer(beads, {{0, {seam, false}}}, settings_of(50., true))};
+        check_turns(require_placement(plan, 3).at.point, turns);
+        check_turns(require_placement(plan, 4).at.point, turns + 0.5);
+    }
+}
+
 TEST_CASE("Seam offset: targets through a thin wall", "[SeamOffset][Level]")
 {
     const Vec2d seam{outer_radius, 0.};

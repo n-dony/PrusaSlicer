@@ -17,6 +17,9 @@ namespace {
 // pair which does not touch 1.42.
 constexpr double walk_search{3.};
 constexpr double walk_touch{1.35};
+// Closer than this a line lies along another one, not beside it. Combining moves an arc by its maximum
+// shift, 0.2 by default.
+constexpr double walk_along{.5};
 
 const Bead::Span &span_at(const Bead &bead, const std::size_t line_index)
 {
@@ -152,11 +155,17 @@ std::vector<std::size_t> walk_wall(
         });
 
         // Touching is measured back to the current bead: at a sharp corner the way in is longer
-        // than the beads are apart, the way back is not.
-        const auto next{std::find_if(candidates.begin(), candidates.end(), [&](const Candidate &candidate) {
-            return beads[current].lines.distance_from_lines<false>(candidate.point)
-                <= walk_touch * (width + candidate.width) / 2.;
-        })};
+        // than the beads are apart, the way back is not. What lies along the current bead is the same
+        // wall line, as a combined arc and the rest of this layer's: the line counts once.
+        auto next{candidates.end()};
+        for (auto candidate{candidates.begin()}; candidate != candidates.end(); ++candidate) {
+            const double mean{(width + candidate->width) / 2.};
+            const double back{beads[current].lines.distance_from_lines<false>(candidate->point)};
+            if (back < walk_along * mean)
+                visited[candidate->bead] = true;
+            else if (next == candidates.end() && back <= walk_touch * mean)
+                next = candidate;
+        }
         if (next == candidates.end())
             return walk;
 
