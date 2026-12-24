@@ -13,8 +13,8 @@
 
 namespace Slic3r::Seams::Offset {
 
-// The on/off test of the offset. Per-object overrides are not range-checked: a value not above 0 and a
-// percentage of 100 or more are off.
+// The on/off test of the offset: a value not above 0 and a percentage of 100 or more are off. The latter
+// is rejected by Print::validate.
 inline bool is_enabled(const double value, const bool percent) { return value > 0. && !(percent && value >= 100.); }
 
 // The internal seam offset options of one object.

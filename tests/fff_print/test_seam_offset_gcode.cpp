@@ -194,8 +194,6 @@ TEST_CASE("Seam offset: an offset of one object leaves the other alone", "[SeamO
     REQUIRE(loops_of(plain, false).size() == 15);
     check_same_points(loops_of(plain, false), loops_of(one, false));
     CHECK(body(plain) != body(one));
-    // A percentage of 100 or more is off; only a per-object value can be one.
-    CHECK(body(plain) == body(sliced("150%")));
 }
 
 TEST_CASE("Seam offset: offset 0 prints as before", "[SeamOffset][Gcode]")
