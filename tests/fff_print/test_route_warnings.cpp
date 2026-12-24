@@ -2,4 +2,336 @@
 
 #include <catch2/catch_test_macros.hpp>
 
+#include <algorithm>
+#include <initializer_list>
+#include <memory>
+#include <string>
+#include <utility>
+#include <vector>
+
 #include "libslic3r/GCode/RouteWarnings.hpp"
+#include "libslic3r/Model.hpp"
+#include "route_fixtures.hpp"
+
+using namespace RouteTest;
+
+namespace {
+
+bool has(const std::string &message, const std::string &part) { return message.find(part) != std::string::npos; }
+
+std::size_t lines_of(const std::string &message) { return std::count(message.begin(), message.end(), '\n') + 1; }
+
+// The text for a report with one reason, on 3 layers from 0.4 mm on.
+std::string text_of(const Reason reason, const WarningSettings &settings = {})
+{
+    Report report;
+    report.normal[reason] = {3, 0.4};
+    return warning_text("part", report, settings);
+}
+
+const std::string some_walls{"Continuous route: some walls are printed normally."};
+
+WarningSettings settings_of(const ContinuousRoute route) { return {route, isohAlternate, false}; }
+
+// False while the route is left out of RoutePlanner and its warning says so.
+bool is_built(const ContinuousRoute route)
+{
+    return !has(warning_text("part", {}, settings_of(route)), "not built");
+}
+
+} // namespace
+
+TEST_CASE("Routes warnings: a report with nothing to say gives no warning", "[Routes][Warnings]")
+{
+    Report report;
+    CHECK(warning_text("part", report, {}).empty());
+    report.routed_layers = 9;
+    CHECK(warning_text("part", report, {}).empty());
+}
+
+TEST_CASE("Routes warnings: each reason has its line with layers, first height and what to change",
+          "[Routes][Warnings]")
+{
+    const std::vector<std::pair<Reason, std::vector<std::string>>> expected{
+        {Reason::NoOffset, {"is 0", "Set 'Internal seam offset' above 0."}},
+        {Reason::BadValue, {"outside its limits", "Curve steepness: 6 to 20."}},
+        {Reason::TwoExternalsOnly, {"two external perimeters", "internal perimeter between them"}},
+        {Reason::NotNested, {"all the way round"}},
+        {Reason::Overhang, {"overhang or a bridge", "dynamic overhang speed or fan"}},
+        {Reason::NoRoom, {"no room", "'Continuous route: link length'"}},
+        {Reason::Corner, {"corner", "'Continuous route: link length'"}},
+        {Reason::StrictNotMet, {"'Strict'", "'No lined-up opening'"}},
+        {Reason::Combined, {"combined over layers", "'Combine first internal perimeter every'",
+                            "'Combine 2nd and deeper perimeters every'",
+                            "'Automatic internal perimeters combination'"}},
+        {Reason::SubLayers, {"sub-layers", "Set 'External perimeter sub-layers' to 1."}},
+        {Reason::FuzzySkin, {"Fuzzy skin"}},
+        {Reason::InfillFirst, {"Infill", "'Infill before perimeters'"}},
+        {Reason::HalfTooThin, {"minimum layer height", "thicker layer"}},
+        {Reason::NearbyMaterial, {"too close", "wipe tower"}},
+    };
+    // A new reason needs a line here and a text in RouteWarnings.
+    REQUIRE(expected.size() == std::size_t(Reason::NearbyMaterial) + 1);
+    for (const auto &[reason, parts] : expected) {
+        const std::string text{text_of(reason)};
+        INFO("reason " << int(reason) << ": " << text);
+        CHECK(has(text, "Object name: part"));
+        CHECK(has(text, some_walls));
+        CHECK(has(text, " on 3 layer(s), first at height 0.4 mm."));
+        CHECK(lines_of(text) == 3);
+        for (const std::string &part : parts)
+            CHECK(has(text, part));
+    }
+}
+
+TEST_CASE("Routes warnings: several reasons give one line each", "[Routes][Warnings]")
+{
+    Report report;
+    report.normal[Reason::Overhang] = {3, 0.4};
+    report.normal[Reason::Corner] = {5, 1.2};
+    const std::string text{warning_text("part", report, {})};
+    INFO(text);
+    CHECK(lines_of(text) == 4);
+    CHECK(has(text, "on 3 layer(s), first at height 0.4 mm."));
+    CHECK(has(text, "on 5 layer(s), first at height 1.2 mm."));
+}
+
+TEST_CASE("Routes warnings: routes kept, slowed and under the pressure equalizer", "[Routes][Warnings]")
+{
+    Report report;
+    report.routed_layers = 9;
+
+    report.lined_up_layers = 2;
+    std::string text{warning_text("part", report, {})};
+    INFO(text);
+    CHECK(lines_of(text) == 3);
+    CHECK(has(text, "line up"));
+    CHECK(has(text, "kept"));
+    CHECK(has(text, "on 2 layer(s)."));
+    CHECK(has(text, "'Internal seam offset'"));
+    // No wall is printed normally: the warning does not say so.
+    CHECK_FALSE(has(text, "printed normally"));
+
+    report.lined_up_layers = 0;
+    report.slowed_layers = 4;
+    text = warning_text("part", report, {});
+    INFO(text);
+    CHECK(lines_of(text) == 3);
+    CHECK(has(text, "speed of the route is lowered for its bends on 4 layer(s)."));
+    CHECK_FALSE(has(text, "flow change"));
+
+    report.slowed_layers = 0;
+    CHECK(warning_text("part", report, {}).empty());
+    WarningSettings equalizer;
+    equalizer.pressure_equalizer = true;
+    text = warning_text("part", report, equalizer);
+    INFO(text);
+    CHECK(lines_of(text) == 3);
+    CHECK(has(text, "the speed is no longer steady inside the route"));
+    CHECK(has(text, "on 9 layer(s)."));
+    // Without a route there is no speed to keep steady.
+    report.routed_layers = 0;
+    CHECK(warning_text("part", report, equalizer).empty());
+}
+
+TEST_CASE("Routes warnings: all lines together", "[Routes][Warnings]")
+{
+    Report report;
+    report.normal[Reason::Corner] = {5, 1.2};
+    report.routed_layers = 9;
+    report.lined_up_layers = 2;
+    report.slowed_layers = 4;
+    WarningSettings settings;
+    settings.pressure_equalizer = true;
+    const std::string text{warning_text("part", report, settings)};
+    INFO(text);
+    CHECK(lines_of(text) == 6);
+    CHECK(has(text, some_walls));
+}
+
+TEST_CASE("Routes warnings: no room names the holes setting when it is Same as outer", "[Routes][Warnings]")
+{
+    CHECK_FALSE(has(text_of(Reason::NoRoom), "use Alternate or Opposite"));
+    const std::string text{text_of(Reason::NoRoom, {ContinuousRoute::HalfLoops, isohSame, false})};
+    INFO(text);
+    CHECK(has(text, "use Alternate or Opposite for 'Internal seam offset: holes'"));
+}
+
+TEST_CASE("Routes warnings: what meets Strict", "[Routes][Warnings]")
+{
+    const std::string half_loops{text_of(Reason::StrictNotMet)};
+    INFO(half_loops);
+    CHECK(has(half_loops, "odd number of perimeters"));
+    // One crossing is named only once it can be chosen.
+    CHECK(has(half_loops, "One crossing meets Strict") == is_built(ContinuousRoute::OneCrossing));
+}
+
+TEST_CASE("Routes warnings: a route that is not built yet says so", "[Routes][Warnings]")
+{
+    // Remove a route from this list when RoutePlanner builds it.
+    for (const auto &[route, name] : {std::pair{ContinuousRoute::OneCrossing, std::string{"'One crossing'"}},
+             std::pair{ContinuousRoute::HalfHeight, std::string{"'Half height'"}}}) {
+        for (const bool refused : {false, true}) {
+            Report report;
+            if (refused)
+                report.normal[Reason::NoOffset] = {3, 0.4};
+            const std::string text{warning_text("part", report, settings_of(route))};
+            INFO(text);
+            CHECK(has(text, "Object name: part"));
+            CHECK(has(text, name + " is not built yet"));
+            CHECK(has(text, "All walls are printed normally."));
+            // Nothing else would help.
+            CHECK(lines_of(text) == 2);
+        }
+    }
+    CHECK(is_built(ContinuousRoute::HalfLoops));
+    CHECK(warning_text("part", {}, settings_of(ContinuousRoute::Off)).empty());
+}
+
+// The warnings of the G-code export.
+
+namespace {
+
+// All speeds 40 mm/s, at an acceleration at which no bend of a route lowers them.
+const Items steady{
+    {"external_perimeter_speed", "40"},
+    {"first_internal_perimeter_speed", "40"},
+    {"second_internal_perimeter_speed", "40"},
+    {"perimeter_speed", "40"},
+    {"external_perimeter_acceleration", "1500"},
+};
+
+const Items fast{
+    {"external_perimeter_speed", "100"},
+    {"first_internal_perimeter_speed", "100"},
+    {"second_internal_perimeter_speed", "100"},
+    {"perimeter_speed", "100"},
+    {"external_perimeter_acceleration", "1500"},
+};
+
+Items with(Items items, const Items &more)
+{
+    items.insert(items.end(), more.begin(), more.end());
+    return items;
+}
+
+// Cylinders of 2 mm height and 10 mm radius named "first", "second", each with its own settings.
+std::unique_ptr<Sliced> cylinders(const Items &items, const std::vector<Items> &objects = {Items{}})
+{
+    auto sliced{std::make_unique<Sliced>()};
+    sliced->config = config_with(items);
+    std::vector<TriangleMesh> meshes;
+    for (std::size_t i = 0; i < objects.size(); ++i)
+        meshes.push_back(make_cylinder(10., 2.));
+    Test::init_print(std::move(meshes), sliced->print, sliced->model, sliced->config);
+    for (std::size_t i = 0; i < objects.size(); ++i) {
+        sliced->model.objects[i]->name = i == 0 ? "first" : "second";
+        for (const auto &[key, value] : objects[i])
+            sliced->model.objects[i]->config.set_deserialize_strict(key, value);
+    }
+    sliced->print.apply(sliced->model, sliced->config);
+    return sliced;
+}
+
+// Exports and returns the warnings about continuous routes.
+std::vector<std::string> export_warnings(Print &print)
+{
+    Test::gcode(print);
+    std::vector<std::string> result;
+    for (const PrintStateBase::Warning &warning : print.step_state_with_warnings(psGCodeExport).warnings)
+        if (warning.current && (has(warning.message, "Continuous route:") || has(warning.message, "continuous route"))) {
+            CHECK(warning.level == PrintStateBase::WarningLevel::NON_CRITICAL);
+            result.push_back(warning.message);
+        }
+    return result;
+}
+
+std::size_t layers_above_first(const Print &print) { return print.objects().front()->layers().size() - 1; }
+
+std::string on_layers(const Print &print)
+{
+    return "on " + std::to_string(layers_above_first(print)) + " layer(s), first at height 0.4 mm.";
+}
+
+} // namespace
+
+TEST_CASE("Routes warnings: none for a plain cylinder or with the menu Off", "[Routes][Warnings][Gcode]")
+{
+    CHECK(export_warnings(cylinders(steady)->print).empty());
+    CHECK(export_warnings(cylinders(with(fast, {{"continuous_route", "off"}}))->print).empty());
+    CHECK(export_warnings(cylinders(with(steady,
+        {{"continuous_route", "off"}, {"internal_seam_offset", "0"}}))->print).empty());
+}
+
+TEST_CASE("Routes warnings: offset 0 and combining name their option", "[Routes][Warnings][Gcode]")
+{
+    const std::vector<std::pair<Items, std::string>> cases{
+        {{{"internal_seam_offset", "0"}}, "Set 'Internal seam offset' above 0."},
+        {{{"first_internal_perimeter_every_layers", "2"}, {"second_internal_perimeter_every_layers", "2"}},
+         "'Combine first internal perimeter every'"},
+    };
+    for (const auto &[items, part] : cases) {
+        const auto sliced{cylinders(with(steady, items))};
+        const std::vector<std::string> warnings{export_warnings(sliced->print)};
+        REQUIRE(warnings.size() == 1);
+        INFO(warnings.front());
+        CHECK(has(warnings.front(), "Object name: first"));
+        CHECK(has(warnings.front(), some_walls));
+        CHECK(has(warnings.front(), part));
+        CHECK(has(warnings.front(), on_layers(sliced->print)));
+        CHECK(lines_of(warnings.front()) == 3);
+    }
+}
+
+TEST_CASE("Routes warnings: of two objects only the bad one is named", "[Routes][Warnings][Gcode]")
+{
+    const auto sliced{cylinders(steady, {Items{}, Items{{"internal_seam_offset", "0"}}})};
+    const std::vector<std::string> warnings{export_warnings(sliced->print)};
+    REQUIRE(warnings.size() == 1);
+    INFO(warnings.front());
+    CHECK(has(warnings.front(), "Object name: second"));
+    CHECK_FALSE(has(warnings.front(), "first\n"));
+}
+
+TEST_CASE("Routes warnings: the speed line comes after the last layer", "[Routes][Warnings][Gcode]")
+{
+    for (const bool sequential : {false, true}) {
+        INFO("sequential " << sequential);
+        const auto sliced{cylinders(with(fast, {{"complete_objects", sequential ? "1" : "0"}}))};
+        const std::vector<std::string> warnings{export_warnings(sliced->print)};
+        REQUIRE(warnings.size() == 1);
+        INFO(warnings.front());
+        CHECK(has(warnings.front(), "lowered for its bends on " +
+            std::to_string(layers_above_first(sliced->print)) + " layer(s)."));
+        CHECK(lines_of(warnings.front()) == 3);
+    }
+}
+
+TEST_CASE("Routes warnings: the pressure equalizer", "[Routes][Warnings][Gcode]")
+{
+    for (const std::string key : {"max_volumetric_extrusion_rate_slope_positive",
+                                  "max_volumetric_extrusion_rate_slope_negative"}) {
+        INFO(key);
+        const auto sliced{cylinders(with(steady, {{key, "1.8"}, {"use_relative_e_distances", "1"},
+            {"layer_gcode", "G92 E0"}}))};
+        const std::vector<std::string> warnings{export_warnings(sliced->print)};
+        REQUIRE(warnings.size() == 1);
+        INFO(warnings.front());
+        CHECK(has(warnings.front(), "the speed is no longer steady inside the route"));
+        CHECK(has(warnings.front(), "on " + std::to_string(layers_above_first(sliced->print)) + " layer(s)."));
+        CHECK(lines_of(warnings.front()) == 3);
+    }
+}
+
+TEST_CASE("Routes warnings: choosing a route that is not built is not silent", "[Routes][Warnings][Gcode]")
+{
+    // Remove a route from this list when RoutePlanner builds it.
+    for (const std::string route : {"one_crossing", "half_height"}) {
+        INFO(route);
+        const std::vector<std::string> warnings{
+            export_warnings(cylinders(with(steady, {{"continuous_route", route}}))->print)};
+        REQUIRE(warnings.size() == 1);
+        INFO(warnings.front());
+        CHECK(has(warnings.front(), "is not built yet"));
+    }
+}
