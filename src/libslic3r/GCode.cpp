@@ -31,6 +31,7 @@
 #include "Geometry/ConvexHull.hpp"
 #include "libslic3r/GCode/LabelObjects.hpp"
 #include "libslic3r/GCode/PrintExtents.hpp"
+#include "libslic3r/GCode/RouteDefaults.hpp"
 #include "libslic3r/GCode/Thumbnails.hpp"
 #include "libslic3r/GCode/WipeTower.hpp"
 #include "libslic3r/GCode/WipeTowerIntegration.hpp"
@@ -1410,6 +1411,7 @@ void GCodeGenerator::_do_export(Print& print, GCodeOutputStream &file, Thumbnail
 
     const Seams::Params params{Seams::Placer::get_params(print.full_print_config())};
     m_seam_placer.init(print.objects(), params, throw_if_canceled_func);
+    m_routes.init(print.objects(), m_seam_placer, print.config(), throw_if_canceled_func);
 
     if (! (has_wipe_tower && print.config().single_extruder_multi_material_priming)) {
         // Set initial extruder only after custom start G-code.
@@ -2607,6 +2609,7 @@ struct SmoothPathGenerator
     double scaled_resolution;
     const PrintConfig &config;
     bool enable_loop_clipping;
+    const GCode::Routes::Planner &routes;
 
     GCode::ExtrusionOrder::PathSmoothingResult operator()(
         const Layer *layer,
@@ -2621,7 +2624,12 @@ struct SmoothPathGenerator
         GCode::SmoothPath result;
         std::size_t wipe_offset{0};
 
-        if (auto loop = dynamic_cast<const ExtrusionLoop *>(extrusion_entity)) {
+        // A continuous route is one path for a whole wall, printed with its first loop; the other
+        // loops give nothing. It starts and ends where planned: no seam and no clipping here.
+        if (const GCode::Routes::Route *route{routes.find(extrusion_entity)}) {
+            if (extrusion_entity == route->carrier)
+                result = route->path;
+        } else if (auto loop = dynamic_cast<const ExtrusionLoop *>(extrusion_entity)) {
             // Because the G-code export has 1um resolution, don't generate segments shorter
             // than 1.5 microns, thus empty path segments will not be produced by G-code export.
             const auto seam_point_merge_distance_threshold{scaled<double>(0.0015)};
@@ -2708,7 +2716,8 @@ std::vector<GCode::ExtrusionOrder::ExtruderExtrusions> GCodeGenerator::get_sorte
         smooth_path_caches,
         m_scaled_resolution,
         m_config,
-        m_enable_loop_clipping
+        m_enable_loop_clipping,
+        m_routes
     };
 
     using GCode::ExtrusionOrder::ExtruderExtrusions;
@@ -2841,7 +2850,7 @@ LayerResult GCodeGenerator::process_sub_level(
         std::vector<std::vector<SubPassExtrusions>> per_instance;
     };
     const SmoothPathGenerator smooth_path{
-        m_seam_placer, smooth_path_caches, m_scaled_resolution, m_config, m_enable_loop_clipping
+        m_seam_placer, smooth_path_caches, m_scaled_resolution, m_config, m_enable_loop_clipping, m_routes
     };
     std::optional<Point> previous_position{
         this->last_position ? std::optional{scaled(this->point_to_gcode(*this->last_position))} : std::nullopt};
@@ -3628,13 +3637,15 @@ std::string GCodeGenerator::extrude_smooth_path(
     const bool is_loop,
     const std::string_view description,
     const double speed,
-    const std::size_t wipe_offset
+    const std::size_t wipe_offset,
+    const std::optional<RouteMotion> &route
 ) {
     std::string gcode;
 
     // Extrude along the smooth path.
     bool          is_bridge_extruded = false;
     EmitModifiers emit_modifiers     = EmitModifiers::create_with_disabled_emits();
+    emit_modifiers.route             = route;
     for (auto el_it = smooth_path.begin(); el_it != smooth_path.end(); ++el_it) {
         const auto next_el_it = next(el_it);
 
@@ -3733,6 +3744,20 @@ std::string GCodeGenerator::extrude_perimeters(
                 && perimeter.smooth_path.front().path_attributes.pass_index.has_value()
                 && *perimeter.smooth_path.front().path_attributes.pass_index == 0)
             continue;
+        // The path of a continuous route stands for all loops of its wall. It is no loop, and it gets
+        // no move inwards.
+        if (const GCode::Routes::Route *route{m_routes.find(perimeter.extrusion_entity)}) {
+            bool slowed{false};
+            const RouteMotion motion{this->route_motion(*route, slowed)};
+            if (slowed)
+                m_routes.count_slowed(perimeter.extrusion_entity);
+            gcode += this->extrude_smooth_path(perimeter.smooth_path, false, comment_perimeter, motion.speed, 0, motion);
+            for (const ExtrusionLoop *member : route->members)
+                this->m_travel_obstacle_tracker.mark_extruded(
+                    member, print_instance.object_layer_to_print_id, print_instance.instance_id
+                );
+            continue;
+        }
         double speed{-1};
         // Apply the small perimeter speed.
         if (perimeter.extrusion_entity->length() <= SMALL_PERIMETER_LENGTH)
@@ -3919,6 +3944,95 @@ double cap_speed(
     return speed;
 }
 
+double GCodeGenerator::speed_of_role(const ExtrusionRole role) const
+{
+    double speed{-1};
+    if (role == ExtrusionRole::Perimeter) {
+        speed = m_config.get_abs_value("perimeter_speed");
+    } else if (role == ExtrusionRole::ExternalPerimeter) {
+        speed = m_config.get_abs_value("external_perimeter_speed");
+    } else if (role == ExtrusionRole::FirstInternalPerimeter) {
+        speed = m_config.get_abs_value("first_internal_perimeter_speed");
+    } else if (role == ExtrusionRole::SecondInternalPerimeter) {
+        speed = m_config.get_abs_value("second_internal_perimeter_speed");
+    } else if (role.is_bridge()) {
+        assert(role.is_perimeter() || role == ExtrusionRole::BridgeInfill);
+        speed = m_config.get_abs_value("bridge_speed");
+    } else if (role == ExtrusionRole::InternalInfill) {
+        speed = m_config.get_abs_value("infill_speed");
+    } else if (role == ExtrusionRole::SolidInfill) {
+        speed = m_config.get_abs_value("solid_infill_speed");
+    } else if (role == ExtrusionRole::InfillOverBridge) {
+        const double solid_infill_speed = m_config.get_abs_value("solid_infill_speed");
+        const double over_bridge_speed{m_config.get_abs_value("over_bridge_speed", solid_infill_speed)};
+        if (over_bridge_speed > 0) {
+            speed = over_bridge_speed;
+        } else {
+            speed = solid_infill_speed;
+        }
+    } else if (role == ExtrusionRole::TopSolidInfill) {
+        speed = m_config.get_abs_value("top_solid_infill_speed");
+    } else if (role == ExtrusionRole::Ironing) {
+        speed = m_config.get_abs_value("ironing_speed");
+    } else if (role == ExtrusionRole::GapFill) {
+        speed = m_config.get_abs_value("gap_fill_speed");
+    } else {
+        throw Slic3r::InvalidArgument("Invalid speed");
+    }
+    return speed;
+}
+
+GCodeGenerator::RouteMotion GCodeGenerator::route_motion(const GCode::Routes::Route &route, bool &slowed) const
+{
+    // D8: the lowest of the speeds the loops of the wall would have on their own.
+    double speed{std::numeric_limits<double>::max()};
+    for (const ExtrusionLoop *loop : route.members) {
+        const bool small_perimeter{loop->length() <= SMALL_PERIMETER_LENGTH};
+        for (const ExtrusionPath &path : loop->paths) {
+            double own{small_perimeter ? m_config.small_perimeter_speed.get_abs_value(m_config.perimeter_speed) :
+                                         this->speed_of_role(path.role())};
+            if (m_volumetric_speed != 0. && own == 0)
+                own = m_volumetric_speed / path.mm3_per_mm();
+            speed = std::min(speed, cap_speed(own, m_config, m_writer.extruder()->id(), path.attributes()));
+        }
+    }
+
+    // D9: that of the external perimeter, as _extrude() chooses it above the first layer. A route is
+    // never on a first layer.
+    double acceleration{0.};
+    if (m_config.default_acceleration.value > 0) {
+        if (m_config.external_perimeter_acceleration.value > 0)
+            acceleration = m_config.external_perimeter_acceleration.value;
+        else if (m_config.perimeter_acceleration.value > 0)
+            acceleration = m_config.perimeter_acceleration.value;
+        else
+            acceleration = m_config.default_acceleration.value;
+    }
+    const unsigned sent{static_cast<unsigned int>(floor(acceleration + 0.5))};
+
+    // D27. The bends are taken at what the printer gets: GCodeWriter lowers an acceleration to that of
+    // the machine if it emits the machine limits. If none is sent, the machine's own one applies.
+    const std::vector<double> &machine_limits{m_config.machine_max_acceleration_extruding.values};
+    const double machine{machine_limits.empty() ? 0. : std::round(machine_limits.front())};
+    const GCodeFlavor flavor{m_config.gcode_flavor.value};
+    const bool clamped{m_config.machine_limits_usage.value == MachineLimitsUsage::EmitToGCode &&
+        (flavor == gcfMarlinLegacy || flavor == gcfMarlinFirmware || flavor == gcfRepRapFirmware)};
+    double bend_acceleration{double(sent)};
+    if (sent == 0)
+        bend_acceleration = machine;
+    else if (clamped && machine > 0)
+        bend_acceleration = std::min(bend_acceleration, machine);
+
+    double limit{std::numeric_limits<double>::infinity()};
+    if (bend_acceleration > 0)
+        limit = std::sqrt(bend_acceleration * route.tightest_bend);
+    if (route.steepest_section > 0)
+        limit = std::min(limit, std::sqrt(GCode::Routes::MaxFlowChange / route.steepest_section));
+    slowed = limit < speed;
+
+    return {std::min(speed, limit), sent};
+}
+
 std::string GCodeGenerator::_extrude(
     const ExtrusionAttributes       &path_attr,
     const Geometry::ArcWelder::Path &path,
@@ -3982,7 +4096,10 @@ std::string GCodeGenerator::_extrude(
     }
 
     // adjust acceleration
-    if (m_config.default_acceleration.value > 0) {
+    if (emit_modifiers.route) {
+        // One for the whole route, chosen by route_motion(); 0 sends nothing.
+        gcode += m_writer.set_print_acceleration(emit_modifiers.route->acceleration);
+    } else if (m_config.default_acceleration.value > 0) {
         double acceleration;
         if (this->on_first_layer() && m_config.first_layer_acceleration.value > 0) {
             acceleration = m_config.first_layer_acceleration.value;
@@ -4017,46 +4134,16 @@ std::string GCodeGenerator::_extrude(
         e_per_mm = 0;
 
     // set speed
-    if (speed == -1) {
-        if (path_attr.role == ExtrusionRole::Perimeter) {
-            speed = m_config.get_abs_value("perimeter_speed");
-        } else if (path_attr.role == ExtrusionRole::ExternalPerimeter) {
-            speed = m_config.get_abs_value("external_perimeter_speed");
-        } else if (path_attr.role == ExtrusionRole::FirstInternalPerimeter) {
-            speed = m_config.get_abs_value("first_internal_perimeter_speed");
-        } else if (path_attr.role == ExtrusionRole::SecondInternalPerimeter) {
-            speed = m_config.get_abs_value("second_internal_perimeter_speed");
-        } else if (path_attr.role.is_bridge()) {
-            assert(path_attr.role.is_perimeter() || path_attr.role == ExtrusionRole::BridgeInfill);
-            speed = m_config.get_abs_value("bridge_speed");
-        } else if (path_attr.role == ExtrusionRole::InternalInfill) {
-            speed = m_config.get_abs_value("infill_speed");
-        } else if (path_attr.role == ExtrusionRole::SolidInfill) {
-            speed = m_config.get_abs_value("solid_infill_speed");
-        } else if (path_attr.role == ExtrusionRole::InfillOverBridge) {
-            const double solid_infill_speed = m_config.get_abs_value("solid_infill_speed");
-            const double over_bridge_speed{m_config.get_abs_value("over_bridge_speed", solid_infill_speed)};
-            if (over_bridge_speed > 0) {
-                speed = over_bridge_speed;
-            } else {
-                speed = solid_infill_speed;
-            }
-        } else if (path_attr.role == ExtrusionRole::TopSolidInfill) {
-            speed = m_config.get_abs_value("top_solid_infill_speed");
-        } else if (path_attr.role == ExtrusionRole::Ironing) {
-            speed = m_config.get_abs_value("ironing_speed");
-        } else if (path_attr.role == ExtrusionRole::GapFill) {
-            speed = m_config.get_abs_value("gap_fill_speed");
-        } else {
-            throw Slic3r::InvalidArgument("Invalid speed");
-        }
-    }
+    if (speed == -1)
+        speed = this->speed_of_role(path_attr.role);
     if (m_volumetric_speed != 0. && speed == 0)
         speed = m_volumetric_speed / path_attr.mm3_per_mm;
 
     if (m_config.enable_temperature_offsets && m_config.autoemit_temperature_commands && m_writer.extruder() && m_layer != nullptr && m_layer->id() != 0) {
+        // D10: a continuous route has the offset of the external perimeter all along.
         const int offset = m_temperature_manager.get_temperature_offset(
-            path_attr.role, m_config, m_layer_index, m_is_topmost_object_layer);
+            emit_modifiers.route ? ExtrusionRole::ExternalPerimeter : path_attr.role,
+            m_config, m_layer_index, m_is_topmost_object_layer);
         // m_layer->id() != 0 ensures we skip the first layer of every object (including
         // objects printed sequentially after the first), not just the global first layer.
         // m_layer_index is a monotonic counter that is never reset between objects.
@@ -4157,7 +4244,8 @@ std::string GCodeGenerator::_extrude(
             cooling_marker_setspeed_comments = ";_EXTRUDE_SET_SPEED";
         }
 
-        if (path_attr.role.is_external_perimeter()) {
+        // D11: a continuous route counts as external perimeter, so any slowdown of it is even.
+        if (path_attr.role.is_external_perimeter() || emit_modifiers.route) {
             cooling_marker_setspeed_comments += ";_EXTERNAL_PERIMETER";
         } else if (path_attr.role.is_perimeter()) {
             // The numbered tag carries the perimeter depth, so it already distinguishes the first

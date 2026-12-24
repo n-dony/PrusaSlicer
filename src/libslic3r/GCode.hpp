@@ -31,6 +31,7 @@
 #include "libslic3r/GCode/GCodeWriter.hpp"
 #include "libslic3r/GCode/LabelObjects.hpp"
 #include "libslic3r/GCode/PressureEqualizer.hpp"
+#include "libslic3r/GCode/RoutePlanner.hpp"
 #include "libslic3r/GCode/RetractWhenCrossingPerimeters.hpp"
 #include "libslic3r/GCode/SmoothPath.hpp"
 #include "libslic3r/GCode/SpiralVase.hpp"
@@ -315,12 +316,21 @@ private:
         const Point &first_point,
         const bool first_layer
     );
+    // The speed (mm/s) and the acceleration (0: none is sent) of a whole continuous route.
+    struct RouteMotion {
+        double   speed;
+        unsigned acceleration;
+    };
+    // `slowed`: the bends or the flow changes of the route lowered the speed (D27).
+    RouteMotion route_motion(const GCode::Routes::Route &route, bool &slowed) const;
+
     std::string extrude_smooth_path(
         const GCode::SmoothPath &smooth_path,
         const bool is_loop,
         const std::string_view description,
         const double speed,
-        const std::size_t wipe_offset = 0
+        const std::size_t wipe_offset = 0,
+        const std::optional<RouteMotion> &route = std::nullopt
     );
     std::string extrude_skirt(
         GCode::SmoothPath smooth_path, const ExtrusionFlow &extrusion_flow_override
@@ -399,6 +409,8 @@ private:
     bool line_distancer_is_required(const std::vector<unsigned int>& extruder_ids);
 
     Seams::Placer                       m_seam_placer;
+    // Continuous routes of all objects, planned right after the seams.
+    GCode::Routes::Planner              m_routes;
 
     /* Origin of print coordinates expressed in unscaled G-code coordinates.
        This affects the input arguments supplied to the extrude*() and travel_to()
@@ -565,8 +577,13 @@ private:
 
         bool emit_bridge_fan_start = true;
         bool emit_bridge_fan_end   = true;
+
+        // Set for the elements of a continuous route: they share acceleration, temperature and cooling tag.
+        std::optional<RouteMotion> route{};
     };
 
+    // The speed of an extrusion of this role for which the caller gives none, mm/s; 0: automatic.
+    double                              speed_of_role(ExtrusionRole role) const;
     std::string                         _extrude(const ExtrusionAttributes &attribs, const Geometry::ArcWelder::Path &path, std::string_view description, double speed, const EmitModifiers &emit_modifiers = EmitModifiers());
 
     void                                print_machine_envelope(GCodeOutputStream &file, const Print &print);

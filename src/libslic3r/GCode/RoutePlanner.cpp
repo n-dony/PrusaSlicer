@@ -193,6 +193,8 @@ void Planner::init(
 {
     m_routes.clear();
     m_table.clear();
+    m_route_layers.clear();
+    m_slowed.clear();
     m_reports.clear();
     if (config.spiral_vase.value)
         return;
@@ -226,6 +228,7 @@ void Planner::init(
             if (!results[i].routes.empty())
                 ++report.routed_layers;
             std::move(results[i].routes.begin(), results[i].routes.end(), std::back_inserter(m_routes));
+            m_route_layers.resize(m_routes.size(), {object, i});
         }
     }
 
@@ -238,6 +241,17 @@ const Route *Planner::find(const ExtrusionEntity *entity) const
 {
     const auto found{m_table.find(entity)};
     return found == m_table.end() ? nullptr : &m_routes[found->second];
+}
+
+void Planner::count_slowed(const ExtrusionEntity *entity) const
+{
+    const auto found{m_table.find(entity)};
+    if (found == m_table.end())
+        return;
+    const std::pair<const PrintObject *, std::size_t> &layer{m_route_layers[found->second]};
+    const std::lock_guard<std::mutex> lock{m_mutex};
+    if (m_slowed.insert(layer).second)
+        ++m_reports.at(layer.first).slowed_layers;
 }
 
 } // namespace Slic3r::GCode::Routes
