@@ -109,8 +109,7 @@ void plan_wall(
 
     const Shape shape{shape_of(config)};
     const double offset{Seams::Offset::Settings::from_config(config).length_on(length)};
-    // Stream A (STEP-11): half_loops() replaces plain_laps() in the commit that applies the joint flows.
-    const PlanResult planned{plain_laps({lengths, offset, shape})};
+    const PlanResult planned{half_loops({lengths, offset, shape})};
     if (!planned.plan) {
         result.reasons.insert(Reason::NoRoom); // a wall has two loops or more
         return;

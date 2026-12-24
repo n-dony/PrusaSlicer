@@ -53,9 +53,13 @@ struct PlanResult
     Refusal refusal{Refusal::None};
 };
 
-// Temporary, removed by STEP-10: one lap per loop from the innermost outwards, joined by Plain links at
-// the external seam. No joint rule, no crossing, no offset.
-PlanResult plain_laps(const Request &request);
+// Half loops (route A of the prototype). Out from the innermost loop, crossing by crossing, round the
+// external once and back the same way. The external joint is centred on the wall coordinate 0: onto
+// the external at minus half the overlap, off it one lap and the overlap later. Next to the external the
+// crossing is at the offset, further inwards at 0 and the offset in turn. The path starts on the innermost
+// loop in the middle of the largest stretch without a link. NoRoom if two links, the overlap included,
+// would meet on one pass: nothing is moved.
+PlanResult half_loops(const Request &request);
 
 // A distance measured on the middle line between two loops (link length, overlap), in mm of the wall
 // coordinate, which is that of the reference external. `length_a` and `length_b` are those of the two
@@ -63,12 +67,11 @@ PlanResult plain_laps(const Request &request);
 double on_external(double distance, double external_length, double length_a, double length_b);
 
 // Each loop is covered exactly once per level it is printed on (once at full height, or once in each
-// half), each pair of neighbours is joined by a link, `at` increases strictly, and the path ends at the
-// wall coordinate where it began (not asked of a plan with end ramps). `why` gets the first rule that
-// is broken.
-// `request` is the one the plan was made from. Its other lengths and its shape are there for the joint
-// overlap (an external one lap plus the overlap, its neighbour one lap minus it), which is not accepted
-// yet: stream A adds it (STEP-10).
+// half); at a joint between full height passes the external is covered one lap plus the overlap and the
+// loop beside it one lap minus it. Each pair of neighbours is joined by a link, `at` increases strictly,
+// and the path ends at the wall coordinate where it began (not asked of a plan with end ramps). `why`
+// gets the first rule that is broken.
+// `request` is the one the plan was made from.
 bool is_valid(const Plan &plan, const Request &request, std::string *why = nullptr);
 
 } // namespace Slic3r::GCode::Routes

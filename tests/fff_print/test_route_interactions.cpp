@@ -12,6 +12,7 @@
 #include "libslic3r/GCode/SeamPlacer.hpp"
 #include "libslic3r/Layer.hpp"
 #include "libslic3r/LayerRegion.hpp"
+#include "route_joint.hpp"
 #include "seam_offset_fixtures.hpp"
 
 using namespace Slic3r;
@@ -86,12 +87,6 @@ Vec2d seam_of(const Seams::Placer &placer, const External &external)
     return unscaled(*point);
 }
 
-// Where the route ends: its joint on the external of its wall.
-Vec2d end_of(const Route &route)
-{
-    return unscaled(route.path.back().path.back().point);
-}
-
 // Slices and returns the seam offset warnings of the G-code export.
 std::vector<std::string> offset_warnings(Print &print)
 {
@@ -112,7 +107,6 @@ bool has(const std::string &message, const std::string &part) { return message.f
 
 } // namespace
 
-// Stream A updates this case with STEP-11: it relies on where the plain laps of STEP-05 end.
 TEST_CASE("Routes with the seam offset: a route joins its external at the planned seam", "[Routes][SeamOffset]")
 {
     // The wall is thin at the seam of the contour: the seam plan walks through to the hole and puts its
@@ -136,9 +130,10 @@ TEST_CASE("Routes with the seam offset: a route joins its external at the planne
             REQUIRE(route->members.size() == 3);
             const Vec2d seam{seam_of(placer, external)};
             const Vec2d method_seam{seam_of(plain_placer, external_of(plain->print, layer, hole))};
-            INFO("end " << end_of(*route).transpose() << ", seam " << seam.transpose() << ", method "
-                        << method_seam.transpose());
-            CHECK((end_of(*route) - seam).norm() < 0.05);
+            const Vec2d joint{RouteTest::joint_of(*route).centre};
+            INFO("joint " << joint.transpose() << ", seam " << seam.transpose() << ", method "
+                          << method_seam.transpose());
+            CHECK((joint - seam).norm() < 0.2);
             // The contour keeps the seam of the method, the hole's external is moved half way round.
             if (hole)
                 CHECK((seam - method_seam).norm() > 20.);

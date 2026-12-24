@@ -1,22 +1,42 @@
 // Continuous routes: which loop, where and in which order.
 
+#include <catch2/catch_approx.hpp>
 #include <catch2/catch_test_macros.hpp>
 
+#include <algorithm>
+#include <cmath>
 #include <string>
 #include <vector>
 
 #include "libslic3r/GCode/RouteTopology.hpp"
+#include "libslic3r/libslic3r.h"
 
 using namespace Slic3r::GCode::Routes;
+using Catch::Approx;
 
 namespace {
 
 constexpr double Length{157.};
+// Of request(): all its loops are as long as the external, so these are also mm of the external.
+constexpr double Overlap{3.75};
+
+double wrapped(const double t)
+{
+    const double rest{std::fmod(t, Length)};
+    return rest < 0. ? rest + Length : rest;
+}
+
+// Between two places on the external.
+double distance(const double a, const double b)
+{
+    const double way{wrapped(a - b)};
+    return std::min(way, Length - way);
+}
 
 // All loops as long as the external.
 Request request(const std::size_t loops)
 {
-    return {std::vector<double>(loops, Length), Length / 2., {5., 0.75, 3., 0., 12.}};
+    return {std::vector<double>(loops, Length), Length / 2., {5., Overlap, 3., 0., 12.}};
 }
 
 Plan three_loops()
@@ -27,46 +47,153 @@ Plan three_loops()
 
 } // namespace
 
-TEST_CASE("plain_laps makes one lap per loop from the innermost outwards", "[Routes][Topology]")
+TEST_CASE("half_loops joins the external once and crosses every internal pair twice", "[Routes][Topology]")
 {
+    for (const double offset : {0.5 * Length, 0.25 * Length, 0.1 * Length, 40., 0.75 * Length})
+        for (std::size_t loops = 2; loops <= 8; ++loops) {
+            INFO("loops " << loops << ", offset " << offset);
+            Request asked{request(loops)};
+            asked.offset = offset;
+            const PlanResult result{half_loops(asked)};
+            CHECK(result.refusal == Refusal::None);
+            REQUIRE(result.plan.has_value());
+            const Plan &plan{*result.plan};
+
+            std::string why;
+            const bool valid{is_valid(plan, asked, &why)};
+            INFO(why);
+            CHECK(valid);
+            CHECK(plan.first_loop == 0);
+            CHECK_FALSE(plan.end_ramps);
+            CHECK(plan.end - plan.start == Approx(double(loops) * Length));
+
+            std::vector<const Link *> joints;
+            std::vector<std::vector<double>> crossings(loops - 1); // [i]: places between loops i and i + 1
+            bool full_height{true};
+            for (const Link &link : plan.links) {
+                full_height = full_height && link.level_after == Level::Full;
+                if (link.kind == LinkKind::Joint)
+                    joints.push_back(&link);
+                else {
+                    CHECK(link.kind == LinkKind::Crossing);
+                    crossings[std::min(link.from, link.to)].push_back(wrapped(link.at));
+                }
+            }
+            CHECK(full_height);
+
+            // One joint pair: onto the external and off it one lap and the overlap later, centred on 0.
+            REQUIRE(joints.size() == 2);
+            CHECK(joints[0]->from == loops - 2);
+            CHECK(joints[0]->to == loops - 1);
+            CHECK(joints[1]->from == loops - 1);
+            CHECK(joints[1]->to == loops - 2);
+            CHECK(joints[1]->at - joints[0]->at == Approx(Length + Overlap));
+            CHECK(distance(joints[0]->at + Overlap / 2., 0.) < 1e-9);
+            CHECK(crossings.back().empty());
+
+            // Every internal pair crosses twice at one place. Next to the external it is the owner's
+            // offset, further in 0 and the offset in turn: never moved.
+            for (std::size_t pair = 0; pair + 2 < loops; ++pair) {
+                INFO("pair " << pair);
+                REQUIRE(crossings[pair].size() == 2);
+                const double expected{(loops - 3 - pair) % 2 == 0 ? offset : 0.};
+                CHECK(distance(crossings[pair][0], expected) < 1e-9);
+                CHECK(distance(crossings[pair][1], expected) < 1e-9);
+            }
+        }
+}
+
+TEST_CASE("half_loops starts in the middle of the largest stretch free of joints", "[Routes][Topology]")
+{
+    const auto start_of = [](const std::size_t loops, const double offset) {
+        Request asked{request(loops)};
+        asked.offset = offset;
+        const PlanResult result{half_loops(asked)};
+        REQUIRE(result.plan.has_value());
+        return wrapped(result.plan->start);
+    };
+    CHECK(start_of(2, Length / 2.) == Approx(Length / 2.));
+    CHECK(start_of(3, Length / 2.) == Approx(Length / 4.));
+    CHECK(start_of(4, Length / 4.) == Approx((Length / 4. + Length) / 2.));
+    CHECK(start_of(5, 0.75 * Length) == Approx(0.375 * Length));
+}
+
+TEST_CASE("half_loops refuses what does not fit and moves nothing", "[Routes][Topology]")
+{
+    // 3 mm: the crossing next to the external would meet the joint. With 2 loops there is none.
     for (std::size_t loops = 2; loops <= 8; ++loops) {
         INFO("loops " << loops);
-        const PlanResult result{plain_laps(request(loops))};
-        CHECK(result.refusal == Refusal::None);
+        Request close{request(loops)};
+        close.offset = 3.;
+        const PlanResult result{half_loops(close)};
+        CHECK(result.plan.has_value() == (loops == 2));
+        CHECK(result.refusal == (loops == 2 ? Refusal::None : Refusal::NoRoom));
+        // The same distance before the seam.
+        close.offset = Length - 3.;
+        CHECK(half_loops(close).plan.has_value() == (loops == 2));
+    }
+
+    // The crossing next to the external needs half the overlap and half of both links.
+    const double needed{Overlap / 2. + 5.};
+    Request exact{request(3)};
+    exact.offset = needed + 0.001;
+    CHECK(half_loops(exact).plan.has_value());
+    exact.offset = needed - 0.001;
+    CHECK(half_loops(exact).refusal == Refusal::NoRoom);
+    exact.offset = Length - needed - 0.001;
+    CHECK(half_loops(exact).plan.has_value());
+    exact.offset = Length - needed + 0.001;
+    CHECK(half_loops(exact).refusal == Refusal::NoRoom);
+
+    Request long_link{request(2)};
+    long_link.shape.link = Length;
+    long_link.shape.overlap = 0.75 * Length;
+    CHECK(half_loops(long_link).refusal == Refusal::NoRoom);
+
+    CHECK(half_loops(request(1)).refusal == Refusal::TooFewLoops);
+}
+
+TEST_CASE("half_loops measures overlap and room between the two loops of a link", "[Routes][Topology]")
+{
+    // Three loops whose external has 5 mm radius, as a contour and as a hole. Link and overlap are
+    // measured on the middle line, so the overlap of 3.75 mm is longer on a contour of this size and
+    // shorter around a hole.
+    constexpr double spacing{0.41};
+    for (const double side : {-1., 1.}) {
+        INFO("side " << side);
+        const auto length = [](const double radius) { return 2. * PI * radius; };
+        const Request asked{{length(5. + side * 2. * spacing), length(5. + side * spacing), length(5.)},
+                            length(5.) / 2., {5., 3.75, 3., 0., 12.}};
+        const double overlap{3.75 * 5. / (5. + side * spacing / 2.)};
+        CHECK(overlap == Approx(side < 0. ? 3.91 : 3.61).margin(0.01));
+
+        const PlanResult result{half_loops(asked)};
         REQUIRE(result.plan.has_value());
-        const Plan &plan{*result.plan};
-
-        CHECK(plan.start == 0.);
-        CHECK(plan.end == double(loops) * Length);
-        CHECK(plan.first_loop == 0);
-        CHECK_FALSE(plan.end_ramps);
-        REQUIRE(plan.links.size() == loops - 1);
-        bool links_as_expected{true};
-        for (std::size_t i = 0; i < plan.links.size(); ++i) {
-            const Link &link{plan.links[i]};
-            links_as_expected = links_as_expected && link.at == double(i + 1) * Length && link.from == i &&
-                link.to == i + 1 && link.kind == LinkKind::Plain && link.level_after == Level::Full;
-        }
-        CHECK(links_as_expected);
-
+        std::vector<double> joints;
+        for (const Link &link : result.plan->links)
+            if (link.kind == LinkKind::Joint)
+                joints.push_back(link.at);
+        REQUIRE(joints.size() == 2);
+        CHECK(joints[1] - joints[0] == Approx(length(5.) + overlap));
         std::string why;
-        const bool valid{is_valid(plan, request(loops), &why)};
+        const bool valid{is_valid(*result.plan, asked, &why)};
         INFO(why);
         CHECK(valid);
     }
 }
 
-TEST_CASE("plain_laps refuses one loop and a link as long as the loop", "[Routes][Topology]")
+TEST_CASE("is_valid asks an external joint for the overlap of the request", "[Routes][Topology]")
 {
-    const PlanResult one{plain_laps(request(1))};
-    CHECK(one.refusal == Refusal::TooFewLoops);
-    CHECK_FALSE(one.plan.has_value());
+    const PlanResult result{half_loops(request(3))};
+    REQUIRE(result.plan.has_value());
 
-    Request crowded{request(3)};
-    crowded.shape.link = Length;
-    const PlanResult no_room{plain_laps(crowded)};
-    CHECK(no_room.refusal == Refusal::NoRoom);
-    CHECK_FALSE(no_room.plan.has_value());
+    Request wider{request(3)};
+    wider.shape.overlap = 2. * Overlap;
+    CHECK_FALSE(is_valid(*result.plan, wider));
+
+    Request none{request(3)};
+    none.shape.overlap = 0.;
+    CHECK_FALSE(is_valid(*result.plan, none));
 }
 
 TEST_CASE("is_valid rejects a plan with a loop left out", "[Routes][Topology]")

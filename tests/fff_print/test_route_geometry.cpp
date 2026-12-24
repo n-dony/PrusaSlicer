@@ -574,3 +574,321 @@ TEST_CASE("The path carries height and flow per point and starts each element wh
     // Never 0: every move stays an extrusion.
     CHECK(path[1].path[1].e_fraction == Approx(float(MinFlowFraction)));
 }
+
+namespace {
+
+// The link of JointShape on the external, where all loops are as long as the external.
+constexpr double Half{2.5};   // of the link
+constexpr double Shift{3.75}; // the overlap
+// The default link and overlap of the settings, 5 mm and 75 %.
+const Shape JointShape{5., Shift, 3., 0., 12.};
+
+std::vector<double> lengths_of(const std::vector<LoopLine> &loops)
+{
+    std::vector<double> lengths;
+    for (const LoopLine &loop : loops)
+        lengths.push_back(loop.arc.back());
+    return lengths;
+}
+
+Plan half_loops_plan(const std::vector<LoopLine> &loops, const Shape &shape)
+{
+    const std::vector<double> lengths{lengths_of(loops)};
+    const PlanResult result{half_loops({lengths, lengths.back() / 2., shape})};
+    REQUIRE(result.plan.has_value());
+    return *result.plan;
+}
+
+std::vector<const Link *> joints_of(const Plan &plan)
+{
+    std::vector<const Link *> joints;
+    for (const Link &link : plan.links)
+        if (link.kind == LinkKind::Joint)
+            joints.push_back(&link);
+    REQUIRE(joints.size() == 2);
+    return joints;
+}
+
+double volume_of(const std::vector<Sample> &samples)
+{
+    double volume{0.};
+    for (std::size_t i = 1; i < samples.size(); ++i)
+        volume += samples[i].section * (samples[i].point - samples[i - 1].point).norm();
+    return volume;
+}
+
+double own_volume(const std::vector<LoopLine> &loops)
+{
+    double volume{0.};
+    for (const LoopLine &loop : loops)
+        volume += loop.arc.back() * LayerHeight * spacing(Width);
+    return volume;
+}
+
+// Arc on the loop of the place nearest to `point`.
+double arc_beside(const LoopLine &loop, const Vec2d &point)
+{
+    double nearest{1e9}, arc{0.};
+    for (std::size_t i = 0; i + 1 < loop.points.size(); ++i) {
+        const Vec2d along{loop.points[i + 1] - loop.points[i]};
+        const double u{std::clamp((point - loop.points[i]).dot(along) / along.squaredNorm(), 0., 1.)};
+        const double apart{(loop.points[i] + u * along - point).norm()};
+        if (apart < nearest) {
+            nearest = apart;
+            arc = loop.arc[i] + u * along.norm();
+        }
+    }
+    return arc;
+}
+
+// The middle of a segment is on the loop itself.
+bool is_on(const LoopLine &loop, const Vec2d &point)
+{
+    for (std::size_t i = 0; i + 1 < loop.points.size(); ++i) {
+        const Vec2d along{loop.points[i + 1] - loop.points[i]};
+        const double u{std::clamp((point - loop.points[i]).dot(along) / along.squaredNorm(), 0., 1.)};
+        if ((loop.points[i] + u * along - point).norm() < 1e-6)
+            return true;
+    }
+    return false;
+}
+
+// The link and the overlap of a joint in mm of the external of a wall.
+struct JointZone
+{
+    double half, shift;
+};
+
+JointZone zone_of(const std::vector<LoopLine> &loops, const Shape &shape)
+{
+    const std::vector<double> lengths{lengths_of(loops)};
+    const double external{lengths.back()}, beside{lengths[lengths.size() - 2]};
+    return {on_external(shape.link, external, beside, external) / 2.,
+            on_external(shape.overlap, external, beside, external)};
+}
+
+// One segment of a pass through the external joint: its place in mm of the external from the centre of the
+// entry link, its flow as a fraction of a full bead, and its length.
+struct JointSegment
+{
+    double x, flow, length;
+    bool early, on_external;
+};
+
+// The segments of both passes through the joint of a half loops route with its seam at `seam`.
+std::vector<JointSegment> joint_segments(
+    const std::vector<LoopLine> &loops, const Plan &plan, const std::vector<Sample> &samples, const double seam
+)
+{
+    const LoopLine &external{loops.back()};
+    const double length{external.arc.back()};
+    const JointZone zone{zone_of(loops, JointShape)};
+    const std::vector<const Link *> joints{joints_of(plan)};
+    std::vector<JointSegment> segments;
+    for (std::size_t i = 1; i < samples.size(); ++i) {
+        const double t{(samples[i - 1].t + samples[i].t) / 2.};
+        const Vec2d middle{(samples[i - 1].point + samples[i].point) / 2.};
+        // From the centre of the entry link to the far end of the fade, and one lap later.
+        const bool early{t > joints[0]->at - zone.half && t < joints[0]->at + zone.shift + zone.half};
+        const bool late{t > joints[1]->at - zone.shift - zone.half && t < joints[1]->at + zone.half};
+        if (!early && !late)
+            continue;
+        double from_centre{arc_beside(external, middle) - seam};
+        from_centre -= std::round(from_centre / length) * length;
+        const double x{from_centre + zone.shift / 2.};
+        if (x < -zone.half || x > zone.shift + zone.half)
+            continue;
+        segments.push_back({x, samples[i].section / (LayerHeight * spacing(Width)),
+            (samples[i].point - samples[i - 1].point).norm(), early, is_on(external, middle)});
+    }
+    return segments;
+}
+
+// What the segments of one link carry, against the taper at the middle of each: the largest difference and
+// the lowest flow, as fractions of a full bead. The loops are circles of one width.
+std::pair<double, double> link_dip(const std::vector<Sample> &samples, const Link &link, const double span,
+    const Shape &shape)
+{
+    double worst{0.}, lowest{2.};
+    for (std::size_t i = 1; i < samples.size(); ++i) {
+        const double u{0.5 + ((samples[i - 1].t + samples[i].t) / 2. - link.at) / span};
+        if (u < 0. || u > 1.)
+            continue;
+        const double flow{samples[i].section / (LayerHeight * spacing(Width))};
+        worst = std::max(worst, std::abs(flow - crossing_flow(u, shape)));
+        lowest = std::min(lowest, flow);
+    }
+    return {worst, lowest};
+}
+
+// The link between the loops of `link` in the wall coordinate.
+double span_of(const std::vector<LoopLine> &loops, const Link &link, const Shape &shape)
+{
+    const std::vector<double> lengths{lengths_of(loops)};
+    return on_external(shape.link, lengths.back(), lengths[link.from], lengths[link.to]);
+}
+
+// A sharp square of side 30, moved inwards by `inset`, counter-clockwise from the middle of the bottom edge.
+std::vector<Vec2d> square(const double inset)
+{
+    const double half{15. - inset};
+    return {{0., -half}, {half, -half}, {half, half}, {-half, half}, {-half, -half}};
+}
+
+} // namespace
+
+TEST_CASE("joint_flows gives the flows of the prototype", "[Routes][Geometry]")
+{
+    // route-a/ringlib.joint_flows with half 2.5, shift 3.75 and k 12: x, early pass, late pass.
+    const double table[][3]{{-2.5, 1., 1.}, {-1.0, 0.91890, 0.95945}, {0., 0.5, 0.75}, {0.9, 0.13739, 0.86261},
+        {1.9, 0.52072, 0.47928}, {2.8, 0.95724, 0.11215}, {3.75, 1., 0.5}, {5.0, 1., 0.95482}, {6.25, 1., 1.}};
+    for (const auto &[x, early, late] : table) {
+        INFO("x " << x);
+        const std::pair<double, double> flows{joint_flows(x, Half, Shift, 12.)};
+        CHECK(flows.first == Approx(early).margin(1e-5));
+        CHECK(flows.second == Approx(late).margin(1e-5));
+    }
+    // Both passes are full at the two ends and beyond them.
+    for (const double x : {-20., -Half, Shift + Half, 40.}) {
+        INFO("x " << x);
+        CHECK(joint_flows(x, Half, Shift, 12.).first == Approx(1.));
+        CHECK(joint_flows(x, Half, Shift, 12.).second == Approx(1.));
+    }
+}
+
+TEST_CASE("crossing_flow dips each pass by the taper", "[Routes][Geometry]")
+{
+    Shape shape{JointShape};
+    for (const double u : {0., 0.3, 0.5, 1.}) {
+        shape.taper = 0.;
+        CHECK(crossing_flow(u, shape) == Approx(1.));
+    }
+    shape.taper = 1.;
+    CHECK(crossing_flow(0., shape) == Approx(1.));
+    CHECK(crossing_flow(0.5, shape) == Approx(0.5));
+    CHECK(crossing_flow(1., shape) == Approx(1.));
+    shape.taper = 0.5;
+    CHECK(crossing_flow(0.5, shape) == Approx(0.75));
+}
+
+TEST_CASE("Half loops on circles start and end on the same point and keep the volume", "[Routes][Geometry]")
+{
+    for (const std::size_t count : {std::size_t(2), std::size_t(3), std::size_t(4)}) {
+        INFO(count << " loops");
+        const std::vector<LoopLine> loops{circles(count, 25.)};
+        Shape shape{JointShape};
+        const std::optional<Built> built{build(loops, half_loops_plan(loops, shape), shape, 0.)};
+        REQUIRE(built.has_value());
+        CHECK((built->samples.front().point - built->samples.back().point).norm() < 1e-6);
+        CHECK(t_never_decreases(built->samples));
+
+        // Without overlap and taper every loop gets its own plastic.
+        shape.overlap = 0.;
+        const std::optional<Built> plain{build(loops, half_loops_plan(loops, shape), shape, 0.)};
+        REQUIRE(plain.has_value());
+        CHECK(volume_of(plain->samples) == Approx(own_volume(loops)).epsilon(0.01));
+    }
+}
+
+TEST_CASE("The crossing taper: two crossing passes add up to one bead", "[Routes][Geometry]")
+{
+    const std::vector<LoopLine> loops{circles(4, 25.)};
+    Shape shape{JointShape};
+    shape.taper = 1.;
+    const Plan plan{half_loops_plan(loops, shape)};
+    const std::optional<Built> built{build(loops, plan, shape, 0.)};
+    REQUIRE(built.has_value());
+
+    std::size_t crossings{0};
+    for (const Link &link : plan.links) {
+        if (link.kind != LinkKind::Crossing)
+            continue;
+        ++crossings;
+        // Half a bead in the middle of the link, where the two passes are on the same place.
+        const auto [worst, lowest]{link_dip(built->samples, link, span_of(loops, link, shape), shape)};
+        CHECK(worst < 0.02);
+        CHECK(lowest >= 0.5 - 1e-9);
+        CHECK(lowest < 0.6);
+    }
+    CHECK(crossings == 4);
+}
+
+TEST_CASE("Without an overlap the external joint is a crossing and the taper applies", "[Routes][Geometry]")
+{
+    const std::vector<LoopLine> loops{circles(4, 25.)};
+    for (const double taper : {0., 1.}) {
+        INFO("taper " << taper);
+        Shape shape{JointShape};
+        shape.overlap = 0.;
+        shape.taper = taper;
+        const Plan plan{half_loops_plan(loops, shape)};
+        const std::optional<Built> built{build(loops, plan, shape, 0.)};
+        REQUIRE(built.has_value());
+        bool finite{true};
+        for (const Sample &sample : built->samples)
+            finite = finite && std::isfinite(sample.section) && sample.section > 0.;
+        CHECK(finite);
+        for (const Link *link : joints_of(plan)) {
+            const auto [worst, lowest]{link_dip(built->samples, *link, span_of(loops, *link, shape), shape)};
+            CHECK(worst < 0.02);
+            CHECK(lowest >= 1. - taper / 2. - 1e-9);
+            CHECK(lowest < 1.01 - 0.4 * taper);
+        }
+    }
+}
+
+TEST_CASE("Both passes of the external joint complete each other", "[Routes][Geometry]")
+{
+    struct Case
+    {
+        const char *name;
+        std::vector<LoopLine> loops;
+        double seam;
+        bool straight; // the whole joint lies on a straight side
+    };
+    std::vector<LoopLine> squares{loops_of(square, 3)};
+    // The seam in the middle of a side, and 1 mm before the first corner of a rounded square, which then
+    // lies within the joint.
+    const std::vector<Case> cases{
+        {"square, middle of a side", squares, 0., true},
+        {"square, near a corner", squares, 14., false},
+        {"rounded square, middle of a side", rounded_squares(), 0., true},
+        {"rounded square, near a corner", rounded_squares(), 11., false},
+    };
+    for (const Case &tested : cases) {
+        INFO(tested.name);
+        const Plan plan{half_loops_plan(tested.loops, JointShape)};
+        const std::optional<Built> built{build(tested.loops, plan, JointShape, tested.seam)};
+        REQUIRE(built.has_value());
+        const std::vector<JointSegment> segments{
+            joint_segments(tested.loops, plan, built->samples, tested.seam)};
+
+        const JointZone zone{zone_of(tested.loops, JointShape)};
+        double longest{0.}, worst{0.};
+        std::size_t measured{0};
+        double lowest_x[2]{1e9, 1e9}, highest_x[2]{-1e9, -1e9};
+        for (const JointSegment &segment : segments) {
+            longest = std::max(longest, segment.length);
+            const int pass{segment.early ? 0 : 1};
+            lowest_x[pass] = std::min(lowest_x[pass], segment.x);
+            highest_x[pass] = std::max(highest_x[pass], segment.x);
+            // Beside a corner the place of a point between two loops is not certain: there only what
+            // runs on the external is measured.
+            if (!tested.straight && !segment.on_external)
+                continue;
+            const std::pair<double, double> flows{joint_flows(segment.x, zone.half, zone.shift, JointShape.steepness)};
+            const double expected{std::max(segment.early ? flows.first : flows.second, MinFlowFraction)};
+            worst = std::max(worst, std::abs(segment.flow - expected));
+            ++measured;
+        }
+        CHECK(measured > 30);
+        CHECK(worst < 0.03);
+        CHECK(longest <= LinkStep + MinLinkStep);
+        // Each pass runs through the whole joint.
+        for (const int pass : {0, 1}) {
+            INFO("pass " << pass);
+            CHECK(lowest_x[pass] < -zone.half + 2. * LinkStep);
+            CHECK(highest_x[pass] > zone.shift + zone.half - 2. * LinkStep);
+        }
+    }
+}

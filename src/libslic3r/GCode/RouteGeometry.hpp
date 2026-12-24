@@ -3,6 +3,7 @@
 
 #include <cstddef>
 #include <optional>
+#include <utility>
 #include <vector>
 
 #include "libslic3r/ExtrusionEntity.hpp"
@@ -43,10 +44,22 @@ struct Built
 // Logistic curve of steepness k, scaled to go from 0 at u <= 0 to 1 at u >= 1.
 double sigmoid(double u, double steepness);
 
+// Flow of the two passes of an external joint with an overlap, as fractions of a full bead: the one that
+// enters the external and, one lap later, the one that leaves it (ringlib.joint_flows of the prototype).
+// x is mm of the external from the centre of the entry link, `half` half the link and `shift` the overlap,
+// which is above 0. Both are 1 below -half and above shift + half.
+std::pair<double, double> joint_flows(double x, double half, double shift, double steepness);
+
+// Flow of a pass at u, 0 to 1 along its link, where two passes cross: dips by the taper, so that with a
+// full taper the two add up to one bead in the middle.
+double crossing_flow(double u, const Shape &shape);
+
 // The points of a route. `loops` are those of the wall, innermost first; the last one is the reference
 // external, and `reference_t0` is the arc length on it where the wall coordinate is 0. Nothing is
-// returned if a link cannot be followed (neither of its loops has the other beside it all along), if
-// two links overlap on one pass, or if the plan has levels or end ramps, which are not built yet.
+// returned if a link cannot be followed (neither of its loops has the other beside it all along; the two
+// links of a joint have to follow the same one), if two links overlap on one pass, or if the plan has
+// levels or end ramps, which are not built yet. A joint with an overlap fades its two passes by
+// joint_flows(); a crossing, and a joint without an overlap, dips by crossing_flow().
 std::optional<Built> build(
     const std::vector<LoopLine> &loops, const Plan &plan, const Shape &shape, double reference_t0
 );
