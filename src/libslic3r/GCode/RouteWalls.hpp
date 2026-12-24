@@ -31,6 +31,9 @@ struct WallSearch
 {
     std::vector<Wall> walls;
     std::vector<std::pair<const ExtrusionLoop *, WallIssue>> refused;
+    // Of find_thin_walls(), parallel to `refused`: the loops of each refused chain, ordered as
+    // Wall::loops, open lines left out.
+    std::vector<std::vector<const ExtrusionLoop *>> refused_chains{};
 };
 
 // The walls of one island of perimeters, from each external loop inwards while there is exactly one
@@ -43,8 +46,8 @@ WallSearch find_walls(const ExtrusionEntityCollection &island, double layer_heig
 // contour's, and the members are those of the seam offset's wall walk, taken from the seam of the
 // contour's external. A chain is taken only if its neighbours also follow each other all the way round.
 // `layer_index` is the position in PrintObject::layers(), `seam_placer` that of the export. A chain that
-// cannot be taken is in `refused` with its contour's external. The pointers are those of the loops of
-// the object. Where the walk does not reach a hole's external, as with gap fill between the two
+// cannot be taken is in `refused` with its contour's external and all its loops in `refused_chains`. The
+// pointers are those of the loops of the object. Where the walk does not reach a hole's external, as with gap fill between the two
 // externals, there is no thin wall. The same loops may also be in a wall or a refusal of find_walls().
 WallSearch find_thin_walls(const PrintObject &object, std::size_t layer_index, const Seams::Placer &seam_placer);
 

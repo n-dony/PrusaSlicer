@@ -306,6 +306,16 @@ std::vector<ThinLayer> checked_thin_walls(const Print &print)
             CHECK(std::count_if(layer.chains.begin(), layer.chains.end(), [loop = loop](const Loops &chain) {
                 return chain.back() == loop;
             }) == 1);
+        // The loops of each refused chain are named, so that no other search takes them.
+        REQUIRE(layer.search.refused_chains.size() == layer.search.refused.size());
+        for (std::size_t k = 0; k < layer.search.refused.size(); ++k) {
+            Loops chain{layer.search.refused_chains[k]};
+            CHECK(chain.back() == layer.search.refused[k].first);
+            CHECK(std::count_if(layer.chains.begin(), layer.chains.end(), [&chain](Loops of_walk) {
+                of_walk.erase(std::remove(of_walk.begin(), of_walk.end(), nullptr), of_walk.end());
+                return of_walk == chain;
+            }) == 1);
+        }
         result.push_back(std::move(layer));
     }
     return result;

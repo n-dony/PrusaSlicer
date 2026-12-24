@@ -262,8 +262,12 @@ void add_thin_wall(
     WallSearch &search
 )
 {
-    const auto refuse = [&search, reference = beads[walk.front()].loop](const WallIssue issue) {
-        search.refused.emplace_back(reference, issue);
+    const auto refuse = [&](const WallIssue issue) {
+        search.refused.emplace_back(beads[walk.front()].loop, issue);
+        std::vector<const ExtrusionLoop *> &chain{search.refused_chains.emplace_back()};
+        for (auto index{walk.rbegin()}; index != walk.rend(); ++index)
+            if (beads[*index].loop != nullptr)
+                chain.push_back(beads[*index].loop);
     };
 
     std::vector<LoopData> loops;
