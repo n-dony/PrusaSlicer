@@ -357,33 +357,72 @@ std::pair<std::size_t, Vec2d> point_at_arc_length(
     return {start_line, start_point};
 }
 
-namespace {
-SeamChoice project_point_to_perimeter(const Vec2d &point, const Perimeters::Perimeter &perimeter) {
-    const std::size_t n{perimeter.positions.size()};
-    SeamChoice best{0, 0, perimeter.positions.empty() ? point : perimeter.positions[0]};
-    double best_distance{std::numeric_limits<double>::infinity()};
-    for (std::size_t i{0}; i < n; ++i) {
-        const std::size_t j{(i + 1) % n};
-        const Vec2d &a{perimeter.positions[i]};
-        const Vec2d edge{perimeter.positions[j] - a};
-        const double length_sq{edge.squaredNorm()};
-        const double t{length_sq > EPSILON ? std::clamp((point - a).dot(edge) / length_sq, 0.0, 1.0) : 0.0};
-        const Vec2d projected{a + edge * t};
-        const double distance{(point - projected).squaredNorm()};
-        if (distance < best_distance) {
-            best_distance = distance;
-            if (t <= 1e-9) {
-                best = {i, i, a};
-            } else if (t >= 1.0 - 1e-9) {
-                best = {j, j, perimeter.positions[j]};
-            } else {
-                best = {i, j, projected};
-            }
+// Scarf eligibility is decided from the loop itself, never from the matched seam-data
+// entry (which is always an external perimeter - the entry locates the seam, it does
+// not identify the loop). "contours" means the walls of non-hole contours: both the
+// external and the inner loops of a contour are routed into the branches below (inner
+// walls answer to scarf_seam_on_inner_perimeters there, and are moved next to the
+// external scarf otherwise); holes are excluded. Loops with no base wall role left
+// (fully overhang-split) get a plain seam.
+static bool scarf_allowed(
+    const PrintRegion &region,
+    const SeamChoice &seam_choice,
+    const Perimeters::Perimeter &perimeter,
+    const LoopWallRole wall_role,
+    const bool loop_is_ccw,
+    const bool thick_bridges,
+    const std::optional<double> min_seam_gap_rad
+) {
+    bool place_scarf_seam {false};
+    if (region.config().scarf_seam_placement == ScarfSeamPlacement::everywhere)
+        place_scarf_seam = wall_role != LoopWallRole::Unknown;
+    else if (region.config().scarf_seam_placement == ScarfSeamPlacement::countours)
+        // Hole-ness comes from the loop's own polygon orientation (holes are clockwise), not
+        // from the matched seam-data entry - bounding-box matching degenerates on rings,
+        // where the outer and hole bboxes nest.
+        place_scarf_seam = wall_role != LoopWallRole::Unknown && loop_is_ccw;
+    const bool is_smooth{
+        seam_choice.previous_index != seam_choice.next_index ||
+        perimeter.angle_types[seam_choice.previous_index] == Perimeters::AngleType::smooth
+    };
+
+    if (perimeter.layer_index == 0) {
+        place_scarf_seam = false;
+    }
+
+    if (region.config().scarf_seam_only_on_smooth && !is_smooth) {
+        place_scarf_seam = false;
+    }
+
+    if (region.config().scarf_seam_length.value <= std::numeric_limits<double>::epsilon()) {
+        place_scarf_seam = false;
+    }
+
+    const bool is_overhang{
+        perimeter.point_classifications[seam_choice.previous_index] == Perimeters::PointClassification::overhang
+        || perimeter.point_classifications[seam_choice.next_index] == Perimeters::PointClassification::overhang
+    };
+
+    if (thick_bridges && is_overhang) {
+        place_scarf_seam = false;
+    }
+
+    // Rotating seams: a scarf longer than half the smallest seam gap would overlap the neighbouring seams.
+    // Decided on the matched external perimeter (not on this loop's own length) so that every loop of
+    // the perimeter group gets the same verdict.
+    if (place_scarf_seam && min_seam_gap_rad && !region.config().scarf_seam_entire_loop) {
+        double perimeter_length{0.0};
+        const std::size_t count{perimeter.positions.size()};
+        for (std::size_t i{0}; i < count; ++i) {
+            perimeter_length += (perimeter.positions[(i + 1) % count] - perimeter.positions[i]).norm();
+        }
+        if (Rotating::scarf_guard_blocks(region.config().scarf_seam_length.value, perimeter_length, *min_seam_gap_rad)) {
+            return false;
         }
     }
-    return best;
+
+    return place_scarf_seam;
 }
-} // namespace
 
 boost::variant<Point, Scarf::Scarf> finalize_seam_position(
     const ExtrusionLoop &loop,
@@ -441,7 +480,7 @@ boost::variant<Point, Scarf::Scarf> finalize_seam_position(
     if (do_half_loop) {
         const double loop_length{unscaled(loop_polygon.length())};
         const auto reproject = [&](const Vec2d &point) {
-            return project_point_to_perimeter(point, perimeter);
+            return Perimeters::project_point_to_perimeter(point, perimeter);
         };
         const auto acceptable = [&](const SeamChoice &choice) {
             for (const std::size_t i : {choice.previous_index, choice.next_index}) {
@@ -504,60 +543,10 @@ boost::variant<Point, Scarf::Scarf> finalize_seam_position(
         }
     }
 
-    // Scarf eligibility is decided from the loop itself, never from the matched seam-data
-    // entry (which is always an external perimeter - the entry locates the seam, it does
-    // not identify the loop). "contours" means the walls of non-hole contours: both the
-    // external and the inner loops of a contour are routed into the branches below (inner
-    // walls answer to scarf_seam_on_inner_perimeters there, and are moved next to the
-    // external scarf otherwise); holes are excluded. Loops with no base wall role left
-    // (fully overhang-split) get a plain seam.
-    bool place_scarf_seam {false};
-    if (region->config().scarf_seam_placement == ScarfSeamPlacement::everywhere)
-        place_scarf_seam = wall_role != LoopWallRole::Unknown;
-    else if (region->config().scarf_seam_placement == ScarfSeamPlacement::countours)
-        // Hole-ness comes from the loop's own polygon orientation (holes are clockwise), not
-        // from the matched seam-data entry - bounding-box matching degenerates on rings,
-        // where the outer and hole bboxes nest.
-        place_scarf_seam = wall_role != LoopWallRole::Unknown && loop_polygon.is_counter_clockwise();
-    const bool is_smooth{
-        seam_choice.previous_index != seam_choice.next_index ||
-        perimeter.angle_types[seam_choice.previous_index] == Perimeters::AngleType::smooth
-    };
-
-    if (perimeter.layer_index == 0) {
-        place_scarf_seam = false;
-    }
-
-    if (region->config().scarf_seam_only_on_smooth && !is_smooth) {
-        place_scarf_seam = false;
-    }
-
-    if (region->config().scarf_seam_length.value <= std::numeric_limits<double>::epsilon()) {
-        place_scarf_seam = false;
-    }
-
-    const bool is_overhang{
-        perimeter.point_classifications[seam_choice.previous_index] == Perimeters::PointClassification::overhang
-        || perimeter.point_classifications[seam_choice.next_index] == Perimeters::PointClassification::overhang
-    };
-
-    if (thick_bridges && is_overhang) {
-        place_scarf_seam = false;
-    }
-
-    // Rotating seams: a scarf longer than half the smallest seam gap would overlap the neighbouring seams.
-    // Decided on the matched external perimeter (not on this loop's own length) so that every loop of
-    // the perimeter group gets the same verdict.
-    if (place_scarf_seam && min_seam_gap_rad && !region->config().scarf_seam_entire_loop) {
-        double perimeter_length{0.0};
-        const std::size_t count{perimeter.positions.size()};
-        for (std::size_t i{0}; i < count; ++i) {
-            perimeter_length += (perimeter.positions[(i + 1) % count] - perimeter.positions[i]).norm();
-        }
-        if (Rotating::scarf_guard_blocks(region->config().scarf_seam_length.value, perimeter_length, *min_seam_gap_rad)) {
-            return scaled(loop_point);
-        }
-    }
+    const bool place_scarf_seam{scarf_allowed(
+        *region, seam_choice, perimeter, wall_role, loop_polygon.is_counter_clockwise(), thick_bridges,
+        min_seam_gap_rad
+    )};
 
     if (place_scarf_seam) {
         Scarf::Scarf scarf{};
@@ -656,32 +645,6 @@ boost::variant<Point, Scarf::Scarf> finalize_seam_position(
 
     return scaled(loop_point);
 }
-
-struct NearestCorner {
-    Vec2d prefered_position;
-
-    std::optional<SeamChoice> operator()(
-        const Perimeters::Perimeter &perimeter,
-        const Perimeters::PointType point_type,
-        const Perimeters::PointClassification point_classification
-    ) const {
-        std::optional<SeamChoice> corner_candidate;
-        double min_distance{std::numeric_limits<double>::infinity()};
-        for (std::size_t i{0}; i < perimeter.positions.size(); ++i) {
-            if (perimeter.point_types[i] == point_type &&
-                perimeter.point_classifications[i] == point_classification &&
-                perimeter.angle_types[i] != Perimeters::AngleType::smooth) {
-                const Vec2d &point{perimeter.positions[i]};
-                const double distance{(prefered_position - point).norm()};
-                if (!corner_candidate || distance < min_distance) {
-                    corner_candidate = {i, i, point};
-                    min_distance = distance;
-                }
-            }
-        }
-        return corner_candidate;
-    }
-};
 
 std::pair<SeamChoice, std::size_t> place_seam_near(
     const std::vector<Perimeters::BoundedPerimeter> &layer_perimeters,

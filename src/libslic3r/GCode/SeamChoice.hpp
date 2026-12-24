@@ -51,6 +51,17 @@ SeamChoice choose_seam_point(
 
 std::optional<SeamChoice> choose_degenerate_seam_point(const Perimeters::Perimeter &perimeter);
 
+// SeamPicker: the non-smooth vertex of the requested category closest to prefered_position.
+struct NearestCorner {
+    Vec2d prefered_position;
+
+    std::optional<SeamChoice> operator()(
+        const Perimeters::Perimeter &perimeter,
+        const Perimeters::PointType point_type,
+        const Perimeters::PointClassification point_classification
+    ) const;
+};
+
 } // namespace Slic3r::Seams
 
 #endif // libslic3r_SeamChoice_hpp_

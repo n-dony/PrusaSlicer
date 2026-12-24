@@ -1,5 +1,6 @@
 #include "libslic3r/GCode/SeamChoice.hpp"
 
+#include <limits>
 #include <vector>
 
 namespace Slic3r::Seams {
@@ -47,6 +48,28 @@ std::optional<SeamChoice> choose_degenerate_seam_point(const Perimeters::Perimet
         return SeamChoice{0, 0, perimeter.positions.front()};
     }
     return std::nullopt;
+}
+
+std::optional<SeamChoice> NearestCorner::operator()(
+    const Perimeters::Perimeter &perimeter,
+    const Perimeters::PointType point_type,
+    const Perimeters::PointClassification point_classification
+) const {
+    std::optional<SeamChoice> corner_candidate;
+    double min_distance{std::numeric_limits<double>::infinity()};
+    for (std::size_t i{0}; i < perimeter.positions.size(); ++i) {
+        if (perimeter.point_types[i] == point_type &&
+            perimeter.point_classifications[i] == point_classification &&
+            perimeter.angle_types[i] != Perimeters::AngleType::smooth) {
+            const Vec2d &point{perimeter.positions[i]};
+            const double distance{(prefered_position - point).norm()};
+            if (!corner_candidate || distance < min_distance) {
+                corner_candidate = {i, i, point};
+                min_distance = distance;
+            }
+        }
+    }
+    return corner_candidate;
 }
 
 } // namespace Slic3r::Seams

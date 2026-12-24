@@ -647,6 +647,32 @@ std::optional<PointOnPerimeter> offset_along_perimeter(
     return offset_point;
 }
 
+PointOnPerimeter project_point_to_perimeter(const Vec2d &point, const Perimeter &perimeter) {
+    const std::size_t n{perimeter.positions.size()};
+    PointOnPerimeter best{0, 0, perimeter.positions.empty() ? point : perimeter.positions[0]};
+    double best_distance{std::numeric_limits<double>::infinity()};
+    for (std::size_t i{0}; i < n; ++i) {
+        const std::size_t j{(i + 1) % n};
+        const Vec2d &a{perimeter.positions[i]};
+        const Vec2d edge{perimeter.positions[j] - a};
+        const double length_sq{edge.squaredNorm()};
+        const double t{length_sq > EPSILON ? std::clamp((point - a).dot(edge) / length_sq, 0.0, 1.0) : 0.0};
+        const Vec2d projected{a + edge * t};
+        const double distance{(point - projected).squaredNorm()};
+        if (distance < best_distance) {
+            best_distance = distance;
+            if (t <= 1e-9) {
+                best = {i, i, a};
+            } else if (t >= 1.0 - 1e-9) {
+                best = {j, j, perimeter.positions[j]};
+            } else {
+                best = {i, j, projected};
+            }
+        }
+    }
+    return best;
+}
+
 unsigned get_point_value(const PointType point_type, const PointClassification point_classification) {
     // Better be explicit than smart.
     switch (point_type) {
