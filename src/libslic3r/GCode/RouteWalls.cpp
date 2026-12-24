@@ -236,4 +236,9 @@ WallSearch find_walls(const ExtrusionEntityCollection &island, const double laye
     return search;
 }
 
+WallSearch find_thin_walls(const PrintObject &, std::size_t, const Seams::Placer &)
+{
+    return {}; // STEP-15
+}
+
 } // namespace Slic3r::GCode::Routes

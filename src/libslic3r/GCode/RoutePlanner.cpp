@@ -10,7 +10,7 @@
 #include <tbb/parallel_for.h>
 
 #include "libslic3r/AABBTreeLines.hpp"
-#include "libslic3r/GCode/RouteDefaults.hpp"
+#include "libslic3r/GCode/RouteFallback.hpp"
 #include "libslic3r/GCode/RouteGeometry.hpp"
 #include "libslic3r/GCode/RouteTopology.hpp"
 #include "libslic3r/GCode/RouteWalls.hpp"
@@ -29,40 +29,8 @@ struct LayerResult
 {
     std::vector<Route> routes;
     std::set<Reason> reasons;
+    bool lined_up{}; // a route is kept although all its joints line up (STEP-17)
 };
-
-// Why the whole object is printed normally. The limits of the values are those of validate() in
-// PrintConfig.cpp, which does not see the settings of an object.
-std::vector<Reason> object_refusals(const PrintObjectConfig &config)
-{
-    std::vector<Reason> reasons;
-    // D6. On a loop of 1 mm: also 0 for a percentage that is a number of whole turns.
-    if (!(Seams::Offset::Settings::from_config(config).length_on(1.) > 0.))
-        reasons.push_back(Reason::NoOffset);
-    // D20: the seam depends on where the nozzle comes from.
-    if (config.seam_position.value == spNearest)
-        reasons.push_back(Reason::NearestSeam);
-    const double overlap{config.continuous_route_overlap.value};
-    const double taper{config.continuous_route_crossing_taper.value};
-    const double steepness{config.continuous_route_steepness.value};
-    if (!(config.continuous_route_link_length.value >= 1.) || !(overlap >= 0. && overlap <= 100.) ||
-        !(config.continuous_route_ramp_length.value > 0.) || !(taper >= 0. && taper <= 100.) ||
-        !(steepness >= MinSigmoidSteepness && steepness <= MaxSigmoidSteepness))
-        reasons.push_back(Reason::BadValue);
-    return reasons;
-}
-
-std::optional<Reason> reason_of(const WallIssue issue)
-{
-    switch (issue) {
-    case WallIssue::SingleLoop: return std::nullopt; // D15: not reported
-    case WallIssue::TwoExternalsOnly: return Reason::TwoExternalsOnly;
-    case WallIssue::NotNested: return Reason::NotNested;
-    case WallIssue::Overhang: return Reason::Overhang;
-    case WallIssue::Height: return Reason::Combined;
-    }
-    return std::nullopt;
-}
 
 Shape shape_of(const PrintObjectConfig &config)
 {
@@ -111,6 +79,12 @@ void plan_wall(
     LayerResult &result
 )
 {
+    // Stream B (STEP-16): what refuses a wall is in RouteFallback.
+    if (const std::optional<Reason> reason{wall_refusal(wall, layer, region)}) {
+        result.reasons.insert(*reason);
+        return;
+    }
+
     const PrintObjectConfig &config{layer.object()->config()};
     const ExtrusionLoop &external{*wall.loops.back()};
     // As GCode::ExtrusionOrder prints the external: the whole wall goes that way round.
@@ -118,12 +92,16 @@ void plan_wall(
     const bool clockwise{external.is_clockwise() != flipped};
 
     std::vector<LoopLine> lines;
-    for (const ExtrusionLoop *loop : wall.loops)
+    std::vector<double> lengths;
+    for (const ExtrusionLoop *loop : wall.loops) {
         lines.push_back(loop_line(*loop, clockwise));
-    const double length{lines.back().arc.back()};
+        lengths.push_back(lines.back().arc.back());
+    }
+    const double length{lengths.back()};
 
     // The wall coordinate is 0 at the seam of the external; D19: of a scarf, at its full-height point.
-    // The position of the nozzle matters to "Nearest" only, which never comes here.
+    // The position of the nozzle matters only to "Nearest" without an internal seam offset, and without
+    // an offset no wall comes here.
     const boost::variant<Point, Seams::Scarf::Scarf> seam{
         seam_placer.place_seam(&layer, &region, external, flipped, Point::Zero())};
     const Seams::Scarf::Scarf *scarf{boost::get<Seams::Scarf::Scarf>(&seam)};
@@ -131,7 +109,8 @@ void plan_wall(
 
     const Shape shape{shape_of(config)};
     const double offset{Seams::Offset::Settings::from_config(config).length_on(length)};
-    const PlanResult planned{plain_laps({lines.size(), length, offset, shape})};
+    // Stream A (STEP-11): half_loops() replaces plain_laps() in the commit that applies the joint flows.
+    const PlanResult planned{plain_laps({lengths, offset, shape})};
     if (!planned.plan) {
         result.reasons.insert(Reason::NoRoom); // a wall has two loops or more
         return;
@@ -141,6 +120,7 @@ void plan_wall(
         result.reasons.insert(Reason::Corner); // D18
         return;
     }
+    // STEP-24 (after round 1): the check of RouteClearance on the lowered segments goes here.
 
     Route route{wall.loops, nullptr, to_smooth_path(built->samples, lines, layer.height), 0.,
         built->tightest_bend};
@@ -175,8 +155,10 @@ LayerResult plan_layer(
             for (const auto &[loop, issue] : search.refused)
                 if (const std::optional<Reason> reason{reason_of(issue)})
                     result.reasons.insert(*reason);
+            // STEP-15 (round 2): the thin walls of find_thin_walls() are asked once per layer, outside
+            // this loop.
             for (const Wall &wall : search.walls)
-                // Thin walls are not routed yet (STEP-15).
+                // Thin walls are not routed yet.
                 if (!wall.two_externals)
                     plan_wall(wall, *island, layer, layer_region->region(), seam_placer,
                         prefer_clockwise_movements, result);
@@ -187,7 +169,7 @@ LayerResult plan_layer(
 } // namespace
 
 void Planner::init(
-    SpanOfConstPtrs<PrintObject> objects,
+    const Print &print,
     const Seams::Placer &seam_placer,
     const PrintConfig &config,
     const std::function<void()> &throw_if_canceled
@@ -201,11 +183,13 @@ void Planner::init(
     if (config.spiral_vase.value)
         return;
 
-    for (const PrintObject *object : objects) {
+    // STEP-24 (after round 1): the finished lines of RouteClearance are collected from `print` here, once
+    // for all objects.
+    for (const PrintObject *object : print.objects()) {
         const PrintObjectConfig &object_config{object->config()};
         if (object_config.continuous_route.value == ContinuousRoute::Off)
             continue;
-        const std::vector<Reason> refusals{object_refusals(object_config)};
+        const std::vector<Reason> refusals{object_refusals(*object)};
         // One crossing and Half height are not built yet (STEP-21, STEP-23): their walls stay normal.
         if (refusals.empty() && object_config.continuous_route.value != ContinuousRoute::HalfLoops)
             continue;
@@ -227,6 +211,8 @@ void Planner::init(
         for (std::size_t i = 1; i < results.size(); ++i) {
             for (const Reason reason : results[i].reasons)
                 ++report.normal.try_emplace(reason, 0, layers[i]->print_z).first->second.first;
+            if (results[i].lined_up)
+                ++report.lined_up_layers;
             if (!results[i].routes.empty())
                 ++report.routed_layers;
             std::move(results[i].routes.begin(), results[i].routes.end(), std::back_inserter(m_routes));

@@ -18,20 +18,29 @@ std::size_t index_of(const Level level) { return static_cast<std::size_t>(level)
 
 PlanResult plain_laps(const Request &request)
 {
-    if (request.loops < 2)
+    const std::size_t loops{request.lengths.size()};
+    if (loops < 2)
         return {std::nullopt, Refusal::TooFewLoops};
+    const double length{request.lengths.back()};
     // The links are one lap apart and each one link long.
-    if (!(request.shape.link > 0.) || request.shape.link >= request.length)
+    if (!(request.shape.link > 0.) || request.shape.link >= length)
         return {std::nullopt, Refusal::NoRoom};
 
-    Plan plan{0., double(request.loops) * request.length, 0, Level::Full, {}};
-    for (std::size_t loop = 1; loop < request.loops; ++loop)
-        plan.links.push_back({double(loop) * request.length, loop - 1, loop, LinkKind::Plain});
+    Plan plan{0., double(loops) * length, 0, Level::Full, {}};
+    for (std::size_t loop = 1; loop < loops; ++loop)
+        plan.links.push_back({double(loop) * length, loop - 1, loop, LinkKind::Plain});
     return {std::move(plan), Refusal::None};
 }
 
-bool is_valid(const Plan &plan, const std::size_t loops, const double length, std::string *why)
+double on_external(const double distance, const double external_length, const double length_a, const double length_b)
 {
+    return distance * external_length / ((length_a + length_b) / 2.);
+}
+
+bool is_valid(const Plan &plan, const Request &request, std::string *why)
+{
+    const std::size_t loops{request.lengths.size()};
+    const double length{loops > 0 ? request.lengths.back() : 0.};
     const auto broken = [why](const std::string &rule) {
         if (why != nullptr)
             *why = rule;

@@ -238,6 +238,7 @@ TEST_CASE("Routes G-code: a change of flow does not limit the speed", "[Routes][
     check_feedrate(*sliced, parse(sliced->gcode), 6000.);
 }
 
+// Stream A updates this case with STEP-11 if needed: it expects the path to end at the seam.
 TEST_CASE("Routes G-code: a rounded inner corner does not slow an Arachne wall", "[Routes][Gcode]")
 {
     // An L with the aligned seam in its inner corner, which Arachne rounds and classic does not.

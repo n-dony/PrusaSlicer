@@ -46,6 +46,12 @@ add_executable(${_TEST_NAME}_tests
     test_route_prototype.cpp
     test_route_interactions.cpp
     test_route_matrix.cpp
+    test_route_fallback.cpp
+    test_route_clearance.cpp
+    test_route_warnings.cpp
+    test_route_protection.cpp
+    test_route_one_crossing.cpp
+    test_route_half_height.cpp
 	test_gcodefindreplace.cpp
 	test_gcodewriter.cpp
 	test_cancel_object.cpp

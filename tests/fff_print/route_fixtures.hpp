@@ -106,7 +106,7 @@ struct Planned
     explicit Planned(const Print &print)
     {
         placer.init(print.objects(), Seams::Placer::get_params(print.full_print_config()), []() {});
-        planner.init(print.objects(), placer, print.config(), []() {});
+        planner.init(print, placer, print.config(), []() {});
     }
 };
 

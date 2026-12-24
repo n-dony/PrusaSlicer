@@ -839,6 +839,11 @@ Offset::SeamTable Placer::plan_seams(
     return Offset::plan_object(print_object, settings, callbacks, throw_if_canceled, nullptr, &report_without);
 }
 
+std::optional<Point> Placer::painted_seam(const Layer *, const PrintRegion *, const ExtrusionLoop &, bool) const
+{
+    return std::nullopt; // STEP-15
+}
+
 std::vector<std::pair<const PrintObject *, Offset::Report>> Placer::offset_reports(const Offset::Joined &joined) const
 {
     std::vector<std::pair<const PrintObject *, Offset::Report>> result;
