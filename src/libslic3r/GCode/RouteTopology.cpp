@@ -14,6 +14,13 @@ constexpr double Tolerance{1e-9};
 
 std::size_t index_of(const Level level) { return static_cast<std::size_t>(level); }
 
+// t without whole laps: from 0 to below the length.
+double wrapped(const double t, const double length)
+{
+    const double rest{std::fmod(t, length)};
+    return rest < 0. ? rest + length : rest;
+}
+
 // The overlap of a joint between two loops, in mm of the wall coordinate.
 double joint_overlap(const Request &request, const std::size_t external, const std::size_t beside)
 {
@@ -42,52 +49,109 @@ bool links_fit(const Plan &plan, const Request &request)
 PlanResult half_loops(const Request &request)
 {
     const std::size_t loops{request.lengths.size()};
-    if (loops < 2)
+    const bool thin{request.thin.has_value()};
+    // A thin wall needs an internal between its two externals.
+    if (loops < (thin ? 3 : 2))
         return {std::nullopt, Refusal::TooFewLoops};
     const double length{request.lengths.back()};
     if (!(length > 0.) || !(request.shape.link > 0.))
         return {std::nullopt, Refusal::NoRoom};
 
-    const auto wrap = [length](const double t) {
-        const double rest{std::fmod(t, length)};
-        return rest < 0. ? rest + length : rest;
-    };
+    const std::size_t external{loops - 1};
+    const auto is_external = [thin, external](const std::size_t loop) { return loop == external || (thin && loop == 0); };
     // The first wall coordinate after t that is `place`, whole laps apart.
-    const auto after = [&wrap, length](const double t, const double place) {
-        const double way{wrap(place - t)};
+    const auto after = [length](const double t, const double place) {
+        const double way{wrapped(place - t, length)};
         return t + (way > Tolerance * length ? way : length);
     };
-    const double offset{wrap(request.offset)};
+    const double offset{wrapped(request.offset, length)};
+    const double hole{thin ? hole_joint_place(request) : 0.};
     // The crossing between loops `inner` and inner + 1, the last one being that below the external.
-    const auto place = [loops, offset](const std::size_t inner) { return (loops - 3 - inner) % 2 == 0 ? offset : 0.; };
+    const auto crossing = [loops, offset](const std::size_t inner) {
+        return (loops - 3 - inner) % 2 == 0 ? offset : 0.;
+    };
+    // The centre of the joint or crossing between loops `inner` and inner + 1.
+    const auto place = [&](const std::size_t inner) {
+        if (inner + 2 == loops)
+            return 0.;
+        return thin && inner == 0 ? hole : crossing(inner);
+    };
 
-    // The middle of the longest stretch without a link. With two loops the joint at 0 is the only place;
-    // else the longer of the two stretches between 0 and the offset, of two equal ones that after 0.
-    double start{length / 2.};
-    if (loops > 2)
-        start = offset >= length - offset - Tolerance * length ? offset / 2. : (offset + length) / 2.;
-    Plan plan{start, 0., 0, Level::Full, {}};
-    plan.end = plan.start + double(loops) * length;
+    // The middle of the longest stretch without a link, of two equal ones the first after 0.
+    std::vector<double> places;
+    for (std::size_t inner = 0; inner + 1 < loops; ++inner)
+        places.push_back(place(inner));
+    std::sort(places.begin(), places.end());
+    double start{0.}, longest{0.};
+    for (std::size_t i = 0; i < places.size(); ++i) {
+        const double next{i + 1 < places.size() ? places[i + 1] : places.front() + length};
+        if (next - places[i] > longest + Tolerance * length) {
+            longest = next - places[i];
+            start = wrapped(places[i] + longest / 2., length);
+        }
+    }
 
+    // The loops in the order the path takes them.
+    std::vector<std::size_t> visits;
+    const auto go = [&visits](const std::size_t to) {
+        while (visits.back() != to)
+            visits.push_back(visits.back() < to ? visits.back() + 1 : visits.back() - 1);
+    };
+    if (thin) {
+        // From the internal beside the hole to both externals and back. It is covered once only if the
+        // path, on leaving the start, goes on towards the link the start lies before.
+        const double to_hole{place(0)}, to_contour{place(1)};
+        const bool contour_first{
+            wrapped(start - to_hole, length) < wrapped(to_contour - to_hole, length)};
+        visits.push_back(1);
+        go(contour_first ? external : 0);
+        go(contour_first ? 0 : external);
+        go(1);
+    } else {
+        visits.push_back(0);
+        go(external);
+        go(0);
+    }
+
+    Plan plan{start, start + double(loops) * length, visits.front(), Level::Full, {}};
     double t{plan.start};
-    for (std::size_t inner = 0; inner + 2 < loops; ++inner) {
-        t = after(t, place(inner));
-        plan.links.push_back({t, inner, inner + 1, LinkKind::Crossing});
-    }
-    const std::size_t external{loops - 1};
-    const double overlap{joint_overlap(request, external, external - 1)};
-    t = after(t, -overlap / 2.);
-    plan.links.push_back({t, external - 1, external, LinkKind::Joint});
-    t += length + overlap;
-    plan.links.push_back({t, external, external - 1, LinkKind::Joint});
-    for (std::size_t inner = loops - 2; inner-- > 0;) {
-        t = after(t, place(inner));
-        plan.links.push_back({t, inner + 1, inner, LinkKind::Crossing});
+    for (std::size_t i = 1; i < visits.size(); ++i) {
+        const std::size_t from{visits[i - 1]}, to{visits[i]};
+        const std::size_t inner{std::min(from, to)};
+        if (is_external(to)) {
+            // Onto an external, half the overlap before the centre of the joint.
+            t = after(t, place(inner) - joint_overlap(request, to, from) / 2.);
+            plan.links.push_back({t, from, to, LinkKind::Joint});
+        } else if (is_external(from)) {
+            // Off it again, one lap and the overlap later.
+            t += length + joint_overlap(request, from, to);
+            plan.links.push_back({t, from, to, LinkKind::Joint});
+        } else {
+            t = after(t, place(inner));
+            plan.links.push_back({t, from, to, LinkKind::Crossing});
+        }
     }
 
+    // A link which falls inside a joint costs a lap more, and the last links then run past the end.
     if (!links_fit(plan, request))
         return {std::nullopt, Refusal::NoRoom};
     return {std::move(plan), Refusal::None};
+}
+
+double hole_joint_place(const Request &request)
+{
+    const double length{request.lengths.back()};
+    const ThinWall &thin{*request.thin};
+    if (thin.painted)
+        return wrapped(*thin.painted, length);
+    switch (thin.holes) {
+    case HoleSeam::SameAsOuter: return 0.;
+    case HoleSeam::Opposite: return length / 2.;
+    case HoleSeam::Alternate: break;
+    }
+    // D28: the joints alternate through the wall, 0 on the contour's external, so the hole's is at the
+    // offset behind an odd number of internals and at 0 behind an even one.
+    return request.lengths.size() % 2 == 1 ? wrapped(request.offset, length) : 0.;
 }
 
 double on_external(const double distance, const double external_length, const double length_a, const double length_b)

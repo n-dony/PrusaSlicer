@@ -4,6 +4,7 @@
 #include <iterator>
 #include <optional>
 #include <set>
+#include <unordered_set>
 
 #include <boost/variant.hpp>
 #include <tbb/blocked_range.h>
@@ -13,6 +14,7 @@
 #include "libslic3r/GCode/RouteFallback.hpp"
 #include "libslic3r/GCode/RouteGeometry.hpp"
 #include "libslic3r/GCode/RouteOneCrossing.hpp"
+#include "libslic3r/GCode/RouteProtection.hpp"
 #include "libslic3r/GCode/RouteTopology.hpp"
 #include "libslic3r/GCode/RouteWalls.hpp"
 #include "libslic3r/GCode/SeamOffset.hpp"
@@ -59,15 +61,25 @@ LoopLine loop_line(const ExtrusionLoop &loop, const bool clockwise)
     return make_loop_line(points, attributes);
 }
 
-// Arc length on the loop of the place nearest to `point`.
-double arc_of(const LoopLine &line, const Vec2d &point)
+// The place of the loop nearest to `point`, and its arc length on the loop.
+std::pair<Vec2d, double> nearest_on(const LoopLine &line, const Vec2d &point)
 {
     Linesf lines;
     for (std::size_t i = 0; i + 1 < line.points.size(); ++i)
         lines.emplace_back(line.points[i], line.points[i + 1]);
     const AABBTreeLines::LinesDistancer<Linef> distancer{std::move(lines)};
     const auto [distance, index, nearest]{distancer.distance_from_lines_extra<false>(point)};
-    return line.arc[index] + (nearest - line.points[index]).norm();
+    return {nearest, line.arc[index] + (nearest - line.points[index]).norm()};
+}
+
+HoleSeam hole_seam_of(const InternalSeamOffsetHoles holes)
+{
+    switch (holes) {
+    case isohSame: return HoleSeam::SameAsOuter;
+    case isohOpposite: return HoleSeam::Opposite;
+    case isohAlternate: break;
+    }
+    return HoleSeam::Alternate;
 }
 
 void plan_wall(
@@ -106,14 +118,40 @@ void plan_wall(
     const boost::variant<Point, Seams::Scarf::Scarf> seam{
         seam_placer.place_seam(&layer, &region, external, flipped, Point::Zero())};
     const Seams::Scarf::Scarf *scarf{boost::get<Seams::Scarf::Scarf>(&seam)};
-    const double seam_arc{arc_of(lines.back(), unscaled(scarf != nullptr ? scarf->end_point : boost::get<Point>(seam)))};
+    const double seam_arc{
+        nearest_on(lines.back(), unscaled(scarf != nullptr ? scarf->end_point : boost::get<Point>(seam))).second};
 
     const Shape shape{shape_of(config)};
-    const double offset{Seams::Offset::Settings::from_config(config).length_on(length)};
-    const auto plan_of{config.continuous_route.value == ContinuousRoute::OneCrossing ? one_crossing : half_loops};
-    const PlanResult planned{plan_of({lengths, offset, shape})};
+    const Seams::Offset::Settings offset{Seams::Offset::Settings::from_config(config)};
+    Request request{lengths, offset.length_on(length), shape};
+    if (wall.two_externals) {
+        // The hole's joint is not where place_seam() would start the hole: a route counts joints, not loops
+        // (D28). A painted seam is kept.
+        request.thin = ThinWall{hole_seam_of(offset.holes)};
+        const ExtrusionLoop &hole{*wall.loops.front()};
+        const std::optional<Point> painted{seam_placer.painted_seam(
+            &layer, &region, hole, Seams::Offset::prints_reversed(hole, prefer_clockwise_movements))};
+        if (painted) {
+            // To the wall coordinate as build() goes from there to a loop: nearest point by nearest point.
+            Vec2d point{unscaled(*painted)};
+            for (std::size_t i = 1; i + 1 < lines.size(); ++i)
+                point = nearest_on(lines[i], point).first;
+            request.thin->painted = nearest_on(lines.back(), point).second - seam_arc;
+        }
+    }
+    // With one internal or none a thin wall has the same plan in both routes.
+    const bool one{config.continuous_route.value == ContinuousRoute::OneCrossing};
+    const PlanResult planned{one && request.thin && lines.size() > 3 ? PlanResult{std::nullopt, Refusal::NoRoom}
+                             : one && !request.thin                  ? one_crossing(request)
+                                                                     : half_loops(request)};
     if (!planned.plan) {
-        result.reasons.insert(Reason::NoRoom); // a wall has two loops or more
+        result.reasons.insert(Reason::NoRoom); // the walls of two loops or more are taken
+        return;
+    }
+    // STEP-17: Strict leaves a wall that cannot meet it, the default keeps it and counts a line-up.
+    const bool strict{config.continuous_route_protection.value == RouteProtection::Strict};
+    if (strict && most_joined_loops(*planned.plan, request) >= lines.size()) {
+        result.reasons.insert(Reason::StrictNotMet);
         return;
     }
     const std::optional<Built> built{build(lines, *planned.plan, shape, seam_arc)};
@@ -132,38 +170,104 @@ void plan_wall(
     for (const GCode::SmoothPathElement &element : route.path)
         route.max_mm3_per_mm = std::max(route.max_mm3_per_mm, double(element.path_attributes.mm3_per_mm));
     result.routes.push_back(std::move(route));
+    result.lined_up = result.lined_up || (!strict && most_joined_pairs(*planned.plan, request) + 1 >= lines.size());
 }
 
-// `refusals`: those of the object. With any of them, nothing is planned and they are counted.
+// The island which holds all loops of the wall, and its region; nothing if they are in several.
+std::optional<std::pair<const ExtrusionEntityCollection *, const PrintRegion *>> island_of(
+    const Wall &wall, const Layer &layer
+)
+{
+    for (const LayerRegion *layer_region : layer.regions())
+        for (const ExtrusionEntity *entity : layer_region->perimeters().entities)
+            if (const auto *island{dynamic_cast<const ExtrusionEntityCollection *>(entity)}) {
+                const auto in_island = [island](const ExtrusionLoop *loop) {
+                    return std::find(island->entities.begin(), island->entities.end(), loop) != island->entities.end();
+                };
+                if (std::all_of(wall.loops.begin(), wall.loops.end(), in_island))
+                    return std::make_pair(island, &layer_region->region());
+            }
+    return std::nullopt;
+}
+
+// `layer_index` is the position in PrintObject::layers(). `refusals`: those of the object. With any of
+// them, nothing is planned and they are counted.
 LayerResult plan_layer(
-    const Layer &layer,
+    const PrintObject &object,
+    const std::size_t layer_index,
     const std::vector<Reason> &refusals,
     const Seams::Placer &seam_placer,
     const bool prefer_clockwise_movements
 )
 {
+    const Layer &layer{*object.layers()[layer_index]};
     LayerResult result;
+    const auto count = [&result](const WallIssue issue) {
+        if (const std::optional<Reason> reason{reason_of(issue)})
+            result.reasons.insert(*reason);
+    };
+
+    std::vector<std::pair<const ExtrusionEntityCollection *, const LayerRegion *>> islands;
     for (const LayerRegion *layer_region : layer.regions())
-        for (const ExtrusionEntity *entity : layer_region->perimeters().entities) {
-            const auto *island{dynamic_cast<const ExtrusionEntityCollection *>(entity)};
-            if (island == nullptr || island->empty())
+        for (const ExtrusionEntity *entity : layer_region->perimeters().entities)
+            if (const auto *island{dynamic_cast<const ExtrusionEntityCollection *>(entity)};
+                island != nullptr && !island->empty())
+                islands.emplace_back(island, layer_region);
+    if (!refusals.empty()) {
+        if (!islands.empty())
+            result.reasons.insert(refusals.begin(), refusals.end());
+        return result;
+    }
+
+    std::vector<WallSearch> searches;
+    // The externals which head a wall with one visible side.
+    std::unordered_set<const ExtrusionLoop *> heads;
+    for (const auto &[island, layer_region] : islands) {
+        searches.push_back(find_walls(*island, layer.height));
+        for (const Wall &wall : searches.back().walls)
+            if (!wall.two_externals)
+                heads.insert(wall.loops.back());
+    }
+
+    // Thin walls first: their loops are not looked at again below.
+    const WallSearch thin{find_thin_walls(object, layer_index, seam_placer)};
+    std::unordered_set<const ExtrusionLoop *> thin_loops;
+    for (std::size_t i = 0; i < thin.refused.size(); ++i) {
+        const std::vector<const ExtrusionLoop *> &chain{thin.refused_chains[i]};
+        // Thin only here: both sides are walls of their own all the way round, and are taken as such.
+        if (thin.refused[i].second == WallIssue::NotNested && heads.count(chain.front()) != 0 &&
+            heads.count(chain.back()) != 0)
+            continue;
+        thin_loops.insert(chain.begin(), chain.end());
+        count(thin.refused[i].second);
+    }
+    for (const Wall &wall : thin.walls) {
+        thin_loops.insert(wall.loops.begin(), wall.loops.end());
+        // One path cannot be in two islands.
+        if (const auto island{island_of(wall, layer)})
+            plan_wall(wall, *island->first, layer, *island->second, seam_placer, prefer_clockwise_movements, result);
+        else
+            result.reasons.insert(Reason::NotNested);
+    }
+    const auto is_thin = [&thin_loops](const ExtrusionLoop *loop) { return thin_loops.count(loop) != 0; };
+
+    for (std::size_t i = 0; i < islands.size(); ++i) {
+        const auto &[island, layer_region]{islands[i]};
+        for (const auto &[loop, issue] : searches[i].refused)
+            if (!is_thin(loop))
+                count(issue);
+        for (const Wall &wall : searches[i].walls) {
+            if (std::any_of(wall.loops.begin(), wall.loops.end(), is_thin))
                 continue;
-            if (!refusals.empty()) {
-                result.reasons.insert(refusals.begin(), refusals.end());
-                continue;
-            }
-            const WallSearch search{find_walls(*island, layer.height)};
-            for (const auto &[loop, issue] : search.refused)
-                if (const std::optional<Reason> reason{reason_of(issue)})
-                    result.reasons.insert(*reason);
-            // STEP-15 (round 2): the thin walls of find_thin_walls() are asked once per layer, outside
-            // this loop.
-            for (const Wall &wall : search.walls)
-                // Thin walls are not routed yet.
-                if (!wall.two_externals)
-                    plan_wall(wall, *island, layer, layer_region->region(), seam_placer,
-                        prefer_clockwise_movements, result);
+            // Two externals which the wall walk of the seam does not join: it is not a thin wall, and
+            // no wall with one visible side either.
+            if (wall.two_externals)
+                result.reasons.insert(Reason::NotNested);
+            else
+                plan_wall(wall, *island, layer, layer_region->region(), seam_placer, prefer_clockwise_movements,
+                    result);
         }
+    }
     return result;
 }
 
@@ -204,7 +308,8 @@ void Planner::init(
             [&](const tbb::blocked_range<std::size_t> &range) {
                 for (std::size_t i = range.begin(); i < range.end(); ++i) {
                     throw_if_canceled();
-                    results[i] = plan_layer(*layers[i], refusals, seam_placer, config.prefer_clockwise_movements.value);
+                    results[i] =
+                        plan_layer(*object, i, refusals, seam_placer, config.prefer_clockwise_movements.value);
                 }
             });
 

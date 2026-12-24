@@ -93,7 +93,7 @@ std::vector<std::string> offset_warnings(Print &print)
     Test::gcode(print);
     std::vector<std::string> result;
     for (const PrintStateBase::Warning &warning : print.step_state_with_warnings(psGCodeExport).warnings)
-        if (warning.current && warning.message.find("seam offset") != std::string::npos)
+        if (warning.current && warning.message.find("The internal seam offset was kept as set.") != std::string::npos)
             result.push_back(warning.message);
     return result;
 }
@@ -173,8 +173,9 @@ TEST_CASE("Routes with the seam offset: the holes menu line does not count joine
 
 TEST_CASE("Routes with the seam offset: the loops of walls without a route are still counted", "[Routes][SeamOffset]")
 {
-    // A thin wall with two externals is printed normally.
-    const auto thin{offset_warnings(route_config({{"internal_seam_offset_holes", "same"}}), ring(1.7))};
+    // A thin wall with two internals and "same": both joints at one place, so Strict prints it normally.
+    const auto thin{offset_warnings(
+        route_config({{"internal_seam_offset_holes", "same"}, {"continuous_route_protection", "strict"}}), ring(1.7))};
     REQUIRE(thin.size() == 1);
     INFO(thin.front());
     CHECK(has(thin.front(), "Seams still touch on 5 layer(s)"));
