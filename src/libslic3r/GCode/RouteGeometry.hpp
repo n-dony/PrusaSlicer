@@ -33,12 +33,17 @@ struct Sample
     double z;       // 0..1 of the layer, of the segment ending here
     std::size_t loop;
     std::size_t segment; // of that loop: the segment ending here takes its attributes
+    // Height of the element of the segment ending here, as a share of the layer height: 0.5 for a half
+    // bead of Half height.
+    double height{1.};
 };
 
 struct Built
 {
     std::vector<Sample> samples;
     double tightest_bend; // mm
+    // The steepest climb of the path, in layer heights per mm of path; 0: it stays at one height.
+    double steepest_rise{0.};
 };
 
 // Logistic curve of steepness k, scaled to go from 0 at u <= 0 to 1 at u >= 1.
@@ -58,12 +63,18 @@ double crossing_flow(double u, const Shape &shape);
 // external, and `reference_t0` is the arc length on it where the wall coordinate is 0. Nothing is
 // returned if a link cannot be followed (neither of its loops has the other beside it all along; the two
 // links of a joint have to follow the same one), if two links overlap on one pass, or if the plan has
-// levels, which are not built yet. A joint with an overlap fades its two passes by joint_flows(); a
-// crossing, and a joint without an overlap, dips by crossing_flow().
+// levels other than those of Half height (below). A joint with an overlap fades its two passes by
+// joint_flows(); a crossing, and a joint without an overlap, dips by crossing_flow().
 // End ramps: a plan with them starts and ends with a narrowed bead, one link long, whose middle is at
 // plan.start and plan.end, so the path reaches half a link beyond both. Each ramp fills what a Plain link
 // of the plan at the same place leaves of it (off the first loop at the start, onto the last loop at the
 // end): the two beads lie side by side and their flows add up. Without such a link nothing is returned.
+// Half height (a plan of half_height()): the path on the lower and upper level has half beads, at half the
+// layer height and at the full one; its end ramps share their places with the links onto and off the
+// external. The link onto the external ends at its place in the plan. There the external climbs from half
+// to full height on a straight ramp of shape.ramp mm, its flow rising with it, laps at full height and
+// fades over its own ramp. The ramp and the fade are cut at the same places, in segments of about 1 mm
+// (FINDING-15), so that the two add up to one bead. shape.overlap is not used.
 std::optional<Built> build(
     const std::vector<LoopLine> &loops, const Plan &plan, const Shape &shape, double reference_t0
 );

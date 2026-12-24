@@ -32,6 +32,17 @@ constexpr double NozzleFlatDiameter = 1.;
 constexpr double ClearanceMargin = 0.1;
 // D25, fraction of a full bead: every move inside a route stays an extrusion.
 constexpr double MinFlowFraction = 0.01;
+// Half height, mm on the external: space between two neighbouring crossings, so that they never touch
+// (CROSSING_GAP of the prototype).
+constexpr double CrossingGap = 0.1;
+// Half height, mm: nominal length of a segment on the ramp and on its fade (RAMP_STEP of the prototype).
+constexpr double RampStep = 1.;
+// Half height, mm: the first segment of the ramp and of its fade, and the first flat one after the ramp,
+// are at least this long, above the 1 mm "short segment" limit of the firmware (MIN_BLOCK).
+constexpr double MinRampBlock = 1.05;
+// Half height, mm: on the ramp, on its fade and in the segment after the ramp a vertex of the loop is left
+// out if the line moves by less than this (proposal of the review, not measured). Corners are kept.
+constexpr double RampVertexTolerance = 0.02;
 // STEP-05, mm: step of the points in links and joints.
 constexpr double LinkStep = 0.2;
 // mm: no segment in or next to a link is shorter, unless it ends on two corners. G-code positions are

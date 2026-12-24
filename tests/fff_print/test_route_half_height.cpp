@@ -1,5 +1,593 @@
 // Continuous routes: Half height.
 
+#include <catch2/catch_approx.hpp>
 #include <catch2/catch_test_macros.hpp>
 
+#include <algorithm>
+#include <cmath>
+#include <cstddef>
+#include <limits>
+#include <optional>
+#include <set>
+#include <string>
+#include <vector>
+
+#include "libslic3r/Flow.hpp"
+#include "libslic3r/GCode/RouteDefaults.hpp"
+#include "libslic3r/GCode/RouteGeometry.hpp"
 #include "libslic3r/GCode/RouteHalfHeight.hpp"
+#include "libslic3r/libslic3r.h"
+
+using namespace Slic3r;
+using namespace Slic3r::GCode::Routes;
+using Catch::Approx;
+
+namespace {
+
+constexpr double LayerHeight{0.15};
+constexpr double Width{0.45};
+constexpr double Radius{25.};
+
+double spacing()
+{
+    return Flow::rounded_rectangle_extrusion_spacing(float(Width), float(LayerHeight));
+}
+
+double bead_area() { return float(LayerHeight) * float(spacing()); }
+
+Shape shape_with(const double ramp) { return {5., 3.75, ramp, 0., 12.}; }
+
+ExtrusionAttributes attributes(const ExtrusionRole role)
+{
+    return {role, ExtrusionFlow{bead_area(), float(Width), float(LayerHeight)}};
+}
+
+// A loop with the given corners (not repeated at the end).
+LoopLine loop_of(std::vector<Vec2d> points, const ExtrusionRole role)
+{
+    points.push_back(points.front());
+    return make_loop_line(points, std::vector<ExtrusionAttributes>(points.size() - 1, attributes(role)));
+}
+
+LoopLine circle(const double radius, const ExtrusionRole role, const bool clockwise)
+{
+    constexpr int count{1440};
+    std::vector<Vec2d> points;
+    for (int i = 0; i < count; ++i) {
+        const double angle{(clockwise ? -2. : 2.) * PI * i / count};
+        points.emplace_back(radius * std::cos(angle), radius * std::sin(angle));
+    }
+    return loop_of(std::move(points), role);
+}
+
+// Innermost first, the external last. Clockwise: the wall of a hole, whose external is the smallest.
+std::vector<LoopLine> circles(const std::size_t count, const double radius = Radius, const bool hole = false)
+{
+    std::vector<LoopLine> loops;
+    for (std::size_t i = 0; i < count; ++i) {
+        const double from_external{double(count - 1 - i) * spacing()};
+        loops.push_back(circle(radius + (hole ? from_external : -from_external),
+            i + 1 == count ? ExtrusionRole::ExternalPerimeter : ExtrusionRole::Perimeter, hole));
+    }
+    return loops;
+}
+
+// A square of side 30 with sharp corners, moved inwards by `inset`, counter-clockwise from its lower left.
+LoopLine square(const double inset, const ExtrusionRole role)
+{
+    const double low{-15. + inset}, high{15. - inset};
+    return loop_of({{low, low}, {high, low}, {high, high}, {low, high}}, role);
+}
+
+std::vector<LoopLine> squares(const std::size_t count)
+{
+    std::vector<LoopLine> loops;
+    for (std::size_t i = 0; i < count; ++i)
+        loops.push_back(square(double(count - 1 - i) * spacing(),
+            i + 1 == count ? ExtrusionRole::ExternalPerimeter : ExtrusionRole::Perimeter));
+    return loops;
+}
+
+Request request_of(const std::vector<LoopLine> &loops, const double ramp = 3., const double offset_fraction = 0.5)
+{
+    std::vector<double> lengths;
+    for (const LoopLine &loop : loops)
+        lengths.push_back(loop.arc.back());
+    return {lengths, offset_fraction * lengths.back(), shape_with(ramp)};
+}
+
+Plan plan_of(const Request &request)
+{
+    const PlanResult result{half_height(request)};
+    CHECK(result.refusal == Refusal::None);
+    REQUIRE(result.plan.has_value());
+    return *result.plan;
+}
+
+double span_of(const Request &request, const std::size_t a, const std::size_t b)
+{
+    return on_external(request.shape.link, request.lengths.back(), request.lengths[a], request.lengths[b]);
+}
+
+// From 0 to below the length.
+double wrapped(const double t, const double length)
+{
+    const double rest{std::fmod(t, length)};
+    return rest < 0. ? rest + length : rest;
+}
+
+double apart(const double a, const double b, const double length)
+{
+    const double way{wrapped(a - b, length)};
+    return std::min(way, length - way);
+}
+
+// The two protection rules of STEP-17, restated here on a fine grid of the wall coordinate, so that the
+// plan is checked before and independently of RouteProtection: a loop or a pair is joined over the whole
+// length of a link, the external joint from the start of its first link to the end of its second.
+struct Joined
+{
+    bool all_loops; // somewhere every loop has a link, a start or an end: "Strict" fails
+    bool all_pairs; // somewhere all pairs are joined on one level: "No lined-up opening" fails
+};
+
+Joined joined(const Plan &plan, const Request &request)
+{
+    const std::size_t loops{request.lengths.size()};
+    const double length{request.lengths.back()};
+    struct Stretch
+    {
+        double from, to;
+        std::size_t a, b;
+        bool every_level;
+        Level level;
+    };
+    std::vector<Stretch> stretches;
+    Level level{plan.first_level};
+    std::size_t loop{plan.first_loop};
+    double onto{0.};
+    bool on_external_loop{false};
+    for (const Link &link : plan.links) {
+        const double half{span_of(request, link.from, link.to) / 2.};
+        if (link.kind == LinkKind::Joint) {
+            if (!on_external_loop)
+                onto = link.at - half;
+            else // a lap on the external does not count
+                stretches.push_back({onto, std::max(onto + 2. * half, link.at - length + half), link.from, link.to,
+                    true, level});
+            on_external_loop = !on_external_loop;
+        } else {
+            stretches.push_back({link.at - half, link.at + half, link.from, link.to, false, link.level_after});
+        }
+        level = link.level_after;
+        loop = link.to;
+    }
+    stretches.push_back({plan.start, plan.start + 0.02, plan.first_loop, plan.first_loop, false, plan.first_level});
+    stretches.push_back({plan.end, plan.end + 0.02, loop, loop, false, level});
+
+    Joined result{false, false};
+    for (double at = 0.; at < length; at += 0.01) {
+        std::set<std::size_t> touched;
+        std::set<std::size_t> lower, upper; // pairs, by their inner loop
+        for (const Stretch &stretch : stretches) {
+            if (wrapped(at - stretch.from, length) > stretch.to - stretch.from)
+                continue;
+            touched.insert(stretch.a);
+            touched.insert(stretch.b);
+            if (stretch.a == stretch.b)
+                continue;
+            if (stretch.every_level || stretch.level == Level::Lower)
+                lower.insert(std::min(stretch.a, stretch.b));
+            if (stretch.every_level || stretch.level == Level::Upper)
+                upper.insert(std::min(stretch.a, stretch.b));
+        }
+        result.all_loops = result.all_loops || touched.size() == loops;
+        result.all_pairs = result.all_pairs || lower.size() == loops - 1 || upper.size() == loops - 1;
+    }
+    return result;
+}
+
+// A square of side 30 with corners of radius 3, moved inwards by one spacing per loop. It starts in the
+// middle of the bottom edge and is counter-clockwise.
+std::vector<LoopLine> rounded_squares(const std::size_t count)
+{
+    constexpr double half{15.}, corner{3.};
+    std::vector<LoopLine> loops;
+    for (std::size_t loop = 0; loop < count; ++loop) {
+        const double inset{double(count - 1 - loop) * spacing()};
+        const Vec2d centres[]{{half - corner, -half + corner}, {half - corner, half - corner},
+                              {-half + corner, half - corner}, {-half + corner, -half + corner}};
+        std::vector<Vec2d> points{{0., -half + inset}};
+        for (int side = 0; side < 4; ++side)
+            for (int i = 0; i <= 16; ++i) {
+                const double angle{PI / 2. * (side - 1 + i / 16.)};
+                points.emplace_back(centres[side] + (corner - inset) * Vec2d{std::cos(angle), std::sin(angle)});
+            }
+        loops.push_back(loop_of(std::move(points),
+            loop + 1 == count ? ExtrusionRole::ExternalPerimeter : ExtrusionRole::Perimeter));
+    }
+    return loops;
+}
+
+// The segments of a built path: each from the sample before to the one it belongs to.
+struct Segment
+{
+    Vec2d from, to, middle;
+    double length, flow; // flow: share of a full bead
+    double z_from, z_to, height;
+};
+
+std::vector<Segment> segments_of(const Built &built)
+{
+    std::vector<Segment> result;
+    for (std::size_t i = 1; i < built.samples.size(); ++i) {
+        const Sample &from{built.samples[i - 1]};
+        const Sample &to{built.samples[i]};
+        result.push_back({from.point, to.point, (from.point + to.point) / 2., (to.point - from.point).norm(),
+            to.section / bead_area(), from.z, to.z, to.height});
+    }
+    return result;
+}
+
+// The segments of the ramp: full height elements which climb.
+std::vector<std::size_t> ramp_of(const std::vector<Segment> &segments)
+{
+    std::vector<std::size_t> result;
+    for (std::size_t i = 0; i < segments.size(); ++i)
+        if (segments[i].height == 1. && segments[i].z_from < 1. - 1e-9)
+            result.push_back(i);
+    return result;
+}
+
+// Both passes over the ramp: every ramp segment has a segment of the fade at the same place, and the two
+// add up to one bead.
+void check_ramp_sum(const std::vector<Segment> &segments)
+{
+    const std::vector<std::size_t> ramp{ramp_of(segments)};
+    REQUIRE_FALSE(ramp.empty());
+    double worst_sum{0.}, worst_place{0.};
+    for (const std::size_t i : ramp) {
+        double nearest{std::numeric_limits<double>::max()}, flow{0.};
+        for (std::size_t k = ramp.back() + 1; k < segments.size(); ++k)
+            if (segments[k].height == 1. && (segments[k].middle - segments[i].middle).norm() < nearest) {
+                nearest = (segments[k].middle - segments[i].middle).norm();
+                flow = segments[k].flow;
+            }
+        worst_place = std::max(worst_place, nearest);
+        worst_sum = std::max(worst_sum, std::abs(segments[i].flow + flow - 1.));
+    }
+    INFO("largest distance " << worst_place << " mm, largest error " << worst_sum << " of a bead");
+    CHECK(worst_place <= 0.01);
+    CHECK(worst_sum <= 0.005);
+}
+
+void check_heights_never_decrease(const Built &built)
+{
+    double lowest{0.};
+    for (const Sample &sample : built.samples) {
+        CHECK(sample.z >= lowest - 1e-9);
+        lowest = sample.z;
+        CHECK(sample.z >= 0.5);
+        CHECK(sample.z <= 1.);
+        CHECK((sample.height == 0.5 || sample.height == 1.));
+    }
+}
+
+} // namespace
+
+TEST_CASE("half_height lays every internal once in each half and the external once", "[Routes][HalfHeight]")
+{
+    for (const double fraction : {0.5, 0.35, 0.6})
+        for (std::size_t loops = 2; loops <= 8; ++loops) {
+            INFO("loops " << loops << ", offset " << fraction);
+            const Request request{request_of(circles(loops), 3., fraction)};
+            const Plan plan{plan_of(request)};
+            const double length{request.lengths.back()};
+            const double offset{fraction * length};
+            const std::size_t beside{loops - 2};
+
+            std::string why;
+            const bool valid{is_valid(plan, request, &why)};
+            INFO(why);
+            CHECK(valid);
+            CHECK(plan.end_ramps);
+            CHECK(plan.first_level == Level::Lower);
+            CHECK(plan.first_loop == beside);
+
+            std::vector<const Link *> joints;
+            std::vector<std::vector<double>> lower(beside), upper(beside); // [i]: between loops i and i + 1
+            Level level{Level::Lower};
+            for (const Link &link : plan.links) {
+                if (link.kind == LinkKind::Joint) {
+                    joints.push_back(&link);
+                } else {
+                    CHECK(link.kind == LinkKind::Crossing);
+                    CHECK(link.level_after == level);
+                    (level == Level::Lower ? lower : upper)[std::min(link.from, link.to)].push_back(link.at);
+                }
+                level = link.level_after;
+            }
+            CHECK(level == Level::Upper);
+
+            // Onto the external on the lower half, off it on the upper one. The link onto it ends at 0;
+            // the lap and the ramp lie between the two.
+            const double onto{span_of(request, beside, loops - 1)};
+            REQUIRE(joints.size() == 2);
+            CHECK(joints[0]->from == beside);
+            CHECK(joints[0]->to == loops - 1);
+            CHECK(joints[0]->level_after == Level::Full);
+            CHECK(joints[1]->from == loops - 1);
+            CHECK(joints[1]->to == beside);
+            CHECK(joints[1]->level_after == Level::Upper);
+            CHECK(apart(joints[0]->at + onto / 2., 0., length) < 1e-9);
+            CHECK(joints[1]->at - joints[0]->at == Approx(length + 3. + onto));
+            // The path starts and ends in the middle of the link onto and off the external.
+            CHECK(plan.start == Approx(-onto / 2.));
+            CHECK(joints[0]->at - plan.start == Approx(double(loops - 1) * length));
+            CHECK(plan.end - joints[1]->at == Approx(double(loops - 1) * length));
+
+            // Each crossing is passed twice in each half, on the way in and out, at one place: the one
+            // beside the external at the offset, each further one inwards 0.1 mm after the one before.
+            double expected{offset};
+            for (std::size_t pair = beside; pair-- > 0;) {
+                INFO("pair " << pair);
+                if (pair + 1 < beside)
+                    expected += (span_of(request, pair + 1, pair + 2) + span_of(request, pair, pair + 1)) / 2. + 0.1;
+                for (const std::vector<double> *places : {&lower[pair], &upper[pair]}) {
+                    REQUIRE(places->size() == 2);
+                    CHECK(apart((*places)[0], expected, length) < 1e-9);
+                    CHECK(apart((*places)[1], expected, length) < 1e-9);
+                }
+            }
+        }
+}
+
+TEST_CASE("is_valid sees a Half height external which misses its ramp", "[Routes][HalfHeight]")
+{
+    const Request request{request_of(circles(3))};
+    Plan plan{plan_of(request)};
+    for (Link &link : plan.links)
+        if (link.kind == LinkKind::Joint && link.level_after == Level::Upper)
+            link.at -= 3.;
+    CHECK_FALSE(is_valid(plan, request));
+}
+
+TEST_CASE("half_height holds both protection rules from three loops on", "[Routes][HalfHeight]")
+{
+    for (const double fraction : {0.5, 0.35, 0.6})
+        for (std::size_t loops = 3; loops <= 8; ++loops) {
+            INFO("loops " << loops << ", offset " << fraction);
+            const Request request{request_of(circles(loops), 3., fraction)};
+            const Joined result{joined(plan_of(request), request)};
+            CHECK_FALSE(result.all_loops);
+            CHECK_FALSE(result.all_pairs);
+        }
+    // With two loops there is only the joint: every place where it is touches both.
+    const Request two{request_of(circles(2))};
+    const Joined result{joined(plan_of(two), two)};
+    CHECK(result.all_loops);
+    CHECK(result.all_pairs);
+}
+
+TEST_CASE("A hand made b2 plan joins every loop at the external seam", "[Routes][HalfHeight]")
+{
+    // Variant b2 of the prototype: the upper half goes inwards by parallel links just after the link off
+    // the external, a lap later.
+    const Request request{request_of(circles(3))};
+    Plan plan{plan_of(request)};
+    const auto off{std::find_if(plan.links.begin(), plan.links.end(), [](const Link &link) {
+        return link.kind == LinkKind::Joint && link.level_after == Level::Upper;
+    })};
+    REQUIRE(off != plan.links.end());
+    const double at{off->at};
+    const double length{request.lengths.back()};
+    plan.links.erase(std::next(off), plan.links.end());
+    plan.links.push_back({at + length, 1, 0, LinkKind::Plain, Level::Upper});
+    plan.end = at + 2. * length;
+
+    std::string why;
+    const bool valid{is_valid(plan, request, &why)};
+    INFO(why);
+    CHECK(valid);
+    CHECK(joined(plan, request).all_pairs);
+}
+
+TEST_CASE("half_height refuses what does not fit and moves nothing", "[Routes][HalfHeight]")
+{
+    CHECK(half_height(request_of(circles(1))).refusal == Refusal::TooFewLoops);
+
+    // Two links and the ramp have to fit into half a lap.
+    const double half_lap{PI * Radius};
+    for (const std::size_t loops : {2u, 4u}) {
+        INFO("loops " << loops);
+        const Request too_long{request_of(circles(loops), half_lap - 2. * 5. + 0.01, 0.6)};
+        CHECK(half_height(too_long).refusal == Refusal::NoRoom);
+    }
+    CHECK(half_height(request_of(circles(2), half_lap - 2. * 5. - 0.01)).plan.has_value());
+    CHECK(half_height(request_of(circles(3, 5.), 6.)).refusal == Refusal::NoRoom);
+
+    // The first crossing needs the ramp, the link off the external and half of its own link after 0, and
+    // half of it and the link onto the external before 0.
+    Request request{request_of(circles(3))};
+    const double onto{span_of(request, 1, 2)};
+    const double half{span_of(request, 0, 1) / 2.};
+    const double length{request.lengths.back()};
+    request.offset = 3. + onto + half + 0.001;
+    CHECK(half_height(request).plan.has_value());
+    request.offset = 3. + onto + half - 0.001;
+    CHECK(half_height(request).refusal == Refusal::NoRoom);
+    request.offset = length - onto - half - 0.001;
+    CHECK(half_height(request).plan.has_value());
+    request.offset = length - onto - half + 0.001;
+    CHECK(half_height(request).refusal == Refusal::NoRoom);
+
+    // Six crossings from the offset at 90 % of the lap run into the link onto the external.
+    CHECK(half_height(request_of(circles(8), 3., 0.9)).refusal == Refusal::NoRoom);
+    // Two loops have no crossing: any offset does.
+    CHECK(half_height(request_of(circles(2), 3., 0.02)).plan.has_value());
+}
+
+TEST_CASE("Half height needs half a layer at or above the minimum layer height", "[Routes][HalfHeight]")
+{
+    PrintConfig config;
+    config.min_layer_height.values = {0.07, 0.04};
+    CHECK_FALSE(half_height_refusal(config, 1, 0.15).has_value());
+    CHECK(half_height_refusal(config, 1, 0.10) == std::optional<Reason>{Reason::HalfTooThin});
+    CHECK_FALSE(half_height_refusal(config, 2, 0.10).has_value());
+    // 0 is the default of 0.07.
+    config.min_layer_height.values = {0.};
+    CHECK_FALSE(half_height_refusal(config, 1, 0.15).has_value());
+    CHECK(half_height_refusal(config, 1, 0.10) == std::optional<Reason>{Reason::HalfTooThin});
+}
+
+TEST_CASE("A Half height path climbs on a ramp of the asked length", "[Routes][HalfHeight]")
+{
+    for (const double ramp : {2., 3., 5., 15.})
+        for (const bool hole : {false, true}) {
+            INFO("ramp " << ramp << (hole ? ", hole" : ", contour"));
+            const std::vector<LoopLine> loops{circles(3, Radius, hole)};
+            const Plan plan{plan_of(request_of(loops, ramp))};
+            const double seam{0.3 * loops.back().arc.back()};
+            const std::optional<Built> built{build(loops, plan, shape_with(ramp), seam)};
+            REQUIRE(built.has_value());
+            check_heights_never_decrease(*built);
+            CHECK(built->samples.front().z == 0.5);
+            CHECK(built->samples.back().z == 1.);
+
+            const std::vector<Segment> segments{segments_of(*built)};
+            const std::vector<std::size_t> climb{ramp_of(segments)};
+            REQUIRE_FALSE(climb.empty());
+
+            // One stretch, which starts at the seam of the external and is straight.
+            const double angle{(hole ? -0.3 : 0.3) * 2. * PI};
+            const Vec2d start{Radius * Vec2d{std::cos(angle), std::sin(angle)}};
+            CHECK((segments[climb.front()].from - start).norm() < 0.01);
+            double length{0.};
+            for (std::size_t i = 0; i < climb.size(); ++i) {
+                const Segment &segment{segments[climb[i]]};
+                CHECK(climb[i] == climb.front() + i);
+                const double middle{(length + segment.length / 2.) / ramp};
+                length += segment.length;
+                CHECK(segment.z_from == Approx(0.5 + 0.5 * (length - segment.length) / ramp).margin(2e-4));
+                CHECK(segment.z_to == Approx(0.5 + 0.5 * length / ramp).margin(2e-4));
+                // Flow of a segment: that of the straight ramp at its middle.
+                CHECK(segment.flow == Approx((1. + middle) / 2.).margin(2e-3));
+            }
+            CHECK(length == Approx(ramp).margin(2e-3));
+            CHECK(built->steepest_rise == Approx(0.5 / ramp).epsilon(0.01));
+
+            // Segments of about 1 mm, the first at least 1.05 mm, and so is the first flat one after it.
+            CHECK(climb.size() == std::size_t(std::floor(ramp / RampStep + 1e-9)));
+            CHECK(segments[climb.front()].length >= MinRampBlock - 1e-3);
+            for (std::size_t i = 1; i < climb.size(); ++i) {
+                CHECK(segments[climb[i]].length >= 0.9);
+                CHECK(segments[climb[i]].length <= 1.2);
+            }
+            CHECK(segments[climb.back() + 1].length >= MinRampBlock - 1e-3);
+
+            check_ramp_sum(segments);
+        }
+}
+
+TEST_CASE("A Half height path writes its half beads as elements of half the height", "[Routes][HalfHeight]")
+{
+    const std::vector<LoopLine> loops{circles(3)};
+    const std::optional<Built> built{build(loops, plan_of(request_of(loops)), shape_with(3.), 0.)};
+    REQUIRE(built.has_value());
+    const GCode::SmoothPath path{to_smooth_path(built->samples, loops, LayerHeight)};
+
+    double volume{0.};
+    int levels{0}; // the changes of the element height
+    double previous{0.5};
+    for (const GCode::SmoothPathElement &element : path) {
+        const bool half{element.path_attributes.height < 0.1f};
+        CHECK(element.path_attributes.height == Approx(half ? LayerHeight / 2. : LayerHeight));
+        CHECK(element.path_attributes.mm3_per_mm == Approx((half ? 0.5 : 1.) * bead_area()));
+        levels += (half ? 0.5 : 1.) != previous ? 1 : 0;
+        previous = half ? 0.5 : 1.;
+        for (std::size_t i = 0; i < element.path.size(); ++i) {
+            const float fraction{element.path[i].height_fraction};
+            // The nozzle is at (height_fraction - 1) * element height from the top of the layer.
+            const double z{LayerHeight + (double(fraction) - 1.) * element.path_attributes.height};
+            CHECK(z >= LayerHeight / 2. - 1e-6);
+            CHECK(z <= LayerHeight + 1e-6);
+            if (i == 0)
+                continue;
+            CHECK(element.path[i].e_fraction <= 1.001f);
+            CHECK(element.path[i].e_fraction >= float(MinFlowFraction));
+            volume += unscaled((element.path[i].point - element.path[i - 1].point).cast<double>().norm()) *
+                element.path_attributes.mm3_per_mm * element.path[i].e_fraction;
+        }
+    }
+    // Lower halves, then the external at full height, then upper halves.
+    CHECK(levels == 2);
+    CHECK(path.front().path.front().height_fraction == Approx(0.f).margin(1e-6));
+    CHECK(path.back().path.back().height_fraction == Approx(1.f));
+    // As much plastic as three whole loops, within a part in 1000.
+    double expected{0.};
+    for (const LoopLine &loop : loops)
+        expected += loop.arc.back() * bead_area();
+    CHECK(volume == Approx(expected).epsilon(0.001));
+}
+
+TEST_CASE("A Half height path keeps the corners of a square wall", "[Routes][HalfHeight]")
+{
+    const std::vector<LoopLine> loops{squares(3)};
+    // The seam in the middle of a side, and 1 mm and 0.3 mm before and behind a corner.
+    for (const double seam : {15., 29., 29.7, 30.3, 31.}) {
+        INFO("seam " << seam);
+        const std::optional<Built> built{build(loops, plan_of(request_of(loops)), shape_with(3.), seam)};
+        REQUIRE(built.has_value());
+        check_heights_never_decrease(*built);
+        const std::vector<Segment> segments{segments_of(*built)};
+        const std::vector<std::size_t> climb{ramp_of(segments)};
+        REQUIRE_FALSE(climb.empty());
+        const Vec2d start{seam <= 30. ? Vec2d{-15. + seam, -15.} : Vec2d{15., -15. + seam - 30.}};
+        CHECK((segments[climb.front()].from - start).norm() < 0.01);
+        // Nothing of the ramp cuts across a corner of the external.
+        for (const std::size_t i : climb) {
+            const Segment &segment{segments[i]};
+            CHECK(std::max(std::abs(segment.middle.x()), std::abs(segment.middle.y())) == Approx(15.).margin(0.02));
+        }
+        check_ramp_sum(segments);
+        // A corner does not make the climb look steeper: the speed is lowered for it (STEP-24).
+        CHECK(built->steepest_rise == Approx(0.5 / 3.).epsilon(0.02));
+    }
+}
+
+TEST_CASE("A Half height fade is cut where its ramp is, wherever the seam lies", "[Routes][HalfHeight]")
+{
+    // Sharp corners right beside the end of the ramp or of the fade, rounded ones where the shape needs
+    // vertices between the 1 mm cuts, and a small ring.
+    const struct
+    {
+        const char *name;
+        std::vector<LoopLine> loops;
+        double ramp;
+    } walls[]{{"square", squares(3), 3.}, {"rounded square", rounded_squares(3), 5.}, {"ring", circles(3, 6.), 5.}};
+    for (const auto &wall : walls) {
+        const Plan plan{plan_of(request_of(wall.loops, wall.ramp))};
+        const double length{wall.loops.back().arc.back()};
+        double worst_sum{0.}, worst_place{0.};
+        for (int i = 0; i * 0.137 < length; ++i) {
+            const std::optional<Built> built{build(wall.loops, plan, shape_with(wall.ramp), i * 0.137)};
+            REQUIRE(built.has_value());
+            const std::vector<Segment> segments{segments_of(*built)};
+            const std::vector<std::size_t> climb{ramp_of(segments)};
+            REQUIRE_FALSE(climb.empty());
+            for (const std::size_t up : climb) {
+                double nearest{std::numeric_limits<double>::max()}, flow{0.};
+                for (std::size_t k = climb.back() + 1; k < segments.size(); ++k)
+                    if (segments[k].height == 1. && (segments[k].middle - segments[up].middle).norm() < nearest) {
+                        nearest = (segments[k].middle - segments[up].middle).norm();
+                        flow = segments[k].flow;
+                    }
+                worst_place = std::max(worst_place, nearest);
+                worst_sum = std::max(worst_sum, std::abs(segments[up].flow + flow - 1.));
+            }
+        }
+        INFO(wall.name << ": largest distance " << worst_place << " mm, largest error " << worst_sum << " of a bead");
+        CHECK(worst_place <= 0.01);
+        CHECK(worst_sum <= 0.005);
+    }
+}
