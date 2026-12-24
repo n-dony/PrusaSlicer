@@ -146,12 +146,12 @@ TEST_CASE("Routes with the seam offset: a route joins its external at the planne
 TEST_CASE("Routes with the seam offset: the warning does not count the loops a route joins", "[Routes][SeamOffset]")
 {
     // 5 layers, all of them too close without a route. The first layer keeps its normal loops.
-    const auto off{offset_warnings(route_config({{"internal_seam_offset", "0.2"}, {"continuous_route", "off"}}),
+    const auto off{offset_warnings(route_config({{"perimeters", "2"}, {"internal_seam_offset", "0.2"}, {"continuous_route", "off"}}),
         cylinder())};
     REQUIRE(off.size() == 1);
     CHECK(has(off.front(), "Seams still touch on 5 layer(s), first at height 0.2 mm."));
 
-    const auto routed{offset_warnings(route_config({{"internal_seam_offset", "0.2"}}), cylinder())};
+    const auto routed{offset_warnings(route_config({{"perimeters", "2"}, {"internal_seam_offset", "0.2"}}), cylinder())};
     REQUIRE(routed.size() == 1);
     INFO(routed.front());
     CHECK(has(routed.front(), "Seams still touch on 1 layer(s), first at height 0.2 mm."));
@@ -182,7 +182,7 @@ TEST_CASE("Routes with the seam offset: the loops of walls without a route are s
     // Of two cylinders, one without a route.
     Object normal{cylinder(), {140., 100.}};
     normal.overrides = {{"continuous_route", "off"}};
-    const DynamicPrintConfig config{route_config({{"internal_seam_offset", "0.2"}})};
+    const DynamicPrintConfig config{route_config({{"perimeters", "2"}, {"internal_seam_offset", "0.2"}})};
     const auto sliced{apply_print(config, {Object{cylinder(), {60., 100.}}, normal})};
     sliced->model.objects[0]->name = "routed.stl";
     sliced->model.objects[1]->name = "normal.stl";
