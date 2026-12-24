@@ -162,6 +162,13 @@ TEST_CASE("Routes warnings: no room with One crossing names the holes setting fo
     CHECK(lines_of(text) == 3);
 }
 
+TEST_CASE("Routes warnings: no room with Half height names the holes setting for thin walls", "[Routes][Warnings]")
+{
+    const std::string text{text_of(Reason::NoRoom, settings_of(ContinuousRoute::HalfHeight))};
+    INFO(text);
+    CHECK(has(text, "'Same as outer' for 'Internal seam offset: holes'"));
+}
+
 TEST_CASE("Routes warnings: spiral vase prints all walls normally", "[Routes][Warnings]")
 {
     WarningSettings settings;
