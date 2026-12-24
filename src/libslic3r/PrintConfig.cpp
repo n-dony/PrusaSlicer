@@ -39,6 +39,7 @@
 #include "I18N.hpp"
 #include "format.hpp"
 #include "libslic3r/GCode/Thumbnails.hpp"
+#include "libslic3r/GCode/RouteDefaults.hpp"
 #include "libslic3r/SLA/SupportTreeStrategies.hpp"
 #include "libslic3r/enum_bitmask.hpp"
 #include "libslic3r/libslic3r.h"
@@ -239,6 +240,20 @@ static const t_config_enum_values s_keys_map_InternalSeamOffsetHoles {
     { "opposite",       isohOpposite }
 };
 CONFIG_OPTION_ENUM_DEFINE_STATIC_MAPS(InternalSeamOffsetHoles)
+
+static const t_config_enum_values s_keys_map_ContinuousRoute {
+    { "off",            int(ContinuousRoute::Off)         },
+    { "half_loops",     int(ContinuousRoute::HalfLoops)   },
+    { "one_crossing",   int(ContinuousRoute::OneCrossing) },
+    { "half_height",    int(ContinuousRoute::HalfHeight)  }
+};
+CONFIG_OPTION_ENUM_DEFINE_STATIC_MAPS(ContinuousRoute)
+
+static const t_config_enum_values s_keys_map_RouteProtection {
+    { "no_opening",     int(RouteProtection::NoOpening) },
+    { "strict",         int(RouteProtection::Strict)    }
+};
+CONFIG_OPTION_ENUM_DEFINE_STATIC_MAPS(RouteProtection)
 
 static const t_config_enum_values s_keys_map_ScarfSeamPlacement {
     { "nowhere",        static_cast<int>(ScarfSeamPlacement::nowhere) },
@@ -3441,6 +3456,102 @@ void PrintConfigDef::init_fff_params()
     def->mode = comAdvanced;
     def->set_default_value(new ConfigOptionEnum<InternalSeamOffsetHoles>(isohAlternate));
 
+    def = this->add("continuous_route", coEnum);
+    def->label = L("Continuous route");
+    def->category = L("Layers and Perimeters");
+    def->tooltip = L("Prints all perimeters of a wall as one unbroken extrusion per layer, always advancing the same way "
+                     "round, at one speed.\n"
+                     "Off: normal perimeters.\n"
+                     "Half loops: full layer height, the path changes perimeter by crossing its own earlier pass.\n"
+                     "One crossing: the external perimeter is joined to the others at a single place.\n"
+                     "Half height: the internal perimeters in the lower half of the layer, a ramp up, the external "
+                     "perimeter in one pass of full height, the internal perimeters in the upper half, then infill.\n"
+                     "A route needs 'Internal seam offset' above 0; with 0 the object is printed normally. The slicer "
+                     "never changes the offset.\n"
+                     "Printed normally: the first layer (also on a raft), walls with a single perimeter, bridges and "
+                     "overhangs (also where dynamic overhang speed or fan would act), perimeters that do not run side by "
+                     "side all the way round, thin walls with no internal perimeter between their two external ones, "
+                     "walls without room for the transitions or with a corner they cannot follow, and objects with the "
+                     "'Nearest' seam position.\n"
+                     "Combined perimeters, external perimeter sub-layers, spiral vase and fuzzy skin do not work with a "
+                     "route. Half height also needs half a layer at or above the minimum layer height, free space around "
+                     "the wall, and perimeters printed before infill.\n"
+                     "Gap fill and open perimeters are printed as usual, outside the route. A warning gives the reason "
+                     "when a wall is printed normally; the first layer and single perimeters are not reported.\n"
+                     "Inside a route the speed is the lowest of its perimeter speeds, lowered further for bends and flow "
+                     "changes; acceleration and temperature offset are those of the external perimeter. Scarf seams and "
+                     "arc fitting are not used.");
+    def->set_enum<ContinuousRoute>({
+        { "off",            L("Off") },
+        { "half_loops",     L("Half loops") },
+        { "one_crossing",   L("One crossing") },
+        { "half_height",    L("Half height") }
+    });
+    def->mode = comAdvanced;
+    def->set_default_value(new ConfigOptionEnum<ContinuousRoute>(ContinuousRoute::Off));
+
+    def = this->add("continuous_route_protection", coEnum);
+    def->label = L("Continuous route: joint protection");
+    def->category = L("Layers and Perimeters");
+    def->tooltip = L("How joints, the places where the path changes perimeter, may line up through the wall.\n"
+                     "No lined-up opening: no place where all pairs of neighbouring perimeters are joined on the same "
+                     "level. If the 'Internal seam offset' makes them line up, the route is kept and a warning is "
+                     "issued.\n"
+                     "Strict: no place where every perimeter has a joint, a crossing, a start or an end. A wall that "
+                     "cannot meet this is printed normally, with a warning.\n"
+                     "A wall of two perimeters meets neither rule. With Half loops, Strict needs an odd number of "
+                     "perimeters. Holes of a thin wall follow 'Internal seam offset: holes'; 'Same as outer' needs room "
+                     "for both joints, else the wall is printed normally.");
+    def->set_enum<RouteProtection>({
+        { "no_opening",     L("No lined-up opening") },
+        { "strict",         L("Strict") }
+    });
+    def->mode = comAdvanced;
+    def->set_default_value(new ConfigOptionEnum<RouteProtection>(RouteProtection::NoOpening));
+
+    def = this->add("continuous_route_link_length", coFloat);
+    def->label = L("Continuous route: link length");
+    def->category = L("Layers and Perimeters");
+    def->tooltip = L("Length over which the path moves from one perimeter to the next. Short links make tighter bends, "
+                     "which lowers the speed of the route. At least 1 mm. A wall without room for its links is printed "
+                     "normally.");
+    def->sidetext = L("mm");
+    def->min = 1;
+    def->mode = comAdvanced;
+    def->set_default_value(new ConfigOptionFloat(GCode::Routes::DefaultLinkLength));
+
+    def = this->add("continuous_route_overlap", coPercent);
+    def->label = L("Continuous route: overlap");
+    def->category = L("Layers and Perimeters");
+    def->tooltip = L("Length over which the path runs over its own start on the external perimeter, as a percentage of "
+                     "the link length. In Half height the ramp takes its place on the external perimeter of the "
+                     "contour.");
+    def->sidetext = L("%");
+    def->min = 0;
+    def->max = 100;
+    def->mode = comAdvanced;
+    def->set_default_value(new ConfigOptionPercent(GCode::Routes::DefaultOverlapPercent));
+
+    def = this->add("continuous_route_ramp_length", coFloat);
+    def->label = L("Continuous route: ramp length");
+    def->category = L("Layers and Perimeters");
+    def->tooltip = L("Half height only: length of the straight ramp on which the nozzle rises to the full layer height "
+                     "while extruding. Above 0.");
+    def->sidetext = L("mm");
+    def->min = 0;
+    def->mode = comAdvanced;
+    def->set_default_value(new ConfigOptionFloat(GCode::Routes::DefaultRampLength));
+
+    def = this->add("continuous_route_crossing_taper", coPercent);
+    def->label = L("Continuous route: crossing taper");
+    def->category = L("Layers and Perimeters");
+    def->tooltip = L("Lowers the flow where two passes of the wall cross; 0 % = full flow.");
+    def->sidetext = L("%");
+    def->min = 0;
+    def->max = 100;
+    def->mode = comAdvanced;
+    def->set_default_value(new ConfigOptionPercent(GCode::Routes::DefaultCrossingTaperPercent));
+
     def = this->add("seam_rotation_define_by", coEnum);
     def->label = L("Seam rotation defined by");
     def->category = L("Layers and Perimeters");
@@ -6481,6 +6592,16 @@ std::string validate(const FullPrintConfig &cfg)
         return "Invalid value for --internal-seam-offset";
     if (cfg.internal_seam_offset.percent && cfg.internal_seam_offset.value >= 100)
         return "Invalid value for --internal-seam-offset: a percentage must be below 100%";
+
+    // --continuous-route-*
+    if (cfg.continuous_route_link_length.value < 1)
+        return "Invalid value for --continuous-route-link-length: at least 1 mm";
+    if (cfg.continuous_route_overlap.value < 0 || cfg.continuous_route_overlap.value > 100)
+        return "Invalid value for --continuous-route-overlap: 0% to 100%";
+    if (cfg.continuous_route_ramp_length.value <= 0)
+        return "Invalid value for --continuous-route-ramp-length: above 0 mm";
+    if (cfg.continuous_route_crossing_taper.value < 0 || cfg.continuous_route_crossing_taper.value > 100)
+        return "Invalid value for --continuous-route-crossing-taper: 0% to 100%";
 
     // --skirt-height
     if (cfg.skirt_height < 0)

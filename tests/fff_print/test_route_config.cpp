@@ -1,0 +1,253 @@
+// Continuous routes: option registration, validation and invalidation.
+
+#include <catch2/catch_test_macros.hpp>
+
+#include <algorithm>
+#include <string>
+#include <utility>
+#include <vector>
+
+#include <boost/filesystem.hpp>
+
+#include "libslic3r/Model.hpp"
+#include "libslic3r/Preset.hpp"
+#include "libslic3r/Print.hpp"
+#include "libslic3r/PrintConfig.hpp"
+#include "libslic3r/TriangleMesh.hpp"
+
+#include "test_data.hpp"
+
+using namespace Slic3r;
+
+namespace {
+
+// Key and default (D1 to D4 of the plan).
+const std::vector<std::pair<std::string, std::string>> route_defaults = {
+    {"continuous_route", "off"},
+    {"continuous_route_protection", "no_opening"},
+    {"continuous_route_link_length", "5"},
+    {"continuous_route_overlap", "75%"},
+    {"continuous_route_ramp_length", "3"},
+    {"continuous_route_crossing_taper", "0%"},
+};
+
+// Key and a value that is not the default.
+const std::vector<std::pair<std::string, std::string>> route_changes = {
+    {"continuous_route", "half_loops"},
+    {"continuous_route_protection", "strict"},
+    {"continuous_route_link_length", "7.5"},
+    {"continuous_route_overlap", "60%"},
+    {"continuous_route_ramp_length", "4"},
+    {"continuous_route_crossing_taper", "100%"},
+};
+
+std::vector<std::string> route_keys()
+{
+    std::vector<std::string> keys;
+    for (const auto &[key, value] : route_defaults)
+        keys.emplace_back(key);
+    return keys;
+}
+
+void require_route_keys()
+{
+    for (const std::string &key : route_keys()) {
+        INFO(key);
+        REQUIRE(print_config_def.get(key) != nullptr);
+    }
+}
+
+std::string to_ini(const DynamicPrintConfig &cfg, const std::vector<std::string> &skip = {})
+{
+    std::string ini;
+    for (const std::string &key : cfg.keys())
+        if (std::find(skip.begin(), skip.end(), key) == skip.end())
+            ini += key + " = " + cfg.opt_serialize(key) + "\n";
+    return ini;
+}
+
+std::string validation_message(const std::string &key, const std::string &value)
+{
+    DynamicPrintConfig cfg = DynamicPrintConfig::full_print_config();
+    cfg.set_deserialize_strict(key, value);
+    FullPrintConfig full;
+    full.apply(cfg, true);
+    return validate(full);
+}
+
+} // namespace
+
+TEST_CASE("Route option defaults", "[Routes][Config]")
+{
+    const DynamicPrintConfig def = DynamicPrintConfig::full_print_config();
+    for (const auto &[key, value] : route_defaults) {
+        INFO(key);
+        REQUIRE(def.has(key));
+        CHECK(def.opt_serialize(key) == value);
+    }
+}
+
+TEST_CASE("Route config ini round trip", "[Routes][Config]")
+{
+    require_route_keys();
+
+    // In the order of the enum values.
+    const std::vector<std::string> routes      = {"off", "half_loops", "one_crossing", "half_height"};
+    const std::vector<std::string> protections = {"no_opening", "strict"};
+
+    for (std::size_t route = 0; route < routes.size(); ++route)
+        for (std::size_t protection = 0; protection < protections.size(); ++protection) {
+            INFO(routes[route] << " " << protections[protection]);
+            DynamicPrintConfig cfg = DynamicPrintConfig::full_print_config();
+            for (const auto &[key, value] : route_changes)
+                cfg.set_deserialize_strict(key, value);
+            cfg.set_deserialize_strict("continuous_route", routes[route]);
+            cfg.set_deserialize_strict("continuous_route_protection", protections[protection]);
+            CHECK(cfg.option("continuous_route")->getInt() == int(route));
+            CHECK(cfg.option("continuous_route_protection")->getInt() == int(protection));
+
+            DynamicPrintConfig back = DynamicPrintConfig::full_print_config();
+            REQUIRE_NOTHROW(back.load_from_ini_string(to_ini(cfg), ForwardCompatibilitySubstitutionRule::Disable));
+            for (const std::string &key : route_keys()) {
+                INFO(key);
+                CHECK(back.opt_serialize(key) == cfg.opt_serialize(key));
+            }
+
+            const boost::filesystem::path file = boost::filesystem::temp_directory_path() /
+                                                 boost::filesystem::unique_path("routes-%%%%-%%%%.ini");
+            cfg.save(file.string());
+            DynamicPrintConfig loaded = DynamicPrintConfig::full_print_config();
+            REQUIRE_NOTHROW(loaded.load(file.string(), ForwardCompatibilitySubstitutionRule::Disable));
+            boost::filesystem::remove(file);
+            for (const std::string &key : route_keys()) {
+                INFO(key);
+                CHECK(loaded.opt_serialize(key) == cfg.opt_serialize(key));
+            }
+        }
+}
+
+TEST_CASE("Route keys are print options", "[Routes][Config]")
+{
+    const std::vector<std::string> &options = Preset::print_options();
+    for (const std::string &key : route_keys()) {
+        INFO(key);
+        CHECK(std::find(options.begin(), options.end(), key) != options.end());
+    }
+}
+
+TEST_CASE("Route keys appear in the G-code footer", "[Routes][Config]")
+{
+    require_route_keys();
+    DynamicPrintConfig config = DynamicPrintConfig::full_print_config();
+    for (const auto &[key, value] : route_changes)
+        config.set_deserialize_strict(key, value);
+    const std::string gcode = Test::slice({make_cylinder(10., 1.)}, config);
+    for (const auto &[key, value] : route_changes) {
+        INFO(key);
+        CHECK(Test::contains(gcode, "; " + key + " = " + value));
+    }
+}
+
+TEST_CASE("Route values are validated", "[Routes][Config]")
+{
+    require_route_keys();
+
+    const std::vector<std::pair<std::string, std::vector<std::string>>> rejected = {
+        {"continuous_route_link_length", {"-1", "0", "0.99"}},
+        {"continuous_route_overlap", {"-1%", "101%"}},
+        {"continuous_route_ramp_length", {"-1", "0"}},
+        {"continuous_route_crossing_taper", {"-1%", "101%"}},
+    };
+    for (const auto &[key, values] : rejected)
+        for (const std::string &value : values) {
+            const std::string message = validation_message(key, value);
+            std::string option = key;
+            std::replace(option.begin(), option.end(), '_', '-');
+            INFO(key << " = " << value << ": " << message);
+            CHECK(Test::contains(message, "--" + option));
+        }
+
+    const std::vector<std::pair<std::string, std::vector<std::string>>> accepted = {
+        {"continuous_route_link_length", {"1", "5", "40"}},
+        {"continuous_route_overlap", {"0%", "75%", "100%"}},
+        {"continuous_route_ramp_length", {"0.1", "3", "15"}},
+        {"continuous_route_crossing_taper", {"0%", "50%", "100%"}},
+    };
+    for (const auto &[key, values] : accepted)
+        for (const std::string &value : values) {
+            const std::string message = validation_message(key, value);
+            INFO(key << " = " << value << ": " << message);
+            CHECK(message.empty());
+        }
+}
+
+TEST_CASE("Route keys invalidate the G-code export only", "[Routes][Config]")
+{
+    require_route_keys();
+    DynamicPrintConfig config = DynamicPrintConfig::full_print_config();
+    Print print;
+    Model model;
+    Test::init_print({make_cube(10., 10., 1.)}, print, model, config);
+
+    for (const auto &[key, value] : route_changes) {
+        INFO(key);
+        Test::gcode(print);
+        // Control: the same config again invalidates nothing.
+        print.apply(model, config);
+        REQUIRE(print.is_step_done(psGCodeExport));
+        REQUIRE(print.is_step_done(posPerimeters));
+
+        config.set_deserialize_strict(key, value);
+        print.apply(model, config);
+        CHECK_FALSE(print.is_step_done(psGCodeExport));
+        CHECK(print.is_step_done(posPerimeters));
+    }
+}
+
+TEST_CASE("Route per-object override", "[Routes][Config]")
+{
+    require_route_keys();
+    const DynamicPrintConfig config = DynamicPrintConfig::full_print_config();
+    Print print;
+    Model model;
+    Test::init_print({make_cube(10., 10., 1.), make_cube(10., 10., 1.)}, print, model, config);
+    REQUIRE(model.objects.size() == 2);
+    for (const auto &[key, value] : route_changes)
+        model.objects[1]->config.set_deserialize_strict(key, value);
+    print.apply(model, config);
+
+    REQUIRE(print.objects().size() == 2);
+    std::size_t overridden_count = 0;
+    for (const PrintObject *object : print.objects()) {
+        const bool overridden = object->model_object()->config.has("continuous_route");
+        overridden_count += overridden;
+        for (std::size_t i = 0; i < route_changes.size(); ++i) {
+            const std::string &key = route_changes[i].first;
+            INFO(key);
+            const ConfigOption *option = object->config().option(key);
+            REQUIRE(option != nullptr);
+            CHECK(option->serialize() == (overridden ? route_changes[i].second : route_defaults[i].second));
+        }
+    }
+    CHECK(overridden_count == 1);
+}
+
+TEST_CASE("Route keys are not substituted into old projects", "[Routes][Config]")
+{
+    const DynamicPrintConfig old_project = DynamicPrintConfig::full_print_config_with({
+        {"internal_seam_offset", "50%"},
+        {"internal_seam_offset_holes", "same"},
+    });
+
+    DynamicPrintConfig back = DynamicPrintConfig::full_print_config();
+    const ConfigSubstitutions substitutions = back.load_from_ini_string(
+        to_ini(old_project, route_keys()), ForwardCompatibilitySubstitutionRule::Enable);
+    CHECK(substitutions.empty());
+    CHECK(back.opt_serialize("internal_seam_offset") == "50%");
+    CHECK(back.opt_serialize("internal_seam_offset_holes") == "same");
+    for (const auto &[key, value] : route_defaults) {
+        INFO(key);
+        REQUIRE(back.has(key));
+        CHECK(back.opt_serialize(key) == value);
+    }
+}

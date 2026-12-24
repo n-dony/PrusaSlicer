@@ -217,6 +217,15 @@ set(SLIC3R_SOURCES
     GCode/SeamPainting.hpp
     GCode/SeamScarf.cpp
     GCode/SeamScarf.hpp
+    GCode/RouteDefaults.hpp
+    GCode/RouteWalls.cpp
+    GCode/RouteWalls.hpp
+    GCode/RouteTopology.cpp
+    GCode/RouteTopology.hpp
+    GCode/RouteGeometry.cpp
+    GCode/RouteGeometry.hpp
+    GCode/RoutePlanner.cpp
+    GCode/RoutePlanner.hpp
     GCode/ModelVisibility.cpp
     GCode/ModelVisibility.hpp
     GCode/SmoothPath.cpp

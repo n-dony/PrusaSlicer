@@ -36,6 +36,16 @@ add_executable(${_TEST_NAME}_tests
     test_seam_offset_warning.cpp
     test_seam_nearest_hold.cpp
     benchmark_seams.cpp
+    route_fixtures.hpp
+    test_route_config.cpp
+    test_route_walls.cpp
+    test_route_topology.cpp
+    test_route_geometry.cpp
+    test_route_planner.cpp
+    test_route_gcode.cpp
+    test_route_prototype.cpp
+    test_route_interactions.cpp
+    test_route_matrix.cpp
 	test_gcodefindreplace.cpp
 	test_gcodewriter.cpp
 	test_cancel_object.cpp
