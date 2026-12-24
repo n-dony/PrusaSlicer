@@ -44,8 +44,10 @@ std::vector<Reason> object_refusals(const PrintObjectConfig &config)
         reasons.push_back(Reason::NearestSeam);
     const double overlap{config.continuous_route_overlap.value};
     const double taper{config.continuous_route_crossing_taper.value};
+    const double steepness{config.continuous_route_steepness.value};
     if (!(config.continuous_route_link_length.value >= 1.) || !(overlap >= 0. && overlap <= 100.) ||
-        !(config.continuous_route_ramp_length.value > 0.) || !(taper >= 0. && taper <= 100.))
+        !(config.continuous_route_ramp_length.value > 0.) || !(taper >= 0. && taper <= 100.) ||
+        !(steepness >= MinSigmoidSteepness && steepness <= MaxSigmoidSteepness))
         reasons.push_back(Reason::BadValue);
     return reasons;
 }
@@ -66,7 +68,7 @@ Shape shape_of(const PrintObjectConfig &config)
 {
     const double link{config.continuous_route_link_length.value};
     return {link, link * config.continuous_route_overlap.value / 100., config.continuous_route_ramp_length.value,
-        config.continuous_route_crossing_taper.value / 100., SigmoidSteepness};
+        config.continuous_route_crossing_taper.value / 100., config.continuous_route_steepness.value};
 }
 
 // The loop as one closed line in mm, going round clockwise or not as asked.
@@ -141,7 +143,7 @@ void plan_wall(
     }
 
     Route route{wall.loops, nullptr, to_smooth_path(built->samples, lines, layer.height), 0.,
-        built->tightest_bend, built->steepest_section};
+        built->tightest_bend};
     const auto first{std::find_if(island.entities.begin(), island.entities.end(), [&wall](const ExtrusionEntity *entity) {
         return std::find(wall.loops.begin(), wall.loops.end(), entity) != wall.loops.end();
     })};

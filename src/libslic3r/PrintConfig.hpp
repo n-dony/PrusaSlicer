@@ -772,6 +772,7 @@ PRINT_CONFIG_CLASS_DEFINE(
     ((ConfigOptionPercent,             continuous_route_overlap))
     ((ConfigOptionFloat,               continuous_route_ramp_length))
     ((ConfigOptionPercent,             continuous_route_crossing_taper))
+    ((ConfigOptionFloat,               continuous_route_steepness))
 //  ((ConfigOptionFloat,               seam_preferred_direction))
 //  ((ConfigOptionFloat,               seam_preferred_direction_jitter))
     ((ConfigOptionFloat,               slice_closing_radius))

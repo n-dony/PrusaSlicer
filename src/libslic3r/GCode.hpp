@@ -172,6 +172,8 @@ public:
     const GCodeWriter& writer() const { return m_writer; }
     PlaceholderParser& placeholder_parser() { return m_placeholder_parser_integration.parser; }
     const PlaceholderParser& placeholder_parser() const { return m_placeholder_parser_integration.parser; }
+    // The continuous routes of the last export, with their reports.
+    const GCode::Routes::Planner& routes() const { return m_routes; }
     // Process a template through the placeholder parser, collect error messages to be reported
     // inside the generated string and after the G-code export finishes.
     std::string     placeholder_parser_process(const std::string &name, const std::string &templ, unsigned int current_extruder_id, const DynamicConfig *config_override = nullptr);
@@ -321,7 +323,7 @@ private:
         double   speed;
         unsigned acceleration;
     };
-    // `slowed`: the bends or the flow changes of the route lowered the speed (D27).
+    // `slowed`: the bends of the route lowered the speed (D27).
     RouteMotion route_motion(const GCode::Routes::Route &route, bool &slowed) const;
 
     std::string extrude_smooth_path(
@@ -584,6 +586,8 @@ private:
 
     // The speed of an extrusion of this role for which the caller gives none, mm/s; 0: automatic.
     double                              speed_of_role(ExtrusionRole role) const;
+    // The print acceleration (mm/s2) of a role on the current layer; 0: none is sent.
+    double                              acceleration_of_role(ExtrusionRole role) const;
     std::string                         _extrude(const ExtrusionAttributes &attribs, const Geometry::ArcWelder::Path &path, std::string_view description, double speed, const EmitModifiers &emit_modifiers = EmitModifiers());
 
     void                                print_machine_envelope(GCodeOutputStream &file, const Print &print);

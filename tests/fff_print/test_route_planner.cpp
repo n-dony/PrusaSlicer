@@ -281,7 +281,6 @@ TEST_CASE("Routes planner: a cylinder has one route per layer from the second", 
             CHECK_FALSE(route->path.empty());
             CHECK(route->tightest_bend > 0.);
             CHECK(std::isfinite(route->tightest_bend));
-            CHECK(route->steepest_section >= 0.);
             double thickest{0.};
             for (const ExtrusionLoop *loop : island.loops)
                 for (const ExtrusionPath &path : loop->paths)
@@ -344,6 +343,8 @@ TEST_CASE("Routes planner: per-object values outside the limits", "[Routes][Plan
         {"continuous_route_ramp_length", "0"},
         {"continuous_route_crossing_taper", "101%"},
         {"continuous_route_crossing_taper", "-1%"},
+        {"continuous_route_steepness", "5"},
+        {"continuous_route_steepness", "21"},
     };
     for (const auto &[key, value] : bad) {
         INFO(key << " = " << value);

@@ -26,7 +26,7 @@ struct Route
     std::vector<const ExtrusionLoop *> members;
     const ExtrusionLoop *carrier;
     SmoothPath path;
-    double max_mm3_per_mm, tightest_bend, steepest_section;
+    double max_mm3_per_mm, tightest_bend;
 };
 
 enum class Reason {

@@ -958,6 +958,7 @@ bool PrintObject::invalidate_state_by_config_options(
             || opt_key == "continuous_route_overlap"
             || opt_key == "continuous_route_ramp_length"
             || opt_key == "continuous_route_crossing_taper"
+            || opt_key == "continuous_route_steepness"
             || opt_key == "scarf_seam_placement"
             || opt_key == "scarf_seam_only_on_smooth"
             || opt_key == "scarf_seam_start_height"

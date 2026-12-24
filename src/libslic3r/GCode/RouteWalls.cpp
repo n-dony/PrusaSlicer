@@ -13,10 +13,6 @@ namespace Slic3r::GCode::Routes {
 
 namespace {
 
-// Radians: a loop that turns by more than this at one vertex has a corner there. The corner limit of
-// STEP-04 applies within one bead width of such a vertex. A smooth curve turns far less per vertex.
-constexpr double CornerAngle{PI / 6.};
-
 struct SamplePoint
 {
     Vec2d point;
@@ -61,7 +57,9 @@ std::optional<WallIssue> issue_of(const ExtrusionLoop &loop, const double layer_
     return {};
 }
 
-// Points at every vertex and at most NeighbourSampleStep apart, marked where the loop has a corner.
+// Points at every vertex and at most NeighbourSampleStep apart, marked where the loop has a corner:
+// within one bead width of a vertex that turns by more than CornerAngle. A smooth curve turns far less
+// per vertex.
 std::vector<SamplePoint> sample(const Linesf &lines, const std::vector<double> &widths)
 {
     std::vector<SamplePoint> samples;
