@@ -6,8 +6,14 @@
 // Continuous routes: the plan of One crossing (STEP-21). Owner: stream F (round 2).
 namespace Slic3r::GCode::Routes {
 
-// Stream F writes; the Lead calls it from the planner when merging round 2. With 2 loops it returns
-// what half_loops() returns (FINDING-14). Refuses everything until it is written.
+// One crossing (route C of the prototype). The path starts on the loop beside the external at the
+// offset, enters the external at the wall coordinate 0 (the joint of half_loops()), laps it, comes back
+// to the offset and prints the other loops one lap each, joined there by parallel links, ending on the
+// innermost one. So the loops are crossed at one place only, the external joint. The plan has end ramps:
+// `start` and `end` are the places of their middles, both at the offset, and each reaches half a link
+// beyond. NoRoom if the offset is closer to 0 than half the overlap and half of the two links that would
+// meet on the loop beside the external, or if two links would meet elsewhere: nothing is moved.
+// With 2 loops there is no other link: the plan is that of half_loops(), without end ramps.
 PlanResult one_crossing(const Request &request);
 
 } // namespace Slic3r::GCode::Routes

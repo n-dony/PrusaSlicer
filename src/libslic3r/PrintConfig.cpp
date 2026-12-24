@@ -3478,11 +3478,12 @@ void PrintConfigDef::init_fff_params()
     def->category = L("Layers and Perimeters");
     def->tooltip = L("Prints all perimeters of a wall as one unbroken extrusion per layer, always advancing the same way "
                      "round, at one speed.\n"
-                     "Only 'Half loops' is built so far. 'One crossing' and 'Half height' print the object with "
-                     "normal perimeters, and no warning says that they are missing.\n"
+                     "'Half height' is not built yet: it prints the object with normal perimeters, and no warning "
+                     "says that it is missing.\n"
                      "Off: normal perimeters.\n"
                      "Half loops: full layer height, the path changes perimeter by crossing its own earlier pass.\n"
-                     "One crossing (not built yet): the external perimeter is joined to the others at a single place.\n"
+                     "One crossing: the external perimeter is joined to the others at a single place, and the internal "
+                     "perimeters follow one another at the offset. With two perimeters it is the same as Half loops.\n"
                      "Half height (not built yet): the internal perimeters in the lower half of the layer, a ramp up, "
                      "the external perimeter in one pass of full height, the internal perimeters in the upper half, "
                      "then infill.\n"
@@ -3503,7 +3504,7 @@ void PrintConfigDef::init_fff_params()
     def->set_enum<ContinuousRoute>({
         { "off",            L("Off") },
         { "half_loops",     L("Half loops") },
-        { "one_crossing",   L("One crossing (not built)") },
+        { "one_crossing",   L("One crossing") },
         { "half_height",    L("Half height (not built)") }
     });
     // Wider than the default drop-down, so that "(not built)" is not cut off.
