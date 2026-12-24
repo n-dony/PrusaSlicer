@@ -68,6 +68,13 @@ public:
         std::optional<std::size_t> sub_pass = std::nullopt
     ) const;
 
+    // Continuous routes: stream D writes, stream E calls (STEP-15, D28). Where the user has painted the
+    // seam of this external loop, or nothing where it is not painted. The parameters are those of
+    // place_seam(). Returns nothing until it is written.
+    std::optional<Point> painted_seam(
+        const Layer *layer, const PrintRegion *region, const ExtrusionLoop &loop, bool flipped
+    ) const;
+
     // What the internal seam offset could not avoid, for every object planned by init(), in its order.
     // The starts of the `joined` loops are left out. The objects must be as init() saw them.
     std::vector<std::pair<const PrintObject *, Offset::Report>> offset_reports(const Offset::Joined &joined) const;

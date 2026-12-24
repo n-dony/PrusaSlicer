@@ -112,6 +112,7 @@ bool has(const std::string &message, const std::string &part) { return message.f
 
 } // namespace
 
+// Stream A updates this case with STEP-11: it relies on where the plain laps of STEP-05 end.
 TEST_CASE("Routes with the seam offset: a route joins its external at the planned seam", "[Routes][SeamOffset]")
 {
     // The wall is thin at the seam of the contour: the seam plan walks through to the hole and puts its
@@ -124,7 +125,7 @@ TEST_CASE("Routes with the seam offset: a route joins its external at the planne
     const Seams::Placer placer{placer_of(planned->print)};
     const Seams::Placer plain_placer{placer_of(plain->print)};
     Planner planner;
-    planner.init(planned->print.objects(), placer, planned->print.config(), []() {});
+    planner.init(planned->print, placer, planned->print.config(), []() {});
 
     for (std::size_t layer = 1; layer < planned->print.objects().front()->layers().size(); ++layer) {
         for (const bool hole : {false, true}) {

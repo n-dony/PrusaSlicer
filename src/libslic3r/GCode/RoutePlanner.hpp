@@ -11,6 +11,7 @@
 #include <vector>
 
 #include "libslic3r/ExtrusionEntity.hpp"
+#include "libslic3r/GCode/RouteFallback.hpp"
 #include "libslic3r/GCode/SmoothPath.hpp"
 #include "libslic3r/Print.hpp"
 
@@ -29,24 +30,26 @@ struct Route
     double max_mm3_per_mm, tightest_bend;
 };
 
-enum class Reason {
-    NoOffset, NearestSeam, BadValue, TwoExternalsOnly, NotNested, Overhang, NoRoom, Corner, StrictNotMet,
-    Combined, SubLayers, FuzzySkin, InfillFirst, HalfTooThin, NearbyMaterial
-};
-
+// What the planner and the export counted in one object. The warnings of STEP-18 (RouteWarnings) read
+// it; Planner fills it.
 struct Report
 {
-    std::map<Reason, std::pair<std::size_t, double>> normal; // layers, first z
-    std::size_t routed_layers{}, slowed_layers{}, lined_up_layers{};
+    // Layers and first z of each reason. StrictNotMet is that of the protection (STEP-17).
+    std::map<Reason, std::pair<std::size_t, double>> normal;
+    std::size_t routed_layers{};
+    std::size_t slowed_layers{}; // D27, counted by count_slowed() during the export
+    // Layers with a route that is kept although all its joints line up (STEP-17, default protection).
+    std::size_t lined_up_layers{};
 };
 
 class Planner
 {
 public:
-    // Plans the routes of all objects and forgets those of an earlier call. `seam_placer` must have
-    // been initialized with the same objects. The routes hold pointers to the loops of the objects.
+    // Plans the routes of all objects of `print` and forgets those of an earlier call. `seam_placer`
+    // must have been initialized with the same objects. The routes hold pointers to the loops of the
+    // objects. `config` is that of the print, or what a test changed of it.
     void init(
-        SpanOfConstPtrs<PrintObject> objects,
+        const Print &print,
         const Seams::Placer &seam_placer,
         const PrintConfig &config,
         const std::function<void()> &throw_if_canceled

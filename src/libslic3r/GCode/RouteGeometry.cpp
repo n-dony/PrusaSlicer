@@ -562,7 +562,7 @@ std::optional<Built> build(
         const auto on_target = [&way](const Station &at) { return way->walks_from ? at.partner : at.walk; };
 
         // Length of the link in the wall coordinate.
-        const double span{shape.link * length / ((source.length() + target.length()) / 2.)};
+        const double span{on_external(shape.link, length, source.length(), target.length())};
         const double exit{source.wrap(on_source(way->stations.front()))};
         if (!follow_to(link.at, place(link.from, link.at), exit, link.at - span / 2.))
             return std::nullopt;

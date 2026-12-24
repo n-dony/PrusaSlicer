@@ -140,7 +140,7 @@ struct Planned
     {
         placer = Seams::Placer{};
         placer.init(print.objects(), Seams::Placer::get_params(print.full_print_config()), []() {});
-        planner.init(print.objects(), placer, config, []() {});
+        planner.init(print, placer, config, []() {});
     }
 };
 
@@ -403,6 +403,7 @@ TEST_CASE("Routes planner: walls that cannot take a route", "[Routes][Planner]")
     }
 }
 
+// Stream A updates this case with STEP-11: it relies on where the plain laps of STEP-05 end.
 TEST_CASE("Routes planner: the path ends on the external at the seam", "[Routes][Planner]")
 {
     const std::vector<Items> seams{
