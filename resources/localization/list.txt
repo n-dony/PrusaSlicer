@@ -9,6 +9,7 @@ src/libslic3r/Format/SLAArchiveFormatRegistry.cpp
 src/libslic3r/GCode/GCodeProcessor.cpp
 src/libslic3r/GCode/PostProcessor.cpp
 src/libslic3r/GCode.cpp
+src/libslic3r/GCode/RouteWarnings.cpp
 src/libslic3r/miniz_extension.cpp
 src/libslic3r/Preset.cpp
 src/libslic3r/Print.cpp

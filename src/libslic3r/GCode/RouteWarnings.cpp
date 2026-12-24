@@ -17,9 +17,6 @@ namespace {
 std::string not_built_line(const ContinuousRoute route)
 {
     switch (route) {
-    case ContinuousRoute::OneCrossing:
-        return _u8L("Continuous route: 'One crossing' is not built yet. All walls are printed normally. "
-                    "'Half loops' can be used instead.");
     case ContinuousRoute::HalfHeight:
         return _u8L("Continuous route: 'Half height' is not built yet. All walls are printed normally. "
                     "'Half loops' can be used instead.");
