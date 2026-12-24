@@ -50,10 +50,14 @@ struct PlanResult
     Refusal refusal{Refusal::None};
 };
 
-// Temporary, removed by STEP-10. Stub: no plan.
+// Temporary, removed by STEP-10: one lap per loop from the innermost outwards, joined by Plain links at
+// the external seam. No joint rule, no crossing, no offset.
 PlanResult plain_laps(const Request &request);
 
-// Stub: every plan is invalid.
+// Each loop is covered exactly once per level it is printed on (once at full height, or once in each
+// half), each pair of neighbours is joined by a link, `at` increases strictly, and the path ends at the
+// wall coordinate where it began (not asked of a plan with end ramps). `length` is that of the
+// reference external. `why` gets the first rule that is broken.
 bool is_valid(const Plan &plan, std::size_t loops, double length, std::string *why = nullptr);
 
 } // namespace Slic3r::GCode::Routes
