@@ -950,6 +950,8 @@ bool PrintObject::invalidate_state_by_config_options(
             || opt_key == "seam_rotation_drift"
             || opt_key == "seam_rotation_hole_offset"
             || opt_key == "seam_rotation_sublayers"
+            || opt_key == "internal_seam_offset"
+            || opt_key == "internal_seam_offset_holes"
             || opt_key == "scarf_seam_placement"
             || opt_key == "scarf_seam_only_on_smooth"
             || opt_key == "scarf_seam_start_height"

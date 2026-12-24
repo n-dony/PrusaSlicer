@@ -205,6 +205,12 @@ set(SLIC3R_SOURCES
     GCode/SeamRear.hpp
     GCode/SeamRotating.cpp
     GCode/SeamRotating.hpp
+    GCode/SeamOffset.cpp
+    GCode/SeamOffset.hpp
+    GCode/SeamOffsetPlan.cpp
+    GCode/SeamOffsetPlan.hpp
+    GCode/SeamNearestHold.cpp
+    GCode/SeamNearestHold.hpp
     GCode/SeamRandom.cpp
     GCode/SeamRandom.hpp
     GCode/SeamPainting.cpp

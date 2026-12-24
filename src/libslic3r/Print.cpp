@@ -513,6 +513,8 @@ std::string Print::validate(std::vector<std::string>* warnings) const
         return _u8L("Avoid crossing perimeters option and avoid crossing curled overhangs option cannot be both enabled together.");
     }    
 
+    // internal_seam_offset is not rejected with Spiral vase: the seam code is bypassed there (as for the rotating
+    // seam), so the offset is simply ignored.
     if (m_config.spiral_vase) {
         size_t total_copies_count = 0;
         for (const PrintObject *object : m_objects)

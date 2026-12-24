@@ -24,6 +24,17 @@ add_executable(${_TEST_NAME}_tests
     test_seam_rotating.cpp
     test_seam_random.cpp
     test_seam_scarf.cpp
+    seam_offset_fixtures.hpp
+    test_seam_offset.cpp
+    test_seam_offset_combined.cpp
+    test_seam_offset_config.cpp
+    test_seam_offset_gcode.cpp
+    test_seam_offset_matrix.cpp
+    test_seam_offset_plan.cpp
+    test_seam_offset_rotating.cpp
+    test_seam_offset_starts.cpp
+    test_seam_offset_warning.cpp
+    test_seam_nearest_hold.cpp
     benchmark_seams.cpp
 	test_gcodefindreplace.cpp
 	test_gcodewriter.cpp
