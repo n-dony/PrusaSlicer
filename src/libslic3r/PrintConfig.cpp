@@ -3415,6 +3415,7 @@ void PrintConfigDef::init_fff_params()
                      "Open perimeters and gap fill are not controlled. The offset is ignored in Spiral vase mode.");
     def->sidetext = L("mm or %");
     def->min = 0;
+    def->max_literal = 50;
     def->mode = comAdvanced;
     def->set_default_value(new ConfigOptionFloatOrPercent(0., false));
 

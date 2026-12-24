@@ -1492,6 +1492,8 @@ void TabPrint::build()
         optgroup->append_single_option_line("seam_gap_distance", category_path + "seam-gap-distance");
         optgroup->append_single_option_line("staggered_inner_seams", category_path + "staggered-inner-seams");
         optgroup->append_single_option_line("staggered_inner_seams_mode");
+        optgroup->append_single_option_line("internal_seam_offset");
+        optgroup->append_single_option_line("internal_seam_offset_holes");
         optgroup->append_single_option_line("seam_rotation_define_by");
         optgroup->append_single_option_line("seam_rotation_count");
         optgroup->append_single_option_line("seam_rotation_step");
