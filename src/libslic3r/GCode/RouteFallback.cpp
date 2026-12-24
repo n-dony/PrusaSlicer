@@ -128,8 +128,9 @@ double speed_before_bends(const Wall &wall, const FullPrintConfig &config, const
     return speed;
 }
 
-// D12: dynamic overhang speed or fan would slow a loop below the route's speed, or raise its fan, for
-// more than MaxOverhangLength in one stretch. A route does neither.
+// D12: dynamic overhang speed would slow a loop by OverhangSlowdownTolerance of the route's speed or
+// more, or dynamic fan would raise its fan, for more than MaxOverhangLength in one stretch. A route does
+// neither.
 bool overhang_speed_or_fan_acts(const Wall &wall, const Layer &layer, const PrintRegion &region)
 {
     const PrintConfig &print_config{layer.object()->print()->config()};
@@ -170,7 +171,8 @@ bool overhang_speed_or_fan_acts(const Wall &wall, const Layer &layer, const Prin
                     float(speed), std::nullopt)};
                 // -1: that option is off. The fan of a supported line is 0 here, and G-code takes whole
                 // percents.
-                acts = (result.print_speed >= 0.f && result.print_speed < float(speed) - float(EPSILON)) ||
+                acts = (result.print_speed >= 0.f &&
+                           result.print_speed <= float(speed * (1. - OverhangSlowdownTolerance))) ||
                     int(result.fan_speed) > 0;
             }
             pieces.emplace_back(unscaled(path.length()), acts);

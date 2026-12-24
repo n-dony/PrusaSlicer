@@ -26,6 +26,10 @@ constexpr double MinSigmoidSteepness = 6.;
 constexpr double MaxSigmoidSteepness = 20.;
 // D13, mm: longest stretch of the external centre line outside the layer below (judgement, not measured).
 constexpr double MaxOverhangLength = 1.;
+// D12, share of the route speed: dynamic overhang speeds that would slow a loop by less than this do not
+// refuse its wall. Arachne puts the perimeters of a vertical hole a hair outside the supported distance,
+// about 2 % slower, which would leave every such hole without a route. A raised fan has no allowance.
+constexpr double OverhangSlowdownTolerance = 0.05;
 // D24, mm: diameter of the flat of the nozzle, assumed until the owner measures his.
 constexpr double NozzleFlatDiameter = 1.;
 // D24, mm: margin of the distance to finished material (judgement, not measured).
