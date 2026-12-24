@@ -1503,6 +1503,15 @@ void TabPrint::build()
         optgroup->append_single_option_line("seam_rotation_hole_offset");
         optgroup->append_single_option_line("seam_rotation_sublayers");
 
+        optgroup = page->new_optgroup(L("Continuous route"));
+        optgroup->append_single_option_line("continuous_route");
+        optgroup->append_single_option_line("continuous_route_protection");
+        optgroup->append_single_option_line("continuous_route_link_length");
+        optgroup->append_single_option_line("continuous_route_overlap");
+        optgroup->append_single_option_line("continuous_route_ramp_length");
+        optgroup->append_single_option_line("continuous_route_crossing_taper");
+        optgroup->append_single_option_line("continuous_route_steepness");
+
         optgroup = page->new_optgroup(L("Scarf seam"));
         const std::string scarf_seam_path{"seam-position_151069#"};
         optgroup->append_single_option_line("scarf_seam_placement", scarf_seam_path + "scarf-joint-placement");
