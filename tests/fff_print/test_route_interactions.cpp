@@ -225,7 +225,7 @@ struct RouteUnderTest
 const std::vector<RouteUnderTest> built_routes{
     {"half_loops", true},
     {"one_crossing", true},
-    {"half_height", false, true},
+    {"half_height", true, true},
 };
 
 // A tube: outer radius, wall and height in mm.

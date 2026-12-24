@@ -625,7 +625,7 @@ bool check_route(
         if (inner + 1 == external || hole_joint) {
             const double centre{hole_joint ? hole_place : 0.};
             const std::size_t a{hole_joint ? 0 : external}, b{hole_joint ? 1 : external - 1};
-            if (c.route == HalfHeight) {
+            if (c.route == HalfHeight && !hole_joint) {
                 const double onto{on_reference(link, a, b)};
                 return {centre - onto / 2., centre + DefaultRampLength + onto / 2.};
             }
@@ -855,6 +855,23 @@ Seen check_case(const Case &c)
                         const double width{(width_of(*entities[i]) + width_of(*entities[k])) / 2.};
                         wall_left = shapes[k].near(shapes[i].at_arc(arc)).distance <= NeighbourMaxDistance * width;
                     }
+        }
+        // Two loops with gap fill between them are one wall as well, though they are further apart than that.
+        for (const LayerRegion *region : object.layers()[layer]->regions()) {
+            const ExtrusionEntityCollection fills{region->fills().flatten()};
+            for (const ExtrusionEntity *fill : fills.entities) {
+                if (wall_left || layer == 0 || fill->role() != ExtrusionRole::GapFill)
+                    continue;
+                const Line2 gap{points_of(*fill)};
+                for (double arc{0.}; arc < gap.length() && !wall_left; arc += 0.25) {
+                    std::size_t beside{0};
+                    for (std::size_t i = 0; i < entities.size(); ++i)
+                        beside += planned.planner.find(entities[i]) == nullptr &&
+                            dynamic_cast<const ExtrusionLoop *>(entities[i]) != nullptr &&
+                            shapes[i].near(gap.at_arc(arc)).distance <= NeighbourMaxDistance * width_of(*entities[i]);
+                    wall_left = beside >= 2;
+                }
+            }
         }
         if (wall_left || (c.offset == None && layer > 0 && !off_moves[layer].empty()))
             normal.push_back(layer);
