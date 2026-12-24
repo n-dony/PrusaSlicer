@@ -3461,11 +3461,14 @@ void PrintConfigDef::init_fff_params()
     def->category = L("Layers and Perimeters");
     def->tooltip = L("Prints all perimeters of a wall as one unbroken extrusion per layer, always advancing the same way "
                      "round, at one speed.\n"
+                     "Only 'Half loops' is built so far. 'One crossing' and 'Half height' print the object with "
+                     "normal perimeters, and no warning says that they are missing.\n"
                      "Off: normal perimeters.\n"
                      "Half loops: full layer height, the path changes perimeter by crossing its own earlier pass.\n"
-                     "One crossing: the external perimeter is joined to the others at a single place.\n"
-                     "Half height: the internal perimeters in the lower half of the layer, a ramp up, the external "
-                     "perimeter in one pass of full height, the internal perimeters in the upper half, then infill.\n"
+                     "One crossing (not built yet): the external perimeter is joined to the others at a single place.\n"
+                     "Half height (not built yet): the internal perimeters in the lower half of the layer, a ramp up, "
+                     "the external perimeter in one pass of full height, the internal perimeters in the upper half, "
+                     "then infill.\n"
                      "A route needs 'Internal seam offset' above 0; with 0 the object is printed normally. The slicer "
                      "never changes the offset.\n"
                      "Printed normally: the first layer (also on a raft), walls with a single perimeter, bridges and "
@@ -3478,15 +3481,17 @@ void PrintConfigDef::init_fff_params()
                      "the wall, and perimeters printed before infill.\n"
                      "Gap fill and open perimeters are printed as usual, outside the route. A warning gives the reason "
                      "when a wall is printed normally; the first layer and single perimeters are not reported.\n"
-                     "Inside a route the speed is the lowest of its perimeter speeds, lowered further for bends and flow "
-                     "changes; acceleration and temperature offset are those of the external perimeter. Scarf seams and "
-                     "arc fitting are not used.");
+                     "Inside a route the speed is the lowest of its perimeter speeds, lowered further for bends; "
+                     "acceleration and temperature offset are those of the external perimeter. Scarf seams and arc "
+                     "fitting are not used.");
     def->set_enum<ContinuousRoute>({
         { "off",            L("Off") },
         { "half_loops",     L("Half loops") },
-        { "one_crossing",   L("One crossing") },
-        { "half_height",    L("Half height") }
+        { "one_crossing",   L("One crossing (not built)") },
+        { "half_height",    L("Half height (not built)") }
     });
+    // Wider than the default drop-down, so that "(not built)" is not cut off.
+    def->width = 22;
     def->mode = comAdvanced;
     def->set_default_value(new ConfigOptionEnum<ContinuousRoute>(ContinuousRoute::Off));
 
@@ -3536,7 +3541,8 @@ void PrintConfigDef::init_fff_params()
     def->label = L("Continuous route: ramp length");
     def->category = L("Layers and Perimeters");
     def->tooltip = L("Half height only: length of the straight ramp on which the nozzle rises to the full layer height "
-                     "while extruding. Above 0.");
+                     "while extruding. Above 0.\n"
+                     "Half height is not built yet, so this setting has no effect for now.");
     def->sidetext = L("mm");
     def->min = 0;
     def->mode = comAdvanced;

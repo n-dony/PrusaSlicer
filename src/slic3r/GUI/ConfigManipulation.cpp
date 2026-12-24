@@ -330,6 +330,21 @@ void ConfigManipulation::toggle_print_fff_options(DynamicPrintConfig* config)
         toggle_field("staggered_inner_seams", have_perimeters && !offset_on);
         toggle_field("staggered_inner_seams_mode", have_perimeters && !offset_on && config->opt_bool("staggered_inner_seams"));
     }
+    {
+        const bool          can_route = have_perimeters && !config->opt_bool("spiral_vase");
+        const ContinuousRoute route   = config->opt_enum<ContinuousRoute>("continuous_route");
+        const bool          route_on  = can_route && route != ContinuousRoute::Off;
+        toggle_field("continuous_route", can_route);
+        // The overlap stays enabled in Half height: thin walls will use it for the hole's joint.
+        for (auto el : { "continuous_route_protection", "continuous_route_link_length", "continuous_route_overlap",
+                         "continuous_route_steepness" })
+            toggle_field(el, route_on);
+        toggle_field("continuous_route_ramp_length", route_on && route == ContinuousRoute::HalfHeight);
+        // In One crossing the taper has no effect when the path overlaps its start.
+        toggle_field("continuous_route_crossing_taper",
+                     route_on && !(route == ContinuousRoute::OneCrossing &&
+                                   config->option<ConfigOptionPercent>("continuous_route_overlap")->value > 0));
+    }
     toggle_field("reverse_internal_perimeters_at", have_perimeters && config->opt_bool("reverse_internal_perimeters"));
 
     for (size_t i = 0; i < 4; i++) {
