@@ -3423,9 +3423,11 @@ void PrintConfigDef::init_fff_params()
     def->tooltip = L("Distance, measured along the print direction, between the external seam and the seam of the "
                      "next perimeter. Perimeters alternate through the wall: 0, offset, 0, offset, and so on. "
                      "A percentage refers to the length of the loop being placed and must be below 100%; 50% puts "
-                     "the seam on the opposite side.\n"
+                     "the seam on the opposite side. A length longer than a loop wraps around it.\n"
                      "0 turns the offset off. An offset above 0 replaces 'Staggered inner seams'. A value without % is in mm.\n"
                      "With the offset on and 'Nearest', the external seam stays where the layer below had it.\n"
+                     "With 'Rotating', set 'Advance seam per' to 'Combine group': a seam that moves inside a combine group "
+                     "or between external sub-layers can meet a combined perimeter.\n"
                      "The slicer never changes the offset: if seams still touch, or a seam falls on an overhang or a "
                      "painted blocker, it is kept and a warning is issued.\n"
                      "Open perimeters and gap fill are not controlled. The offset is ignored in Spiral vase mode.");
@@ -3441,13 +3443,16 @@ void PrintConfigDef::init_fff_params()
     def->tooltip = L("Seam on holes when 'Internal seam offset' is above 0. It replaces the Rotating seam option of the same name.\n"
                      "Thin wall (the perimeters around the contour and around the hole meet, with no infill in "
                      "between) - the seam of the hole's external perimeter:\n"
-                     "Alternate: takes its turn in the alternation through the wall.\n"
+                     "Alternate: takes its turn in the alternation through the wall. With an even number of internal "
+                     "perimeters this puts the hole's visible seam at the offset, not in line with the contour's seam.\n"
                      "Same as outer: at the external seam of the contour.\n"
                      "Opposite: half of the hole's loop away from the external seam of the contour.\n"
                      "A painted seam enforcer on the hole wins over this option.\n"
                      "Wall with infill: the hole side is placed on its own, its external seam by the seam position "
                      "setting. This option then acts only with the Rotating seam position: Alternate and Same as "
-                     "outer put the hole's seam at the angle of the contour's seam, Opposite adds 180°.");
+                     "outer put the hole's seam at the angle of the contour's seam, Opposite adds 180°.\n"
+                     "Classic perimeter generator: where a wider gap fill keeps the two external perimeters of a wall "
+                     "apart, the two sides are placed separately, as in a wall with infill.");
     def->set_enum<InternalSeamOffsetHoles>({
         { "alternate",  L("Alternate") },
         { "same",       L("Same as outer") },

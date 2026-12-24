@@ -16,6 +16,7 @@
 #include "libslic3r/GCode/SeamRear.hpp"
 #include "libslic3r/GCode/SeamRotating.hpp"
 #include "libslic3r/GCode/SeamRandom.hpp"
+#include "libslic3r/GCode/SeamNearestHold.hpp"
 #include "libslic3r/GCode/ModelVisibility.hpp"
 #include "libslic3r/GCode/SeamGeometry.hpp"
 
@@ -119,7 +120,10 @@ ObjectSeams precalculate_seams(
             break;
         }
         case spNearest: {
-            // Do not precalculate anything.
+            // Only objects with the internal seam offset on get here: their seam is held from layer to layer.
+            result[print_object] = NearestHold::get_object_seams(
+                std::move(layer_perimeters), params.max_distance, params.max_nearest_detour
+            );
             break;
         }
         }
@@ -183,7 +187,9 @@ void Placer::init(
     ObjectLayerPerimeters perimeters_for_precalculation;
 
     for (auto &[print_object, layer_perimeters] : perimeters) {
-        if (print_object->config().seam_position.value == spNearest) {
+        // With the offset off, nearest is chosen during the export, from the nozzle position.
+        if (print_object->config().seam_position.value == spNearest &&
+            !Offset::Settings::from_config(print_object->config()).enabled) {
             this->perimeters_per_layer[print_object] = std::move(layer_perimeters);
         } else {
             perimeters_for_precalculation[print_object] = std::move(layer_perimeters);
@@ -192,7 +198,19 @@ void Placer::init(
 
     this->params = params;
     this->rotating_pass_seams.clear();
+    this->planned_seams.clear();
+    this->reports.clear();
     this->seams_per_object = precalculate_seams(params, std::move(perimeters_for_precalculation), throw_if_canceled, &this->rotating_pass_seams);
+
+    for (const PrintObject *print_object : objects) {
+        const Offset::Settings offset{Offset::Settings::from_config(print_object->config())};
+        // Spiral vase bypasses the seam code.
+        if (offset.enabled && !print_object->print()->config().spiral_vase.value) {
+            Offset::ReportWithout report_without;
+            this->planned_seams.merge(this->plan_seams(*print_object, offset, throw_if_canceled, report_without));
+            this->reports.emplace_back(print_object, std::move(report_without));
+        }
+    }
 
     BOOST_LOG_TRIVIAL(debug) << "SeamPlacer: init: end";
 }
@@ -646,6 +664,54 @@ boost::variant<Point, Scarf::Scarf> finalize_seam_position(
     return scaled(loop_point);
 }
 
+// The seam of a loop which the internal seam offset plan starts at `target`, a point on the loop, instead of
+// at the method's seam. A scarf reaches its full height there. The target is never moved.
+static boost::variant<Point, Scarf::Scarf> finalize_planned_seam(
+    const ExtrusionLoop &loop,
+    const PrintRegion &region,
+    const Perimeters::Perimeter &perimeter,
+    const Vec2d &target,
+    const bool flipped,
+    const bool thick_bridges,
+    const std::optional<double> min_seam_gap_rad
+) {
+    const Point target_point{scaled(target)};
+    const LoopWallRole wall_role{loop_wall_role(loop)};
+    if (perimeter.positions.empty() ||
+        (wall_role == LoopWallRole::Inner && !region.config().scarf_seam_on_inner_perimeters)) {
+        return target_point;
+    }
+
+    const Polygon loop_polygon{Geometry::to_polygon(loop)};
+    const SeamChoice seam_choice{Perimeters::project_point_to_perimeter(target, perimeter)};
+    if (!scarf_allowed(
+            region, seam_choice, perimeter, wall_role, loop_polygon.is_counter_clockwise(), thick_bridges,
+            min_seam_gap_rad
+        )) {
+        return target_point;
+    }
+
+    Scarf::Scarf scarf{};
+    scarf.entire_loop = region.config().scarf_seam_entire_loop;
+    scarf.max_segment_length = region.config().scarf_seam_max_segment_length;
+    scarf.start_height = std::min(region.config().scarf_seam_start_height.get_abs_value(1.0), 1.0);
+    const double length{region.config().scarf_seam_length.value};
+    if (!scarf.entire_loop && length >= unscaled(loop_polygon.length())) {
+        return target_point;
+    }
+
+    // Line indices of the loop polygon are the point indices of the loop paths.
+    const AABBTreeLines::LinesDistancer<Linef> distancer{to_unscaled_linesf({ExPolygon{loop_polygon}})};
+    const auto [distance, line_index, projected]{distancer.distance_from_lines_extra<false>(target)};
+    scarf.end_point = target_point;
+    scarf.end_point_previous_index = line_index;
+    // Back along the loop itself, against the print direction.
+    scarf.start_point = scarf.entire_loop ?
+        target_point :
+        Point{scaled(Offset::place_on_loop(distancer, target, -length, flipped).point)};
+    return scarf;
+}
+
 std::pair<SeamChoice, std::size_t> place_seam_near(
     const std::vector<Perimeters::BoundedPerimeter> &layer_perimeters,
     const ExtrusionLoop &loop,
@@ -676,6 +742,109 @@ std::pair<SeamChoice, std::size_t> place_seam_near(
         Seams::choose_seam_point(layer_perimeters[choice_index].perimeter, nearest)};
 
     return {nearest_choice, choice_index};
+}
+
+// The smallest gap of rotating seams, which limits the scarf length.
+static std::optional<double> min_seam_gap(const PrintObject &print_object)
+{
+    if (print_object.config().seam_position.value != spRotating) {
+        return std::nullopt;
+    }
+    return Rotating::min_seam_gap_rad(Rotating::Params::from_config(print_object.config()));
+}
+
+const std::vector<SeamChoice> *Placer::sub_pass_choices(
+    const PrintObject *print_object, const std::size_t layer_index, const std::optional<std::size_t> sub_pass
+) const {
+    if (!sub_pass.has_value()) {
+        return nullptr;
+    }
+    const auto table = this->rotating_pass_seams.find(print_object);
+    if (table != this->rotating_pass_seams.end() && layer_index < table->second.size() &&
+        *sub_pass < table->second[layer_index].size() &&
+        table->second[layer_index][*sub_pass].size() == this->seams_per_object.at(print_object)[layer_index].size()) {
+        return &table->second[layer_index][*sub_pass];
+    }
+    return nullptr;
+}
+
+Offset::SeamTable Placer::plan_seams(
+    const PrintObject &print_object,
+    const Offset::Settings &settings,
+    const std::function<void(void)> &throw_if_canceled,
+    Offset::ReportWithout &report_without
+) const {
+    const std::vector<std::vector<SeamPerimeterChoice>> &seams{this->seams_per_object.at(&print_object)};
+    const bool thick_bridges{print_object.config().thick_bridges.value};
+    const std::optional<double> min_gap{min_seam_gap(print_object)};
+
+    // The seam data entry closest to the loop among those of its kind, contour or hole, or among all of them
+    // if there is none. The 2-or-3 perimeter rule of place_seam() is not used.
+    const auto match = [&seams](const std::size_t layer, const Offset::Bead &bead) -> const SeamPerimeterChoice * {
+        if (layer >= seams.size()) {
+            return nullptr;
+        }
+        std::vector<const SeamPerimeterChoice *> entries;
+        BoundingBoxes boxes;
+        for (const bool same_kind : {true, false}) {
+            for (const SeamPerimeterChoice &entry : seams[layer]) {
+                if (!entry.perimeter.positions.empty() &&
+                    (!same_kind || entry.perimeter.is_hole == !bead.contour_side)) {
+                    entries.push_back(&entry);
+                    boxes.push_back(entry.bounding_box);
+                }
+            }
+            if (!entries.empty()) {
+                break;
+            }
+        }
+        if (entries.empty()) {
+            return nullptr;
+        }
+        const BoundingBox box{Geometry::to_polygon(*bead.loop).bounding_box()};
+        return entries[Geometry::pick_closest_bounding_box(box, boxes).first];
+    };
+
+    Offset::Callbacks callbacks;
+    callbacks.method_seam = [&](const std::size_t layer, const Offset::Bead &bead, const PrintRegion &region,
+                                const std::optional<std::size_t> sub_pass) -> std::optional<Offset::MethodSeam> {
+        const SeamPerimeterChoice *entry{match(layer, bead)};
+        if (entry == nullptr) {
+            return std::nullopt;
+        }
+        const std::vector<SeamChoice> *pass_choices{this->sub_pass_choices(&print_object, layer, sub_pass)};
+        const SeamChoice &choice{
+            pass_choices != nullptr ? (*pass_choices)[entry - seams[layer].data()] : entry->choice};
+        boost::variant<Point, Scarf::Scarf> seam{finalize_seam_position(
+            *bead.loop, &region, choice, entry->perimeter, false, false, bead.flipped, thick_bridges, min_gap
+        )};
+        // The place of a scarf seam is where it reaches the full height.
+        const Point *point{boost::get<Point>(&seam)};
+        const Vec2d place{unscaled(point != nullptr ? *point : boost::get<Scarf::Scarf>(seam).end_point)};
+        const std::vector<Perimeters::PointType> &types{entry->perimeter.point_types};
+        const bool painted{std::find(types.begin(), types.end(), Perimeters::PointType::enforcer) != types.end()};
+        return Offset::MethodSeam{std::move(seam), place, painted, &entry->perimeter};
+    };
+    callbacks.finalize = [&](const std::size_t layer, const Offset::Bead &bead, const PrintRegion &region,
+                             const Offset::LoopPoint &at) -> boost::variant<Point, Scarf::Scarf> {
+        const SeamPerimeterChoice *entry{match(layer, bead)};
+        if (entry == nullptr) {
+            return Point{scaled(at.point)};
+        }
+        return finalize_planned_seam(
+            *bead.loop, region, entry->perimeter, at.point, bead.flipped, thick_bridges, min_gap
+        );
+    };
+
+    return Offset::plan_object(print_object, settings, callbacks, throw_if_canceled, nullptr, &report_without);
+}
+
+std::vector<std::pair<const PrintObject *, Offset::Report>> Placer::offset_reports(const Offset::Joined &joined) const
+{
+    std::vector<std::pair<const PrintObject *, Offset::Report>> result;
+    for (const auto &[print_object, report_without] : this->reports)
+        result.emplace_back(print_object, report_without(joined));
+    return result;
 }
 
 int get_perimeter_count(const Layer *layer){
@@ -719,15 +888,22 @@ boost::variant<Point, Scarf::Scarf> Placer::place_seam(
     assert(layer->id() >= po->slicing_parameters().raft_layers());
     const size_t layer_index = layer->id() - po->slicing_parameters().raft_layers();
 
-    const bool thick_bridges{po->config().thick_bridges.value};
-    const bool staggered_inner_seams{po->config().staggered_inner_seams.value};
-    const bool half_loop{po->config().staggered_inner_seams_mode.value == sismHalfLoop};
-    std::optional<double> min_gap;
-    if (po->config().seam_position.value == spRotating) {
-        min_gap = Rotating::min_seam_gap_rad(Rotating::Params::from_config(po->config()));
+    // With the internal seam offset on the seams are planned in init().
+    const bool offset_is_on{Offset::Settings::from_config(po->config()).enabled};
+    if (offset_is_on) {
+        assert(flipped == Offset::prints_reversed(loop, po->print()->config().prefer_clockwise_movements.value));
+        if (const auto planned{this->planned_seams.find(&loop)}; planned != this->planned_seams.end()) {
+            return planned->second;
+        }
+        // A loop without a place, as one which is no longer closed, gets the method's seam without stagger.
     }
 
-    if (po->config().seam_position.value == spNearest) {
+    const bool thick_bridges{po->config().thick_bridges.value};
+    const bool staggered_inner_seams{!offset_is_on && po->config().staggered_inner_seams.value};
+    const bool half_loop{po->config().staggered_inner_seams_mode.value == sismHalfLoop};
+    const std::optional<double> min_gap{min_seam_gap(*po)};
+
+    if (po->config().seam_position.value == spNearest && !offset_is_on) {
         const std::vector<Perimeters::BoundedPerimeter> &perimeters{
             this->perimeters_per_layer.at(po)[layer_index]};
         const auto [seam_choice, perimeter_index] =
@@ -739,14 +915,7 @@ boost::variant<Point, Scarf::Scarf> Placer::place_seam(
     } else {
         const std::vector<SeamPerimeterChoice> &seams_on_perimeters{this->seams_per_object.at(po)[layer_index]};
         // Rotating loop mode: per-sub-pass seam choices, parallel to seams_on_perimeters.
-        const std::vector<SeamChoice> *pass_choices{nullptr};
-        if (sub_pass.has_value()) {
-            if (const auto table = this->rotating_pass_seams.find(po); table != this->rotating_pass_seams.end() &&
-                layer_index < table->second.size() && *sub_pass < table->second[layer_index].size() &&
-                table->second[layer_index][*sub_pass].size() == seams_on_perimeters.size()) {
-                pass_choices = &table->second[layer_index][*sub_pass];
-            }
-        }
+        const std::vector<SeamChoice> *pass_choices{this->sub_pass_choices(po, layer_index, sub_pass)};
         const auto choice_of = [&](const SeamPerimeterChoice &entry) -> const SeamChoice & {
             return pass_choices != nullptr ? (*pass_choices)[&entry - seams_on_perimeters.data()] : entry.choice;
         };

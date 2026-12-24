@@ -13,6 +13,7 @@
 #include <atomic>
 
 #include "libslic3r/GCode/SeamAligned.hpp"
+#include "libslic3r/GCode/SeamOffsetPlan.hpp"
 #include "libslic3r/GCode/SeamScarf.hpp"
 #include "libslic3r/Polygon.hpp"
 #include "libslic3r/Print.hpp"
@@ -67,13 +68,33 @@ public:
         std::optional<std::size_t> sub_pass = std::nullopt
     ) const;
 
+    // What the internal seam offset could not avoid, for every object planned by init(), in its order.
+    // The starts of the `joined` loops are left out. The objects must be as init() saw them.
+    std::vector<std::pair<const PrintObject *, Offset::Report>> offset_reports(const Offset::Joined &joined) const;
+
 private:
+    // Rotating loop mode: the choices of an external sub-pass, parallel to seams_per_object[object][layer].
+    // Null: the sub-pass uses the choices of the layer.
+    const std::vector<SeamChoice> *sub_pass_choices(
+        const PrintObject *print_object, std::size_t layer_index, std::optional<std::size_t> sub_pass
+    ) const;
+    // Internal seam offset: the seams of every planned loop of the object, and what makes its report.
+    Offset::SeamTable plan_seams(
+        const PrintObject &print_object,
+        const Offset::Settings &settings,
+        const std::function<void(void)> &throw_if_canceled,
+        Offset::ReportWithout &report_without
+    ) const;
+
     Params params;
     ObjectSeams seams_per_object;
     // Rotating loop mode with external resolution: [layer][pass][perimeter] seam choices, parallel to
     // seams_per_object[layer] (the perimeter geometry is identical for all passes).
     std::map<const PrintObject *, std::vector<std::vector<std::vector<SeamChoice>>>> rotating_pass_seams;
     ObjectLayerPerimeters perimeters_per_layer;
+    // Final seams of the objects with the internal seam offset on.
+    Offset::SeamTable planned_seams;
+    std::vector<std::pair<const PrintObject *, Offset::ReportWithout>> reports;
 };
 
 } // namespace Slic3r::Seams

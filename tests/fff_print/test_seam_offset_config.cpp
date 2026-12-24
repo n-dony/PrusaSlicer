@@ -3,6 +3,7 @@
 #include <catch2/catch_test_macros.hpp>
 
 #include <algorithm>
+#include <array>
 #include <string>
 #include <vector>
 
@@ -118,6 +119,51 @@ TEST_CASE("Seam offset values are validated", "[SeamOffset][Config]")
         const std::string message = validation_message(good);
         INFO(good << ": " << message);
         CHECK(message.empty());
+    }
+}
+
+// The GUI and per-object values do not pass through validate(), Print::validate has to reject them.
+TEST_CASE("Seam offset percentage of 100 or more is rejected for each object", "[SeamOffset][Config]")
+{
+    // Print::validate message for two cubes; an empty override keeps the global value.
+    const auto message = [](const std::string &global, const std::string &first, const std::string &second) {
+        const DynamicPrintConfig config = DynamicPrintConfig::full_print_config_with({{"internal_seam_offset", global}});
+        Print print;
+        Model model;
+        Test::init_print({make_cube(10., 10., 1.), make_cube(10., 10., 1.)}, print, model, config);
+        if (!first.empty())
+            model.objects[0]->config.set_deserialize_strict("internal_seam_offset", first);
+        if (!second.empty())
+            model.objects[1]->config.set_deserialize_strict("internal_seam_offset", second);
+        print.apply(model, config);
+        return print.validate();
+    };
+
+    // {global, first object, second object}
+    const std::vector<std::array<const char *, 3>> rejected = {
+        {"100%", "", ""},
+        {"150%", "", ""},
+        {"50%", "", "100%"},
+        {"0", "150%", ""},
+        {"100%", "50%", ""},
+    };
+    for (const auto &[global, first, second] : rejected) {
+        const std::string result = message(global, first, second);
+        INFO(global << " / " << first << " / " << second << ": " << result);
+        CHECK(Test::contains(result, "percentage must be below 100%"));
+    }
+    // 100 and above is a valid length in mm. A global value which no object uses does not matter.
+    const std::vector<std::array<const char *, 3>> accepted = {
+        {"0", "", ""},
+        {"99%", "", ""},
+        {"150", "", ""},
+        {"50%", "150", "0"},
+        {"100%", "50%", "10"},
+    };
+    for (const auto &[global, first, second] : accepted) {
+        const std::string result = message(global, first, second);
+        INFO(global << " / " << first << " / " << second << ": " << result);
+        CHECK(result.empty());
     }
 }
 
