@@ -39,11 +39,13 @@ struct WallSearch
 // The pointers are those of the loops in `island`.
 WallSearch find_walls(const ExtrusionEntityCollection &island, double layer_height);
 
-// Stream D writes (first part of STEP-15), stream E calls from the planner, once per layer.
 // The thin walls of one layer: `two_externals` is set, loops[0] is the hole's external, back() the
-// contour's, and the members are those of the seam offset's wall walk. `layer_index` is the position in
-// PrintObject::layers(), `seam_placer` that of the export. A chain that cannot be taken is in
-// `refused`. The pointers are those of the loops of the object. Returns nothing until it is written.
+// contour's, and the members are those of the seam offset's wall walk, taken from the seam of the
+// contour's external. A chain is taken only if its neighbours also follow each other all the way round.
+// `layer_index` is the position in PrintObject::layers(), `seam_placer` that of the export. A chain that
+// cannot be taken is in `refused` with its contour's external. The pointers are those of the loops of
+// the object. Where the walk does not reach a hole's external, as with gap fill between the two
+// externals, there is no thin wall. The same loops may also be in a wall or a refusal of find_walls().
 WallSearch find_thin_walls(const PrintObject &object, std::size_t layer_index, const Seams::Placer &seam_placer);
 
 } // namespace Slic3r::GCode::Routes

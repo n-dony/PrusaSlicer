@@ -68,9 +68,9 @@ public:
         std::optional<std::size_t> sub_pass = std::nullopt
     ) const;
 
-    // Continuous routes: stream D writes, stream E calls (STEP-15, D28). Where the user has painted the
-    // seam of this external loop, or nothing where it is not painted. The parameters are those of
-    // place_seam(). Returns nothing until it is written.
+    // Continuous routes (D28). Where the user has painted the seam of this external loop, or nothing where
+    // it is not painted; painted as the internal seam offset judges it. The parameters are those of
+    // place_seam(). Nothing too with Nearest without the internal seam offset, which routes nothing.
     std::optional<Point> painted_seam(
         const Layer *layer, const PrintRegion *region, const ExtrusionLoop &loop, bool flipped
     ) const;

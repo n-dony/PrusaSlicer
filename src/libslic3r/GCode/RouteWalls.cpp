@@ -1,11 +1,18 @@
 #include "RouteWalls.hpp"
 
 #include <algorithm>
+#include <cassert>
 #include <cmath>
 #include <optional>
 
+#include <boost/variant.hpp>
+
 #include "libslic3r/AABBTreeLines.hpp"
 #include "libslic3r/GCode/RouteDefaults.hpp"
+#include "libslic3r/GCode/SeamOffsetPlan.hpp"
+#include "libslic3r/GCode/SeamPlacer.hpp"
+#include "libslic3r/Layer.hpp"
+#include "libslic3r/LayerRegion.hpp"
 #include "libslic3r/Line.hpp"
 #include "libslic3r/libslic3r.h"
 
@@ -218,6 +225,83 @@ void add_wall(const std::vector<const LoopData *> &chain, const std::vector<Loop
     search.walls.push_back(std::move(wall));
 }
 
+// The region of an external loop of the layer.
+const PrintRegion &region_of(const Layer &layer, const ExtrusionLoop *loop)
+{
+    const auto holds_loop = [loop](const ExtrusionEntity *entity) {
+        const auto *island{dynamic_cast<const ExtrusionEntityCollection *>(entity)};
+        return island != nullptr &&
+            std::find(island->entities.begin(), island->entities.end(), loop) != island->entities.end();
+    };
+    for (const LayerRegion *layerm : layer.regions()) {
+        const ExtrusionEntitiesPtr &islands{layerm->perimeters().entities};
+        if (std::any_of(islands.begin(), islands.end(), holds_loop))
+            return layerm->region();
+    }
+    assert(false);
+    return layer.regions().front()->region();
+}
+
+// Where the walk starts: the seam of the external, of a scarf at its full-height point.
+Vec2d seam_of(const Layer &layer, const Seams::Offset::Bead &external, const Seams::Placer &seam_placer)
+{
+    // The position of the nozzle matters only to "Nearest" without an internal seam offset, and without
+    // an offset no wall is routed.
+    const boost::variant<Point, Seams::Scarf::Scarf> seam{seam_placer.place_seam(
+        &layer, &region_of(layer, external.loop), *external.loop, external.flipped, Point::Zero())};
+    const Seams::Scarf::Scarf *scarf{boost::get<Seams::Scarf::Scarf>(&seam)};
+    return unscaled(scarf != nullptr ? scarf->end_point : boost::get<Point>(seam));
+}
+
+// `walk` goes from a contour's external to a hole's external. The route adds its own conditions to
+// the walk's: loops of this layer which can be members, and neighbours all the way round.
+void add_thin_wall(
+    const std::vector<Seams::Offset::Bead> &beads,
+    const std::vector<std::size_t> &walk,
+    const double layer_height,
+    WallSearch &search
+)
+{
+    const auto refuse = [&search, reference = beads[walk.front()].loop](const WallIssue issue) {
+        search.refused.emplace_back(reference, issue);
+    };
+
+    std::vector<LoopData> loops;
+    for (const std::size_t index : walk) {
+        const Seams::Offset::Bead &bead{beads[index]};
+        // A combined perimeter of a layer above.
+        if (!bead.on_this_layer) {
+            refuse(WallIssue::Height);
+            return;
+        }
+        // An open line.
+        if (bead.loop == nullptr || !is_candidate(*bead.loop)) {
+            refuse(WallIssue::NotNested);
+            return;
+        }
+        loops.push_back(prepare(*bead.loop, layer_height));
+        if (loops.back().issue) {
+            refuse(*loops.back().issue);
+            return;
+        }
+    }
+    if (loops.size() == 2) {
+        refuse(WallIssue::TwoExternalsOnly);
+        return;
+    }
+    for (std::size_t i = 1; i < loops.size(); ++i)
+        if (!neighbours(loops[i - 1], loops[i])) {
+            refuse(WallIssue::NotNested);
+            return;
+        }
+
+    Wall wall;
+    wall.two_externals = true;
+    for (auto loop{loops.rbegin()}; loop != loops.rend(); ++loop)
+        wall.loops.push_back(loop->loop);
+    search.walls.push_back(std::move(wall));
+}
+
 } // namespace
 
 WallSearch find_walls(const ExtrusionEntityCollection &island, const double layer_height)
@@ -236,9 +320,26 @@ WallSearch find_walls(const ExtrusionEntityCollection &island, const double laye
     return search;
 }
 
-WallSearch find_thin_walls(const PrintObject &, std::size_t, const Seams::Placer &)
+WallSearch find_thin_walls(
+    const PrintObject &object, const std::size_t layer_index, const Seams::Placer &seam_placer
+)
 {
-    return {}; // STEP-15
+    const Layer &layer{*object.layers()[layer_index]};
+    const std::vector<Seams::Offset::Bead> beads{Seams::Offset::collect_beads(
+        object, layer_index, object.print()->config().prefer_clockwise_movements.value)};
+
+    WallSearch search;
+    for (std::size_t i = 0; i < beads.size(); ++i) {
+        const Seams::Offset::Bead &external{beads[i]};
+        if (!external.external || !external.contour_side || external.loop == nullptr || !external.on_this_layer)
+            continue;
+        const std::vector<std::size_t> walk{Seams::Offset::walk_wall(
+            beads, i, seam_of(layer, external, seam_placer), layer.print_z - layer.height, layer.print_z)};
+        const Seams::Offset::Bead &last{beads[walk.back()]};
+        if (walk.size() > 1 && last.external && !last.contour_side)
+            add_thin_wall(beads, walk, layer.height, search);
+    }
+    return search;
 }
 
 } // namespace Slic3r::GCode::Routes
