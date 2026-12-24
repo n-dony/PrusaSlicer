@@ -139,6 +139,12 @@ bool is_valid(const Plan &plan, const Request &request, std::string *why)
             lap[link.to] += overlap;
             lap[link.from] -= overlap;
         }
+        // Half height (levels and end ramps), onto the reference external from the lower half: it is covered
+        // one link length and the ramp more than a lap, the fade over the ramp included.
+        if (link.kind == LinkKind::Joint && plan.end_ramps && level != Level::Full &&
+            link.level_after == Level::Full && link.to + 1 == loops)
+            lap[link.to] += request.shape.ramp + on_external(request.shape.link, length, request.lengths[link.from],
+                                                     request.lengths[link.to]);
         at = link.at;
         loop = link.to;
         level = link.level_after;

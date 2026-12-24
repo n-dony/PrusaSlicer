@@ -125,6 +125,7 @@ void plan_wall(
 
     Route route{wall.loops, nullptr, to_smooth_path(built->samples, lines, layer.height), 0.,
         built->tightest_bend};
+    route.steepest_rise = built->steepest_rise * layer.height;
     const auto first{std::find_if(island.entities.begin(), island.entities.end(), [&wall](const ExtrusionEntity *entity) {
         return std::find(wall.loops.begin(), wall.loops.end(), entity) != wall.loops.end();
     })};
@@ -191,7 +192,7 @@ void Planner::init(
         if (object_config.continuous_route.value == ContinuousRoute::Off)
             continue;
         const std::vector<Reason> refusals{object_refusals(*object)};
-        // Half height is not built yet (STEP-23): its walls stay normal.
+        // Half height is not switched on yet (STEP-24): its walls stay normal.
         if (refusals.empty() && object_config.continuous_route.value == ContinuousRoute::HalfHeight)
             continue;
 
