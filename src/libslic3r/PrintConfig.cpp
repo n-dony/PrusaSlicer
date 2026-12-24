@@ -3409,7 +3409,8 @@ void PrintConfigDef::init_fff_params()
                      "next perimeter. Perimeters alternate through the wall: 0, offset, 0, offset, and so on. "
                      "A percentage refers to the length of the loop being placed and must be below 100%; 50% puts "
                      "the seam on the opposite side.\n"
-                     "0 turns the offset off. An offset above 0 replaces 'Staggered inner seams'.\n"
+                     "0 turns the offset off. An offset above 0 replaces 'Staggered inner seams'. A value without % is in mm.\n"
+                     "With the offset on and 'Nearest', the external seam stays where the layer below had it.\n"
                      "The slicer never changes the offset: if seams still touch, or a seam falls on an overhang or a "
                      "painted blocker, it is kept and a warning is issued.\n"
                      "Open perimeters and gap fill are not controlled. The offset is ignored in Spiral vase mode.");
@@ -3422,7 +3423,7 @@ void PrintConfigDef::init_fff_params()
     def = this->add("internal_seam_offset_holes", coEnum);
     def->label = L("Internal seam offset: holes");
     def->category = L("Layers and Perimeters");
-    def->tooltip = L("Seam on holes when 'Internal seam offset' is above 0. It replaces 'Seam on holes'.\n"
+    def->tooltip = L("Seam on holes when 'Internal seam offset' is above 0. It replaces the Rotating seam option of the same name.\n"
                      "Thin wall (the perimeters around the contour and around the hole meet, with no infill in "
                      "between) - the seam of the hole's external perimeter:\n"
                      "Alternate: takes its turn in the alternation through the wall.\n"
