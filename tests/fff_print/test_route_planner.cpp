@@ -327,11 +327,24 @@ TEST_CASE("Routes planner: offset 0 prints the object normally", "[Routes][Plann
     }
 }
 
-TEST_CASE("Routes planner: the seam position Nearest prints the object normally", "[Routes][Planner]")
+// D20: with an offset above 0, which a route needs, the seam offset holds the Nearest seam from layer to
+// layer, wherever the nozzle comes from.
+TEST_CASE("Routes planner: the seam position Nearest routes and holds the external seam", "[Routes][Planner]")
 {
-    const auto sliced{slice(cylinder(), {{"seam_position", "nearest"}})};
-    const Planned planned{sliced->print};
-    check_all_normal(sliced->print, planned.planner, Reason::NearestSeam);
+    for (const std::string generator : {"classic", "arachne"}) {
+        INFO(generator);
+        const auto sliced{slice(cylinder(), {{"seam_position", "nearest"}, {"perimeter_generator", generator}})};
+        const Planned planned{sliced->print};
+        const PrintObject *object{sliced->print.objects().front()};
+        const auto found{routes(*object, planned.planner)};
+        REQUIRE(found.size() == object->layers().size() - 1);
+        CHECK(planned.planner.reports().at(object).normal.empty());
+        // The path ends on the external, at its seam.
+        for (const auto &[island, route] : found) {
+            INFO("layer " << island.layer_index);
+            CHECK((points_of(*route).back() - points_of(*found.front().second).back()).norm() < 0.1);
+        }
+    }
 }
 
 TEST_CASE("Routes planner: per-object values outside the limits", "[Routes][Planner]")
