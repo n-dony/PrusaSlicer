@@ -16,20 +16,6 @@ namespace Slic3r::GCode::Routes {
 
 namespace {
 
-// mm: step of the points in links and joints.
-constexpr double LinkStep{0.2};
-// D18, times the mean spacing: the two loops of a link stay this far apart.
-constexpr double MinLinkSpacing{0.5};
-constexpr double MaxLinkSpacing{1.5};
-// D18, "the partner point moves continuously": between two points of a link it advances along its loop by
-// at most this many times the step, plus this many spacings, and goes back by no more than the latter.
-constexpr double MaxPartnerRate{1.5};
-constexpr double MaxPartnerJump{0.25};
-// Radians: a turn above this at one vertex is a corner of the model and is no bend of the route (the
-// angle RouteWalls uses).
-constexpr double CornerAngle{PI / 6.};
-// mm: the curvature of a loop is its turn over this distance on each side.
-constexpr double CurvatureWindow{0.5};
 // Points per link at which the curvature of the path is taken.
 constexpr int BendPoints{200};
 // mm: two places on a loop closer than this are the same.
@@ -39,13 +25,14 @@ constexpr double ArcTolerance{1e-6};
 class Ring
 {
 public:
-    explicit Ring(const LoopLine &line) : m_line{&line}
+    // `external`: the reference external of the wall, if this is another loop of it.
+    explicit Ring(const LoopLine &line, const Ring *external = nullptr) : m_line{&line}
     {
         Linesf lines;
         for (std::size_t i = 0; i + 1 < line.points.size(); ++i)
             lines.emplace_back(line.points[i], line.points[i + 1]);
         m_lines = AABBTreeLines::LinesDistancer<Linef>{std::move(lines)};
-        this->measure_heading();
+        this->measure_heading(external);
     }
 
     double length() const { return m_line->arc.back(); }
@@ -114,6 +101,16 @@ public:
         return at - *std::prev(next);
     }
 
+    // s is at a vertex where the loop turns by more than CornerAngle.
+    bool at_sharp_vertex(const double s) const
+    {
+        const double at{this->wrap(s)};
+        if (at <= ArcTolerance || at >= this->length() - ArcTolerance)
+            return m_sharp.front();
+        const std::size_t next{this->segment(at) + 1};
+        return std::abs(m_line->arc[next] - at) <= 2. * ArcTolerance && m_sharp[next % m_sharp.size()];
+    }
+
     // Signed curvature of the model here, positive where the loop turns left. Corners are not counted.
     double curvature(const double s) const
     {
@@ -123,16 +120,24 @@ public:
 private:
     // The heading of the loop without its corners, as knots of a piecewise linear function of the arc:
     // constant along a segment, turning within CurvatureWindow of its ends.
-    void measure_heading()
+    void measure_heading(const Ring *external)
     {
         const std::vector<Vec2d> &points{m_line->points};
         const std::size_t count{m_line->attributes.size()};
-        double heading{0.};
+        std::vector<double> turns; // [i]: at points[i], positive to the left
         for (std::size_t i = 0; i < count; ++i) {
             const Vec2d direction{points[i + 1] - points[i]};
             const Vec2d incoming{points[i == 0 ? count : i] - points[i == 0 ? count - 1 : i - 1]};
-            const double turn{std::atan2(cross2(incoming, direction), incoming.dot(direction))};
-            const double smooth{std::abs(turn) > CornerAngle ? 0. : turn};
+            turns.push_back(std::atan2(cross2(incoming, direction), incoming.dot(direction)));
+            m_sharp.push_back(std::abs(turns.back()) > CornerAngle);
+        }
+        m_corner = this->corners(turns);
+        if (external != nullptr)
+            for (std::size_t i = 0; i < count; ++i)
+                m_corner[i] = m_corner[i] || external->is_beside_corner(points[i]);
+        double heading{0.};
+        for (std::size_t i = 0; i < count; ++i) {
+            const double smooth{m_corner[i] ? 0. : turns[i]};
             if (i == 0)
                 m_turn = smooth; // the closing vertex, which is passed at the end of the lap
             else {
@@ -144,6 +149,44 @@ private:
             if (m_line->arc[i + 1] - inset > m_knots.back().first + ArcTolerance)
                 m_knots.emplace_back(m_line->arc[i + 1] - inset, heading);
         }
+    }
+
+    // The place of this loop nearest to `point` is within CornerReach of a vertex of a corner.
+    bool is_beside_corner(const Vec2d &point) const
+    {
+        const double at{this->nearest(point)};
+        const std::size_t i{this->segment(at)};
+        const double to_end{std::abs(this->shortest(at, m_line->arc[i + 1]))};
+        const double to_start{std::abs(this->shortest(at, m_line->arc[i]))};
+        return (m_corner[i] && to_start <= CornerReach) || (m_corner[(i + 1) % m_corner.size()] && to_end <= CornerReach);
+    }
+
+    // The vertices of the corners: wherever the loop turns by more than CornerAngle within CornerLength,
+    // those that turn that way. A sharp corner is one vertex, a rounded one several.
+    std::vector<bool> corners(const std::vector<double> &turns) const
+    {
+        const std::size_t count{turns.size()};
+        std::vector<bool> corner(count, false);
+        for (std::size_t first = 0; first < count; ++first) {
+            double total{0.};
+            std::size_t left{0}, right{0}; // vertices from `first` on that are part of such a turn
+            for (std::size_t k = 0; k < count; ++k) {
+                const std::size_t i{(first + k) % count};
+                if (this->wrap(m_line->arc[i] - m_line->arc[first]) > CornerLength)
+                    break;
+                total += turns[i];
+                if (total > CornerAngle)
+                    left = k + 1;
+                else if (total < -CornerAngle)
+                    right = k + 1;
+            }
+            for (std::size_t k = 0; k < std::max(left, right); ++k) {
+                const std::size_t i{(first + k) % count};
+                if ((k < left && turns[i] > 0.) || (k < right && turns[i] < 0.))
+                    corner[i] = true;
+            }
+        }
+        return corner;
     }
 
     double heading(const double s) const
@@ -164,6 +207,8 @@ private:
 
     const LoopLine *m_line;
     AABBTreeLines::LinesDistancer<Linef> m_lines;
+    std::vector<bool> m_sharp;                      // [i]: at points[i]
+    std::vector<bool> m_corner;                     // [i]: points[i] is part of a corner
     std::vector<std::pair<double, double>> m_knots; // arc, heading
     double m_turn{0.};                              // of a whole lap, without corners
 };
@@ -261,10 +306,13 @@ std::optional<Trace> trace(
 
 // Smallest radius of curvature of the path of a link, as ringlib.tightest_bend of the prototype: the
 // curvature of the walked loop, and the sideways sigmoid from it to the other one.
-double tightest_bend(const Trace &link, const Ring &walk, const double steepness)
+double tightest_bend(const Trace &link, const Ring &walk, const double length, const double steepness)
 {
     const double start{link.stations.front().walk};
-    const double span{link.stations.back().walk - start};
+    const double walked{link.stations.back().walk - start};
+    // The sideways move is spread over the link length, which is measured on the middle line. A walked
+    // loop that cuts inside a corner is shorter, and would make the bend look tighter than it is.
+    const double span{std::max(walked, length)};
     double distance{0.};
     for (const Station &at : link.stations)
         distance += (at.point - at.partner_point).norm();
@@ -287,7 +335,7 @@ double tightest_bend(const Trace &link, const Ring &walk, const double steepness
         const double offset{distance * (link.walks_from ? value : 1. - value)};
         const double first{(link.walks_from ? distance : -distance) * slope};
         const double second{(link.walks_from ? distance : -distance) * bend};
-        const double base{side * walk.curvature(start + u * span)};
+        const double base{side * walk.curvature(start + u * walked)};
         const double stretch{1. - base * offset};
         const double curvature{std::abs(stretch * (base * stretch + second) + 2. * base * first * first) /
                                std::pow(stretch * stretch + first * first, 1.5)};
@@ -296,46 +344,79 @@ double tightest_bend(const Trace &link, const Ring &walk, const double steepness
     return highest > 0. ? 1. / highest : std::numeric_limits<double>::infinity();
 }
 
-// Largest change of the mean section between two adjacent windows of FlowChangeWindow, per mm, as
-// route_profile.py of the tools measures it.
-double steepest_section(const std::vector<Sample> &samples)
+// What the merging of short segments needs to know of a sample: whether it belongs to a link, and what
+// holds it in its place. A corner is a sharp vertex of the walked loop, or an end of the path.
+enum class Keep { No, LinkEnd, Corner };
+struct Mark
 {
-    std::vector<double> arc{0.};
-    std::vector<double> volume{0.};
-    for (std::size_t i = 1; i < samples.size(); ++i) {
-        const double length{(samples[i].point - samples[i - 1].point).norm()};
-        arc.push_back(arc.back() + length);
-        volume.push_back(volume.back() + length * samples[i].section);
-    }
-    const auto volume_at = [&arc, &volume](const double s) {
-        const std::size_t after(std::upper_bound(arc.begin(), arc.end(), s) - arc.begin());
-        const std::size_t i{std::clamp<std::size_t>(after, 1, arc.size() - 1)};
-        return volume[i - 1] + (volume[i] - volume[i - 1]) * (s - arc[i - 1]) / (arc[i] - arc[i - 1]);
-    };
-    const double window{FlowChangeWindow};
-    double highest{0.};
-    for (const double corner : arc) // the second difference is linear between these places
-        for (const double s : {corner - window, corner, corner + window})
-            if (s >= window && s <= arc.back() - window) {
-                const double second{volume_at(s + window) - 2. * volume_at(s) + volume_at(s - window)};
-                highest = std::max(highest, std::abs(second) / (window * window));
-            }
-    return highest;
-}
+    bool link;
+    Keep keep;
+};
 
-void add_sample(std::vector<Sample> &samples, Sample sample)
+// The samples of a path as they are built, each with its mark.
+struct Points
 {
-    if (!samples.empty()) {
-        if ((sample.point - samples.back().point).norm() < ExtrusionOrder::min_gcode_segment_length)
-            return;
-        sample.t = std::max(sample.t, samples.back().t);
+    std::vector<Sample> samples;
+    std::vector<Mark> marks;
+
+    void add(Sample sample, const Mark mark)
+    {
+        if (!samples.empty()) {
+            if ((sample.point - samples.back().point).norm() < ExtrusionOrder::min_gcode_segment_length) {
+                marks.back().link = marks.back().link || mark.link;
+                marks.back().keep = std::max(marks.back().keep, mark.keep);
+                return;
+            }
+            sample.t = std::max(sample.t, samples.back().t);
+        }
+        samples.push_back(sample);
+        marks.push_back(mark);
     }
-    samples.push_back(sample);
+};
+
+// Merges the segments shorter than MinLinkStep in or next to a link with a neighbour, so that the
+// rounding of G-code cannot bend them into a kink. Of the two ends the one held less goes, two corners
+// both stay. What is merged keeps its volume.
+std::vector<Sample> merge_short(const Points &points)
+{
+    std::vector<Sample> samples{points.samples.front()};
+    std::vector<Mark> marks{points.marks.front()};
+    std::vector<std::pair<double, double>> pieces{{0., 0.}}; // length and volume of the segment ending there
+    double length{0.}, volume{0.};                           // of the segment being made
+    for (std::size_t i = 1; i < points.samples.size(); ++i) {
+        const Sample &sample{points.samples[i]};
+        const Mark mark{points.marks[i]};
+        const double step{(sample.point - points.samples[i - 1].point).norm()};
+        length += step;
+        volume += step * sample.section;
+        bool dropped{false};
+        while ((marks.back().link || mark.link) && (sample.point - samples.back().point).norm() < MinLinkStep) {
+            if (mark.keep != Keep::Corner && mark.keep <= marks.back().keep) {
+                dropped = true;
+                break;
+            }
+            if (marks.back().keep == Keep::Corner)
+                break;
+            length += pieces.back().first;
+            volume += pieces.back().second;
+            samples.pop_back();
+            marks.pop_back();
+            pieces.pop_back();
+        }
+        if (dropped)
+            continue;
+        samples.push_back(sample);
+        samples.back().section = volume / length;
+        marks.push_back(mark);
+        pieces.emplace_back(length, volume);
+        length = volume = 0.;
+    }
+    return samples;
 }
 
 // The loop from `from` over `distance` mm, with all its vertices. The wall coordinate goes from t0 to t1.
 void follow(
-    std::vector<Sample> &samples,
+    Points &points,
     const Ring &ring,
     const std::size_t loop,
     const double from,
@@ -347,9 +428,10 @@ void follow(
     const auto add = [&](const double done, const double inside) {
         const std::size_t segment{ring.segment(from + inside)};
         const double t{distance > 0. ? t0 + (t1 - t0) * done / distance : t1};
-        add_sample(samples, {ring.point(from + done), t, ring.attributes(from + inside).mm3_per_mm, 1., loop, segment});
+        points.add({ring.point(from + done), t, ring.attributes(from + inside).mm3_per_mm, 1., loop, segment},
+            {false, ring.at_sharp_vertex(from + done) ? Keep::Corner : Keep::No});
     };
-    if (samples.empty()) {
+    if (points.samples.empty()) {
         // The first point of the path: no segment ends here, it takes the values of the one that starts.
         add(0., std::min(distance, ring.to_vertex(from, 1)) / 2.);
     }
@@ -418,7 +500,12 @@ std::optional<Built> build(
 {
     if (!is_usable(loops) || !is_buildable(plan, loops.size()) || !(shape.link > 0.))
         return std::nullopt;
-    const std::vector<Ring> rings(loops.begin(), loops.end());
+    const Ring external{loops.back()};
+    std::vector<Ring> rings;
+    rings.reserve(loops.size());
+    for (std::size_t i = 0; i + 1 < loops.size(); ++i)
+        rings.emplace_back(loops[i], &external);
+    rings.push_back(external);
     const double length{rings.back().length()};
 
     // The place on a loop of a wall coordinate: from the reference external inwards, loop by loop.
@@ -429,7 +516,8 @@ std::optional<Built> build(
         return s;
     };
 
-    Built built{{}, std::numeric_limits<double>::infinity(), 0.};
+    Built built{{}, std::numeric_limits<double>::infinity()};
+    Points points;
 
     // Where the path is: on `loop` at arc `from`, which belongs to the event at wall coordinate `at`
     // whose place on the loop is `centre`. `t` is the wall coordinate at `from`.
@@ -450,7 +538,7 @@ std::optional<Built> build(
         const double distance{between - ring.shortest(centre, from) - ring.shortest(to, next_centre)};
         if (distance < -ArcTolerance)
             return false;
-        follow(built.samples, ring, loop, from, std::max(0., distance), t, next_t);
+        follow(points, ring, loop, from, std::max(0., distance), t, next_t);
         return true;
     };
 
@@ -480,7 +568,8 @@ std::optional<Built> build(
             return std::nullopt;
 
         double u_before{0.};
-        for (const Station &step : way->stations) {
+        for (std::size_t i = 0; i < way->stations.size(); ++i) {
+            const Station &step{way->stations[i]};
             const double u{step.middle / shape.link};
             const double weight{sigmoid(u, shape.steepness)};
             const Vec2d start{way->walks_from ? step.point : step.partner_point};
@@ -491,11 +580,14 @@ std::optional<Built> build(
             const double section{(1. - share) * source.attributes(on_source(step)).mm3_per_mm +
                                  share * target.attributes(on_target(step)).mm3_per_mm};
             const bool left{middle >= 0.5};
-            add_sample(built.samples, {start + (end - start) * weight, link.at + (u - 0.5) * span, section, 1.,
-                left ? link.to : link.from, left ? target.segment(on_target(step)) : source.segment(on_source(step))});
+            const Keep keep{rings[walked].at_sharp_vertex(step.walk) ? Keep::Corner :
+                i == 0 || i + 1 == way->stations.size() ? Keep::LinkEnd : Keep::No};
+            points.add({start + (end - start) * weight, link.at + (u - 0.5) * span, section, 1.,
+                left ? link.to : link.from, left ? target.segment(on_target(step)) : source.segment(on_source(step))},
+                {true, keep});
             u_before = u;
         }
-        built.tightest_bend = std::min(built.tightest_bend, tightest_bend(*way, rings[walked], shape.steepness));
+        built.tightest_bend = std::min(built.tightest_bend, tightest_bend(*way, rings[walked], shape.link, shape.steepness));
 
         loop = link.to;
         at = link.at;
@@ -505,9 +597,10 @@ std::optional<Built> build(
     }
 
     const double last{place(loop, plan.end)};
-    if (!follow_to(plan.end, last, last, plan.end) || built.samples.size() < 2)
+    if (!follow_to(plan.end, last, last, plan.end) || points.samples.size() < 2)
         return std::nullopt;
-    built.steepest_section = steepest_section(built.samples);
+    points.marks.front().keep = points.marks.back().keep = Keep::Corner;
+    built.samples = merge_short(points);
     return built;
 }
 

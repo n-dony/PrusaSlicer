@@ -5,7 +5,11 @@
 
 #include <tbb/parallel_for.h>
 
-#include "libslic3r/GCode/RouteDefaults.hpp"
+#include <boost/filesystem.hpp>
+#include <boost/nowide/cstdio.hpp>
+
+#include "libslic3r/GCode.hpp"
+#include "libslic3r/Tesselate.hpp"
 #include "route_fixtures.hpp"
 
 using namespace RouteTest;
@@ -73,6 +77,28 @@ Items with(Items items, const Items &more)
 {
     items.insert(items.end(), more.begin(), more.end());
     return items;
+}
+
+// An L of 30 x 30 mm with arms of 10 mm, 2 mm high.
+TriangleMesh l_mesh()
+{
+    ExPolygon shape;
+    for (const Vec2d &point : {Vec2d{0., 0.}, {30., 0.}, {30., 10.}, {10., 10.}, {10., 30.}, {0., 30.}})
+        shape.contour.points.emplace_back(Point::new_scale(point.x(), point.y()));
+    indexed_triangle_set its;
+    const auto add_triangles = [&its](const std::vector<Vec3d> &vertices) {
+        for (std::size_t i = 0; i + 2 < vertices.size(); i += 3) {
+            const int first{int(its.vertices.size())};
+            for (std::size_t k = 0; k < 3; ++k)
+                its.vertices.emplace_back(vertices[i + k].cast<float>());
+            its.indices.emplace_back(first, first + 1, first + 2);
+        }
+    };
+    add_triangles(triangulate_expolygon_3d(shape, 2., NORMALS_UP));
+    add_triangles(triangulate_expolygon_3d(shape, 0., NORMALS_DOWN));
+    its_merge(its, wall_strip(shape.contour, 0., 2.));
+    its_merge_vertices(its);
+    return TriangleMesh{its};
 }
 
 } // namespace
@@ -182,22 +208,72 @@ TEST_CASE("Routes G-code: the bends of a route limit its speed", "[Routes][Gcode
     }
 }
 
-TEST_CASE("Routes G-code: the flow changes of a route limit its speed", "[Routes][Gcode]")
+TEST_CASE("Routes G-code: a gentler bend allows more speed", "[Routes][Gcode]")
 {
+    // Steepness below, at and above the default of 12. The bends limit all three below 100 mm/s.
+    std::vector<double> feedrates;
+    for (const std::string steepness : {"8", "12", "16"}) {
+        INFO("steepness " << steepness);
+        const auto sliced{slice(config_with(with(all_at_100,
+            {{"default_acceleration", "1000"}, {"continuous_route_steepness", steepness}})))};
+        check_bend_limit(*sliced, 1000.);
+        const std::vector<double> of_layers{route_feedrates(*sliced, parse(sliced->gcode))};
+        REQUIRE_FALSE(of_layers.empty());
+        feedrates.push_back(of_layers.front());
+    }
+    INFO("F" << feedrates[0] << ", F" << feedrates[1] << ", F" << feedrates[2]);
+    CHECK(feedrates[0] > 1.2 * feedrates[1]);
+    CHECK(feedrates[1] > 1.1 * feedrates[2]);
+}
+
+TEST_CASE("Routes G-code: a change of flow does not limit the speed", "[Routes][Gcode]")
+{
+    // Loops of two widths, so the flow changes in the links, and no acceleration known for the bends.
     const auto sliced{slice(config_with(with(all_at_100, {
         {"default_acceleration", "0"},
         {"machine_max_acceleration_extruding", "0"},
         {"external_perimeter_extrusion_width", "0.6"},
         {"perimeter_extrusion_width", "0.4"},
     })))};
-    const Planned planned{sliced->print};
-    const std::vector<double> feedrates{route_feedrates(*sliced, parse(sliced->gcode))};
-    for (std::size_t i = 0; i < feedrates.size(); ++i) {
-        const Route *route{route_of(sliced->print, planned.planner, i + 1)};
+    check_feedrate(*sliced, parse(sliced->gcode), 6000.);
+}
+
+TEST_CASE("Routes G-code: a rounded inner corner does not slow an Arachne wall", "[Routes][Gcode]")
+{
+    // An L with the aligned seam in its inner corner, which Arachne rounds and classic does not.
+    std::vector<double> feedrates;
+    for (const std::string generator : {"classic", "arachne"}) {
+        INFO(generator);
+        const auto sliced{slice_mesh(config_with(with(all_at_100, {{"perimeter_generator", generator}})), l_mesh())};
+        const Planned planned{sliced->print};
+        const Route *route{route_of(sliced->print, planned.planner, 1)};
         REQUIRE(route != nullptr);
-        const double expected{60. * std::sqrt(MaxFlowChange / route->steepest_section)};
-        REQUIRE(expected < 6000.);
-        CHECK(feedrates[i] == Approx(expected).margin(0.01));
+        // The object is centred: the inner corner of the L is at (-5, -5) from its middle.
+        REQUIRE((unscaled(route->path.back().path.back().point) - Vec2d{-5., -5.}).norm() < 2.);
+        const std::vector<double> of_layers{route_feedrates(*sliced, parse(sliced->gcode))};
+        REQUIRE_FALSE(of_layers.empty());
+        feedrates.push_back(of_layers.front());
+    }
+    INFO("classic F" << feedrates[0] << ", arachne F" << feedrates[1]);
+    CHECK(feedrates[1] >= 0.9 * feedrates[0]);
+}
+
+TEST_CASE("Routes G-code: the export counts the layers it slows", "[Routes][Gcode]")
+{
+    // At 100 mm/s the bends of every route lower the speed, at 30 mm/s of none.
+    for (const bool fast : {true, false}) {
+        INFO("fast " << fast);
+        const auto sliced{slice(config_with(fast ? all_at_100 : Items{}))};
+        GCodeGenerator generator{&sliced->print};
+        const boost::filesystem::path path{boost::filesystem::unique_path()};
+        generator.do_export(&sliced->print, path.string().c_str(), nullptr, nullptr);
+        boost::nowide::remove(path.string().c_str());
+
+        const PrintObject *object{sliced->print.objects().front()};
+        const std::size_t layers{object->layers().size()};
+        const Report &report{generator.routes().reports().at(object)};
+        CHECK(report.routed_layers == layers - 1);
+        CHECK(report.slowed_layers == (fast ? layers - 1 : 0));
     }
 }
 
@@ -272,11 +348,13 @@ TEST_CASE("Routes G-code: with the menu Off the new settings change nothing", "[
             {"continuous_route", "off"},
             {"continuous_route_link_length", "3"},
             {"continuous_route_overlap", "20%"},
+            {"continuous_route_steepness", "8"},
             {"continuous_route_protection", "strict"},
         })};
         DynamicPrintConfig without{with_keys};
         for (const char *key : {"continuous_route", "continuous_route_protection", "continuous_route_link_length",
-                 "continuous_route_overlap", "continuous_route_ramp_length", "continuous_route_crossing_taper"})
+                 "continuous_route_overlap", "continuous_route_ramp_length", "continuous_route_crossing_taper",
+                 "continuous_route_steepness"})
             REQUIRE(without.erase(key));
         CHECK(body_of(slice(with_keys)->gcode) == body_of(slice(without)->gcode));
     }

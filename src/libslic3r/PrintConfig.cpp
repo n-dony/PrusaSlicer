@@ -3552,6 +3552,17 @@ void PrintConfigDef::init_fff_params()
     def->mode = comAdvanced;
     def->set_default_value(new ConfigOptionPercent(GCode::Routes::DefaultCrossingTaperPercent));
 
+    def = this->add("continuous_route_steepness", coFloat);
+    def->label = L("Continuous route: curve steepness");
+    def->category = L("Layers and Perimeters");
+    def->tooltip = L("How sharply the S-shaped curve takes the path from one perimeter to the next. A lower value is a "
+                     "gentler bend: it allows more speed and leaves slightly more of a dent at the outer seam. A higher "
+                     "value is a sharper bend: less speed and slightly less dent. From 6 to 20; the default is 12.");
+    def->min = GCode::Routes::MinSigmoidSteepness;
+    def->max = GCode::Routes::MaxSigmoidSteepness;
+    def->mode = comAdvanced;
+    def->set_default_value(new ConfigOptionFloat(GCode::Routes::DefaultSigmoidSteepness));
+
     def = this->add("seam_rotation_define_by", coEnum);
     def->label = L("Seam rotation defined by");
     def->category = L("Layers and Perimeters");
@@ -6602,6 +6613,9 @@ std::string validate(const FullPrintConfig &cfg)
         return "Invalid value for --continuous-route-ramp-length: above 0 mm";
     if (cfg.continuous_route_crossing_taper.value < 0 || cfg.continuous_route_crossing_taper.value > 100)
         return "Invalid value for --continuous-route-crossing-taper: 0% to 100%";
+    if (cfg.continuous_route_steepness.value < GCode::Routes::MinSigmoidSteepness ||
+        cfg.continuous_route_steepness.value > GCode::Routes::MaxSigmoidSteepness)
+        return "Invalid value for --continuous-route-steepness: 6 to 20";
 
     // --skirt-height
     if (cfg.skirt_height < 0)

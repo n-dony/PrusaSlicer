@@ -81,14 +81,20 @@ struct Sliced
     std::string gcode;
 };
 
-inline std::unique_ptr<Sliced> slice(
-    const DynamicPrintConfig &config, const double radius = 10., const unsigned instances = 1)
+inline std::unique_ptr<Sliced> slice_mesh(
+    const DynamicPrintConfig &config, TriangleMesh mesh, const unsigned instances = 1)
 {
     auto sliced{std::make_unique<Sliced>()};
     sliced->config = config;
-    Test::init_print({make_cylinder(radius, 2.)}, sliced->print, sliced->model, sliced->config, false, instances);
+    Test::init_print({std::move(mesh)}, sliced->print, sliced->model, sliced->config, false, instances);
     sliced->gcode = Test::gcode(sliced->print);
     return sliced;
+}
+
+inline std::unique_ptr<Sliced> slice(
+    const DynamicPrintConfig &config, const double radius = 10., const unsigned instances = 1)
+{
+    return slice_mesh(config, make_cylinder(radius, 2.), instances);
 }
 
 // The routes as the export of this print plans them.

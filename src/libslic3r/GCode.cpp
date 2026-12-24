@@ -3982,6 +3982,37 @@ double GCodeGenerator::speed_of_role(const ExtrusionRole role) const
     return speed;
 }
 
+double GCodeGenerator::acceleration_of_role(const ExtrusionRole role) const
+{
+    double acceleration{0.};
+    if (m_config.default_acceleration.value > 0) {
+        if (this->on_first_layer() && m_config.first_layer_acceleration.value > 0) {
+            acceleration = m_config.first_layer_acceleration.value;
+        } else if (this->object_layer_over_raft() && m_config.first_layer_acceleration_over_raft.value > 0) {
+            acceleration = m_config.first_layer_acceleration_over_raft.value;
+        } else if (m_config.bridge_acceleration.value > 0 && role.is_bridge()) {
+            acceleration = m_config.bridge_acceleration.value;
+        } else if (m_config.top_solid_infill_acceleration > 0 && role == ExtrusionRole::TopSolidInfill) {
+            acceleration = m_config.top_solid_infill_acceleration.value;
+        } else if (m_config.solid_infill_acceleration > 0 && role.is_solid_infill()) {
+            acceleration = m_config.solid_infill_acceleration.value;
+        } else if (m_config.infill_acceleration.value > 0 && role.is_infill()) {
+            acceleration = m_config.infill_acceleration.value;
+        } else if (m_config.external_perimeter_acceleration > 0 && role.is_external_perimeter()) {
+            acceleration = m_config.external_perimeter_acceleration.value;
+        } else if (m_config.first_internal_perimeter_acceleration > 0 && role.is_first_internal_perimeter()) {
+            acceleration = m_config.first_internal_perimeter_acceleration.value;
+        } else if (m_config.second_internal_perimeter_acceleration > 0 && role.is_second_internal_perimeter()) {
+            acceleration = m_config.second_internal_perimeter_acceleration.value;
+        } else if (m_config.perimeter_acceleration.value > 0 && role.is_perimeter()) {
+            acceleration = m_config.perimeter_acceleration.value;
+        } else {
+            acceleration = m_config.default_acceleration.value;
+        }
+    }
+    return acceleration;
+}
+
 GCodeGenerator::RouteMotion GCodeGenerator::route_motion(const GCode::Routes::Route &route, bool &slowed) const
 {
     // D8: the lowest of the speeds the loops of the wall would have on their own.
@@ -3997,37 +4028,23 @@ GCodeGenerator::RouteMotion GCodeGenerator::route_motion(const GCode::Routes::Ro
         }
     }
 
-    // D9: that of the external perimeter, as _extrude() chooses it above the first layer. A route is
-    // never on a first layer.
-    double acceleration{0.};
-    if (m_config.default_acceleration.value > 0) {
-        if (m_config.external_perimeter_acceleration.value > 0)
-            acceleration = m_config.external_perimeter_acceleration.value;
-        else if (m_config.perimeter_acceleration.value > 0)
-            acceleration = m_config.perimeter_acceleration.value;
-        else
-            acceleration = m_config.default_acceleration.value;
-    }
-    const unsigned sent{static_cast<unsigned int>(floor(acceleration + 0.5))};
+    // D9: that of the external perimeter. A route is never on a first layer.
+    const unsigned sent{static_cast<unsigned int>(
+        floor(this->acceleration_of_role(ExtrusionRole::ExternalPerimeter) + 0.5))};
 
-    // D27. The bends are taken at what the printer gets: GCodeWriter lowers an acceleration to that of
-    // the machine if it emits the machine limits. If none is sent, the machine's own one applies.
-    const std::vector<double> &machine_limits{m_config.machine_max_acceleration_extruding.values};
-    const double machine{machine_limits.empty() ? 0. : std::round(machine_limits.front())};
-    const GCodeFlavor flavor{m_config.gcode_flavor.value};
-    const bool clamped{m_config.machine_limits_usage.value == MachineLimitsUsage::EmitToGCode &&
-        (flavor == gcfMarlinLegacy || flavor == gcfMarlinFirmware || flavor == gcfRepRapFirmware)};
+    // D27. The bends are taken at what the printer gets: GCodeWriter lowers an acceleration to its
+    // limit. If none is sent, the machine's own one applies.
     double bend_acceleration{double(sent)};
-    if (sent == 0)
-        bend_acceleration = machine;
-    else if (clamped && machine > 0)
-        bend_acceleration = std::min(bend_acceleration, machine);
+    if (sent == 0) {
+        const std::vector<double> &machine{m_config.machine_max_acceleration_extruding.values};
+        bend_acceleration = machine.empty() ? 0. : std::round(machine.front());
+    } else if (const unsigned highest{m_writer.print_acceleration_limit()}; highest > 0) {
+        bend_acceleration = std::min(sent, highest);
+    }
 
     double limit{std::numeric_limits<double>::infinity()};
     if (bend_acceleration > 0)
         limit = std::sqrt(bend_acceleration * route.tightest_bend);
-    if (route.steepest_section > 0)
-        limit = std::min(limit, std::sqrt(GCode::Routes::MaxFlowChange / route.steepest_section));
     slowed = limit < speed;
 
     return {std::min(speed, limit), sent};
@@ -4100,31 +4117,7 @@ std::string GCodeGenerator::_extrude(
         // One for the whole route, chosen by route_motion(); 0 sends nothing.
         gcode += m_writer.set_print_acceleration(emit_modifiers.route->acceleration);
     } else if (m_config.default_acceleration.value > 0) {
-        double acceleration;
-        if (this->on_first_layer() && m_config.first_layer_acceleration.value > 0) {
-            acceleration = m_config.first_layer_acceleration.value;
-        } else if (this->object_layer_over_raft() && m_config.first_layer_acceleration_over_raft.value > 0) {
-            acceleration = m_config.first_layer_acceleration_over_raft.value;
-        } else if (m_config.bridge_acceleration.value > 0 && path_attr.role.is_bridge()) {
-            acceleration = m_config.bridge_acceleration.value;
-        } else if (m_config.top_solid_infill_acceleration > 0 && path_attr.role == ExtrusionRole::TopSolidInfill) {
-            acceleration = m_config.top_solid_infill_acceleration.value;
-        } else if (m_config.solid_infill_acceleration > 0 && path_attr.role.is_solid_infill()) {
-            acceleration = m_config.solid_infill_acceleration.value;
-        } else if (m_config.infill_acceleration.value > 0 && path_attr.role.is_infill()) {
-            acceleration = m_config.infill_acceleration.value;
-        } else if (m_config.external_perimeter_acceleration > 0 && path_attr.role.is_external_perimeter()) {
-            acceleration = m_config.external_perimeter_acceleration.value;
-        } else if (m_config.first_internal_perimeter_acceleration > 0 && path_attr.role.is_first_internal_perimeter()) {
-            acceleration = m_config.first_internal_perimeter_acceleration.value;
-        } else if (m_config.second_internal_perimeter_acceleration > 0 && path_attr.role.is_second_internal_perimeter()) {
-            acceleration = m_config.second_internal_perimeter_acceleration.value;
-        } else if (m_config.perimeter_acceleration.value > 0 && path_attr.role.is_perimeter()) {
-            acceleration = m_config.perimeter_acceleration.value;
-        } else {
-            acceleration = m_config.default_acceleration.value;
-        }
-        gcode += m_writer.set_print_acceleration((unsigned int)floor(acceleration + 0.5));
+        gcode += m_writer.set_print_acceleration((unsigned int)floor(this->acceleration_of_role(path_attr.role) + 0.5));
     }
 
     // calculate extrusion length per distance unit

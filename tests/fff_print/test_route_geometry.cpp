@@ -98,6 +98,32 @@ std::vector<LoopLine> l_shapes()
     return {loop_of(l_shape(2. * s)), loop_of(l_shape(s)), loop_of(l_shape(0.))};
 }
 
+// The L as Arachne makes it: the corner that turns the other way is rounded round the outline's vertex,
+// half a width outside the external, in four steps or more, none much longer than 0.4 mm: 22.5 degrees
+// on the external, 8 degrees at a radius of 2.7 mm.
+std::vector<Vec2d> arachne_l(const double inset)
+{
+    const double half{Width / 2.};
+    std::vector<Vec2d> points{l_shape(inset)};
+    std::vector<Vec2d> corner;
+    const int steps{std::max(4, int(std::ceil((half + inset) * PI / 2. / 0.4)))};
+    for (int i = 0; i <= steps; ++i) {
+        const double angle{PI / 2. * i / steps};
+        corner.push_back(Vec2d{20. + half, 20. + half} - (half + inset) * Vec2d{std::sin(angle), std::cos(angle)});
+    }
+    points.erase(points.begin() + 3);
+    points.insert(points.begin() + 3, corner.begin(), corner.end());
+    return points;
+}
+
+std::vector<LoopLine> loops_of(std::vector<Vec2d> (*shape)(double), const std::size_t count)
+{
+    std::vector<LoopLine> loops;
+    for (std::size_t i = count; i > 0; --i)
+        loops.push_back(loop_of(shape(double(i - 1) * spacing(Width))));
+    return loops;
+}
+
 double length_of(const std::vector<Vec2d> &points, const std::size_t to)
 {
     double length{0.};
@@ -133,6 +159,21 @@ double shortest_step(const std::vector<Sample> &samples)
     double shortest{1e9};
     for (std::size_t i = 1; i < samples.size(); ++i)
         shortest = std::min(shortest, (samples[i].point - samples[i - 1].point).norm());
+    return shortest;
+}
+
+// Shortest segment that has an end within `reach` mm of the centre of a link, in the wall coordinate.
+double shortest_link_step(const std::vector<Sample> &samples, const std::size_t loops, const double length)
+{
+    constexpr double reach{2.7};
+    const auto in_link = [&](const Sample &sample) {
+        const double lap{std::round(sample.t / length)};
+        return lap >= 1. && lap < double(loops) && std::abs(sample.t - lap * length) < reach;
+    };
+    double shortest{1e9};
+    for (std::size_t i = 1; i < samples.size(); ++i)
+        if (in_link(samples[i - 1]) || in_link(samples[i]))
+            shortest = std::min(shortest, (samples[i].point - samples[i - 1].point).norm());
     return shortest;
 }
 
@@ -221,8 +262,6 @@ TEST_CASE("Plain laps round concentric circles keep the circles and the volume",
     CHECK(outside[2] > 600);
     const double own_volume{(loops[0].arc.back() + loops[1].arc.back() + loops[2].arc.back()) * LayerHeight * s};
     CHECK(volume == Approx(own_volume).epsilon(0.01));
-    // Same section everywhere: nothing to fade in a plain link.
-    CHECK(built->steepest_section == Approx(0.).margin(1e-9));
 }
 
 TEST_CASE("The tightest bend of a link is the prototype's", "[Routes][Geometry]")
@@ -240,6 +279,85 @@ TEST_CASE("The tightest bend of a link is the prototype's", "[Routes][Geometry]"
     const std::optional<Built> gentle{build(loops, laps(3, length), longer, 0.)};
     REQUIRE(gentle.has_value());
     CHECK(gentle->tightest_bend == Approx(7.716).epsilon(0.05));
+}
+
+TEST_CASE("A rounded corner of the model in a link is no bend of the route", "[Routes][Geometry]")
+{
+    // With 7 loops the innermost rounding has a radius of 2.7 mm and is as smooth as a fillet.
+    for (const std::size_t count : {std::size_t(3), std::size_t(5), std::size_t(7)}) {
+        INFO(count << " loops");
+        const std::vector<LoopLine> loops{loops_of(arachne_l, count)};
+        const std::vector<Vec2d> external{arachne_l(0.)};
+        const Plan plan{laps(count, closed_length(external))};
+        // The seam on a straight side, and in the middle of the rounded corner.
+        const std::optional<Built> straight{build(loops, plan, DefaultShape, 0.)};
+        const std::optional<Built> rounded{build(loops, plan, DefaultShape, length_of(external, 5))};
+        REQUIRE(straight.has_value());
+        REQUIRE(rounded.has_value());
+        CHECK(rounded->tightest_bend >= 0.9 * straight->tightest_bend);
+    }
+}
+
+TEST_CASE("A smooth curve of 6 mm radius still counts in the bends", "[Routes][Geometry]")
+{
+    const std::vector<LoopLine> wide{circles(3, 25.)};
+    const std::vector<LoopLine> tight{circles(3, 6.)};
+    const std::optional<Built> gentle{build(wide, laps(3, wide.back().arc.back()), DefaultShape, 0.)};
+    const std::optional<Built> curved{build(tight, laps(3, tight.back().arc.back()), DefaultShape, 0.)};
+    REQUIRE(gentle.has_value());
+    REQUIRE(curved.has_value());
+    CHECK(curved->tightest_bend < 0.8 * gentle->tightest_bend);
+}
+
+TEST_CASE("No segment in or next to a link is short enough to be bent by G-code rounding", "[Routes][Geometry]")
+{
+    // The seam is moved in small steps, so that the points of the links fall everywhere between the
+    // vertices of the loops.
+    const std::vector<LoopLine> round{circles(3, 25.)};
+    const std::vector<LoopLine> angled{l_shapes()};
+    double shortest{1e9};
+    double worst_volume{0.};
+    for (int i = 0; i < 200; ++i) {
+        const double seam{0.0137 * i};
+        for (const std::vector<LoopLine> *loops : {&round, &angled}) {
+            const double length{loops->back().arc.back()};
+            const std::optional<Built> built{build(*loops, laps(3, length), DefaultShape, seam)};
+            REQUIRE(built.has_value());
+            shortest = std::min(shortest, shortest_link_step(built->samples, 3, length));
+            if (loops == &round) {
+                double volume{0.};
+                for (std::size_t k = 1; k < built->samples.size(); ++k)
+                    volume += built->samples[k].section * (built->samples[k].point - built->samples[k - 1].point).norm();
+                const double own{((*loops)[0].arc.back() + (*loops)[1].arc.back() + (*loops)[2].arc.back()) *
+                    LayerHeight * spacing(Width)};
+                worst_volume = std::max(worst_volume, std::abs(volume / own - 1.));
+            }
+        }
+    }
+    CHECK(shortest >= MinLinkStep);
+    CHECK(worst_volume < 0.01);
+}
+
+TEST_CASE("A corner of the model next to a link is kept", "[Routes][Geometry]")
+{
+    // Two loops of the L, the link beginning or ending within a few hundredths of the corner at (40, 0).
+    const std::vector<LoopLine> loops{loops_of(l_shape, 2)};
+    const double length{closed_length(l_shape(0.))};
+    const Vec2d inner{l_shape(spacing(Width))[1]};
+    const Vec2d outer{l_shape(0.)[1]};
+    for (const double side : {-1., 1.})
+        for (int i = -30; i <= 30; ++i) {
+            const double seam{20. - side * (2.55 + 0.005 * i)};
+            INFO("seam at " << seam);
+            const std::optional<Built> built{build(loops, laps(2, length), DefaultShape, seam)};
+            REQUIRE(built.has_value());
+            double to_inner{1e9}, to_outer{1e9};
+            for (const Sample &sample : built->samples) {
+                to_inner = std::min(to_inner, (sample.point - inner).norm());
+                to_outer = std::min(to_outer, (sample.point - outer).norm());
+            }
+            CHECK(std::min(to_inner, to_outer) < MinLinkStep);
+        }
 }
 
 TEST_CASE("Loops of two widths keep their width and flow", "[Routes][Geometry]")
@@ -415,21 +533,6 @@ TEST_CASE("A clockwise print direction gives the mirrored path", "[Routes][Geome
     }
     CHECK(worst < 1e-6);
     CHECK(built_mirrored->tightest_bend == Approx(built->tightest_bend));
-}
-
-TEST_CASE("The steepest flow change is measured over windows of 0.5 mm", "[Routes][Geometry]")
-{
-    // Two loops of 0.45 and 0.9 mm: the section rises within the link.
-    const double wide{0.9};
-    const double radius{25. - (spacing(wide) + spacing(Width)) / 2.};
-    const std::vector<LoopLine> loops{circle(radius, wide), circle(25., Width)};
-    const std::optional<Built> built{build(loops, laps(2, 2. * PI * 25.), DefaultShape, 0.)};
-    REQUIRE(built.has_value());
-    // The sigmoid is steepest in the middle: k / 4 / (1 - 2 lo) = 3.015 of the step per link length.
-    // The mean over the windows and the longer, slanted path lower that by a tenth.
-    const double peak{LayerHeight * (spacing(wide) - spacing(Width)) * 3.015 / 5.};
-    CHECK(built->steepest_section < peak);
-    CHECK(built->steepest_section > 0.85 * peak);
 }
 
 TEST_CASE("The path carries height and flow per point and starts each element where the last ended",

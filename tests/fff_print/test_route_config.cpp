@@ -21,7 +21,7 @@ using namespace Slic3r;
 
 namespace {
 
-// Key and default (D1 to D4 of the plan).
+// Key and default (D1 to D5 of the plan).
 const std::vector<std::pair<std::string, std::string>> route_defaults = {
     {"continuous_route", "off"},
     {"continuous_route_protection", "no_opening"},
@@ -29,6 +29,7 @@ const std::vector<std::pair<std::string, std::string>> route_defaults = {
     {"continuous_route_overlap", "75%"},
     {"continuous_route_ramp_length", "3"},
     {"continuous_route_crossing_taper", "0%"},
+    {"continuous_route_steepness", "12"},
 };
 
 // Key and a value that is not the default.
@@ -39,6 +40,7 @@ const std::vector<std::pair<std::string, std::string>> route_changes = {
     {"continuous_route_overlap", "60%"},
     {"continuous_route_ramp_length", "4"},
     {"continuous_route_crossing_taper", "100%"},
+    {"continuous_route_steepness", "8"},
 };
 
 std::vector<std::string> route_keys()
@@ -157,6 +159,7 @@ TEST_CASE("Route values are validated", "[Routes][Config]")
         {"continuous_route_overlap", {"-1%", "101%"}},
         {"continuous_route_ramp_length", {"-1", "0"}},
         {"continuous_route_crossing_taper", {"-1%", "101%"}},
+        {"continuous_route_steepness", {"-1", "0", "5.9", "20.1"}},
     };
     for (const auto &[key, values] : rejected)
         for (const std::string &value : values) {
@@ -172,6 +175,7 @@ TEST_CASE("Route values are validated", "[Routes][Config]")
         {"continuous_route_overlap", {"0%", "75%", "100%"}},
         {"continuous_route_ramp_length", {"0.1", "3", "15"}},
         {"continuous_route_crossing_taper", {"0%", "50%", "100%"}},
+        {"continuous_route_steepness", {"6", "12", "20"}},
     };
     for (const auto &[key, values] : accepted)
         for (const std::string &value : values) {

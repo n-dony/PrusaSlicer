@@ -37,8 +37,7 @@ struct Sample
 struct Built
 {
     std::vector<Sample> samples;
-    double tightest_bend;    // mm
-    double steepest_section; // mm2 per mm over FlowChangeWindow
+    double tightest_bend; // mm
 };
 
 // Logistic curve of steepness k, scaled to go from 0 at u <= 0 to 1 at u >= 1.

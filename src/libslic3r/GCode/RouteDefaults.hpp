@@ -4,6 +4,9 @@
 // All numbers of the continuous routes. The D numbers are those of the "Defaults" table of
 // docs/superpowers/plans/2026-12-24-continuous-routes-plan.md. A print result changes one line here.
 // Saved presets keep the value they were saved with.
+
+#include "libslic3r/libslic3r.h"
+
 namespace Slic3r::GCode::Routes {
 
 // D2, mm: the link length of the prototype rings (--link-length).
@@ -15,7 +18,12 @@ constexpr double DefaultRampLength = 3.;
 // D4, percent: full flow at internal crossings. Awaiting owner; print P3 compares.
 constexpr double DefaultCrossingTaperPercent = 0.;
 // D5: k of the sigmoid, the default of the prototype's --steepness.
-constexpr double SigmoidSteepness = 12.;
+constexpr double DefaultSigmoidSteepness = 12.;
+// D5, limits of the setting. Below 6 the sigmoid nears a straight diagonal, whose two ends are kinks
+// that the bend limit does not see (1.4 degrees at 6 on a 5 mm link, 2.6 at 4). Above 20 the change of
+// perimeter is a jog: the tightest radius is about 1.5 mm on a 5 mm link, and it takes few points.
+constexpr double MinSigmoidSteepness = 6.;
+constexpr double MaxSigmoidSteepness = 20.;
 // D13, mm: longest stretch of the external centre line outside the layer below (judgement, not measured).
 constexpr double MaxOverhangLength = 1.;
 // D24, mm: diameter of the flat of the nozzle, assumed until the owner measures his.
@@ -24,11 +32,30 @@ constexpr double NozzleFlatDiameter = 1.;
 constexpr double ClearanceMargin = 0.1;
 // D25, fraction of a full bead: every move inside a route stays an extrusion.
 constexpr double MinFlowFraction = 0.01;
-// D27, mm3/s2: steepest flow change of print/2-compare-4-loops/4loops_2_A_ov75.gcode at 40 mm/s,
-// measured by route_profile.py (0.045441 mm3/mm per mm).
-constexpr double MaxFlowChange = 72.71;
-// D27, mm: the window of that measurement, as route_profile.py defines it.
-constexpr double FlowChangeWindow = 0.5;
+// STEP-05, mm: step of the points in links and joints.
+constexpr double LinkStep = 0.2;
+// mm: no segment in or next to a link is shorter, unless it ends on two corners. G-code positions are
+// rounded to 0.001 mm, which bends a segment of a few micrometres by several degrees.
+constexpr double MinLinkStep = 0.05;
+// D18, times the mean spacing: the two loops of a link stay this far apart.
+constexpr double MinLinkSpacing = 0.5;
+constexpr double MaxLinkSpacing = 1.5;
+// D18, "the partner point moves continuously": between two points of a link it advances along its loop by
+// at most this many times the step, plus this many spacings, and goes back by no more than the latter.
+constexpr double MaxPartnerRate = 1.5;
+constexpr double MaxPartnerJump = 0.25;
+// Radians: a loop that turns by more than this has a corner there.
+constexpr double CornerAngle = PI / 6.;
+// D27, mm: a turn of a loop by more than CornerAngle within this length is a corner of the model and no
+// bend of the route, also when it is rounded in several vertices, as Arachne does. A smooth curve has to
+// be tighter than 1 mm to count as one.
+constexpr double CornerLength = 0.5;
+// D27, mm: the other loops of a wall round a corner of the external with a larger radius, in steps as
+// small as those of a smooth curve. A vertex of theirs is part of the corner if the place beside it on
+// the external is this close to a corner there.
+constexpr double CornerReach = 0.25;
+// mm: the curvature of a loop is its turn over this distance on each side.
+constexpr double CurvatureWindow = 0.5;
 // STEP-04, mm: sampling step of the test whether two loops are neighbours.
 constexpr double NeighbourSampleStep = 1.;
 // STEP-04, times the mean width: smallest distance between neighbour loops (limit set by the plan).

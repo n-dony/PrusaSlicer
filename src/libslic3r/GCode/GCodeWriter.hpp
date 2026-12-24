@@ -60,6 +60,8 @@ public:
     std::string set_bed_temperature(unsigned int temperature, bool wait = false);
     std::string set_chamber_temperature(unsigned int temperature, bool wait, bool accurate) const;
     std::string set_print_acceleration(unsigned int acceleration)   { return set_acceleration_internal(Acceleration::Print, acceleration); }
+    // set_print_acceleration() lowers a higher value to this one (the machine limit, if it is emitted); 0: no limit.
+    unsigned int print_acceleration_limit() const { return m_max_acceleration; }
     std::string set_travel_acceleration(unsigned int acceleration)  { return set_acceleration_internal(Acceleration::Travel, acceleration); }
     std::string set_junction_deviation(double junction_deviation);
     std::string reset_e(bool force = false);

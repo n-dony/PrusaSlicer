@@ -478,7 +478,7 @@ static std::vector<std::string> s_Preset_print_options {
     "seam_rotation_start", "seam_rotation_order", "seam_rotation_drift", "seam_rotation_hole_offset",
     "seam_rotation_sublayers", "internal_seam_offset", "internal_seam_offset_holes",
     "continuous_route", "continuous_route_protection", "continuous_route_link_length", "continuous_route_overlap",
-    "continuous_route_ramp_length", "continuous_route_crossing_taper",
+    "continuous_route_ramp_length", "continuous_route_crossing_taper", "continuous_route_steepness",
     "high_def_print", "first_internal_perimeter_last", "reverse_internal_perimeters", "reverse_internal_perimeters_at",
     "external_perimeters_first", "fill_density", "fill_pattern", "top_fill_pattern", "bottom_fill_pattern",
     "scarf_seam_placement", "scarf_seam_only_on_smooth", "scarf_seam_start_height", "scarf_seam_entire_loop", "scarf_seam_length", "scarf_seam_max_segment_length", "scarf_seam_on_inner_perimeters",
