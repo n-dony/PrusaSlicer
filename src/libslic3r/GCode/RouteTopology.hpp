@@ -34,6 +34,17 @@ struct Shape
     double link, overlap, ramp, taper, steepness; // mm, mm, mm, 0..1, -
 };
 
+// Thin walls (D28): where the external of the hole joins the route. Alternate: the joints go through
+// the wall from the contour's at 0, in turn at the offset and at 0. SameAsOuter: at 0. Opposite: half
+// the reference external from 0.
+enum class HoleSeam { Alternate, SameAsOuter, Opposite };
+
+struct ThinWall
+{
+    HoleSeam holes{HoleSeam::Alternate};
+    std::optional<double> painted{}; // wall coordinate of a seam painted on the hole; wins over `holes`
+};
+
 // What a plan is made from and checked against. Read by RouteTopology, RouteOneCrossing and
 // RoutePlanner.
 struct Request
@@ -43,7 +54,12 @@ struct Request
     std::vector<double> lengths;
     double offset; // mm on the external
     Shape shape;
+    std::optional<ThinWall> thin{}; // set: lengths[0] is the hole's external
 };
+
+// Wall coordinate of the centre of the joint of the hole's external of a thin wall, from 0 to below the
+// length of the reference external. `request.thin` is set.
+double hole_joint_place(const Request &request);
 
 enum class Refusal { None, TooFewLoops, NoRoom };
 
@@ -57,8 +73,10 @@ struct PlanResult
 // external once and back the same way. The external joint is centred on the wall coordinate 0: onto
 // the external at minus half the overlap, off it one lap and the overlap later. Next to the external the
 // crossing is at the offset, further inwards at 0 and the offset in turn. The path starts on the innermost
-// loop in the middle of the largest stretch without a link. NoRoom if two links, the overlap included,
-// would meet on one pass: nothing is moved.
+// loop in the middle of the largest stretch without a link.
+// A thin wall has a joint on both externals, the hole's at hole_joint_place(); the path starts on the
+// internal beside the hole, never on an external.
+// NoRoom if two links, the overlap included, would meet: nothing is moved.
 PlanResult half_loops(const Request &request);
 
 // A distance measured on the middle line between two loops (link length, overlap), in mm of the wall

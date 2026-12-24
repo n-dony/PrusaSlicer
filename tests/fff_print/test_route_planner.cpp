@@ -6,8 +6,11 @@
 #include <algorithm>
 #include <cmath>
 #include <cstddef>
+#include <cstdlib>
 #include <initializer_list>
+#include <map>
 #include <memory>
+#include <optional>
 #include <set>
 #include <string>
 #include <utility>
@@ -15,15 +18,18 @@
 
 #include <boost/variant.hpp>
 
+#include "libslic3r/Format/3mf.hpp"
 #include "libslic3r/GCode/RoutePlanner.hpp"
 #include "libslic3r/GCode/RouteWalls.hpp"
 #include "libslic3r/GCode/SeamOffset.hpp"
 #include "libslic3r/GCode/SeamPlacer.hpp"
 #include "libslic3r/Layer.hpp"
 #include "libslic3r/LayerRegion.hpp"
+#include "libslic3r/Model.hpp"
 #include "libslic3r/Print.hpp"
 #include "libslic3r/Tesselate.hpp"
 #include "libslic3r/TriangleMesh.hpp"
+#include "libslic3r/TriangleSelector.hpp"
 #include "route_joint.hpp"
 #include "test_data.hpp"
 
@@ -64,7 +70,7 @@ TriangleMesh cylinder(const double radius = 10.)
 }
 
 // A ring of 2 mm height. 6 mm between the radii give two walls.
-TriangleMesh ring(const double outer_radius, const double inner_radius)
+TriangleMesh eccentric_ring(const double outer_radius, const double inner_radius, const Vec2d &shift)
 {
     const auto circle = [](const double radius, const bool clockwise) {
         Polygon result;
@@ -77,6 +83,7 @@ TriangleMesh ring(const double outer_radius, const double inner_radius)
     ExPolygon shape;
     shape.contour = circle(outer_radius, false);
     shape.holes = {circle(inner_radius, true)};
+    shape.holes.front().translate(Point::new_scale(shift.x(), shift.y()));
 
     constexpr double height{2.};
     indexed_triangle_set its;
@@ -95,6 +102,11 @@ TriangleMesh ring(const double outer_radius, const double inner_radius)
         its_merge(its, wall_strip(hole, 0., height));
     its_merge_vertices(its);
     return TriangleMesh{its};
+}
+
+TriangleMesh ring(const double outer_radius, const double inner_radius)
+{
+    return eccentric_ring(outer_radius, inner_radius, Vec2d::Zero());
 }
 
 // A processed print. `objects` are per-object settings, by object number.
@@ -404,17 +416,6 @@ TEST_CASE("Routes planner: walls that cannot take a route", "[Routes][Planner]")
         const Planned planned{sliced->print};
         check_all_normal(sliced->print, planned.planner, Reason::TwoExternalsOnly);
     }
-    SECTION("a thin wall with internals: not routed yet") {
-        const auto sliced{slice(ring(10., 8.7), {{"perimeter_generator", "arachne"}})};
-        const std::vector<Island> all{islands(sliced->print)};
-        const WallSearch search{find_walls(*all.back().collection, all.back().layer->height)};
-        REQUIRE(search.walls.size() == 1);
-        REQUIRE(search.walls.front().two_externals);
-        const Planned planned{sliced->print};
-        CHECK(routed_loops(sliced->print, planned.planner) == 0);
-        for (const auto &[object, report] : planned.planner.reports())
-            CHECK(report.normal.empty());
-    }
 }
 
 TEST_CASE("Routes planner: the joint of the external is centred on the seam", "[Routes][Planner]")
@@ -561,5 +562,392 @@ TEST_CASE("Routes planner: two objects with different settings", "[Routes][Plann
             // The shorter link bends more.
             CHECK(changed_routes.back().second->tightest_bend < plain_routes.back().second->tightest_bend);
         }
+    }
+}
+
+// ---- Thin walls ----
+
+namespace {
+
+// The thin walls of one layer as the seam walk of the export finds them.
+WallSearch thin_walls(const Print &print, const Planned &planned, const std::size_t layer_index)
+{
+    return find_thin_walls(*print.objects().front(), layer_index, planned.placer);
+}
+
+// Above the first layer: each thin wall of the walk is one route with its members, or it is counted; no
+// other route has two externals. Returns the number of routed thin walls.
+std::size_t check_thin_routes(const Print &print, const Planned &planned)
+{
+    const PrintObject &object{*print.objects().front()};
+    const auto found{routes(object, planned.planner)};
+    std::size_t routed{0};
+    for (std::size_t i = 1; i < object.layers().size(); ++i) {
+        INFO("layer " << i);
+        const WallSearch thin{thin_walls(print, planned, i)};
+        for (const Wall &wall : thin.walls) {
+            const Route *route{planned.planner.find(wall.loops.front())};
+            for (const ExtrusionLoop *loop : wall.loops)
+                CHECK(planned.planner.find(loop) == route);
+            if (route != nullptr) {
+                ++routed;
+                CHECK(route->members == wall.loops);
+            } else {
+                CHECK_FALSE(planned.planner.reports().at(&object).normal.empty());
+            }
+        }
+        // A refused chain is left alone, unless its two sides are walls of their own.
+        for (const std::vector<const ExtrusionLoop *> &chain : thin.refused_chains) {
+            const Route *contour{planned.planner.find(chain.back())};
+            const Route *hole{planned.planner.find(chain.front())};
+            CHECK((contour == nullptr) == (hole == nullptr));
+            if (contour != nullptr)
+                CHECK(contour != hole);
+            else
+                CHECK_FALSE(planned.planner.reports().at(&object).normal.empty());
+        }
+    }
+    const auto externals = [](const Route &route) {
+        return std::count_if(route.members.begin(), route.members.end(),
+            [](const ExtrusionLoop *loop) { return loop->paths.front().role().is_external(); });
+    };
+    CHECK(std::size_t(std::count_if(found.begin(), found.end(), [&externals](const auto &item) {
+        return externals(*item.second) == 2;
+    })) == routed);
+    return routed;
+}
+
+double degrees_of(const Vec2d &point)
+{
+    const double angle{std::atan2(point.y(), point.x()) * 180. / PI};
+    return angle < 0. ? angle + 360. : angle;
+}
+
+// The side facets at this radius within 5 degrees of `angle` degrees get an enforcer.
+void paint(ModelVolume &volume, const double radius, const double angle)
+{
+    TriangleSelector selector{volume.mesh()};
+    const indexed_triangle_set &its{volume.mesh().its};
+    std::size_t painted{0};
+    for (std::size_t i{0}; i < its.indices.size(); ++i) {
+        const Vec3f &a{its.vertices[its.indices[i][0]]};
+        const Vec3f &b{its.vertices[its.indices[i][1]]};
+        const Vec3f &c{its.vertices[its.indices[i][2]]};
+        if (std::abs((b - a).cross(c - a).normalized().z()) > .5f)
+            continue;
+        const Vec2d middle{((a + b + c) / 3.f).head<2>().cast<double>()};
+        if (std::abs(middle.norm() - radius) > .5 || std::abs(std::remainder(degrees_of(middle) - angle, 360.)) > 5.)
+            continue;
+        selector.set_facet(int(i), TriangleStateType::ENFORCER);
+        ++painted;
+    }
+    REQUIRE(painted > 0);
+    REQUIRE(volume.seam_facets.set(selector));
+}
+
+std::unique_ptr<Sliced> painted_hole(const double inner_radius, const double angle, const Items &items)
+{
+    auto sliced{std::make_unique<Sliced>()};
+    sliced->config = config_with(items);
+    ModelObject *object{sliced->model.add_object()};
+    object->name = "ring.stl";
+    ModelVolume *volume{object->add_volume(ring(10., inner_radius))};
+    object->add_instance();
+    paint(*volume, inner_radius, angle);
+    Test::init_print(std::vector<TriangleMesh>{}, sliced->print, sliced->model, sliced->config);
+    sliced->print.process();
+    return sliced;
+}
+
+} // namespace
+
+TEST_CASE("Routes planner: a thin wall is one path through both externals", "[Routes][Planner]")
+{
+    struct Ring
+    {
+        double thickness;
+        const char *generator;
+        std::size_t loops;
+    };
+    for (const Ring &ring_case : {Ring{1.3, "arachne", 3}, Ring{1.7, "classic", 4}, Ring{1.7, "arachne", 4}}) {
+        for (const bool clockwise : {false, true}) {
+            INFO("thickness " << ring_case.thickness << ", " << ring_case.generator << ", clockwise " << clockwise);
+            const auto sliced{slice(ring(10., 10. - ring_case.thickness),
+                {{"perimeter_generator", ring_case.generator}, {"prefer_clockwise_movements", clockwise ? "1" : "0"}})};
+            const Planned planned{sliced->print};
+            const PrintObject &object{*sliced->print.objects().front()};
+            const std::size_t layers{object.layers().size()};
+            CHECK(check_thin_routes(sliced->print, planned) == layers - 1);
+
+            const auto found{routes(object, planned.planner)};
+            REQUIRE(found.size() == layers - 1);
+            for (const auto &[island, route] : found) {
+                INFO("layer " << island.layer_index);
+                REQUIRE(route->members.size() == ring_case.loops);
+                CHECK(route->carrier == island.loops.front());
+                CHECK(route->members.front()->is_clockwise());
+                CHECK(route->members.back()->is_counter_clockwise());
+                // One lap per loop, the hole side in the contour's direction.
+                CHECK(turned(*route) == Approx((clockwise ? -2. : 2.) * PI * ring_case.loops).margin(0.1));
+                // It starts on an internal.
+                CHECK_FALSE(route->path.front().path_attributes.role.is_external());
+                CHECK_FALSE(route->path.back().path_attributes.role.is_external());
+            }
+            const Report &report{planned.planner.reports().at(&object)};
+            CHECK(report.routed_layers == layers - 1);
+            CHECK(report.normal.empty());
+        }
+    }
+}
+
+TEST_CASE("Routes planner: thin walls that are not routed", "[Routes][Planner]")
+{
+    // Classic, 1.3 mm: two externals with gap fill between them. The seam walk sees no wall there, and
+    // nothing is counted.
+    const auto gap{slice(ring(10., 8.7), {{"perimeter_generator", "classic"}})};
+    const Planned nothing{gap->print};
+    CHECK(routed_loops(gap->print, nothing.planner) == 0);
+    for (const auto &[object, report] : nothing.planner.reports())
+        CHECK(report.normal.empty());
+
+    for (const char *generator : {"classic", "arachne"}) {
+        INFO(generator);
+        const auto two{slice(ring(10., 9.1), {{"perimeter_generator", generator}})};
+        const Planned planned{two->print};
+        check_all_normal(two->print, planned.planner, Reason::TwoExternalsOnly);
+    }
+}
+
+TEST_CASE("Routes planner: every thin wall of the walk is routed or counted", "[Routes][Planner]")
+{
+    for (const char *generator : {"classic", "arachne"}) {
+        for (const double thickness : {0.9, 1.3, 1.7, 2.1, 2.5, 6.}) {
+            INFO("thickness " << thickness << ", " << generator);
+            const auto sliced{slice(ring(10., 10. - thickness), {{"perimeter_generator", generator}})};
+            const Planned planned{sliced->print};
+            check_thin_routes(sliced->print, planned);
+        }
+        INFO("eccentric, " << generator);
+        // 1.3 to 3.7 mm thick, thin at the rear, where the seam is.
+        for (const std::string seam : {"aligned", "rear"}) {
+            const auto sliced{slice(eccentric_ring(10., 7.5, {1.2, 0.}), {{"perimeter_generator", generator}, {"seam_position", seam}})};
+            const Planned planned{sliced->print};
+            check_thin_routes(sliced->print, planned);
+        }
+    }
+}
+
+TEST_CASE("Routes planner: the hole's joint is where the menu says", "[Routes][Planner]")
+{
+    struct Case
+    {
+        double thickness;
+        const char *holes;
+        const char *offset;
+        std::optional<double> degrees; // of the hole's joint, the contour's being at 90; none: no room
+    };
+    const std::vector<Case> cases{
+        // One internal: the joints alternate, 0 and the offset.
+        {1.3, "alternate", "50%", 270.},
+        {1.3, "opposite", "50%", 270.},
+        {1.3, "alternate", "25%", 180.},
+        {1.3, "opposite", "25%", 270.},
+        {1.3, "same", "50%", std::nullopt},
+        // Two internals: 0, offset, 0.
+        {1.7, "alternate", "50%", 90.},
+        {1.7, "same", "50%", 90.},
+        {1.7, "opposite", "25%", 270.},
+        // The crossing of the internals is already there.
+        {1.7, "opposite", "50%", std::nullopt},
+    };
+    for (const Case &asked : cases) {
+        INFO("thickness " << asked.thickness << ", " << asked.holes << ", offset " << asked.offset);
+        const auto sliced{slice(ring(10., 10. - asked.thickness),
+            {{"perimeter_generator", "arachne"}, {"seam_position", "rear"},
+             {"internal_seam_offset_holes", asked.holes}, {"internal_seam_offset", asked.offset}})};
+        const Planned planned{sliced->print};
+        if (!asked.degrees) {
+            check_all_normal(sliced->print, planned.planner, Reason::NoRoom);
+            continue;
+        }
+        const auto found{routes(*sliced->print.objects().front(), planned.planner)};
+        REQUIRE(found.size() == sliced->print.objects().front()->layers().size() - 1);
+        for (const auto &[island, route] : found) {
+            INFO("layer " << island.layer_index);
+            // The contour's joint is at the seam of the method, whatever the hole's menu says.
+            const Vec2d contour{RouteTest::joint_on(*route, *route->members.back()).centre};
+            CHECK(std::abs(std::remainder(degrees_of(contour) - 90., 360.)) < 2.);
+            const Vec2d hole{RouteTest::joint_on(*route, *route->members.front()).centre};
+            CHECK(std::abs(std::remainder(degrees_of(hole) - *asked.degrees, 360.)) < 2.);
+        }
+    }
+}
+
+TEST_CASE("Routes planner: a painted seam on the hole wins over the menu", "[Routes][Planner]")
+{
+    const Items items{{"perimeter_generator", "arachne"}, {"seam_position", "rear"}};
+    const auto sliced{painted_hole(8.7, 200., items)};
+    const Planned planned{sliced->print};
+    const auto found{routes(*sliced->print.objects().front(), planned.planner)};
+    REQUIRE(found.size() == sliced->print.objects().front()->layers().size() - 1);
+    for (const auto &[island, route] : found) {
+        INFO("layer " << island.layer_index);
+        const Vec2d hole{RouteTest::joint_on(*route, *route->members.front()).centre};
+        CHECK(std::abs(std::remainder(degrees_of(hole) - 200., 360.)) < 6.);
+    }
+    // Painted beside the contour's seam: the two joints do not fit on the one internal.
+    const auto close{painted_hole(8.7, 90., items)};
+    const Planned refused{close->print};
+    check_all_normal(close->print, refused.planner, Reason::NoRoom);
+}
+
+// ---- Protection ----
+
+TEST_CASE("Routes planner: the two protections", "[Routes][Planner]")
+{
+    struct Case
+    {
+        const char *name;
+        TriangleMesh mesh;
+        Items items;
+        bool lined_up, strict;
+    };
+    const std::vector<Case> cases{
+        {"cylinder, 2 loops", cylinder(), {{"perimeters", "2"}}, true, false},
+        {"cylinder, 3 loops", cylinder(), {{"perimeters", "3"}}, false, true},
+        {"cylinder, 4 loops", cylinder(), {{"perimeters", "4"}}, false, false},
+        {"cylinder, 5 loops", cylinder(), {{"perimeters", "5"}}, false, true},
+        {"thin ring, one internal", ring(10., 8.7), {{"perimeter_generator", "arachne"}}, false, true},
+        {"thin ring, two internals", ring(10., 8.3), {}, false, false},
+    };
+    for (const Case &asked : cases) {
+        INFO(asked.name);
+        const auto sliced{slice(asked.mesh, asked.items)};
+        const Planned planned{sliced->print};
+        const PrintObject &object{*sliced->print.objects().front()};
+        const std::size_t layers{object.layers().size()};
+        // No lined-up opening: the route is kept, a line-up is counted.
+        const auto found{routes(object, planned.planner)};
+        CHECK(found.size() == layers - 1);
+        CHECK(planned.planner.reports().at(&object).normal.empty());
+        CHECK(planned.planner.reports().at(&object).lined_up_layers == (asked.lined_up ? layers - 1 : 0));
+
+        Items items{asked.items};
+        items.emplace_back("continuous_route_protection", "strict");
+        const auto strict{slice(asked.mesh, items)};
+        const Planned other{strict->print};
+        if (!asked.strict) {
+            check_all_normal(strict->print, other.planner, Reason::StrictNotMet);
+            CHECK(other.planner.reports().at(strict->print.objects().front()).lined_up_layers == 0);
+            continue;
+        }
+        // Strict never changes a route: it keeps it or removes it.
+        const auto kept{routes(*strict->print.objects().front(), other.planner)};
+        REQUIRE(kept.size() == found.size());
+        for (std::size_t i = 0; i < kept.size(); ++i)
+            CHECK(same_path(*kept[i].second, *found[i].second));
+        CHECK(other.planner.reports().at(strict->print.objects().front()).normal.empty());
+    }
+}
+
+// The wall walk of the seam crosses the whole wall, but the chain does not follow all the way round.
+TEST_CASE("Routes planner: a wall thin at the seam only", "[Routes][Planner]")
+{
+    struct Case
+    {
+        double outer, inner, shift;
+        const char *generator;
+        std::size_t loops; // of each of the two walls with one visible side; 0: no route
+    };
+    const std::vector<Case> cases{
+        // 2.6 mm at the rear, where the seam is, and 4.6 mm at the front: each side is a wall all the
+        // way round and is routed as such.
+        {15., 11.4, 1., "arachne", 3},
+        // 1.7 mm and 4.3 mm: two walls of two loops.
+        {10., 7., 1.3, "classic", 2},
+        // The two sides are no walls of their own: left alone and counted.
+        {10., 8.3, 0.2, "classic", 0},
+    };
+    for (const Case &asked : cases) {
+        INFO("inner " << asked.inner << ", shift " << asked.shift << ", " << asked.generator);
+        const auto sliced{slice(eccentric_ring(asked.outer, asked.inner, {0., asked.shift}),
+            {{"seam_position", "rear"}, {"perimeter_generator", asked.generator}})};
+        const Planned planned{sliced->print};
+        const PrintObject &object{*sliced->print.objects().front()};
+        // The walk does reach the hole, and the chain is refused.
+        REQUIRE(thin_walls(sliced->print, planned, 2).refused_chains.size() == 1);
+        if (asked.loops == 0) {
+            check_all_normal(sliced->print, planned.planner, Reason::NotNested);
+            continue;
+        }
+        const auto found{routes(object, planned.planner)};
+        CHECK(found.size() == 2 * (object.layers().size() - 1));
+        for (const auto &[island, route] : found)
+            CHECK(route->members.size() == asked.loops);
+        const Report &report{planned.planner.reports().at(&object)};
+        CHECK(report.normal.empty());
+        CHECK(report.lined_up_layers == (asked.loops == 2 ? object.layers().size() - 1 : 0));
+    }
+}
+
+// The pot of the owner, not part of the repository: ROUTES_POT_3MF names a copy without post_process.
+// Sliced with combining off and the offset at 50 %: every thin wall of the walk is routed or counted.
+TEST_CASE("Routes planner: the pot", "[.][Routes][PlannerPot]")
+{
+    const char *path{std::getenv("ROUTES_POT_3MF")};
+    if (path == nullptr)
+        SKIP("ROUTES_POT_3MF is not set");
+
+    for (const char *protection : {"no_opening", "strict"}) {
+        Sliced sliced;
+        ConfigSubstitutionContext context{ForwardCompatibilitySubstitutionRule::Disable};
+        boost::optional<Semver> version;
+        REQUIRE(load_3mf(path, sliced.config, context, &sliced.model, false, version));
+        for (const std::string &script : sliced.config.option<ConfigOptionStrings>("post_process", true)->values)
+            REQUIRE(script.empty());
+        for (const auto &[key, value] : Items{{"continuous_route", "half_loops"}, {"internal_seam_offset", "50%"},
+                 {"continuous_route_protection", protection}, {"first_internal_perimeter_every_layers", "1"},
+                 {"second_internal_perimeter_every_layers", "1"},
+                 {"automatic_internal_perimeters_combination", "0"}})
+            sliced.config.set_deserialize_strict(key, value);
+        Test::init_print(std::vector<TriangleMesh>{}, sliced.print, sliced.model, sliced.config);
+        sliced.print.process();
+
+        const Planned planned{sliced.print};
+        check_thin_routes(sliced.print, planned);
+        const PrintObject &object{*sliced.print.objects().front()};
+
+        // What happened on each layer, and the first and last layer of each case.
+        std::map<std::string, std::vector<std::size_t>> cases;
+        for (std::size_t i = 0; i < object.layers().size(); ++i) {
+            const WallSearch thin{thin_walls(sliced.print, planned, i)};
+            std::string what;
+            for (const Wall &wall : thin.walls)
+                what += std::string("thin wall of ") + std::to_string(wall.loops.size()) + " loops " +
+                    (planned.planner.find(wall.loops.front()) != nullptr ? "routed; " : "not routed; ");
+            for (const auto &[loop, issue] : thin.refused)
+                what += "thin chain refused, issue " + std::to_string(int(issue)) + "; ";
+            std::size_t others{0};
+            for (const Island &island : islands(object))
+                if (island.layer_index == i)
+                    for (const ExtrusionLoop *loop : island.loops) {
+                        const Route *route{planned.planner.find(loop)};
+                        others += route != nullptr && loop == route->members.back() &&
+                            !route->members.front()->paths.front().role().is_external();
+                    }
+            what += std::to_string(others) + " other routes";
+            cases[what].push_back(i);
+        }
+        const Report &report{planned.planner.reports().at(&object)};
+        std::string summary{std::string(protection) + ": " + std::to_string(object.layers().size()) + " layers, " +
+            std::to_string(report.routed_layers) + " with a route, " + std::to_string(report.lined_up_layers) +
+            " lined up."};
+        for (const auto &[reason, count] : report.normal)
+            summary += "\n  reason " + std::to_string(int(reason)) + " on " + std::to_string(count.first) +
+                " layers, first at z " + std::to_string(count.second);
+        for (const auto &[what, layers] : cases)
+            summary += "\n  " + std::to_string(layers.size()) + " layers (" + std::to_string(layers.front()) + " to " +
+                std::to_string(layers.back()) + "): " + what;
+        WARN(summary);
     }
 }
