@@ -1,8 +1,14 @@
 // Continuous routes: routes with the other features.
 
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/catch_approx.hpp>
 
+#include <algorithm>
+#include <cmath>
+#include <map>
+#include <optional>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include <boost/variant.hpp>
@@ -12,6 +18,9 @@
 #include "libslic3r/GCode/SeamPlacer.hpp"
 #include "libslic3r/Layer.hpp"
 #include "libslic3r/LayerRegion.hpp"
+#include "libslic3r/Tesselate.hpp"
+#include "libslic3r/TriangleSelector.hpp"
+#include "route_fixtures.hpp"
 #include "route_joint.hpp"
 #include "seam_offset_fixtures.hpp"
 
@@ -195,5 +204,967 @@ TEST_CASE("Routes with the seam offset: the loops of walls without a route are s
         CHECK((has(message, "routed.stl") || has(message, "normal.stl")));
         CHECK(has(message, has(message, "routed.stl") ? "Seams still touch on 1 layer(s)" :
                                                         "Seams still touch on 5 layer(s)"));
+    }
+}
+
+// ---- STEP-28: the fork's features and the speed changes, asserted from the G-code.
+
+namespace {
+
+namespace RT = RouteTest;
+using Catch::Approx;
+using Items = RT::Items;
+
+// The routes that are built. A new one needs one line here.
+struct RouteUnderTest
+{
+    const char *name;    // value of "continuous_route"
+    bool thin_walls;     // takes the 1.7 mm ring
+    bool lowered{false}; // has levels half a layer down
+};
+const std::vector<RouteUnderTest> built_routes{
+    {"half_loops", true},
+    {"one_crossing", false},
+};
+
+// A tube: outer radius, wall and height in mm.
+TriangleMesh tube(const double outer, const double wall, const double height)
+{
+    ExPolygon shape;
+    for (int i = 0; i < 180; ++i) {
+        const double at{2. * PI * i / 180.};
+        shape.contour.points.emplace_back(Point::new_scale(outer * std::cos(at), outer * std::sin(at)));
+    }
+    Polygon hole;
+    for (int i = 179; i >= 0; --i) {
+        const double at{2. * PI * i / 180.};
+        hole.points.emplace_back(Point::new_scale((outer - wall) * std::cos(at), (outer - wall) * std::sin(at)));
+    }
+    shape.holes = {hole};
+    indexed_triangle_set its;
+    const auto add_triangles = [&its](const std::vector<Vec3d> &vertices) {
+        for (std::size_t i = 0; i + 2 < vertices.size(); i += 3) {
+            const int first{int(its.vertices.size())};
+            for (std::size_t k = 0; k < 3; ++k)
+                its.vertices.emplace_back(vertices[i + k].cast<float>());
+            its.indices.emplace_back(first, first + 1, first + 2);
+        }
+    };
+    add_triangles(triangulate_expolygon_3d(shape, height, NORMALS_UP));
+    add_triangles(triangulate_expolygon_3d(shape, 0., NORMALS_DOWN));
+    its_merge(its, wall_strip(shape.contour, 0., height));
+    its_merge(its, wall_strip(shape.holes.front(), 0., height));
+    its_merge_vertices(its);
+    return TriangleMesh{its};
+}
+
+// A round wall of 10 mm radius at the bottom that grows outwards by `angle` degrees from the vertical:
+// solid, or `wall` mm thick.
+TriangleMesh cone(const double angle, const double wall = 0.)
+{
+    constexpr double bottom{10.}, height{2.};
+    const double top{bottom + height * std::tan(angle * PI / 180.)};
+    constexpr int n{180};
+    indexed_triangle_set its;
+    const auto circle = [&its](const double radius, const double z) {
+        for (int i = 0; i < n; ++i)
+            its.vertices.emplace_back(
+                float(radius * std::cos(2. * PI * i / n)), float(radius * std::sin(2. * PI * i / n)), float(z));
+    };
+    // Quads between two circles, facing outwards when `from` is below `to` on the outside.
+    const auto band = [&its](const int from, const int to) {
+        for (int i = 0; i < n; ++i) {
+            const int next{(i + 1) % n};
+            its.indices.emplace_back(from + i, from + next, to + next);
+            its.indices.emplace_back(from + i, to + next, to + i);
+        }
+    };
+    circle(bottom, 0.);
+    circle(top, height);
+    band(0, n);
+    if (wall > 0.) {
+        circle(bottom - wall, 0.);
+        circle(top - wall, height);
+        band(3 * n, 2 * n); // inside, facing the axis
+        band(2 * n, 0);     // bottom
+        band(n, 3 * n);     // top
+    } else {
+        its.vertices.emplace_back(0.f, 0.f, 0.f);
+        its.vertices.emplace_back(0.f, 0.f, float(height));
+        for (int i = 0; i < n; ++i) {
+            const int next{(i + 1) % n};
+            its.indices.emplace_back(2 * n, next, i);
+            its.indices.emplace_back(2 * n + 1, n + i, n + next);
+        }
+    }
+    return TriangleMesh{its};
+}
+
+AddVolumes mesh_volume(const TriangleMesh &mesh)
+{
+    return [mesh](ModelObject &object) { object.add_volume(TriangleMesh{mesh}); };
+}
+
+// A stem of 10 mm radius and 2 mm height (layers 0 to 9) below a disk of 13 mm radius.
+AddVolumes mushroom()
+{
+    return [](ModelObject &object) {
+        object.add_volume(make_cylinder(10., 2.));
+        TriangleMesh disk{make_cylinder(13., 1.)};
+        disk.translate(0.f, 0.f, 2.f);
+        object.add_volume(std::move(disk));
+    };
+}
+
+struct Part
+{
+    const char *name;
+    bool thin;
+    TriangleMesh mesh;
+};
+const std::vector<Part> &parts()
+{
+    static const std::vector<Part> result{
+        {"cylinder", false, make_cylinder(10., 1.6)},
+        {"1.7 mm ring", true, tube(10., 1.7, 1.6)},
+    };
+    return result;
+}
+
+// One route on one part with one generator. The walls of the 1.7 ring are routed with both (STEP-15).
+struct Case
+{
+    const RouteUnderTest *route;
+    const Part *part;
+    std::string generator;
+    std::string name() const { return std::string(route->name) + ", " + part->name + ", " + generator; }
+};
+std::vector<Case> cases()
+{
+    std::vector<Case> result;
+    for (const RouteUnderTest &route : built_routes)
+        for (const Part &part : parts())
+            if (!part.thin || route.thin_walls)
+                for (const char *generator : {"classic", "arachne"})
+                    result.push_back({&route, &part, generator});
+    return result;
+}
+
+DynamicPrintConfig config_of(const std::string &route, const std::string &generator, const Items &more = {})
+{
+    Items items{
+        {"continuous_route", route},
+        {"perimeter_generator", generator},
+        {"use_relative_e_distances", "1"},
+        {"layer_gcode", "G92 E0"},
+    };
+    items.insert(items.end(), more.begin(), more.end());
+    return RT::config_with(items);
+}
+DynamicPrintConfig config_of(const Case &c, const Items &more = {}) { return config_of(c.route->name, c.generator, more); }
+DynamicPrintConfig off_of(const Case &c, const Items &more = {}) { return config_of("off", c.generator, more); }
+
+// Wall extrusions without a travel or a retraction between them.
+struct Run
+{
+    std::size_t first, last; // line numbers
+    int tool;
+};
+
+struct Output
+{
+    std::unique_ptr<SeamOffsetTest::Sliced> sliced;
+    DynamicPrintConfig config;
+    std::string gcode;
+    std::vector<RT::GcodeLine> lines;
+    std::vector<double> z;      // of each layer, by the layer counter of the G-code
+    std::vector<Vec2d> centres; // of every instance of every object
+    std::map<std::pair<int, int>, std::vector<Run>> walls; // (layer, instance)
+
+    int layers() const { return int(z.size()); }
+    int first_wall_layer() const { return walls.empty() ? -1 : walls.begin()->first.first; }
+    bool has(const std::string &part) const { return gcode.find(part) != std::string::npos; }
+};
+
+Output run_slicer(const DynamicPrintConfig &config, const std::vector<Object> &objects)
+{
+    Output out;
+    out.config = config;
+    out.sliced = apply_print(config, objects);
+    out.gcode = Test::gcode(out.sliced->print);
+    out.lines = RT::parse(out.gcode);
+    for (const PrintObject *object : out.sliced->print.objects())
+        for (const PrintInstance &instance : object->instances())
+            out.centres.push_back(unscaled(instance.shift));
+
+    int tool{0};
+    std::vector<Run> *open{nullptr};
+    for (std::size_t i = 0; i < out.lines.size(); ++i) {
+        const RT::GcodeLine &line{out.lines[i]};
+        if (line.text.rfind(";Z:", 0) == 0 && line.layer >= 0) {
+            out.z.resize(line.layer + 1, 0.);
+            out.z[line.layer] = std::stod(line.text.substr(3));
+        }
+        if (line.text.size() >= 2 && line.text[0] == 'T' && std::isdigit(static_cast<unsigned char>(line.text[1])))
+            tool = std::stoi(line.text.substr(1));
+        if (RT::is_wall(line) && line.layer >= 0) {
+            if (open != nullptr) {
+                open->back().last = i;
+                continue;
+            }
+            const Vec2d point{line.x, line.y};
+            const auto nearest{std::min_element(out.centres.begin(), out.centres.end(),
+                [&point](const Vec2d &a, const Vec2d &b) { return (a - point).norm() < (b - point).norm(); })};
+            open = &out.walls[{line.layer, int(nearest - out.centres.begin())}];
+            open->push_back({i, i, tool});
+        } else if (line.kind == RT::MoveKind::Travel || line.kind == RT::MoveKind::Retraction ||
+                   line.kind == RT::MoveKind::Extrusion) {
+            open = nullptr;
+        }
+    }
+    return out;
+}
+
+Output run_slicer(const DynamicPrintConfig &config, const AddVolumes &add_volumes)
+{
+    return run_slicer(config, std::vector<Object>{Object{add_volumes}});
+}
+
+Output run_slicer(const DynamicPrintConfig &config, const Part &part) { return run_slicer(config, mesh_volume(part.mesh)); }
+
+// The wall extrusions of the layers that `take` names: position, filament and role of every move.
+std::vector<std::string> moves_of(const Output &out, const std::function<bool(int)> &take)
+{
+    std::vector<std::string> moves;
+    for (const RT::GcodeLine &line : out.lines)
+        if (line.layer >= 0 && RT::is_wall(line) && take(line.layer))
+            moves.push_back(std::to_string(line.layer) + " " + std::to_string(line.x) + " " +
+                std::to_string(line.y) + " " + std::to_string(line.e) + " " + line.type);
+    return moves;
+}
+
+std::size_t runs_on(const Output &out, const int layer, const int instance = 0)
+{
+    const auto found{out.walls.find({layer, instance})};
+    return found == out.walls.end() ? 0 : found->second.size();
+}
+
+double filament_volume(const Output &out, const int layer, const int instance = 0)
+{
+    double volume{0.};
+    const auto found{out.walls.find({layer, instance})};
+    if (found != out.walls.end())
+        for (const Run &run : found->second)
+            volume += RT::extruded_volume(out.lines, {run.first, run.last, false}, out.config);
+    return volume;
+}
+
+// The wall of this instance on this layer is one route: one unbroken extrusion, no acceleration or
+// temperature command inside, within the height of its layer and, if `steady`, at one speed.
+void check_route(const Output &out, const int layer, const RouteUnderTest &route, const int instance = 0,
+                 const bool steady = true)
+{
+    INFO("layer " << layer << " at " << out.z[layer] << ", instance " << instance);
+    CHECK(runs_on(out, layer, instance) == 1);
+    if (runs_on(out, layer, instance) != 1)
+        return;
+    const Run &run{out.walls.at({layer, instance}).front()};
+    const RT::Breaks breaks{RT::breaks_in(out.lines, {run.first, run.last, false})};
+    CHECK(breaks.accelerations == 0);
+    CHECK(breaks.temperatures == 0);
+    if (steady)
+        CHECK(breaks.speed_changes == 0);
+    const double top{out.z[layer]};
+    const double half{route.lowered ? 0.1 : 0.};
+    double lowest{1e9}, highest{-1e9};
+    for (std::size_t i = run.first; i <= run.last; ++i) {
+        lowest = std::min(lowest, out.lines[i].z);
+        highest = std::max(highest, out.lines[i].z);
+    }
+    CHECK(highest == Approx(top).margin(1e-3));
+    CHECK(lowest >= top - half - 1e-3);
+}
+
+// Every wall above the first layer that has one is a route.
+void check_routes(const Output &out, const RouteUnderTest &route, const bool steady = true)
+{
+    REQUIRE(out.layers() > 2);
+    for (int layer = out.first_wall_layer() + 1; layer < out.layers(); ++layer)
+        for (int instance = 0; instance < int(out.centres.size()); ++instance)
+            check_route(out, layer, route, instance, steady);
+}
+
+// mm3 the planned route of a layer of the first object asks for.
+double planned_volume(const RT::Planned &planned, const Output &out, const std::size_t layer)
+{
+    const Route *route{RT::route_of(out.sliced->print, planned.planner, layer)};
+    REQUIRE(route != nullptr);
+    return RT::volume_of(*route);
+}
+
+std::vector<std::string> route_warnings_of(const Output &out)
+{
+    std::vector<std::string> result;
+    for (const PrintStateBase::Warning &warning :
+         out.sliced->print.step_state_with_warnings(psGCodeExport).warnings)
+        if (warning.current && warning.message.find("Continuous route") != std::string::npos)
+            result.push_back(warning.message);
+    return result;
+}
+
+double wrapped(const double angle) { return std::remainder(angle, 2. * PI); }
+
+// ---- Where a route and a normal wall join the external of the contour
+
+bool on_contour(const Output &out, const RT::GcodeLine &line, const bool thin)
+{
+    // Ring of radius 10 and 1.7 mm: the external centre lines are at 9.8 and 8.5 mm.
+    return RT::is_wall(line) && line.type == "External perimeter" &&
+        (!thin || (Vec2d{line.x, line.y} - out.centres.front()).norm() > 9.15);
+}
+
+double angle_of(const Output &out, const RT::GcodeLine &line)
+{
+    const Vec2d point{Vec2d{line.x, line.y} - out.centres.front()};
+    return std::atan2(point.y(), point.x());
+}
+
+// The angle of the middle of the overlap of the route of one layer, as route_joint.hpp measures it.
+double joint_angle(const Output &out, const int layer, const bool thin)
+{
+    REQUIRE(runs_on(out, layer) == 1);
+    const Run &run{out.walls.at({layer, 0}).front()};
+    std::size_t first{0}, last{0};
+    for (std::size_t i = run.first; i <= run.last; ++i)
+        if (on_contour(out, out.lines[i], thin)) {
+            first = first == 0 ? i : first;
+            last = i;
+        }
+    REQUIRE(first > 0);
+    const double in{angle_of(out, out.lines[first - 1])};
+    const double way{wrapped(angle_of(out, out.lines[last]) - in)};
+    // A lap and the overlap of 3.75 mm on this external: the measure is that of one joint.
+    CHECK(std::abs(way) * 9.8 > 2.5);
+    CHECK(std::abs(way) * 9.8 < 5.5);
+    return in + way / 2.;
+}
+
+// Where a normal wall starts its external at the full height of the layer: the seam of the method, of a
+// scarf its full-height point.
+double method_angle(const Output &out, const int layer, const bool thin, bool *scarfed = nullptr)
+{
+    for (std::size_t i = 1; i < out.lines.size(); ++i) {
+        const RT::GcodeLine &line{out.lines[i]};
+        if (line.layer != layer || !on_contour(out, line, thin))
+            continue;
+        const RT::GcodeLine &before{out.lines[i - 1]};
+        if (before.z > out.z[layer] - 5e-4)
+            return angle_of(out, before);
+        if (scarfed != nullptr)
+            *scarfed = true;
+        if (line.z > out.z[layer] - 5e-4)
+            return angle_of(out, line);
+    }
+    FAIL("no external on layer " << layer);
+    return 0.;
+}
+
+// The side facets at this radius, within 5 degrees of 90 degrees.
+void paint_seam(ModelVolume &volume, const double radius)
+{
+    TriangleSelector selector{volume.mesh()};
+    const indexed_triangle_set &its{volume.mesh().its};
+    std::size_t painted{0};
+    for (std::size_t i{0}; i < its.indices.size(); ++i) {
+        const Vec3f &a{its.vertices[its.indices[i][0]]};
+        const Vec3f &b{its.vertices[its.indices[i][1]]};
+        const Vec3f &c{its.vertices[its.indices[i][2]]};
+        if (std::abs((b - a).cross(c - a).normalized().z()) > .5f)
+            continue;
+        const Vec3f middle{(a + b + c) / 3.f};
+        const double at{std::atan2(middle.y(), middle.x()) * 180. / PI};
+        if (std::abs(middle.head<2>().norm() - radius) > .5 || std::abs(at - 90.) > 5.)
+            continue;
+        selector.set_facet(int(i), TriangleStateType::ENFORCER);
+        ++painted;
+    }
+    REQUIRE(painted > 0);
+    REQUIRE(volume.seam_facets.set(selector));
+}
+
+} // namespace
+
+TEST_CASE("Routes interactions: each built route takes the cylinder and the 1.7 mm ring", "[Routes][Interactions]")
+{
+    for (const Case &c : cases()) {
+        INFO(c.name());
+        const Output out{run_slicer(config_of(c), *c.part)};
+        const Output off{run_slicer(off_of(c), *c.part)};
+        check_routes(out, *c.route);
+        const RT::Planned planned{out.sliced->print};
+        for (int layer = 1; layer < out.layers(); ++layer) {
+            INFO("layer " << layer);
+            CHECK(filament_volume(out, layer) == Approx(planned_volume(planned, out, layer)).epsilon(0.005));
+        }
+        // The first layer keeps its normal loops.
+        const auto first = [](const int layer) { return layer == 0; };
+        CHECK(runs_on(out, 0) > 1);
+        CHECK(moves_of(out, first) == moves_of(off, first));
+    }
+}
+
+TEST_CASE("Routes interactions: one speed per route after the cooling slowdown", "[Routes][Interactions]")
+{
+    for (const Case &c : cases()) {
+        for (const std::string logic : {"uniform_cooling", "consistent_surface", "proportional"}) {
+            for (const std::string combine : {"group_time", "top_layer_ceiling"}) {
+                // With infill combined over two layers the cooling works on groups of layers.
+                for (const bool combined : {false, true}) {
+                    INFO(c.name() << ", " << logic << ", " << combine << ", combined infill " << combined);
+                    const Output out{run_slicer(config_of(c, {
+                        {"cooling", "1"},
+                        {"slowdown_below_layer_time", "60"},
+                        {"fan_below_layer_time", "60"},
+                        {"min_print_speed", "5"},
+                        {"cooling_slowdown_logic", logic},
+                        {"cooling_combine_logic", combine},
+                        {"fill_density", combined ? "20%" : "0%"},
+                        {"infill_every_layers", combined ? "2" : "1"},
+                    }), *c.part)};
+                    check_routes(out, *c.route);
+                    for (int layer = 1; layer < out.layers(); ++layer)
+                        if (runs_on(out, layer) == 1) {
+                            INFO("layer " << layer);
+                            const double f{out.lines[out.walls.at({layer, 0}).front().first].f};
+                            CHECK(f < 30. * 60.);
+                            CHECK(f >= 5. * 60. - 0.5);
+                        }
+                    CHECK_FALSE(out.has(";_"));
+                    if (combined && !c.part->thin)
+                        CHECK(out.has(";HEIGHT:0.4"));
+                }
+            }
+        }
+    }
+}
+
+TEST_CASE("Routes interactions: no temperature command inside a route", "[Routes][Interactions]")
+{
+    for (const Case &c : cases()) {
+        for (const bool wait : {false, true}) {
+            for (const std::string layers : {"all", "skip_topmost"}) {
+                INFO(c.name() << ", wait " << wait << ", " << layers);
+                const Output out{run_slicer(config_of(c, {
+                    {"temperature_wait_for_region_change", wait ? "1" : "0"},
+                    {"temperature_offset_layers", layers},
+                    {"fill_density", "20%"},
+                    {"infill_temperature_offset", "8"},
+                }), *c.part)};
+                check_routes(out, *c.route);
+                for (int layer = 1; layer < out.layers(); ++layer)
+                    if (runs_on(out, layer) == 1) {
+                        INFO("layer " << layer);
+                        const bool skipped{layers == "skip_topmost" && layer + 1 == out.layers()};
+                        CHECK(out.lines[out.walls.at({layer, 0}).front().first].temperature ==
+                              (skipped ? 200. : 190.));
+                    }
+                // The setting acts: infill changes the temperature between the walls.
+                if (!c.part->thin)
+                    CHECK(out.has(wait ? "M109 S208" : "M104 S208"));
+            }
+        }
+    }
+}
+
+TEST_CASE("Routes interactions: the pressure equalizer", "[Routes][Interactions]")
+{
+    const Items equalizer{
+        {"max_volumetric_extrusion_rate_slope_positive", "1.8"},
+        {"max_volumetric_extrusion_rate_slope_negative", "1.8"},
+    };
+    for (const Case &c : cases()) {
+        INFO(c.name());
+        const Output out{run_slicer(config_of(c, equalizer), *c.part)};
+        const Output without{run_slicer(config_of(c), *c.part)};
+        check_routes(out, *c.route, false);
+        CHECK(RT::body_of(out.gcode) != RT::body_of(without.gcode));
+        CHECK_FALSE(out.has(";_"));
+        const RT::Planned planned{out.sliced->print};
+        for (int layer = 1; layer < out.layers(); ++layer) {
+            INFO("layer " << layer);
+            CHECK(filament_volume(out, layer) == Approx(planned_volume(planned, out, layer)).epsilon(0.005));
+        }
+        const std::vector<std::string> warnings{route_warnings_of(out)};
+        REQUIRE(warnings.size() == 1);
+        CHECK(warnings.front().find("speed is no longer steady") != std::string::npos);
+        CHECK(route_warnings_of(without).empty());
+    }
+}
+
+TEST_CASE("Routes interactions: arc fitting leaves a route in straight lines", "[Routes][Interactions]")
+{
+    for (const Case &c : cases()) {
+        INFO(c.name());
+        const Items arcs{{"arc_fitting", "emit_center"}};
+        const Output out{run_slicer(config_of(c, arcs), *c.part)};
+        const Output straight{run_slicer(config_of(c), *c.part)};
+        check_routes(out, *c.route);
+        std::size_t first_layer_arcs{0}, route_arcs{0};
+        for (const RT::GcodeLine &line : out.lines)
+            if (line.text.rfind("G2 ", 0) == 0 || line.text.rfind("G3 ", 0) == 0)
+                ++(line.layer == 0 ? first_layer_arcs : route_arcs);
+        CHECK(first_layer_arcs > 0);
+        CHECK(route_arcs == 0);
+        const auto above = [](const int layer) { return layer > 0; };
+        CHECK(moves_of(out, above) == moves_of(straight, above));
+        const RT::Planned planned{out.sliced->print};
+        for (int layer = 1; layer < out.layers(); ++layer) {
+            INFO("layer " << layer);
+            CHECK(filament_volume(out, layer) == Approx(planned_volume(planned, out, layer)).epsilon(0.005));
+        }
+    }
+}
+
+namespace {
+
+const Items dynamic_overhang{
+    {"enable_dynamic_overhang_speeds", "1"},
+    {"enable_dynamic_fan_speeds", "1"},
+    {"overhang_fan_speed_0", "100"},
+    {"overhang_fan_speed_1", "100"},
+    {"overhang_fan_speed_2", "80"},
+    {"overhang_fan_speed_3", "60"},
+};
+
+} // namespace
+
+TEST_CASE("Routes interactions: dynamic overhang speed and fan", "[Routes][Interactions]")
+{
+    for (const Case &c : cases()) {
+        INFO(c.name());
+        if (!c.part->thin) {
+            const Output out{run_slicer(config_of(c, dynamic_overhang), *c.part)};
+            check_routes(out, *c.route);
+            for (const auto &[key, runs] : out.walls)
+                if (key.first > 0 && runs.size() == 1)
+                    for (std::size_t i = runs.front().first; i <= runs.front().last; ++i)
+                        CHECK(out.lines[i].text.rfind("M106", 0) != 0);
+        }
+
+        // A 45 degree cone, solid or 1.7 mm thick: routed without the options, normal with them.
+        const AddVolumes overhanging{mesh_volume(cone(45., c.part->thin ? 1.7 : 0.))};
+        const Output plain{run_slicer(config_of(c), overhanging)};
+        check_routes(plain, *c.route);
+        const Output refused{run_slicer(config_of(c, dynamic_overhang), overhanging)};
+        const Output off{run_slicer(off_of(c, dynamic_overhang), overhanging)};
+        const auto all = [](int) { return true; };
+        CHECK(moves_of(refused, all) == moves_of(off, all));
+    }
+}
+
+namespace {
+
+// Nothing hangs over in a tube. A 1.7 mm wall is one route, a 6 mm wall two: its contour and its hole.
+void check_tubes_routed(const Items &items, const std::vector<const char *> &generators = {"classic", "arachne"})
+{
+    for (const RouteUnderTest &route : built_routes) {
+        for (const double wall : {1.7, 6.}) {
+            if (wall < 2. && !route.thin_walls)
+                continue;
+            for (const char *generator : generators) {
+                INFO(route.name << ", " << generator << ", wall " << wall);
+                const Output out{run_slicer(
+                    config_of(route.name, generator, items), SeamOffsetTest::ring(wall, 15., 1.6))};
+                const std::size_t walls{wall < 2. ? 1u : 2u};
+                for (int layer = 1; layer < out.layers(); ++layer) {
+                    INFO("layer " << layer);
+                    CHECK(runs_on(out, layer) == walls);
+                }
+            }
+        }
+    }
+}
+
+} // namespace
+
+TEST_CASE("Routes interactions: dynamic overhang speed leaves a vertical hole routed", "[Routes][Interactions]")
+{
+    check_tubes_routed({{"enable_dynamic_overhang_speeds", "1"}});
+}
+
+TEST_CASE("Routes interactions: dynamic fan speed leaves a vertical hole routed", "[Routes][Interactions]")
+{
+    Items fan{dynamic_overhang};
+    fan.erase(fan.begin()); // the speed option
+    // Classic only. Arachne's hole line lies a hair off the one below, which raises the computed fan a little,
+    // and any raised fan keeps a wall out of the route: it prints normally, with the overhang warning.
+    check_tubes_routed(fan, {"classic"});
+}
+
+TEST_CASE("Routes interactions: an offset of 0 changes nothing and is warned about", "[Routes][Interactions]")
+{
+    for (const Case &c : cases()) {
+        INFO(c.name());
+        const Items zero{{"internal_seam_offset", "0"}};
+        const Output out{run_slicer(config_of(c, zero), *c.part)};
+        const Output off{run_slicer(off_of(c, zero), *c.part)};
+        CHECK(RT::body_of(out.gcode) == RT::body_of(off.gcode));
+        const std::vector<std::string> warnings{route_warnings_of(out)};
+        REQUIRE(warnings.size() == 1);
+        CHECK(warnings.front().find("The internal seam offset is 0 on") != std::string::npos);
+        CHECK(route_warnings_of(off).empty());
+    }
+}
+
+TEST_CASE("Routes interactions: the external joint is where the seam method puts it", "[Routes][Interactions]")
+{
+    struct Method
+    {
+        const char *name;
+        Items items;
+        bool painted{false}, scarf{false}, moves{false}; // moves: the seam differs between layers
+    };
+    const auto rotating = [](const char *define_by, const char *order, const char *holes) {
+        return Items{{"seam_position", "rotating"}, {"seam_rotation_define_by", define_by},
+                     {"seam_rotation_count", "5"}, {"seam_rotation_step", "37"},
+                     {"seam_rotation_order", order}, {"seam_rotation_hole_offset", holes}};
+    };
+    const std::vector<Method> methods{
+        {"aligned", {{"seam_position", "aligned"}}},
+        {"rear", {{"seam_position", "rear"}}},
+        {"random", {{"seam_position", "random"}}, false, false, true},
+        {"nearest", {{"seam_position", "nearest"}}},
+        {"rotating, count, spread", rotating("count", "spread", "opposite"), false, false, true},
+        {"rotating, count, sequential", rotating("count", "sequential", "same"), false, false, true},
+        {"rotating, degrees, spread", rotating("degrees", "spread", "same"), false, false, true},
+        {"rotating, degrees, sequential", rotating("degrees", "sequential", "opposite"), false, false, true},
+        {"painted", {{"seam_position", "aligned"}}, true},
+        {"scarf on contours", {{"seam_position", "rear"}, {"scarf_seam_placement", "contours"}}, false, true},
+        {"scarf everywhere", {{"seam_position", "aligned"}, {"scarf_seam_placement", "everywhere"}}, false, true},
+    };
+    for (const Case &c : cases()) {
+        for (const Method &method : methods) {
+            INFO(c.name() << ", " << method.name);
+            const AddVolumes add = [&c, &method](ModelObject &object) {
+                ModelVolume *volume{object.add_volume(TriangleMesh{c.part->mesh})};
+                if (method.painted)
+                    paint_seam(*volume, 10.);
+            };
+            const Output out{run_slicer(config_of(c, method.items), add)};
+            const Output off{run_slicer(off_of(c, method.items), add)};
+            check_routes(out, *c.route);
+            bool scarfed{false}, moved{false};
+            std::optional<double> first;
+            for (int layer = 1; layer < out.layers(); ++layer) {
+                if (runs_on(out, layer) != 1)
+                    continue;
+                const double joint{joint_angle(out, layer, c.part->thin)};
+                const double seam{method_angle(off, layer, c.part->thin, &scarfed)};
+                INFO("layer " << layer << ": joint at " << joint * 180. / PI << " deg, method at "
+                              << seam * 180. / PI << " deg");
+                CHECK(std::abs(wrapped(joint - seam)) * 9.8 < 0.3);
+                if (method.painted)
+                    CHECK(std::abs(wrapped(joint - PI / 2.)) * 180. / PI < 8.);
+                if (!first)
+                    first = seam;
+                moved = moved || std::abs(wrapped(seam - *first)) > 0.3;
+            }
+            CHECK(scarfed == method.scarf);
+            if (method.moves)
+                CHECK(moved);
+        }
+    }
+}
+
+TEST_CASE("Routes interactions: support, brim, raft and skirt", "[Routes][Interactions]")
+{
+    struct Extra
+    {
+        const char *name;
+        Items items;
+        const char *type; // what shows that the feature is there
+    };
+    const std::vector<Extra> extras{
+        {"skirt", {{"skirts", "1"}, {"skirt_distance", "2"}, {"skirt_height", "3"}}, ";TYPE:Skirt/Brim"},
+        {"brim", {{"brim_width", "5"}}, ";TYPE:Skirt/Brim"},
+        {"raft", {{"raft_layers", "3"}}, ";TYPE:Support material"},
+    };
+    for (const Case &c : cases()) {
+        for (const Extra &extra : extras) {
+            INFO(c.name() << ", " << extra.name);
+            const Output out{run_slicer(config_of(c, extra.items), *c.part)};
+            CHECK(out.has(extra.type));
+            REQUIRE(out.first_wall_layer() == (std::string(extra.name) == "raft" ? 3 : 0));
+            CHECK(runs_on(out, out.first_wall_layer()) > 1);
+            check_routes(out, *c.route);
+        }
+    }
+    // Support under the disk of a mushroom touches the walls of its stem. No route that stays at full
+    // height minds it. The first layer of the disk hangs over and is normal.
+    for (const RouteUnderTest &route : built_routes) {
+        if (route.lowered) // beside support it has to be normal, which is not asserted here
+            continue;
+        for (const char *generator : {"classic", "arachne"}) {
+            for (const char *raft : {"0", "2"}) {
+                INFO(route.name << ", " << generator << ", raft layers " << raft);
+                const Items items{{"support_material", "1"}, {"support_material_auto", "1"}, {"raft_layers", raft}};
+                const Output out{run_slicer(config_of(route.name, generator, items), mushroom())};
+                const Output off{run_slicer(config_of("off", generator, items), mushroom())};
+                CHECK(out.has(";TYPE:Support material"));
+                std::vector<int> wall_layers;
+                for (const auto &[key, runs] : out.walls)
+                    wall_layers.push_back(key.first);
+                REQUIRE(wall_layers.size() == 15);
+                for (std::size_t i = 0; i < wall_layers.size(); ++i) {
+                    const int layer{wall_layers[i]};
+                    INFO("object layer " << i);
+                    if (i == 0 || i == 10) {
+                        const auto only = [layer](const int at) { return at == layer; };
+                        CHECK(runs_on(out, layer) > 1);
+                        if (i == 10)
+                            CHECK(moves_of(out, only) == moves_of(off, only));
+                    } else {
+                        check_route(out, layer, route);
+                    }
+                }
+            }
+        }
+    }
+}
+
+TEST_CASE("Routes interactions: every wall once with instances, two extruders, wipe into object and in turn",
+          "[Routes][Interactions]")
+{
+    const Items two_extruders{
+        {"nozzle_diameter", "0.4,0.4"},
+        {"filament_diameter", "1.75,1.75"},
+        {"temperature", "200,200"},
+        {"first_layer_temperature", "200,200"},
+    };
+    const auto with = [](Items items, const Items &more) {
+        items.insert(items.end(), more.begin(), more.end());
+        return items;
+    };
+    for (const Case &c : cases()) {
+        // Every wall of every instance on every layer above the first: one route with the planned plastic.
+        const auto check_once = [&c](const Output &out, const std::size_t instances) {
+            REQUIRE(out.centres.size() == instances);
+            REQUIRE(out.walls.size() == instances * 8);
+            const RT::Planned planned{out.sliced->print};
+            // In turn the layers of the objects follow each other: count the wall layers of each instance.
+            std::vector<int> seen(instances, 0);
+            for (const auto &[key, runs] : out.walls) {
+                const auto &[layer, instance]{key};
+                const int object_layer{seen[instance]++};
+                if (object_layer == 0)
+                    continue;
+                check_route(out, layer, *c.route, instance);
+                INFO("layer " << layer << ", instance " << instance);
+                CHECK(filament_volume(out, layer, instance) ==
+                      Approx(planned_volume(planned, out, object_layer)).epsilon(0.005));
+            }
+        };
+        const AddVolumes mesh{mesh_volume(c.part->mesh)};
+        {
+            INFO(c.name() << ", three instances");
+            const AddVolumes three = [&c](ModelObject &object) {
+                object.add_volume(TriangleMesh{c.part->mesh});
+                object.add_instance()->set_offset(Vec3d(60., 100., 0.));
+                object.add_instance()->set_offset(Vec3d(140., 100., 0.));
+            };
+            check_once(run_slicer(config_of(c), three), 3);
+        }
+        for (const bool tower : {false, true}) {
+            INFO(c.name() << ", two extruders, wipe tower " << tower);
+            Object second{mesh, {140., 100.}};
+            second.overrides = {{"extruder", "2"}};
+            const Items wipe{{"wipe_tower", tower ? "1" : "0"}, {"single_extruder_multi_material", tower ? "1" : "0"}};
+            const Output out{run_slicer(config_of(c, with(two_extruders, wipe)), {Object{mesh, {60., 100.}}, second})};
+            CHECK(out.has("\nT1"));
+            check_once(out, 2);
+        }
+        {
+            INFO(c.name() << ", wipe into object");
+            Object second{mesh, {140., 100.}};
+            second.overrides = {{"extruder", "2"}};
+            Object purged{mesh, {100., 140.}};
+            purged.overrides = {{"wipe_into_objects", "1"}, {"extruder", "1"}};
+            const Items wipe{{"wipe_tower", "1"}, {"single_extruder_multi_material", "1"}};
+            const Output out{run_slicer(config_of(c, with(two_extruders, wipe)),
+                {Object{mesh, {60., 100.}}, second, purged})};
+            check_once(out, 3);
+            // The purged object was printed with the other tool on some layer: purging did happen.
+            std::size_t purged_instance{0};
+            for (std::size_t i = 0; i < out.centres.size(); ++i)
+                if ((out.centres[i] - Vec2d{100., 140.}).norm() < 1.)
+                    purged_instance = i;
+            std::size_t with_other_tool{0};
+            for (const auto &[key, runs] : out.walls)
+                if (key.second == int(purged_instance) && runs.front().tool == 1)
+                    ++with_other_tool;
+            CHECK(with_other_tool > 0);
+        }
+        {
+            INFO(c.name() << ", one object after the other");
+            const Output out{run_slicer(config_of(c, {{"complete_objects", "1"}}),
+                {Object{mesh, {50., 100.}}, Object{mesh, {150., 100.}}})};
+            REQUIRE(out.layers() == 16);
+            check_once(out, 2);
+        }
+    }
+}
+
+TEST_CASE("Routes interactions: two-pass bridge layers are printed normally", "[Routes][Interactions]")
+{
+    // The first layer of the disk of a mushroom is layer 10: its wall hangs over, its ring is bridged.
+    for (const RouteUnderTest &route : built_routes) {
+        for (const char *generator : {"classic", "arachne"}) {
+            for (const std::string scope : {"disabled", "bridge_infill_only", "bridge_infill_and_perims",
+                     "crosshatch_infill_only", "crosshatch_infill_and_perims"}) {
+                INFO(route.name << ", " << generator << ", " << scope);
+                const Items items{{"two_pass_bridge_scope", scope}, {"bottom_solid_layers", "1"}};
+                const Output out{run_slicer(config_of(route.name, generator, items), mushroom())};
+                const Output off{run_slicer(config_of("off", generator, items), mushroom())};
+                CHECK(out.has("bridge pass Z") == (scope != "disabled"));
+                REQUIRE(out.layers() == 15);
+                const auto bridge = [](const int layer) { return layer == 10; };
+                CHECK(moves_of(out, bridge) == moves_of(off, bridge));
+                for (int layer = 1; layer < out.layers(); ++layer)
+                    if (layer != 10)
+                        check_route(out, layer, route);
+            }
+        }
+    }
+}
+
+TEST_CASE("Routes interactions: infill combining leaves a route as it is", "[Routes][Interactions]")
+{
+    const std::vector<Items> combinings{
+        {{"infill_every_layers", "2"}},
+        {{"automatic_infill_combination", "1"}},
+    };
+    for (const Case &c : cases()) {
+        for (const Items &combining : combinings) {
+            INFO(c.name() << ", " << combining.front().first);
+            Items items{{"fill_density", "20%"}};
+            const Output plain{run_slicer(config_of(c, items), *c.part)};
+            items.insert(items.end(), combining.begin(), combining.end());
+            const Output out{run_slicer(config_of(c, items), *c.part)};
+            check_routes(out, *c.route);
+            const auto all = [](int) { return true; };
+            CHECK(moves_of(out, all) == moves_of(plain, all));
+            if (!c.part->thin)
+                CHECK(out.has(";HEIGHT:0.4"));
+        }
+    }
+}
+
+TEST_CASE("Routes interactions: combined perimeters, sub-layers and spiral vase are as with Off",
+          "[Routes][Interactions]")
+{
+    struct Feature
+    {
+        const char *name;
+        Items base, feature;
+        bool arachne_only{false};
+    };
+    const std::vector<Feature> features{
+        {"perimeters combined every 2 layers", {},
+         {{"first_internal_perimeter_every_layers", "2"}, {"second_internal_perimeter_every_layers", "2"}}},
+        {"automatic perimeter combining", {{"layer_height", "0.1"}},
+         {{"automatic_internal_perimeters_combination", "1"}, {"first_internal_perimeter_every_layers", "2"},
+          {"second_internal_perimeter_every_layers", "2"}}},
+        {"external sub-layers", {}, {{"external_perimeter_sublayers", "2"}}, true},
+        {"spiral vase", {{"perimeters", "1"}}, {{"spiral_vase", "1"}}},
+    };
+    for (const Case &c : cases()) {
+        for (const Feature &feature : features) {
+            if (feature.arachne_only && c.generator != "arachne")
+                continue;
+            INFO(c.name() << ", " << feature.name);
+            Items items{feature.base};
+            items.insert(items.end(), feature.feature.begin(), feature.feature.end());
+            const Output out{run_slicer(config_of(c, items), *c.part)};
+            const Output off{run_slicer(off_of(c, items), *c.part)};
+            CHECK(RT::body_of(out.gcode) == RT::body_of(off.gcode));
+            // The feature acts.
+            CHECK(RT::body_of(off.gcode) != RT::body_of(run_slicer(off_of(c, feature.base), *c.part).gcode));
+        }
+    }
+}
+
+TEST_CASE("Routes interactions: a wall with fuzzy skin is printed normally", "[Routes][Interactions]")
+{
+    // The points of fuzzy skin differ between two slices of one process: walls are compared by their
+    // count and plastic.
+    for (const Case &c : cases()) {
+        for (const std::string fuzzy : {"external", "all"}) {
+            INFO(c.name() << ", " << fuzzy);
+            const Items items{{"fuzzy_skin", fuzzy}};
+            const Output out{run_slicer(config_of(c, items), *c.part)};
+            const Output off{run_slicer(off_of(c, items), *c.part)};
+            REQUIRE(out.layers() == off.layers());
+            for (int layer = 0; layer < out.layers(); ++layer) {
+                INFO("layer " << layer);
+                CHECK(runs_on(out, layer) == runs_on(off, layer));
+                CHECK(runs_on(out, layer) > 1);
+                CHECK(filament_volume(out, layer) == Approx(filament_volume(off, layer)).epsilon(0.02));
+            }
+        }
+    }
+}
+
+TEST_CASE("Routes interactions: the warning names fuzzy skin as the reason", "[Routes][Interactions]")
+{
+    // 0.3 mm is the default thickness.
+    for (const Case &c : cases()) {
+        for (const std::string thickness : {"0.05", "0.3"}) {
+            for (const std::string fuzzy : {"external", "all"}) {
+                INFO(c.name() << ", " << fuzzy << ", " << thickness << " mm");
+                const Output out{run_slicer(
+                    config_of(c, {{"fuzzy_skin", fuzzy}, {"fuzzy_skin_thickness", thickness}}), *c.part)};
+                const std::vector<std::string> warnings{route_warnings_of(out)};
+                REQUIRE_FALSE(warnings.empty());
+                INFO(warnings.front());
+                CHECK(warnings.front().find("Fuzzy skin") != std::string::npos);
+            }
+        }
+    }
+}
+
+TEST_CASE("Routes interactions: the print order of the loops has no effect inside a route", "[Routes][Interactions]")
+{
+    const std::vector<Items> orders{
+        {{"first_internal_perimeter_last", "1"}},
+        {{"external_perimeters_first", "1"}},
+        {{"reverse_internal_perimeters", "1"}, {"reverse_internal_perimeters_at", "2"}},
+        {{"reverse_internal_perimeters", "1"}, {"reverse_internal_perimeters_at", "3"}},
+        {{"first_internal_perimeter_last", "1"}, {"external_perimeters_first", "1"},
+         {"reverse_internal_perimeters", "1"}},
+    };
+    const auto above = [](const int layer) { return layer > 0; };
+    const auto first = [](const int layer) { return layer == 0; };
+    // A cylinder of 5 perimeters, so that there is an order to change, and the thin ring.
+    for (const Case &c : cases()) {
+        const Items base{{"perimeters", c.part->thin ? "3" : "5"}};
+        const Output plain{run_slicer(config_of(c, base), *c.part)};
+        const Output off_plain{run_slicer(off_of(c, base), *c.part)};
+        bool acts{false};
+        for (const Items &order : orders) {
+            Items items{base};
+            items.insert(items.end(), order.begin(), order.end());
+            std::string name;
+            for (const auto &[key, value] : order)
+                name += " " + key + "=" + value;
+            INFO(c.name() << "," << name);
+            const Output out{run_slicer(config_of(c, items), *c.part)};
+            const Output off{run_slicer(off_of(c, items), *c.part)};
+            check_routes(out, *c.route);
+            CHECK(moves_of(out, above) == moves_of(plain, above));
+            CHECK(moves_of(out, first) == moves_of(off, first));
+            acts = acts || moves_of(off, above) != moves_of(off_plain, above);
+        }
+        INFO(c.name());
+        CHECK(acts);
     }
 }
