@@ -305,7 +305,7 @@ void ConfigManipulation::toggle_print_fff_options(DynamicPrintConfig* config)
 {
     bool have_perimeters = config->opt_int("perimeters") > 0;
     for (auto el : { "extra_perimeters","extra_perimeters_on_overhangs", "thin_walls", "overhangs",
-                    "seam_position","staggered_inner_seams", "external_perimeters_first",
+                    "seam_position", "external_perimeters_first",
                     "first_internal_perimeter_last", "reverse_internal_perimeters",
                     "external_perimeter_extrusion_width",
                     "perimeter_speed", "small_perimeter_speed", "first_internal_perimeter_speed",
@@ -314,15 +314,21 @@ void ConfigManipulation::toggle_print_fff_options(DynamicPrintConfig* config)
     {
         const bool rotating = have_perimeters && config->opt_enum<SeamPosition>("seam_position") == spRotating;
         const bool by_count = config->opt_enum<SeamRotationDefineBy>("seam_rotation_define_by") == srdCount;
+        const bool can_offset = have_perimeters && !config->opt_bool("spiral_vase");
+        // An offset above 0 replaces the staggered inner seams and the rotating hole offset.
+        const bool offset_on = can_offset && config->option<ConfigOptionFloatOrPercent>("internal_seam_offset")->value > 0;
+        toggle_field("internal_seam_offset", can_offset);
+        toggle_field("internal_seam_offset_holes", offset_on);
         toggle_field("seam_rotation_define_by", rotating);
         toggle_field("seam_rotation_count", rotating && by_count);
         toggle_field("seam_rotation_order", rotating && by_count);
         toggle_field("seam_rotation_step", rotating && !by_count);
         toggle_field("seam_rotation_start", rotating);
         toggle_field("seam_rotation_drift", rotating);
-        toggle_field("seam_rotation_hole_offset", rotating);
+        toggle_field("seam_rotation_hole_offset", rotating && !offset_on);
         toggle_field("seam_rotation_sublayers", rotating);
-        toggle_field("staggered_inner_seams_mode", have_perimeters && config->opt_bool("staggered_inner_seams"));
+        toggle_field("staggered_inner_seams", have_perimeters && !offset_on);
+        toggle_field("staggered_inner_seams_mode", have_perimeters && !offset_on && config->opt_bool("staggered_inner_seams"));
     }
     toggle_field("reverse_internal_perimeters_at", have_perimeters && config->opt_bool("reverse_internal_perimeters"));
 
