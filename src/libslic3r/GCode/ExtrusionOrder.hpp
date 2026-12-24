@@ -183,12 +183,10 @@ std::vector<ExtruderExtrusions> get_extrusions(
     std::optional<Point> previous_position
 );
 
-// The first point of the extrusions, with the height of the element it belongs to: a point below the
-// layer's height (scarf seam, lower half) lies (height_fraction - 1) * height under it.
+// The first point of the extrusions.
 struct FirstPoint
 {
     Geometry::ArcWelder::Segment segment;
-    double height{0.}; // mm; 0 for the start of the wipe tower, which is at the layer's height
     const ExtrusionEntity *perimeter{nullptr}; // where the point is that of a perimeter
 };
 

@@ -2911,26 +2911,25 @@ LayerResult GCodeGenerator::process_sub_level(
     }
 
     // The first point of the level and its instance.
-    std::optional<GCode::ExtrusionOrder::FirstPoint> first;
+    std::optional<Geometry::ArcWelder::Segment> first_segment;
     const PrintInstance *first_instance = nullptr;
     for (const ExtruderSubPasses &extruder_sub_passes : extrusions) {
-        for (size_t i = 0; i < extruder_sub_passes.per_instance.size() && ! first; ++ i)
+        for (size_t i = 0; i < extruder_sub_passes.per_instance.size() && ! first_segment; ++ i)
             for (const SubPassExtrusions &sub_pass : extruder_sub_passes.per_instance[i])
                 for (const GCode::ExtrusionOrder::Perimeter &perimeter : sub_pass.perimeters)
                     for (const GCode::SmoothPathElement &element : perimeter.smooth_path)
-                        if (! first && ! element.path.empty()) {
-                            first = {element.path.front(), element.path_attributes.height};
+                        if (! first_segment && ! element.path.empty()) {
+                            first_segment = element.path.front();
                             const InstanceToPrint &instance = instances_to_print[i];
                             first_instance = &instance.print_object.instances()[instance.instance_id];
-                            first->segment.point += first_instance->shift;
+                            first_segment->point += first_instance->shift;
                         }
-        if (first)
+        if (first_segment)
             break;
     }
-    if (! first)
+    if (! first_segment)
         return result;
-    // Below the layer's height as far as the element it starts says, which may be a part of the layer.
-    const Vec3crd first_point{to_3d(first->segment.point, scaled(print_z + (first->segment.height_fraction - 1.0) * first->height))};
+    const Vec3crd first_point{to_3d(first_segment->point, scaled(print_z + (first_segment->height_fraction - 1.0) * height))};
     m_label_objects.update(first_instance);
 
     std::string gcode;
@@ -3161,11 +3160,10 @@ LayerResult GCodeGenerator::process_layer(
     if (!first) {
         return result;
     }
-    // Below the layer's height as far as the element it starts says, which may be a part of the layer.
     // A route is travelled to at the height of its layer: _extrude() takes the nozzle down, after what
     // may wait or run custom G-code before its first move.
     const double first_depth{first->perimeter != nullptr && m_routes.find(first->perimeter) != nullptr ?
-        0. : (first->segment.height_fraction - 1.0) * first->height};
+        0. : (first->segment.height_fraction - 1.0) * height};
     const Vec3crd first_point{to_3d(first->segment.point, scaled(print_z + first_depth))};
     const PrintInstance* first_instance{get_first_instance(extrusions, instances_to_print)};
     m_label_objects.update(first_instance);
