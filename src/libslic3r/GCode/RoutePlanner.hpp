@@ -60,6 +60,9 @@ public:
     // however often it is called. Thread-safe against other calls of itself; reports() is to be read
     // when the export is done.
     void count_slowed(const ExtrusionEntity *entity) const;
+    // For tests only: when set, init() calls it for each route it planned, so that a test can export a
+    // path that no topology builds yet. Empty otherwise.
+    inline static std::function<void(Route &)> change_route_for_test{};
 
 private:
     std::vector<Route> m_routes;

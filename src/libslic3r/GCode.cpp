@@ -2903,25 +2903,26 @@ LayerResult GCodeGenerator::process_sub_level(
     }
 
     // The first point of the level and its instance.
-    std::optional<Geometry::ArcWelder::Segment> first_segment;
+    std::optional<GCode::ExtrusionOrder::FirstPoint> first;
     const PrintInstance *first_instance = nullptr;
     for (const ExtruderSubPasses &extruder_sub_passes : extrusions) {
-        for (size_t i = 0; i < extruder_sub_passes.per_instance.size() && ! first_segment; ++ i)
+        for (size_t i = 0; i < extruder_sub_passes.per_instance.size() && ! first; ++ i)
             for (const SubPassExtrusions &sub_pass : extruder_sub_passes.per_instance[i])
                 for (const GCode::ExtrusionOrder::Perimeter &perimeter : sub_pass.perimeters)
                     for (const GCode::SmoothPathElement &element : perimeter.smooth_path)
-                        if (! first_segment && ! element.path.empty()) {
-                            first_segment = element.path.front();
+                        if (! first && ! element.path.empty()) {
+                            first = {element.path.front(), element.path_attributes.height};
                             const InstanceToPrint &instance = instances_to_print[i];
                             first_instance = &instance.print_object.instances()[instance.instance_id];
-                            first_segment->point += first_instance->shift;
+                            first->segment.point += first_instance->shift;
                         }
-        if (first_segment)
+        if (first)
             break;
     }
-    if (! first_segment)
+    if (! first)
         return result;
-    const Vec3crd first_point{to_3d(first_segment->point, scaled(print_z + (first_segment->height_fraction - 1.0) * height))};
+    // Below the layer's height as far as the element it starts says, which may be a part of the layer.
+    const Vec3crd first_point{to_3d(first->segment.point, scaled(print_z + (first->segment.height_fraction - 1.0) * first->height))};
     m_label_objects.update(first_instance);
 
     std::string gcode;
@@ -3148,12 +3149,12 @@ LayerResult GCodeGenerator::process_layer(
         return result;
     }
 
-    const auto optional_first_segment{GCode::ExtrusionOrder::get_first_point(extrusions)};
-    if (!optional_first_segment) {
+    const auto first{GCode::ExtrusionOrder::get_first_point(extrusions)};
+    if (!first) {
         return result;
     }
-    const Geometry::ArcWelder::Segment &first_segment{*optional_first_segment};
-    const Vec3crd first_point{to_3d(first_segment.point, scaled(print_z + (first_segment.height_fraction - 1.0) * height))};
+    // Below the layer's height as far as the element it starts says, which may be a part of the layer.
+    const Vec3crd first_point{to_3d(first->segment.point, scaled(print_z + (first->segment.height_fraction - 1.0) * first->height))};
     const PrintInstance* first_instance{get_first_instance(extrusions, instances_to_print)};
     m_label_objects.update(first_instance);
 
@@ -3705,6 +3706,8 @@ std::string GCodeGenerator::extrude_smooth_path(
             emit_modifiers.emit_fan_speed_reset = true;
         }
 
+        emit_modifiers.route_start = route.has_value() && el_it == smooth_path.begin();
+
         gcode += this->_extrude(el_it->path_attributes, el_it->path, description, speed, emit_modifiers);
     }
 
@@ -3787,6 +3790,9 @@ std::string GCodeGenerator::extrude_perimeters(
             if (slowed)
                 m_routes.count_slowed(perimeter.extrusion_entity);
             gcode += this->extrude_smooth_path(perimeter.smooth_path, false, comment_perimeter, motion.speed, 0, motion);
+            // A route ends at the height of its layer. Should one not, the head must not wipe or travel
+            // from below it.
+            gcode += m_writer.travel_to_z(m_last_layer_z, "back to the height of the layer");
             for (const ExtrusionLoop *member : route->members)
                 this->m_travel_obstacle_tracker.mark_extruded(
                     member, print_instance.object_layer_to_print_id, print_instance.instance_id
@@ -4126,12 +4132,22 @@ std::string GCodeGenerator::_extrude(
         comment += description_bridge;
         comment += " point";
         const Vec3crd from{to_3d(*this->last_position, scaled(this->m_last_layer_z + m_bridge_pass_z_offset))};
-        const Vec3crd to{to_3d(path.front().point, scaled(this->m_last_layer_z + m_bridge_pass_z_offset + (path.front().height_fraction - 1.0) * path_attr.height))};
+        // A route is travelled to at the height of its layer and goes down only when it is there (below):
+        // a travel that ends lower may get there on a slant.
+        const double height_fraction{emit_modifiers.route ? 1. : path.front().height_fraction};
+        const Vec3crd to{to_3d(path.front().point, scaled(this->m_last_layer_z + m_bridge_pass_z_offset + (height_fraction - 1.0) * path_attr.height))};
         const std::string travel_gcode{this->travel_to(from, to, path_attr.role, comment, [this](){
             return m_writer.multiple_extruders ? "" : m_label_objects.maybe_change_instance(m_writer);
         })};
         gcode += travel_gcode;
     }
+
+    // A route may start below the height of its layer. Whichever way the head got here (travel, ramped
+    // layer change, unknown position after a tool change or custom G-code), it goes to that height now,
+    // straight down, and not while extruding.
+    if (emit_modifiers.route_start)
+        gcode += m_writer.travel_to_z(m_last_layer_z + (path.front().height_fraction - 1.0) * path_attr.height,
+            "move to the start height of the route");
 
     // compensate retraction
     gcode += this->unretract();
