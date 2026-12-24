@@ -26,10 +26,12 @@ std::string text_of(const Reason reason, const WarningSettings &settings = {})
 {
     Report report;
     report.normal[reason] = {3, 0.4};
+    report.routed_layers = 9;
     return warning_text("part", report, settings);
 }
 
 const std::string some_walls{"Continuous route: some walls are printed normally."};
+const std::string all_walls{"Continuous route: all walls are printed normally."};
 
 WarningSettings settings_of(const ContinuousRoute route) { return {route, isohAlternate, false}; }
 
@@ -74,10 +76,31 @@ TEST_CASE("Routes warnings: each reason has its line with layers, first height a
         CHECK(has(text, "Object name: part"));
         CHECK(has(text, some_walls));
         CHECK(has(text, " on 3 layer(s), first at height 0.4 mm."));
-        CHECK(lines_of(text) == 3);
+        CHECK(has(text, "A route is printed on 9 layer(s)."));
+        CHECK(lines_of(text) == 4);
         for (const std::string &part : parts)
             CHECK(has(text, part));
     }
+}
+
+TEST_CASE("Routes warnings: how much is routed, and no 'some walls' without a route", "[Routes][Warnings]")
+{
+    Report report;
+    report.normal[Reason::Corner] = {5, 1.2};
+    std::string text{warning_text("part", report, {})};
+    INFO(text);
+    CHECK(has(text, all_walls));
+    CHECK_FALSE(has(text, some_walls));
+    CHECK_FALSE(has(text, "A route is printed"));
+    CHECK(lines_of(text) == 3);
+
+    report.routed_layers = 9;
+    text = warning_text("part", report, {});
+    INFO(text);
+    CHECK(has(text, some_walls));
+    CHECK_FALSE(has(text, all_walls));
+    CHECK(has(text, "A route is printed on 9 layer(s)."));
+    CHECK(lines_of(text) == 4);
 }
 
 TEST_CASE("Routes warnings: several reasons give one line each", "[Routes][Warnings]")
@@ -88,6 +111,7 @@ TEST_CASE("Routes warnings: several reasons give one line each", "[Routes][Warni
     const std::string text{warning_text("part", report, {})};
     INFO(text);
     CHECK(lines_of(text) == 4);
+    CHECK(has(text, all_walls));
     CHECK(has(text, "on 3 layer(s), first at height 0.4 mm."));
     CHECK(has(text, "on 5 layer(s), first at height 1.2 mm."));
 }
@@ -100,7 +124,8 @@ TEST_CASE("Routes warnings: routes kept, slowed and under the pressure equalizer
     report.lined_up_layers = 2;
     std::string text{warning_text("part", report, {})};
     INFO(text);
-    CHECK(lines_of(text) == 3);
+    CHECK(lines_of(text) == 4);
+    CHECK(has(text, "A route is printed on 9 layer(s)."));
     CHECK(has(text, "line up"));
     CHECK(has(text, "kept"));
     CHECK(has(text, "on 2 layer(s)."));
@@ -112,7 +137,7 @@ TEST_CASE("Routes warnings: routes kept, slowed and under the pressure equalizer
     report.slowed_layers = 4;
     text = warning_text("part", report, {});
     INFO(text);
-    CHECK(lines_of(text) == 3);
+    CHECK(lines_of(text) == 4);
     CHECK(has(text, "speed of the route is lowered for its bends or its ramp on 4 layer(s)."));
     CHECK_FALSE(has(text, "flow change"));
 
@@ -122,7 +147,7 @@ TEST_CASE("Routes warnings: routes kept, slowed and under the pressure equalizer
     equalizer.pressure_equalizer = true;
     text = warning_text("part", report, equalizer);
     INFO(text);
-    CHECK(lines_of(text) == 3);
+    CHECK(lines_of(text) == 4);
     CHECK(has(text, "the speed is no longer steady inside the route"));
     CHECK(has(text, "on 9 layer(s)."));
     // Without a route there is no speed to keep steady.
@@ -141,7 +166,7 @@ TEST_CASE("Routes warnings: all lines together", "[Routes][Warnings]")
     settings.pressure_equalizer = true;
     const std::string text{warning_text("part", report, settings)};
     INFO(text);
-    CHECK(lines_of(text) == 6);
+    CHECK(lines_of(text) == 7);
     CHECK(has(text, some_walls));
 }
 
@@ -159,7 +184,7 @@ TEST_CASE("Routes warnings: no room with One crossing names the holes setting fo
     const std::string text{text_of(Reason::NoRoom, settings_of(ContinuousRoute::OneCrossing))};
     INFO(text);
     CHECK(has(text, "'Same as outer' for 'Internal seam offset: holes'"));
-    CHECK(lines_of(text) == 3);
+    CHECK(lines_of(text) == 4);
 }
 
 TEST_CASE("Routes warnings: no room with Half height names the holes setting for thin walls", "[Routes][Warnings]")
@@ -294,7 +319,7 @@ TEST_CASE("Routes warnings: offset 0 and combining name their option", "[Routes]
         REQUIRE(warnings.size() == 1);
         INFO(warnings.front());
         CHECK(has(warnings.front(), "Object name: first"));
-        CHECK(has(warnings.front(), some_walls));
+        CHECK(has(warnings.front(), all_walls));
         CHECK(has(warnings.front(), part));
         CHECK(has(warnings.front(), on_layers(sliced->print)));
         CHECK(lines_of(warnings.front()) == 3);
@@ -321,7 +346,9 @@ TEST_CASE("Routes warnings: the speed line comes after the last layer", "[Routes
         INFO(warnings.front());
         CHECK(has(warnings.front(), "lowered for its bends or its ramp on " +
             std::to_string(layers_above_first(sliced->print)) + " layer(s)."));
-        CHECK(lines_of(warnings.front()) == 3);
+        CHECK(has(warnings.front(), "A route is printed on " +
+            std::to_string(layers_above_first(sliced->print)) + " layer(s)."));
+        CHECK(lines_of(warnings.front()) == 4);
     }
 }
 
@@ -337,7 +364,7 @@ TEST_CASE("Routes warnings: the pressure equalizer", "[Routes][Warnings][Gcode]"
         INFO(warnings.front());
         CHECK(has(warnings.front(), "the speed is no longer steady inside the route"));
         CHECK(has(warnings.front(), "on " + std::to_string(layers_above_first(sliced->print)) + " layer(s)."));
-        CHECK(lines_of(warnings.front()) == 3);
+        CHECK(lines_of(warnings.front()) == 4);
     }
 }
 

@@ -151,11 +151,15 @@ std::string warning_text(const std::string &object_name, const Report &report, c
         lines += "\n" + Slic3r::format(_u8L("Pressure equalizer is on: the speed is no longer steady inside the "
                                             "route on %1% layer(s)."),
                             report.routed_layers);
+    // How much is routed is no reason to warn by itself.
     if (lines.empty())
         return {};
 
-    const std::string header{report.normal.empty() ? _u8L("Continuous route: please note.") :
-                                                     _u8L("Continuous route: some walls are printed normally.")};
+    const std::string header{report.normal.empty()     ? _u8L("Continuous route: please note.") :
+                             report.routed_layers == 0 ? _u8L("Continuous route: all walls are printed normally.") :
+                                                         _u8L("Continuous route: some walls are printed normally.")};
+    if (report.routed_layers > 0)
+        lines = "\n" + Slic3r::format(_u8L("A route is printed on %1% layer(s)."), report.routed_layers) + lines;
     return name + "\n" + header + lines;
 }
 

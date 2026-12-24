@@ -1088,7 +1088,7 @@ static std::string seam_offset_warning(const PrintObject &print_object, const Se
              "first at height %2% mm."),
         report.layers_hole_choice, report.first_hole_choice_z);
     if (report.layers_hole_choice > 0)
-        lines += "\n" + _u8L("Seam offset for holes: Alternate avoids this.");
+        lines += "\n" + _u8L("'Internal seam offset: holes': Alternate avoids this.");
     if (lines.empty())
         return lines;
 
