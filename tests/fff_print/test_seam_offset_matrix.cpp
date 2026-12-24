@@ -250,70 +250,6 @@ DynamicPrintConfig case_config(const Case &test, const Order order)
     return config;
 }
 
-// The end comes back to the start, but for the seam gap. Open paths are not placed.
-bool closed(const ReadLoop &loop) { return (loop.points.front() - loop.points.back()).norm() < 0.2; }
-
-// The width of the extrusion which leaves `from` on a layer.
-double width_at(const std::string &gcode, const int layer, const Vec2d &from)
-{
-    std::istringstream in{gcode};
-    std::string line;
-    Vec2d position{0., 0.};
-    double width{0.};
-    int at_layer{-1};
-    while (std::getline(in, line)) {
-        if (line.rfind(";LAYER_CHANGE", 0) == 0)
-            ++at_layer;
-        else if (line.rfind(";WIDTH:", 0) == 0)
-            width = std::stod(line.substr(7));
-        if (line.rfind("G1 ", 0) != 0)
-            continue;
-        const std::string move{line.substr(0, line.find(';'))};
-        const std::size_t x{move.find(" X")}, y{move.find(" Y")};
-        if (x == std::string::npos && y == std::string::npos)
-            continue;
-        if (at_layer == layer && move.find(" E") != std::string::npos && (position - from).norm() < 1e-3)
-            return width;
-        if (x != std::string::npos)
-            position.x() = std::stod(move.substr(x + 2));
-        if (y != std::string::npos)
-            position.y() = std::stod(move.substr(y + 2));
-    }
-    FAIL("no extrusion from the point");
-    return 0.;
-}
-
-// An open path which ends where a closed loop starts is followed by it without a travel, and read_loops()
-// joins the two: the loop is split off, so that its start is seen.
-std::vector<ReadLoop> split_joined(const std::vector<ReadLoop> &loops, const std::string &gcode)
-{
-    std::vector<ReadLoop> result;
-    for (const ReadLoop &loop : loops) {
-        std::size_t start{0};
-        if (!closed(loop)) {
-            double length{0.};
-            for (std::size_t i{1}; i + 3 < loop.points.size() && start == 0; ++i) {
-                length += (loop.points[i] - loop.points[i - 1]).norm();
-                if (length > .2 && (loop.points[i] - loop.points.back()).norm() < .1)
-                    start = i;
-            }
-        }
-        if (start == 0) {
-            result.push_back(loop);
-            continue;
-        }
-        ReadLoop open{loop}, ring{loop};
-        open.points.erase(open.points.begin() + start + 1, open.points.end());
-        open.z.erase(open.z.begin() + start + 1, open.z.end());
-        ring.points.erase(ring.points.begin(), ring.points.begin() + start);
-        ring.z.erase(ring.z.begin(), ring.z.begin() + start);
-        ring.width = width_at(gcode, ring.layer, ring.points.front());
-        result.push_back(std::move(open));
-        result.push_back(std::move(ring));
-    }
-    return result;
-}
-
 struct Slice
 {
     std::vector<ReadLoop> loops;
@@ -333,7 +269,7 @@ Slice slice_print(Print &print)
 {
     Slice result;
     const std::string gcode{Test::gcode(print)};
-    result.loops = split_joined(read_loops(gcode), gcode);
+    result.loops = read_loops(gcode);
     for (const PrintStateBase::Warning &warning : print.step_state_with_warnings(psGCodeExport).warnings)
         if (warning.current && warning.message.find("seam offset") != std::string::npos)
             result.warnings.push_back(warning.message);

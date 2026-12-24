@@ -113,9 +113,6 @@ Slice slice_with_warning(const DynamicPrintConfig &config, const AddVolumes &add
     return result;
 }
 
-// The end comes back to the start, but for the seam gap.
-bool closed(const ReadLoop &loop) { return (loop.points.front() - loop.points.back()).norm() < 0.2; }
-
 // D12 from the G-code: the layers on which two loops of overlapping heights start closer than 1.5 mean
 // widths. A layer also sees the loops of upper layers which reach below its top. Open paths are not counted.
 std::set<int> touching_layers(const std::vector<ReadLoop> &loops)

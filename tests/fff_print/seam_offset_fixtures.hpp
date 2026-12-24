@@ -142,7 +142,17 @@ inline std::string body(const std::string &gcode)
 
 // ---- Loop reader
 
-// A perimeter extrusion run without travel: one loop, or one open path.
+// One extruding move.
+struct Move
+{
+    std::string role;
+    double width{}, height{};
+    // The feedrate in mm/min and the last print acceleration set with M204.
+    double speed{}, acceleration{};
+    double e{};
+};
+
+// One loop or one open path: a perimeter extrusion run without travel, split where a loop starts inside it.
 struct ReadLoop
 {
     int layer{};
@@ -153,6 +163,8 @@ struct ReadLoop
     std::vector<Vec2d> points;
     // Nozzle height at every point.
     std::vector<double> z;
+    // moves[i] goes from points[i] to points[i + 1].
+    std::vector<Move> moves;
 
     bool external() const { return role == "External perimeter"; }
     // The height of the level which the loop belongs to.
@@ -167,6 +179,54 @@ struct ReadLoop
     std::vector<Vec2d> body() const { return {points.begin() + full_height(), points.end()}; }
 };
 
+// The end comes back to the start, but for the seam gap. Open paths are not placed.
+inline bool closed(const ReadLoop &loop) { return (loop.points.front() - loop.points.back()).norm() < 0.2; }
+
+inline double distance_to_segment(const Vec2d &point, const Vec2d &a, const Vec2d &b)
+{
+    const Vec2d edge{b - a};
+    const double t{edge.squaredNorm() > 0. ? std::clamp((point - a).dot(edge) / edge.squaredNorm(), 0., 1.) : 0.};
+    return (a + t * edge - point).norm();
+}
+
+// An open path which ends where a closed loop starts is followed by it without a travel. Returns the index of
+// that hidden start, or 0 if there is none. A scarf loop also passes a point twice, but it begins on its own
+// loop, which a path joined to a loop does not.
+inline std::size_t hidden_start(const ReadLoop &loop)
+{
+    if (closed(loop))
+        return 0;
+    const std::vector<Vec2d> &points{loop.points};
+    const auto gap = [&points](const std::size_t i) { return (points[i] - points.back()).norm(); };
+    double length{0.};
+    std::size_t start{0};
+    for (std::size_t i{1}; i + 3 < points.size() && start == 0; ++i) {
+        length += (points[i] - points[i - 1]).norm();
+        if (length > .2 && gap(i) < .1)
+            start = i;
+    }
+    if (start == 0)
+        return 0;
+    while (start + 4 < points.size() && gap(start + 1) < gap(start))
+        ++start;
+    for (std::size_t i{start}; i + 1 < points.size(); ++i)
+        if (distance_to_segment(points.front(), points[i], points[i + 1]) < .1)
+            return 0;
+    return start;
+}
+
+// The moves [first, last) of a run.
+inline ReadLoop part_of(const ReadLoop &run, const std::size_t first, const std::size_t last)
+{
+    const Move &move{run.moves[first]};
+    return {
+        run.layer, move.role, move.width, move.height,
+        {run.points.begin() + first, run.points.begin() + last + 1},
+        {run.z.begin() + first, run.z.begin() + last + 1},
+        {run.moves.begin() + first, run.moves.begin() + last}
+    };
+}
+
 // Perimeter loops in print order. `layer` counts the ;LAYER_CHANGE lines from 0.
 inline std::vector<ReadLoop> read_loops(const std::string &gcode)
 {
@@ -174,7 +234,7 @@ inline std::vector<ReadLoop> read_loops(const std::string &gcode)
     std::istringstream in{gcode};
     std::string line, role;
     Vec2d position{0., 0.};
-    double z{0.}, width{0.}, height{0.};
+    double z{0.}, width{0.}, height{0.}, speed{0.}, acceleration{0.};
     int layer{-1};
     bool running{false};
     while (std::getline(in, line)) {
@@ -188,6 +248,8 @@ inline std::vector<ReadLoop> read_loops(const std::string &gcode)
             width = std::stod(line.substr(7));
         } else if (line.rfind(";HEIGHT:", 0) == 0) {
             height = std::stod(line.substr(8));
+        } else if (line.rfind("M204 P", 0) == 0 || line.rfind("M204 S", 0) == 0) {
+            acceleration = std::stod(line.substr(6));
         }
         if (line.rfind("G1 ", 0) != 0 && line.rfind("G0 ", 0) != 0)
             continue;
@@ -205,14 +267,16 @@ inline std::vector<ReadLoop> read_loops(const std::string &gcode)
         const bool has_y{coord('Y', next.y())};
         const bool has_z{coord('Z', next_z)};
         coord('E', e);
+        coord('F', speed);
         const bool extrudes{(has_x || has_y) && e > 0. && layer >= 0 && role.find("erimeter") != std::string::npos};
         if (extrudes) {
             if (!running) {
-                loops.push_back({layer, role, width, height, {position}, {z}});
+                loops.push_back({layer, role, width, height, {position}, {z}, {}});
                 running = true;
             }
             loops.back().points.push_back(next);
             loops.back().z.push_back(next_z);
+            loops.back().moves.push_back({role, width, height, speed, acceleration, e});
         } else if (has_x || has_y || has_z) {
             running = false;
         }
@@ -224,7 +288,17 @@ inline std::vector<ReadLoop> read_loops(const std::string &gcode)
         std::remove_if(loops.begin(), loops.end(), [](const ReadLoop &loop) { return loop.points.size() < 3; }),
         loops.end()
     );
-    return loops;
+    std::vector<ReadLoop> result;
+    for (const ReadLoop &run : loops) {
+        const std::size_t start{hidden_start(run)};
+        if (start == 0) {
+            result.push_back(run);
+        } else {
+            result.push_back(part_of(run, 0, start));
+            result.push_back(part_of(run, start, run.moves.size()));
+        }
+    }
+    return result;
 }
 
 inline std::vector<ReadLoop> loops_of_layer(const std::vector<ReadLoop> &loops, const int layer)
