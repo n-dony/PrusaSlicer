@@ -344,6 +344,30 @@ double tightest_bend(const Trace &link, const Ring &walk, const double length, c
     return highest > 0. ? 1. / highest : std::numeric_limits<double>::infinity();
 }
 
+// The external joint of a route with an overlap: onto the external and off it again one lap and the
+// overlap later. Both passes measure their place in mm of that external from the centre of the joint, so
+// that each fades where the other one takes over.
+struct Joint
+{
+    const Ring *external;
+    double centre;  // arc on the external
+    double half;    // of the link
+    double shift;   // the overlap
+    double between; // wall coordinate half way from one pass to the other
+    double steepness;
+
+    // Arcs of the external this close to the centre are faded.
+    double reach() const { return shift / 2. + half; }
+
+    // Share of a full bead of a pass at arc s of the external.
+    double flow(const double s, const bool early) const
+    {
+        const auto [first, second]{
+            joint_flows(external->shortest(centre, s) + shift / 2., half, shift, steepness)};
+        return early ? first : second;
+    }
+};
+
 // What the merging of short segments needs to know of a sample: whether it belongs to a link, and what
 // holds it in its place. A corner is a sharp vertex of the walked loop, or an end of the path.
 enum class Keep { No, LinkEnd, Corner };
@@ -414,7 +438,43 @@ std::vector<Sample> merge_short(const Points &points)
     return samples;
 }
 
+// A piece of the way along a loop: where it ends and whether the flow changes inside the fade of a joint.
+struct Piece
+{
+    double end;
+    bool faded;
+};
+
+// The step from `done` to `done + step` of a follow() that starts at arc `from`, cut at the two ends of
+// the fade and, inside it, into pieces of at most LinkStep. A long straight side would else hold one
+// flow value over the whole of it.
+std::vector<Piece> pieces_of(
+    const Ring &ring, const Joint *joint, const double from, const double done, const double step
+)
+{
+    if (joint == nullptr)
+        return {{done + step, false}};
+    std::vector<double> cuts{done + step};
+    for (const double edge : {joint->centre - joint->reach(), joint->centre + joint->reach()})
+        for (double cut = ring.wrap(edge - from); cut < done + step - ArcTolerance; cut += ring.length())
+            if (cut > done + ArcTolerance)
+                cuts.push_back(cut);
+    std::sort(cuts.begin(), cuts.end());
+
+    std::vector<Piece> pieces;
+    double at{done};
+    for (const double cut : cuts) {
+        const bool faded{std::abs(ring.shortest(joint->centre, from + (at + cut) / 2.)) < joint->reach()};
+        const int count{faded ? std::max(1, int(std::ceil((cut - at) / LinkStep - ArcTolerance))) : 1};
+        for (int i = 1; i <= count; ++i)
+            pieces.push_back({at + (cut - at) * i / count, faded});
+        at = cut;
+    }
+    return pieces;
+}
+
 // The loop from `from` over `distance` mm, with all its vertices. The wall coordinate goes from t0 to t1.
+// `joint`: the loop is its external, between its two links.
 void follow(
     Points &points,
     const Ring &ring,
@@ -422,23 +482,30 @@ void follow(
     const double from,
     const double distance,
     const double t0,
-    const double t1
+    const double t1,
+    const Joint *joint
 )
 {
-    const auto add = [&](const double done, const double inside) {
+    const auto add = [&](const double done, const double inside, const bool faded) {
         const std::size_t segment{ring.segment(from + inside)};
-        const double t{distance > 0. ? t0 + (t1 - t0) * done / distance : t1};
-        points.add({ring.point(from + done), t, ring.attributes(from + inside).mm3_per_mm, 1., loop, segment},
-            {false, ring.at_sharp_vertex(from + done) ? Keep::Corner : Keep::No});
+        const auto at = [&](const double way) { return distance > 0. ? t0 + (t1 - t0) * way / distance : t1; };
+        const double share{joint == nullptr ? 1. : joint->flow(from + inside, at(inside) < joint->between)};
+        points.add(
+            {ring.point(from + done), at(done), share * ring.attributes(from + inside).mm3_per_mm, 1., loop, segment},
+            {faded, ring.at_sharp_vertex(from + done) ? Keep::Corner : Keep::No});
     };
     if (points.samples.empty()) {
         // The first point of the path: no segment ends here, it takes the values of the one that starts.
-        add(0., std::min(distance, ring.to_vertex(from, 1)) / 2.);
+        add(0., std::min(distance, ring.to_vertex(from, 1)) / 2., false);
     }
     double done{0.};
     while (done < distance - ArcTolerance) {
         const double step{std::min(ring.to_vertex(from + done, 1), distance - done)};
-        add(done + step, done + step / 2.);
+        double previous{done};
+        for (const Piece &piece : pieces_of(ring, joint, from, done, step)) {
+            add(piece.end, (previous + piece.end) / 2., piece.faded);
+            previous = piece.end;
+        }
         done += step;
     }
 }
@@ -494,6 +561,26 @@ double sigmoid(const double u, const double steepness)
     return (logistic(std::clamp(u, 0., 1.)) - low) / (logistic(1.) - low);
 }
 
+std::pair<double, double> joint_flows(const double x, const double half, const double shift, const double steepness)
+{
+    // Where the two passes are, in loop pitches: 0 = the loop beside the external, 1 = the external.
+    const double early_at{sigmoid((x + half) / (2. * half), steepness)};
+    const double late_at{1. - sigmoid((x - shift + half) / (2. * half), steepness)};
+    // Where the two coincide, the early pass leaves the shared part of the bead to the late one.
+    const double shared{std::max(0., 1. - std::abs(early_at - late_at))};
+    const double early{1. - shared * (1. - sigmoid(x / shift, steepness))};
+    // The late pass, one lap later, fills what the early bead left of its place.
+    const double filled{
+        std::min(early_at + early / 2., late_at + 0.5) - std::max(early_at - early / 2., late_at - 0.5)};
+    return {early, 1. - std::max(0., filled)};
+}
+
+double crossing_flow(const double u, const Shape &shape)
+{
+    const double across{sigmoid(u, shape.steepness)};
+    return 1. - shape.taper * (1. - std::abs(2. * across - 1.)) / 2.;
+}
+
 std::optional<Built> build(
     const std::vector<LoopLine> &loops, const Plan &plan, const Shape &shape, const double reference_t0
 )
@@ -515,6 +602,53 @@ std::optional<Built> build(
             s = rings[outer - 1].nearest(rings[outer].point(s));
         return s;
     };
+
+    // Each link followed along one of its two loops, the outer one first. The two links of a joint follow
+    // the same one: only then do they have the same shape and complete each other.
+    const auto along = [&](const Link &link, const std::size_t walked) {
+        const std::size_t other{walked == link.from ? link.to : link.from};
+        return trace(rings[walked], rings[other], place(walked, link.at), shape.link, walked == link.from);
+    };
+    std::vector<Trace> ways;
+    std::vector<std::size_t> walks;
+    for (const Link &link : plan.links) {
+        const auto same_joint = [&link](const Link &other) {
+            return link.kind == LinkKind::Joint && other.kind == LinkKind::Joint &&
+                std::minmax(link.from, link.to) == std::minmax(other.from, other.to);
+        };
+        const std::size_t before{ways.size()};
+        for (const std::size_t walked : {std::max(link.from, link.to), std::min(link.from, link.to)}) {
+            std::optional<Trace> way{along(link, walked)};
+            if (way && std::all_of(plan.links.begin(), plan.links.end(), [&](const Link &other) {
+                    return !same_joint(other) || along(other, walked).has_value();
+                })) {
+                ways.push_back(std::move(*way));
+                walks.push_back(walked);
+                break;
+            }
+        }
+        if (ways.size() == before)
+            return std::nullopt;
+    }
+
+    // [i]: the joint onto loop i and off it, if it has an overlap to fade.
+    std::vector<std::optional<Joint>> joints(rings.size());
+    for (auto entry{plan.links.begin()}; shape.overlap > 0. && entry != plan.links.end(); ++entry) {
+        // The first link of a joint leads onto the external.
+        if (entry->kind != LinkKind::Joint || joints[entry->to] || joints[entry->from])
+            continue;
+        const auto exit{std::find_if(std::next(entry), plan.links.end(), [&entry](const Link &link) {
+            return link.kind == LinkKind::Joint && link.from == entry->to && link.to == entry->from;
+        })};
+        if (exit == plan.links.end())
+            return std::nullopt;
+        const Ring &joined{rings[entry->to]};
+        const double beside{rings[entry->from].length()};
+        joints[entry->to] = Joint{&joined, place(entry->to, entry->at + (exit->at - entry->at - length) / 2.),
+            on_external(shape.link, joined.length(), beside, joined.length()) / 2.,
+            on_external(shape.overlap, joined.length(), beside, joined.length()), (entry->at + exit->at) / 2.,
+            shape.steepness};
+    }
 
     Built built{{}, std::numeric_limits<double>::infinity()};
     Points points;
@@ -538,61 +672,71 @@ std::optional<Built> build(
         const double distance{between - ring.shortest(centre, from) - ring.shortest(to, next_centre)};
         if (distance < -ArcTolerance)
             return false;
-        follow(points, ring, loop, from, std::max(0., distance), t, next_t);
+        // The path is on an external only between the two links of its joint.
+        follow(points, ring, loop, from, std::max(0., distance), t, next_t, joints[loop] ? &*joints[loop] : nullptr);
         return true;
     };
 
-    for (const Link &link : plan.links) {
-        // The outer loop is walked first, the inner one if that fails.
-        const std::size_t outer{std::max(link.from, link.to)};
-        const std::size_t inner{std::min(link.from, link.to)};
-        std::size_t walked{outer};
-        std::optional<Trace> way{
-            trace(rings[outer], rings[inner], place(outer, link.at), shape.link, outer == link.from)};
-        if (!way) {
-            walked = inner;
-            way = trace(rings[inner], rings[outer], place(inner, link.at), shape.link, inner == link.from);
-        }
-        if (!way)
-            return std::nullopt;
+    for (std::size_t index = 0; index < plan.links.size(); ++index) {
+        const Link &link{plan.links[index]};
+        const Trace &way{ways[index]};
+        const std::size_t walked{walks[index]};
 
         const Ring &source{rings[link.from]};
         const Ring &target{rings[link.to]};
-        const auto on_source = [&way](const Station &at) { return way->walks_from ? at.walk : at.partner; };
-        const auto on_target = [&way](const Station &at) { return way->walks_from ? at.partner : at.walk; };
+        const auto on_source = [&way](const Station &at) { return way.walks_from ? at.walk : at.partner; };
+        const auto on_target = [&way](const Station &at) { return way.walks_from ? at.partner : at.walk; };
 
         // Length of the link in the wall coordinate.
         const double span{on_external(shape.link, length, source.length(), target.length())};
-        const double exit{source.wrap(on_source(way->stations.front()))};
+        const double exit{source.wrap(on_source(way.stations.front()))};
         if (!follow_to(link.at, place(link.from, link.at), exit, link.at - span / 2.))
             return std::nullopt;
 
+        // A link of a joint with an overlap, and its pass. Any other joint or crossing dips by the taper.
+        const Joint *joint{nullptr};
+        bool early{false};
+        if (link.kind == LinkKind::Joint) {
+            early = joints[link.to].has_value();
+            const std::optional<Joint> &joined{joints[early ? link.to : link.from]};
+            joint = joined ? &*joined : nullptr;
+        }
+        const bool crosses{link.kind == LinkKind::Crossing || (link.kind == LinkKind::Joint && !(shape.overlap > 0.))};
+        const bool walks_external{walked == (early ? link.to : link.from)};
+
         double u_before{0.};
-        for (std::size_t i = 0; i < way->stations.size(); ++i) {
-            const Station &step{way->stations[i]};
+        for (std::size_t i = 0; i < way.stations.size(); ++i) {
+            const Station &step{way.stations[i]};
             const double u{step.middle / shape.link};
             const double weight{sigmoid(u, shape.steepness)};
-            const Vec2d start{way->walks_from ? step.point : step.partner_point};
-            const Vec2d end{way->walks_from ? step.partner_point : step.point};
-            // Plain link: full flow, going from the bead of one loop to that of the other.
+            const Vec2d start{way.walks_from ? step.point : step.partner_point};
+            const Vec2d end{way.walks_from ? step.partner_point : step.point};
+            // The full flow goes from the bead of one loop to that of the other.
             const double middle{(u_before + u) / 2.};
             const double share{sigmoid(middle, shape.steepness)};
-            const double section{(1. - share) * source.attributes(on_source(step)).mm3_per_mm +
-                                 share * target.attributes(on_target(step)).mm3_per_mm};
+            double section{(1. - share) * source.attributes(on_source(step)).mm3_per_mm +
+                           share * target.attributes(on_target(step)).mm3_per_mm};
+            if (joint != nullptr) {
+                const auto beside = [walks_external](const Station &at) { return walks_external ? at.walk : at.partner; };
+                const double before{beside(way.stations[i == 0 ? 0 : i - 1])};
+                section *= joint->flow(before + joint->external->shortest(before, beside(step)) / 2., early);
+            } else if (crosses) {
+                section *= crossing_flow(middle, shape);
+            }
             const bool left{middle >= 0.5};
             const Keep keep{rings[walked].at_sharp_vertex(step.walk) ? Keep::Corner :
-                i == 0 || i + 1 == way->stations.size() ? Keep::LinkEnd : Keep::No};
+                i == 0 || i + 1 == way.stations.size() ? Keep::LinkEnd : Keep::No};
             points.add({start + (end - start) * weight, link.at + (u - 0.5) * span, section, 1.,
                 left ? link.to : link.from, left ? target.segment(on_target(step)) : source.segment(on_source(step))},
                 {true, keep});
             u_before = u;
         }
-        built.tightest_bend = std::min(built.tightest_bend, tightest_bend(*way, rings[walked], shape.link, shape.steepness));
+        built.tightest_bend = std::min(built.tightest_bend, tightest_bend(way, rings[walked], shape.link, shape.steepness));
 
         loop = link.to;
         at = link.at;
         centre = place(loop, at);
-        from = target.wrap(on_target(way->stations.back()));
+        from = target.wrap(on_target(way.stations.back()));
         t = link.at + span / 2.;
     }
 

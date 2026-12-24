@@ -11,6 +11,7 @@
 #include "libslic3r/GCode.hpp"
 #include "libslic3r/Tesselate.hpp"
 #include "route_fixtures.hpp"
+#include "route_joint.hpp"
 
 using namespace RouteTest;
 using Catch::Approx;
@@ -238,7 +239,6 @@ TEST_CASE("Routes G-code: a change of flow does not limit the speed", "[Routes][
     check_feedrate(*sliced, parse(sliced->gcode), 6000.);
 }
 
-// Stream A updates this case with STEP-11 if needed: it expects the path to end at the seam.
 TEST_CASE("Routes G-code: a rounded inner corner does not slow an Arachne wall", "[Routes][Gcode]")
 {
     // An L with the aligned seam in its inner corner, which Arachne rounds and classic does not.
@@ -250,7 +250,7 @@ TEST_CASE("Routes G-code: a rounded inner corner does not slow an Arachne wall",
         const Route *route{route_of(sliced->print, planned.planner, 1)};
         REQUIRE(route != nullptr);
         // The object is centred: the inner corner of the L is at (-5, -5) from its middle.
-        REQUIRE((unscaled(route->path.back().path.back().point) - Vec2d{-5., -5.}).norm() < 2.);
+        REQUIRE((joint_of(*route).centre - Vec2d{-5., -5.}).norm() < 2.);
         const std::vector<double> of_layers{route_feedrates(*sliced, parse(sliced->gcode))};
         REQUIRE_FALSE(of_layers.empty());
         feedrates.push_back(of_layers.front());
