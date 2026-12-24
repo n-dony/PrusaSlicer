@@ -297,9 +297,8 @@ TEST_CASE("Routes fallback: fuzzy skin refuses the walls that have it", "[Routes
 
 TEST_CASE("Routes fallback: a 4 mm tube has no room", "[Routes][Fallback]")
 {
-    // The external loop is about 11 mm long. The link is longer: whether a shorter one has room in such a
-    // wall is for the room rule of the topology.
-    const auto sliced{process({{"continuous_route_link_length", "12"}}, make_cylinder(2., 2.))};
+    // The external loop is about 11 mm long: too short for the joints of the default link.
+    const auto sliced{process({}, make_cylinder(2., 2.))};
     const Planned planned{sliced->print};
     const std::size_t layers{object_of(*sliced).layers().size()};
     CHECK(routed_layers(*sliced, planned.planner).empty());
