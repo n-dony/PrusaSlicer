@@ -2957,7 +2957,7 @@ void PrintConfigDef::init_fff_params()
                      "needs. A value smaller than the real flat lets the nozzle run into the print.");
     def->sidetext = L("mm");
     def->min = 0;
-    def->mode = comExpert;
+    def->mode = comAdvanced;
     def->set_default_value(new ConfigOptionFloats { GCode::Routes::NozzleFlatDiameter });
 
     def = this->add("host_type", coEnum);
@@ -3487,13 +3487,16 @@ void PrintConfigDef::init_fff_params()
                      "perimeter in one pass of full height, the internal perimeters in the upper half, then infill. "
                      "On a thin wall with two visible sides, the hole's external perimeter is printed in full height "
                      "on the way through the upper half. "
+                     "The internal perimeters are printed twice, so it takes much longer to print. "
                      "The nozzle goes below the layer height, so check your 'Nozzle flat diameter' first. On a printer "
                      "with several nozzles fixed on one head, the idle nozzle is lowered too and nothing checks that "
                      "it clears the print. At the joint a step of half a layer stays under the ramp; with several "
                      "internal perimeters only the first crossing is at the offset; the move up to the next layer is "
                      "made as your printer settings say.\n"
                      "A route needs 'Internal seam offset' above 0; with 0 the object is printed normally. The slicer "
-                     "never changes the offset.\n"
+                     "never changes the offset. On a wall of two perimeters the offset value has no effect: Half "
+                     "loops and One crossing start opposite the seam, Half height at the seam. The offset must still "
+                     "be above 0.\n"
                      "Printed normally: the first layer (also on a raft), walls with a single perimeter, bridges and "
                      "overhangs (also where dynamic overhang speed or fan would act), perimeters that do not run side by "
                      "side all the way round, thin walls with no internal perimeter between their two external ones, "
@@ -3508,8 +3511,8 @@ void PrintConfigDef::init_fff_params()
                      "when a wall is printed normally; the first layer and single perimeters are not reported.\n"
                      "Inside a route the speed is the lowest of its perimeter speeds, lowered further for bends and, "
                      "in Half height, so that the ramp stays within the Z jerk of the printer; "
-                     "acceleration and temperature offset are those of the external perimeter. Scarf seams and arc "
-                     "fitting are not used.");
+                     "acceleration and temperature offset are those of the external perimeter. Scarf seams are not "
+                     "used. A route is written without arcs, even with arc fitting on.");
     def->set_enum<ContinuousRoute>({
         { "off",            L("Off") },
         { "half_loops",     L("Half loops") },
@@ -6645,7 +6648,9 @@ std::string validate(const FullPrintConfig &cfg)
         return "Invalid value for --continuous-route-link-length: at least 1 mm";
     if (cfg.continuous_route_overlap.value < 0 || cfg.continuous_route_overlap.value > 100)
         return "Invalid value for --continuous-route-overlap: 0% to 100%";
-    if (cfg.continuous_route_ramp_length.value <= 0)
+    // Only Half height has a ramp.
+    if (cfg.continuous_route_ramp_length.value < 0 ||
+        (cfg.continuous_route_ramp_length.value == 0 && cfg.continuous_route.value == ContinuousRoute::HalfHeight))
         return "Invalid value for --continuous-route-ramp-length: above 0 mm";
     if (cfg.continuous_route_crossing_taper.value < 0 || cfg.continuous_route_crossing_taper.value > 100)
         return "Invalid value for --continuous-route-crossing-taper: 0% to 100%";

@@ -366,7 +366,6 @@ TEST_CASE("Routes planner: per-object values outside the limits", "[Routes][Plan
         {"continuous_route_link_length", "0.5"},
         {"continuous_route_overlap", "101%"},
         {"continuous_route_overlap", "-1%"},
-        {"continuous_route_ramp_length", "0"},
         {"continuous_route_crossing_taper", "101%"},
         {"continuous_route_crossing_taper", "-1%"},
         {"continuous_route_steepness", "5"},
@@ -377,6 +376,23 @@ TEST_CASE("Routes planner: per-object values outside the limits", "[Routes][Plan
         const auto sliced{slice(cylinder(), {}, {{{key, value}}})};
         const Planned planned{sliced->print};
         check_all_normal(sliced->print, planned.planner, Reason::BadValue);
+    }
+}
+
+TEST_CASE("Routes planner: a ramp length of 0 refuses Half height only", "[Routes][Planner]")
+{
+    for (const std::string route : {"half_loops", "one_crossing", "half_height"}) {
+        INFO(route);
+        const auto sliced{slice(cylinder(), {{"continuous_route", route}}, {{{"continuous_route_ramp_length", "0"}}})};
+        const Planned planned{sliced->print};
+        const PrintObject *object{sliced->print.objects().front()};
+        if (route == "half_height") {
+            check_all_normal(sliced->print, planned.planner, Reason::BadValue);
+        } else {
+            CHECK(routes(*object, planned.planner).size() == object->layers().size() - 1);
+            REQUIRE(planned.planner.reports().count(object) == 1);
+            CHECK(planned.planner.reports().at(object).normal.empty());
+        }
     }
 }
 

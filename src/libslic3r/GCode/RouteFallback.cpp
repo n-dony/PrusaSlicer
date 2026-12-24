@@ -198,7 +198,9 @@ std::vector<Reason> object_refusals(const PrintObject &object)
     const double taper{config.continuous_route_crossing_taper.value};
     const double steepness{config.continuous_route_steepness.value};
     if (!(config.continuous_route_link_length.value >= 1.) || !(overlap >= 0. && overlap <= 100.) ||
-        !(config.continuous_route_ramp_length.value > 0.) || !(taper >= 0. && taper <= 100.) ||
+        (config.continuous_route.value == ContinuousRoute::HalfHeight && // only it has a ramp
+            !(config.continuous_route_ramp_length.value > 0.)) ||
+        !(taper >= 0. && taper <= 100.) ||
         !(steepness >= MinSigmoidSteepness && steepness <= MaxSigmoidSteepness))
         reasons.push_back(Reason::BadValue);
     // Both settings are those of a region, but the whole object is refused: combined loops are missing

@@ -69,9 +69,10 @@ std::string to_ini(const DynamicPrintConfig &cfg, const std::vector<std::string>
     return ini;
 }
 
-std::string validation_message(const std::string &key, const std::string &value)
+std::string validation_message(const std::string &key, const std::string &value, const std::string &route = "off")
 {
     DynamicPrintConfig cfg = DynamicPrintConfig::full_print_config();
+    cfg.set_deserialize_strict("continuous_route", route);
     cfg.set_deserialize_strict(key, value);
     FullPrintConfig full;
     full.apply(cfg, true);
@@ -158,7 +159,7 @@ TEST_CASE("Route values are validated", "[Routes][Config]")
     const std::vector<std::pair<std::string, std::vector<std::string>>> rejected = {
         {"continuous_route_link_length", {"-1", "0", "0.99"}},
         {"continuous_route_overlap", {"-1%", "101%"}},
-        {"continuous_route_ramp_length", {"-1", "0"}},
+        {"continuous_route_ramp_length", {"-1"}},
         {"continuous_route_crossing_taper", {"-1%", "101%"}},
         {"continuous_route_steepness", {"-1", "0", "5.9", "20.1"}},
     };
@@ -184,6 +185,26 @@ TEST_CASE("Route values are validated", "[Routes][Config]")
             INFO(key << " = " << value << ": " << message);
             CHECK(message.empty());
         }
+}
+
+TEST_CASE("A ramp length of 0 is refused for Half height only", "[Routes][Config]")
+{
+    for (const std::string route : {"off", "half_loops", "one_crossing"}) {
+        const std::string message = validation_message("continuous_route_ramp_length", "0", route);
+        INFO(route << ": " << message);
+        CHECK(message.empty());
+    }
+    const std::string message = validation_message("continuous_route_ramp_length", "0", "half_height");
+    INFO(message);
+    CHECK(Test::contains(message, "--continuous-route-ramp-length"));
+}
+
+TEST_CASE("The nozzle flat is shown in the mode of the route options", "[Routes][Config]")
+{
+    require_route_keys();
+    const ConfigOptionDef *flat = print_config_def.get("nozzle_flat_diameter");
+    REQUIRE(flat != nullptr);
+    CHECK(flat->mode == print_config_def.get("continuous_route")->mode);
 }
 
 TEST_CASE("Route keys invalidate the G-code export only", "[Routes][Config]")

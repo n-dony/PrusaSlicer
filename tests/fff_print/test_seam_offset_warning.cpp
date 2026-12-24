@@ -93,6 +93,6 @@ TEST_CASE("Seam offset: the warning names Alternate when the holes menu causes c
     CHECK(has(
         same.front(),
         "The holes setting starts neighbouring perimeters at the same place on 5 layer(s), first at height 0.2 mm.\n"
-        "Seam offset for holes: Alternate avoids this."
+        "'Internal seam offset: holes': Alternate avoids this."
     ));
 }
