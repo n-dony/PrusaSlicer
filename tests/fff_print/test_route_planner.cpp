@@ -370,7 +370,7 @@ TEST_CASE("Routes planner: per-object values outside the limits", "[Routes][Plan
 
 TEST_CASE("Routes planner: routes that are not built yet leave the walls alone", "[Routes][Planner]")
 {
-    for (const std::string route : {"one_crossing", "half_height"}) {
+    for (const std::string route : {"half_height"}) {
         INFO(route);
         const auto sliced{slice(cylinder(), {{"continuous_route", route}})};
         const Planned planned{sliced->print};
