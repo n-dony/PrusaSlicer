@@ -17,6 +17,7 @@
 
 #include "libslic3r/Flow.hpp"
 #include "libslic3r/GCode/RouteGeometry.hpp"
+#include "libslic3r/GCode/RouteHalfHeight.hpp"
 #include "libslic3r/GCode/RouteOneCrossing.hpp"
 #include "libslic3r/GCode/RouteTopology.hpp"
 #include "libslic3r/libslic3r.h"
@@ -120,11 +121,13 @@ Profile built_profile(const std::string &params)
     }
     REQUIRE(loops.size() == std::size_t(number(params, "loops")));
     const double link{number(params, "link_length")};
-    const Shape shape{link, link * number(params, "overlap") / 100., 3., number(params, "taper_fraction"),
-        number(params, "steepness")};
+    // Route B has a ramp of its own length in the place of the overlap.
+    const bool halves{params.find("\"continuous_route\": \"half_height\"") != std::string::npos};
+    const Shape shape{link, halves ? 0. : link * number(params, "overlap") / 100.,
+        halves ? number(params, "ramp_length") : 3., number(params, "taper_fraction"), number(params, "steepness")};
 
     const bool crosses_once{params.find("\"continuous_route\": \"one_crossing\"") != std::string::npos};
-    const auto plan_of{crosses_once ? one_crossing : half_loops};
+    const auto plan_of{halves ? half_height : crosses_once ? one_crossing : half_loops};
     const PlanResult planned{plan_of({lengths, number(params, "offset_fraction") * lengths.back(), shape})};
     REQUIRE(planned.plan.has_value());
     const std::optional<Built> built{build(loops, *planned.plan, shape, lengths.back() * seam / (2. * PI))};
@@ -244,6 +247,41 @@ TEST_CASE("Half loops match the prototype of route A", "[Routes][Prototype]")
     // The last one is the reference of the taper on a joint without overlap.
     check_references({"half_loops_n2", "half_loops_n3", "half_loops_n4", "half_loops_n4_taper_full",
         "half_loops_n4_ov0", "half_loops_n4_ov0_taper_full"});
+}
+
+// The flow of the segment of `profile` which holds the middle of each segment of the reference, taken
+// between the middles of its own segments. On the ramp and its fade both are cut at the same places, so a
+// shift of a few micrometres does not fail this.
+double middle_flow_difference(const Profile &built, const Profile &reference, const double external_radius)
+{
+    const double turn{2. * PI * external_radius};
+    const double shift{std::round((built.t.front() - reference.t.front()) / turn) * turn};
+    std::vector<double> at, flow;
+    for (std::size_t i = 1; i < built.t.size(); ++i) {
+        at.push_back((built.t[i - 1] + built.t[i]) / 2.);
+        flow.push_back(built.flow[i]);
+    }
+    double largest{0.};
+    // The first and last segments of a path carry next to nothing and are cut elsewhere.
+    for (std::size_t i = 2; i + 1 < reference.t.size(); ++i) {
+        const double middle{(reference.t[i - 1] + reference.t[i]) / 2. + shift};
+        largest = std::max(largest, std::abs(interpolate(middle, at, flow) - reference.flow[i]));
+    }
+    return largest;
+}
+
+TEST_CASE("Half height matches the prototype of route B", "[Routes][Prototype]")
+{
+    const std::vector<std::string> names{
+        "half_height_n3_ramp3", "half_height_n3_ramp5", "half_height_n4_ramp3", "half_height_n4_ramp5"};
+    check_references(names);
+    for (const std::string &name : names) {
+        const Reference reference{read_reference(name)};
+        const double largest{middle_flow_difference(
+            built_profile(reference.params), reference.profile, number(reference.params, "radius"))};
+        INFO(name << ": flow at segment middles " << largest << " of a bead");
+        CHECK(largest <= 0.03);
+    }
 }
 
 TEST_CASE("One crossing matches the prototype of route C", "[Routes][Prototype]")
