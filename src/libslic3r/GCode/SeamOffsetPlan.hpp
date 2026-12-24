@@ -60,7 +60,7 @@ struct Report
     std::size_t layers_on_blocker{};
     // The holes menu put a hole's external at the target of its neighbour in the wall.
     std::size_t layers_hole_choice{};
-    double first_touching_z{}, first_overhang_z{}, first_blocker_z{};
+    double first_touching_z{}, first_overhang_z{}, first_blocker_z{}, first_hole_choice_z{};
 };
 
 // The seams of every closed perimeter loop of the object which plan_level() places, external sub-layers included.

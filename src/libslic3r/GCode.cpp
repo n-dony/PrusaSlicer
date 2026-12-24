@@ -1068,6 +1068,32 @@ static inline std::optional<std::string> find_M84(const std::string &gcode) {
     return std::nullopt;
 }
 
+// The warning about what the internal seam offset could not avoid. Empty when there is nothing to report.
+static std::string seam_offset_warning(const PrintObject &print_object, const Seams::Offset::Report &report)
+{
+    std::string lines;
+    const auto add = [&lines](const std::string &line, const std::size_t layers, const double first_z) {
+        if (layers > 0)
+            lines += "\n" + Slic3r::format(line, layers, first_z);
+    };
+    add(_u8L("Seams still touch on %1% layer(s), first at height %2% mm."),
+        report.layers_touching, report.first_touching_z);
+    add(_u8L("A moved seam is on an overhang on %1% layer(s), first at height %2% mm."),
+        report.layers_on_overhang, report.first_overhang_z);
+    add(_u8L("A moved seam is on a painted seam blocker on %1% layer(s), first at height %2% mm."),
+        report.layers_on_blocker, report.first_blocker_z);
+    add(_u8L("The holes setting starts neighbouring perimeters at the same place on %1% layer(s), "
+             "first at height %2% mm."),
+        report.layers_hole_choice, report.first_hole_choice_z);
+    if (report.layers_hole_choice > 0)
+        lines += "\n" + _u8L("Seam offset for holes: Alternate avoids this.");
+    if (lines.empty())
+        return lines;
+
+    return Slic3r::format(_u8L("Object name: %1%"), print_object.model_object()->name) + "\n" +
+        _u8L("The internal seam offset was kept as set.") + lines;
+}
+
 void GCodeGenerator::_do_export(Print& print, GCodeOutputStream &file, ThumbnailsGeneratorCallback thumbnail_cb)
 {
     const bool export_to_binary_gcode = print.full_print_config().option<ConfigOptionBool>("binary_gcode")->value;
@@ -1410,6 +1436,13 @@ void GCodeGenerator::_do_export(Print& print, GCodeOutputStream &file, Thumbnail
 
     const Seams::Params params{Seams::Placer::get_params(print.full_print_config())};
     m_seam_placer.init(print.objects(), params, throw_if_canceled_func);
+    for (const auto &[print_object, report] : m_seam_placer.offset_reports()) {
+        const std::string warning{seam_offset_warning(*print_object, report)};
+        if (!warning.empty()) {
+            BOOST_LOG_TRIVIAL(warning) << warning;
+            print.active_step_add_warning(PrintStateBase::WarningLevel::NON_CRITICAL, warning);
+        }
+    }
 
     if (! (has_wipe_tower && print.config().single_extruder_multi_material_priming)) {
         // Set initial extruder only after custom start G-code.

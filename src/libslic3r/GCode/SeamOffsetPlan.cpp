@@ -419,7 +419,7 @@ Report make_report(
         if (layer_plan.on_blocker)
             count(report.layers_on_blocker, report.first_blocker_z, z);
         if (layer_plan.hole_choice_conflict)
-            ++report.layers_hole_choice;
+            count(report.layers_hole_choice, report.first_hole_choice_z, z);
     }
     return report;
 }
