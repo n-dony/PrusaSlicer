@@ -558,6 +558,38 @@ TEST_CASE("Routes walls: two externals", "[Routes][Walls]")
     CHECK(two.refused[0].second == WallIssue::TwoExternalsOnly);
 }
 
+TEST_CASE("Routes walls: gap fill between two single externals, for the warning", "[Routes][Walls]")
+{
+    const ExtrusionLoop contour{make_loop(circle(10.), ExtrusionRole::ExternalPerimeter)};
+    const ExtrusionLoop hole{make_loop(circle(9.15, true), ExtrusionRole::ExternalPerimeter)};
+    const Loops both{&contour, &hole};
+    const auto closed = [](MmPoints points) {
+        points.push_back(points.front());
+        return points;
+    };
+    const auto gap_fill_at = [&closed](const double radius) {
+        return make_path(closed(circle(radius)), ExtrusionRole::GapFill);
+    };
+
+    const ExtrusionPath between{gap_fill_at(9.575)};
+    CHECK(gap_fill_between(both, {&between}));
+    // As fills hold it: in a collection.
+    ExtrusionEntityCollection collection;
+    collection.append(between);
+    CHECK(gap_fill_between(both, {&collection}));
+
+    // One external, no gap fill, and another role between the two.
+    CHECK_FALSE(gap_fill_between({&contour}, {&between}));
+    CHECK_FALSE(gap_fill_between(both, {}));
+    const ExtrusionPath infill{make_path(closed(circle(9.575)), ExtrusionRole::SolidInfill)};
+    CHECK_FALSE(gap_fill_between(both, {&infill}));
+    // Gap fill beside one external only, on either side.
+    for (const double radius : {10.4, 8.75}) {
+        const ExtrusionPath beside{gap_fill_at(radius)};
+        CHECK_FALSE(gap_fill_between(both, {&beside}));
+    }
+}
+
 TEST_CASE("Routes walls: open lines, other roles and collections of them are left alone", "[Routes][Walls]")
 {
     ExtrusionEntityCollection island;
