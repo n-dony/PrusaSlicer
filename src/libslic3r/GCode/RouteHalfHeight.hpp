@@ -7,8 +7,9 @@
 #include "libslic3r/GCode/RouteTopology.hpp"
 #include "libslic3r/PrintConfig.hpp"
 
-// Continuous routes: the plan of Half height (STEP-23, STEP-25). The planner does not use it yet: the
-// menu value is switched on by STEP-24, together with the checks that make the lowered nozzle safe.
+// Continuous routes: the plan of Half height (STEP-23). The planner takes it only for walls with one
+// visible side (STEP-25 is for thin walls) and behind the checks of STEP-24, which make the lowered
+// nozzle safe.
 namespace Slic3r::GCode::Routes {
 
 // Half height (route B of the prototype, variant b3 with upper shift 0, D29), for walls with one visible

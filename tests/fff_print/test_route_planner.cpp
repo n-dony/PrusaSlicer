@@ -380,16 +380,15 @@ TEST_CASE("Routes planner: per-object values outside the limits", "[Routes][Plan
     }
 }
 
-TEST_CASE("Routes planner: routes that are not built yet leave the walls alone", "[Routes][Planner]")
+TEST_CASE("Routes planner: Half height routes a cylinder", "[Routes][Planner]")
 {
-    for (const std::string route : {"half_height"}) {
-        INFO(route);
-        const auto sliced{slice(cylinder(), {{"continuous_route", route}})};
-        const Planned planned{sliced->print};
-        CHECK(routed_loops(sliced->print, planned.planner) == 0);
-        for (const auto &[object, report] : planned.planner.reports())
-            CHECK(report.normal.empty());
-    }
+    const auto sliced{slice(cylinder(), {{"continuous_route", "half_height"}})};
+    const Planned planned{sliced->print};
+    const PrintObject *object{sliced->print.objects().front()};
+    REQUIRE(routes(*object, planned.planner).size() == object->layers().size() - 1);
+    CHECK(planned.planner.reports().at(object).normal.empty());
+    for (const auto &[island, route] : routes(*object, planned.planner))
+        CHECK(route->steepest_rise > 0.);
 }
 
 TEST_CASE("Routes planner: walls that cannot take a route", "[Routes][Planner]")

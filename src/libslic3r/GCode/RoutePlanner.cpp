@@ -11,8 +11,11 @@
 #include <tbb/parallel_for.h>
 
 #include "libslic3r/AABBTreeLines.hpp"
+#include "libslic3r/GCode/RouteClearance.hpp"
 #include "libslic3r/GCode/RouteFallback.hpp"
 #include "libslic3r/GCode/RouteGeometry.hpp"
+#include "libslic3r/GCode/RouteHalfHeight.hpp"
+#include "libslic3r/GCode/RouteMaterial.hpp"
 #include "libslic3r/GCode/RouteOneCrossing.hpp"
 #include "libslic3r/GCode/RouteProtection.hpp"
 #include "libslic3r/GCode/RouteTopology.hpp"
@@ -22,6 +25,7 @@
 #include "libslic3r/Layer.hpp"
 #include "libslic3r/LayerRegion.hpp"
 #include "libslic3r/Line.hpp"
+#include "libslic3r/Model.hpp"
 
 namespace Slic3r::GCode::Routes {
 
@@ -82,6 +86,82 @@ HoleSeam hole_seam_of(const InternalSeamOffsetHoles holes)
     return HoleSeam::Alternate;
 }
 
+// What Half height needs to know of the print.
+struct LoweredChecks
+{
+    const PrintConfig &config;
+    const FinishedMaterial material;
+    // An extruder switch by height prints a layer with another nozzle than its settings name.
+    const bool switches_extruders;
+};
+
+// The fills which are printed after the perimeters of `island` as part of the same island of the layer,
+// with the settings of their regions.
+struct IslandFills
+{
+    std::vector<const ExtrusionEntity *> entities;
+    std::vector<const PrintRegionConfig *> regions;
+};
+
+IslandFills fills_of(const Layer &layer, const ExtrusionEntityCollection &island)
+{
+    IslandFills result;
+    for (std::size_t region = 0; region < layer.regions().size(); ++region) {
+        const ExtrusionEntitiesPtr &islands{layer.regions()[region]->perimeters().entities};
+        const auto found{std::find(islands.begin(), islands.end(), &island)};
+        if (found == islands.end())
+            continue;
+        const std::uint32_t index{std::uint32_t(found - islands.begin())};
+        for (const LayerSlice &slice : layer.lslices_ex)
+            for (const LayerIsland &of_slice : slice.islands) {
+                if (of_slice.perimeters.region() != region || index < *of_slice.perimeters.begin() ||
+                    index >= *of_slice.perimeters.end())
+                    continue;
+                for (const LayerExtrusionRange &range : of_slice.fills)
+                    for (const std::uint32_t fill : range) {
+                        const LayerRegion &of_fill{*layer.regions()[range.region()]};
+                        result.entities.push_back(of_fill.fills().entities[fill]);
+                        result.regions.push_back(&of_fill.region().config());
+                    }
+            }
+    }
+    return result;
+}
+
+// D23: something of this island may be printed before its perimeters, beside the lowered nozzle.
+bool infill_may_come_first(
+    const Layer &layer, const PrintRegion &region, const IslandFills &fills, const PrintConfig &config
+)
+{
+    if (config.infill_first.value)
+        return true;
+    // Purging into the infill or the object is printed first.
+    if (prints_wipe_tower(*layer.object()->print())) {
+        if (layer.object()->config().wipe_into_objects.value)
+            return true;
+        for (const LayerRegion *of_layer : layer.regions())
+            if (of_layer->region().config().wipe_into_infill.value)
+                return true;
+    }
+    // Another extruder may have its turn before that of the perimeters.
+    if (config.nozzle_diameter.size() > 1) {
+        const int perimeters{region.config().perimeter_extruder.value};
+        for (const PrintRegionConfig *of_fill : fills.regions)
+            if (of_fill->infill_extruder.value != perimeters || of_fill->solid_infill_extruder.value != perimeters)
+                return true;
+    }
+    return false;
+}
+
+// The nozzle flat of the extruder of a wall, or the widest one where that extruder is not certain.
+double flat_of(const PrintRegion &region, const LoweredChecks &checks)
+{
+    const std::vector<double> &flats{checks.config.nozzle_flat_diameter.values};
+    if (checks.switches_extruders && !flats.empty())
+        return *std::max_element(flats.begin(), flats.end());
+    return checks.config.nozzle_flat_diameter.get_at(std::max(region.config().perimeter_extruder.value, 1) - 1);
+}
+
 void plan_wall(
     const Wall &wall,
     const ExtrusionEntityCollection &island,
@@ -89,6 +169,7 @@ void plan_wall(
     const PrintRegion &region,
     const Seams::Placer &seam_placer,
     const bool prefer_clockwise_movements,
+    const LoweredChecks *lowered, // of Half height, else nullptr
     LayerResult &result
 )
 {
@@ -99,6 +180,24 @@ void plan_wall(
     }
 
     const PrintObjectConfig &config{layer.object()->config()};
+    const bool halves{config.continuous_route.value == ContinuousRoute::HalfHeight};
+    IslandFills fills;
+    if (halves) {
+        fills = fills_of(layer, island);
+        if (const std::optional<Reason> reason{half_height_refusal(
+                lowered->config, region.config().perimeter_extruder.value, layer.height)}) {
+            result.reasons.insert(*reason);
+            return;
+        }
+        if (infill_may_come_first(layer, region, fills, lowered->config)) {
+            result.reasons.insert(Reason::InfillFirst);
+            return;
+        }
+        if (lowered->material.two_pass_bridge_at(layer.print_z)) {
+            result.reasons.insert(Reason::TwoPassBridge);
+            return;
+        }
+    }
     const ExtrusionLoop &external{*wall.loops.back()};
     // As GCode::ExtrusionOrder prints the external: the whole wall goes that way round.
     const bool flipped{Seams::Offset::prints_reversed(external, prefer_clockwise_movements)};
@@ -141,7 +240,8 @@ void plan_wall(
     }
     // With one internal or none a thin wall has the same plan in both routes.
     const bool one{config.continuous_route.value == ContinuousRoute::OneCrossing};
-    const PlanResult planned{one && request.thin && lines.size() > 3 ? PlanResult{std::nullopt, Refusal::NoRoom}
+    const PlanResult planned{halves                                  ? half_height(request)
+                             : one && request.thin && lines.size() > 3 ? PlanResult{std::nullopt, Refusal::NoRoom}
                              : one && !request.thin                  ? one_crossing(request)
                                                                      : half_loops(request)};
     if (!planned.plan) {
@@ -159,11 +259,19 @@ void plan_wall(
         result.reasons.insert(Reason::Corner); // D18
         return;
     }
-    // STEP-24 (after round 1): the check of RouteClearance on the lowered segments goes here.
-
     Route route{wall.loops, nullptr, to_smooth_path(built->samples, lines, layer.height), 0.,
         built->tightest_bend};
     route.steepest_rise = built->steepest_rise * layer.height;
+    // D24. One instance too close to something: the wall is normal at all of them.
+    if (halves) {
+        const OwnRoute own{layer.object(), &layer, {wall.loops.begin(), wall.loops.end()}, std::move(fills.entities)};
+        const double flat{flat_of(region, *lowered)};
+        if (!(flat > 0.) ||
+            !lowered->material.stays_clear(lowered_segments(route.path, layer.print_z), own, flat)) {
+            result.reasons.insert(Reason::NearbyMaterial);
+            return;
+        }
+    }
     const auto first{std::find_if(island.entities.begin(), island.entities.end(), [&wall](const ExtrusionEntity *entity) {
         return std::find(wall.loops.begin(), wall.loops.end(), entity) != wall.loops.end();
     })};
@@ -198,7 +306,8 @@ LayerResult plan_layer(
     const std::size_t layer_index,
     const std::vector<Reason> &refusals,
     const Seams::Placer &seam_placer,
-    const bool prefer_clockwise_movements
+    const bool prefer_clockwise_movements,
+    const LoweredChecks *lowered
 )
 {
     const Layer &layer{*object.layers()[layer_index]};
@@ -244,9 +353,13 @@ LayerResult plan_layer(
     }
     for (const Wall &wall : thin.walls) {
         thin_loops.insert(wall.loops.begin(), wall.loops.end());
+        // STEP-25: Half height takes no thin walls yet.
+        if (object.config().continuous_route.value == ContinuousRoute::HalfHeight)
+            result.reasons.insert(Reason::ThinWall);
         // One path cannot be in two islands.
-        if (const auto island{island_of(wall, layer)})
-            plan_wall(wall, *island->first, layer, *island->second, seam_placer, prefer_clockwise_movements, result);
+        else if (const auto island{island_of(wall, layer)})
+            plan_wall(wall, *island->first, layer, *island->second, seam_placer, prefer_clockwise_movements, lowered,
+                result);
         else
             result.reasons.insert(Reason::NotNested);
     }
@@ -266,7 +379,7 @@ LayerResult plan_layer(
                 result.reasons.insert(Reason::NotNested);
             else
                 plan_wall(wall, *island, layer, layer_region->region(), seam_placer, prefer_clockwise_movements,
-                    result);
+                    lowered, result);
         }
     }
     return result;
@@ -289,16 +402,22 @@ void Planner::init(
     if (config.spiral_vase.value)
         return;
 
-    // STEP-24 (after round 1): the finished lines of RouteClearance are collected from `print` here, once
-    // for all objects.
+    // The finished material is collected once for all objects, and only if a route lowers the nozzle.
+    std::optional<LoweredChecks> lowered;
+    if (std::any_of(print.objects().begin(), print.objects().end(), [](const PrintObject *object) {
+            return object->config().continuous_route.value == ContinuousRoute::HalfHeight;
+        })) {
+        const auto &gcodes{print.model().custom_gcode_per_print_z().gcodes};
+        const bool switches{std::any_of(gcodes.begin(), gcodes.end(),
+            [](const CustomGCode::Item &item) { return item.type == CustomGCode::ToolChange; })};
+        lowered.emplace(LoweredChecks{config, FinishedMaterial{print}, switches});
+    }
+
     for (const PrintObject *object : print.objects()) {
         const PrintObjectConfig &object_config{object->config()};
         if (object_config.continuous_route.value == ContinuousRoute::Off)
             continue;
         const std::vector<Reason> refusals{object_refusals(*object)};
-        // Half height is not switched on yet (STEP-24): its walls stay normal.
-        if (refusals.empty() && object_config.continuous_route.value == ContinuousRoute::HalfHeight)
-            continue;
 
         // D14: the first layer, which on a raft is the first one above it, is left alone.
         const auto layers{object->layers()};
@@ -309,8 +428,8 @@ void Planner::init(
             [&](const tbb::blocked_range<std::size_t> &range) {
                 for (std::size_t i = range.begin(); i < range.end(); ++i) {
                     throw_if_canceled();
-                    results[i] =
-                        plan_layer(*object, i, refusals, seam_placer, config.prefer_clockwise_movements.value);
+                    results[i] = plan_layer(*object, i, refusals, seam_placer,
+                        config.prefer_clockwise_movements.value, lowered ? &*lowered : nullptr);
                 }
             });
 

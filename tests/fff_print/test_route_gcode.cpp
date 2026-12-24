@@ -4,6 +4,7 @@
 #include <catch2/catch_approx.hpp>
 
 #include <functional>
+#include <map>
 #include <set>
 
 #include <tbb/parallel_for.h>
@@ -12,6 +13,7 @@
 #include <boost/nowide/cstdio.hpp>
 
 #include "libslic3r/GCode.hpp"
+#include "libslic3r/GCode/RouteDefaults.hpp"
 #include "libslic3r/Tesselate.hpp"
 #include "route_fixtures.hpp"
 #include "route_joint.hpp"
@@ -453,13 +455,16 @@ struct LoweredRoutes
 };
 
 // Where the routes of each layer start in the G-code, all objects and instances.
-std::vector<std::vector<Vec2d>> route_starts(const Print &print)
+// A height of the G-code, as a key.
+long height_key(const double z) { return std::lround(z * 1000.); }
+
+// Where the routes of each height start in the G-code, all objects and instances.
+std::map<long, std::vector<Vec2d>> route_starts(const Print &print)
 {
     const Planned planned{print};
-    std::vector<std::vector<Vec2d>> starts;
+    std::map<long, std::vector<Vec2d>> starts;
     for (const PrintObject *object : print.objects())
         for (std::size_t layer = 1; layer < object->layers().size(); ++layer) {
-            starts.resize(std::max(starts.size(), layer + 1));
             std::set<const Route *> routes;
             for (const LayerRegion *region : object->layers()[layer]->regions())
                 for (const ExtrusionEntity *entity : region->perimeters().entities)
@@ -469,32 +474,34 @@ std::vector<std::vector<Vec2d>> route_starts(const Print &print)
                                 routes.insert(route);
             for (const Route *route : routes)
                 for (const PrintInstance &instance : object->instances())
-                    starts[layer].push_back(
+                    starts[height_key(object->layers()[layer]->print_z)].push_back(
                         unscaled(Point{route->path.front().path.front().point + instance.shift}));
         }
     return starts;
 }
 
-// Reads every move of the G-code, whatever wrote it, on the layers with routes (h = 0.2 mm). Each
-// route must start at z - h/2 and at z again afterwards; the head goes down only there, straight;
-// nothing goes below z - h/2; nothing moves sideways without extruding below the layer's height.
-void check_head_heights(const Sliced &sliced)
+// Reads every move of the G-code, whatever wrote it, on the layers with routes. Each route must start
+// at z - h/2 and at z again afterwards; the head goes down only there, straight; nothing goes below
+// z - h/2; nothing moves sideways without extruding below the layer's height; no extrusion falls.
+void check_head_heights(const Sliced &sliced, const double height = 0.2)
 {
-    constexpr double height{0.2};
-    constexpr double tolerance{0.001};
-    const std::vector<std::vector<Vec2d>> starts{route_starts(sliced.print)};
+    // Z is written to 0.001 mm, and h/2 may not be a multiple of that.
+    constexpr double tolerance{0.0011};
+    const std::map<long, std::vector<Vec2d>> starts{route_starts(sliced.print)};
     const std::vector<GcodeLine> lines{parse(sliced.gcode)};
 
-    const auto start_at = [&starts](const int layer, const Vec2d &point) -> std::size_t {
-        for (std::size_t i = 0; i < starts[layer].size(); ++i)
-            if ((starts[layer][i] - point).norm() < 0.002)
-                return i;
+    const auto start_at = [&starts](const double z, const Vec2d &point) -> std::size_t {
+        const auto found{starts.find(height_key(z))};
+        if (found != starts.end())
+            for (std::size_t i = 0; i < found->second.size(); ++i)
+                if ((found->second[i] - point).norm() < 0.002)
+                    return i;
         return std::size_t(-1);
     };
 
     double layer_z{0.};
     bool arrived{false};
-    std::vector<std::set<std::size_t>> started(starts.size());
+    std::map<long, std::set<std::size_t>> started;
     for (std::size_t i = 1; i < lines.size(); ++i) {
         const GcodeLine &line{lines[i]};
         const GcodeLine &before{lines[i - 1]};
@@ -502,7 +509,8 @@ void check_head_heights(const Sliced &sliced)
             layer_z = std::stod(line.text.substr(3));
             arrived = false;
         }
-        if (line.layer < 1 || line.layer >= int(starts.size()) ||
+        // The first layer of an object has no route.
+        if (line.layer < 1 || layer_z < 1.5 * height ||
             (line.text.rfind("G1 ", 0) != 0 && line.text.rfind("G0 ", 0) != 0))
             continue;
         INFO("line " << i << ", layer " << line.layer << " at z " << layer_z << ": " << line.text
@@ -521,6 +529,7 @@ void check_head_heights(const Sliced &sliced)
         if (extrudes) {
             REQUIRE(before.z >= floor_z);
             REQUIRE(line.z >= floor_z);
+            REQUIRE(line.z >= before.z - tolerance);
         }
         if (arrived && !extrudes) {
             // Travels and wipes keep the height of the layer.
@@ -529,20 +538,20 @@ void check_head_heights(const Sliced &sliced)
                 REQUIRE_FALSE(was_low);
             } else if (low && line.z < before.z - tolerance) {
                 // The head goes down only above the start of a route.
-                REQUIRE(start_at(line.layer, to) != std::size_t(-1));
+                REQUIRE(start_at(layer_z, to) != std::size_t(-1));
             }
         }
         if (extrudes) {
-            const std::size_t start{start_at(line.layer, from)};
+            const std::size_t start{start_at(layer_z, from)};
             if (start != std::size_t(-1) && std::abs(before.z - (layer_z - height / 2.)) < tolerance)
-                started[line.layer].insert(start);
+                started[height_key(layer_z)].insert(start);
         }
         arrived = arrived || line.z >= layer_z - tolerance;
     }
-    for (std::size_t layer = 1; layer < starts.size(); ++layer) {
-        INFO("layer " << layer);
-        REQUIRE_FALSE(starts[layer].empty());
-        CHECK(started[layer].size() == starts[layer].size());
+    REQUIRE_FALSE(starts.empty());
+    for (const auto &[z, of_height] : starts) {
+        INFO("height " << z / 1000.);
+        CHECK(started[z].size() == of_height.size());
     }
 }
 
@@ -559,6 +568,41 @@ Items travel_items(const bool ramping_lift, const bool retract_at_layer_change, 
         {"wipe", wipe ? "1" : "0"},
     };
 }
+
+// A ring of 2 mm height, or of `height`, between two circles around the same centre.
+TriangleMesh ring_mesh(const double outer_radius, const double inner_radius, const double height = 2.)
+{
+    const auto circle = [](const double radius, const bool clockwise) {
+        Polygon result;
+        for (int i = 0; i < 180; ++i) {
+            const double angle{(clockwise ? -2. : 2.) * PI * i / 180};
+            result.points.emplace_back(Point::new_scale(radius * std::cos(angle), radius * std::sin(angle)));
+        }
+        return result;
+    };
+    ExPolygon shape;
+    shape.contour = circle(outer_radius, false);
+    shape.holes = {circle(inner_radius, true)};
+    indexed_triangle_set its;
+    const auto add_triangles = [&its](const std::vector<Vec3d> &vertices) {
+        for (std::size_t i = 0; i + 2 < vertices.size(); i += 3) {
+            const int first{int(its.vertices.size())};
+            for (std::size_t k = 0; k < 3; ++k)
+                its.vertices.emplace_back(vertices[i + k].cast<float>());
+            its.indices.emplace_back(first, first + 1, first + 2);
+        }
+    };
+    add_triangles(triangulate_expolygon_3d(shape, height, NORMALS_UP));
+    add_triangles(triangulate_expolygon_3d(shape, 0., NORMALS_DOWN));
+    its_merge(its, wall_strip(shape.contour, 0., height));
+    for (const Polygon &hole : shape.holes)
+        its_merge(its, wall_strip(hole, 0., height));
+    its_merge_vertices(its);
+    return TriangleMesh{its};
+}
+
+// A ring which is two walls of two loops, side by side with next to no space between them.
+TriangleMesh wall_of_two_contours() { return ring_mesh(10., 8.); }
 
 // Two cylinders, each an object of its own.
 std::unique_ptr<Sliced> slice_two(
@@ -647,5 +691,603 @@ TEST_CASE("Routes G-code: the head is at the layer's height after a route", "[Ro
         INFO("ramped lift " << ramping_lift);
         const auto sliced{slice(config_with(travel_items(ramping_lift, false, true)), 10., 2)};
         check_head_heights(*sliced);
+    }
+}
+
+// STEP-24: Half height in real slices.
+
+namespace {
+
+// A cylinder wall in Half height with a ramp of 3 mm.
+DynamicPrintConfig half_height_with(const Items &items)
+{
+    return config_with(with({{"continuous_route", "half_height"}, {"continuous_route_ramp_length", "3"}}, items));
+}
+
+double flat_of(const Sliced &sliced)
+{
+    return sliced.config.option<ConfigOptionFloats>("nozzle_flat_diameter")->get_at(0);
+}
+
+// One extrusion of the G-code, with what the last ";Z:", ";HEIGHT:" and ";WIDTH:" tags said.
+struct Move
+{
+    Vec2d from, to;
+    double z_from, z_to, layer_z, height, width;
+    int layer;
+    std::size_t run; // extrusions without a travel or a retraction between them
+};
+
+std::vector<Move> extrusions_of(const std::string &gcode)
+{
+    const std::vector<GcodeLine> lines{parse(gcode)};
+    std::vector<Move> moves;
+    double layer_z{0.}, height{0.}, width{0.};
+    std::size_t run{0};
+    bool broken{true};
+    for (std::size_t i = 1; i < lines.size(); ++i) {
+        const GcodeLine &line{lines[i]};
+        if (line.text.rfind(";Z:", 0) == 0)
+            layer_z = std::stod(line.text.substr(3));
+        else if (line.text.rfind(";HEIGHT:", 0) == 0)
+            height = std::stod(line.text.substr(8));
+        else if (line.text.rfind(";WIDTH:", 0) == 0)
+            width = std::stod(line.text.substr(7));
+        if (line.kind == MoveKind::Travel || line.kind == MoveKind::Retraction)
+            broken = true;
+        if (line.kind != MoveKind::Extrusion)
+            continue;
+        run += broken;
+        broken = false;
+        const GcodeLine &before{lines[i - 1]};
+        moves.push_back({{before.x, before.y}, {line.x, line.y}, before.z, line.z, layer_z, height, width,
+            line.layer, run});
+    }
+    return moves;
+}
+
+constexpr double ZTolerance{0.0011};
+
+double distance_to_segment(const Vec2d &point, const Vec2d &a, const Vec2d &b)
+{
+    const Vec2d along{b - a};
+    const double share{along.squaredNorm() > 0. ? std::clamp((point - a).dot(along) / along.squaredNorm(), 0., 1.) : 0.};
+    return (a + along * share - point).norm();
+}
+
+// An independent reader of D24: no lowered extrusion passes closer to another extrusion which stands
+// higher than its nozzle than the flat, half that bead and the margin allow. The other one may be printed
+// later at the same height (the order in a layer does not count), but not on a higher layer.
+void check_clear_of_material(const Sliced &sliced)
+{
+    const std::vector<Move> moves{extrusions_of(sliced.gcode)};
+    std::size_t lowered{0};
+    for (const Move &low : moves) {
+        const double nozzle{std::min(low.z_from, low.z_to)};
+        if (low.layer < 1 || nozzle > low.layer_z - ZTolerance)
+            continue;
+        ++lowered;
+        for (const Move &other : moves) {
+            if (other.run == low.run || std::max(other.z_from, other.z_to) <= nozzle + ZTolerance ||
+                other.layer_z > low.layer_z + ZTolerance)
+                continue;
+            const double needed{flat_of(sliced) / 2. + other.width / 2. + ClearanceMargin - 0.005};
+            const int steps{std::max(1, int(std::ceil((low.to - low.from).norm() / 0.1)))};
+            for (int i = 0; i <= steps; ++i) {
+                const Vec2d point{low.from + (low.to - low.from) * (double(i) / steps)};
+                if (distance_to_segment(point, other.from, other.to) < needed) {
+                    INFO("lowered nozzle at " << point.x() << ", " << point.y() << " z " << nozzle
+                         << " beside a bead up to z " << std::max(other.z_from, other.z_to));
+                    FAIL_CHECK("closer than " << needed << " mm");
+                    return;
+                }
+            }
+        }
+    }
+    CHECK(lowered > 0);
+}
+
+// Each route of the G-code: half beads at z - h/2 first, a ramp of full height elements up to z, the
+// external at z, half beads at z last. The ";HEIGHT:" tags are right all along.
+void check_half_height_routes(const Sliced &sliced, const double height, const std::size_t expected_per_layer)
+{
+    const std::map<long, std::vector<Vec2d>> starts{route_starts(sliced.print)};
+    const std::vector<Move> moves{extrusions_of(sliced.gcode)};
+    std::map<long, std::size_t> found;
+    for (std::size_t first = 0; first < moves.size();) {
+        std::size_t end{first + 1};
+        while (end < moves.size() && moves[end].run == moves[first].run)
+            ++end;
+        const Move &start{moves[first]};
+        const bool low{start.layer >= 1 && start.z_from < start.layer_z - height / 2. + ZTolerance};
+        if (!low) {
+            // Only a route goes below the height of its layer.
+            for (std::size_t i = first; i < end; ++i)
+                if (moves[i].layer >= 1) {
+                    REQUIRE(moves[i].z_from >= moves[i].layer_z - ZTolerance);
+                    REQUIRE(moves[i].z_to >= moves[i].layer_z - ZTolerance);
+                }
+            first = end;
+            continue;
+        }
+        INFO("route from line of layer " << start.layer << " at " << start.from.x() << ", " << start.from.y());
+        ++found[height_key(start.layer_z)];
+        const double top{start.layer_z};
+        double lower{0.}, ramp{0.}, full{0.}, upper{0.};
+        int phase{0};
+        for (std::size_t i = first; i < end; ++i) {
+            const Move &move{moves[i]};
+            const double length{(move.to - move.from).norm()};
+            const bool half{std::abs(move.height - height / 2.) < ZTolerance};
+            const bool whole{std::abs(move.height - height) < ZTolerance};
+            REQUIRE((half || whole));
+            const bool at_low{std::abs(move.z_to - (top - height / 2.)) < ZTolerance};
+            const bool at_top{std::abs(move.z_to - top) < ZTolerance};
+            if (half) {
+                // A half bead keeps its height over the move.
+                REQUIRE((at_low || at_top));
+                REQUIRE(std::abs(move.z_from - move.z_to) < ZTolerance);
+            }
+            const bool rising{move.z_to > move.z_from + ZTolerance / 2. || (whole && !at_top)};
+            if (half && at_low) {
+                REQUIRE(phase == 0);
+                lower += length;
+            } else if (rising) {
+                REQUIRE(whole);
+                REQUIRE(phase <= 1);
+                phase = 1;
+                ramp += length;
+            } else if (whole) {
+                REQUIRE(at_top);
+                REQUIRE((phase == 1 || phase == 2));
+                phase = 2;
+                full += length;
+            } else {
+                REQUIRE(phase >= 2);
+                phase = 3;
+                upper += length;
+            }
+        }
+        CHECK(ramp == Approx(3.).margin(0.3));
+        CHECK(lower > 10.);
+        CHECK(full > 10.);
+        CHECK(upper > 10.);
+        first = end;
+    }
+    for (const auto &[z, of_height] : starts) {
+        INFO("height " << z / 1000.);
+        CHECK(of_height.size() == expected_per_layer);
+        CHECK(found[z] == expected_per_layer);
+    }
+}
+
+void check_half_height(const Sliced &sliced, const std::size_t routes_per_layer, const double height = 0.2)
+{
+    check_head_heights(sliced, height);
+    check_half_height_routes(sliced, height, routes_per_layer);
+    check_clear_of_material(sliced);
+}
+
+// Objects at chosen places: `places[i]` are those of the instances of meshes[i].
+std::unique_ptr<Sliced> slice_placed(
+    const DynamicPrintConfig &config, const std::vector<TriangleMesh> &meshes,
+    const std::vector<std::vector<Vec2d>> &places, const std::function<void(Model &)> &change = {}
+)
+{
+    auto sliced{std::make_unique<Sliced>()};
+    sliced->config = config;
+    Test::init_print(std::vector<TriangleMesh>{meshes}, sliced->print, sliced->model, sliced->config);
+    for (std::size_t i = 0; i < places.size(); ++i) {
+        ModelObject &object{*sliced->model.objects[i]};
+        while (object.instances.size() < places[i].size())
+            object.add_instance(*object.instances.front());
+        for (std::size_t j = 0; j < places[i].size(); ++j) {
+            Vec3d offset{object.instances[j]->get_offset()};
+            offset.x() = places[i][j].x();
+            offset.y() = places[i][j].y();
+            object.instances[j]->set_offset(offset);
+        }
+        object.invalidate_bounding_box();
+    }
+    if (change)
+        change(sliced->model);
+    sliced->print.apply(sliced->model, sliced->config);
+    sliced->gcode = Test::gcode(sliced->print);
+    return sliced;
+}
+
+const Report &report_of(const Planned &planned, const Sliced &sliced, const std::size_t object = 0)
+{
+    return planned.planner.reports().at(sliced.print.objects()[object]);
+}
+
+std::size_t layers_of(const Sliced &sliced, const std::size_t object = 0)
+{
+    return sliced.print.objects()[object]->layers().size();
+}
+
+// No move of the G-code is below the height of its layer.
+bool never_low(const Sliced &sliced)
+{
+    for (const Move &move : extrusions_of(sliced.gcode))
+        if (move.layer >= 1 && std::min(move.z_from, move.z_to) < move.layer_z - ZTolerance)
+            return false;
+    return true;
+}
+
+// The object is printed normally on every layer above the first, and `reason` says why.
+void check_refused(const Sliced &sliced, const Reason reason, const std::size_t object = 0)
+{
+    const Planned planned{sliced.print};
+    const Report &report{report_of(planned, sliced, object)};
+    CHECK(report.routed_layers == 0);
+    REQUIRE(report.normal.count(reason) == 1);
+    CHECK(report.normal.at(reason).first == layers_of(sliced, object) - 1);
+}
+
+// Every layer above the first of every object is routed, and the G-code is safe.
+void check_routed(const Sliced &sliced, const std::size_t routes_per_layer)
+{
+    const Planned planned{sliced.print};
+    for (std::size_t i = 0; i < sliced.print.objects().size(); ++i) {
+        INFO("object " << i);
+        const Report &report{report_of(planned, sliced, i)};
+        CHECK(report.normal.empty());
+        REQUIRE(report.routed_layers == layers_of(sliced, i) - 1);
+    }
+    check_half_height(sliced, routes_per_layer);
+}
+
+TriangleMesh cylinder(const double radius = 10., const double height = 2.) { return make_cylinder(radius, height); }
+
+// A cylinder with a wider disk on top, which needs support all around the wall below.
+TriangleMesh mushroom()
+{
+    TriangleMesh mesh{make_cylinder(10., 2.)};
+    TriangleMesh cap{make_cylinder(13., 0.6)};
+    cap.translate(0.f, 0.f, 2.f);
+    mesh.merge(cap);
+    return mesh;
+}
+
+Items two_extruders(const Items &more)
+{
+    return with({{"nozzle_diameter", "0.4,0.4"}, {"filament_diameter", "1.75,1.75"}, {"temperature", "200,200"},
+        {"first_layer_temperature", "200,200"}}, more);
+}
+
+// Two cylinders, the second one with extruder 2, and a wipe tower whose near edge is `gap` mm behind the
+// first one, where its seam is.
+std::unique_ptr<Sliced> with_wipe_tower(const double gap)
+{
+    return slice_placed(
+        half_height_with(two_extruders({{"wipe_tower", "1"}, {"use_relative_e_distances", "1"},
+            {"layer_gcode", "G92 E0"}, {"seam_position", "rear"}})),
+        {cylinder(), cylinder()}, {{{100., 100.}}, {{60., 70.}}}, [gap](Model &model) {
+            model.objects.back()->config.set("extruder", 2);
+            model.wipe_tower().position = Vec2d{70., 110. + gap};
+            model.wipe_tower().rotation = 0.;
+        });
+}
+
+} // namespace
+
+TEST_CASE("Routes G-code: Half height on a cylinder", "[Routes][Gcode][HalfHeight]")
+{
+    for (const std::string generator : {"classic", "arachne"})
+        for (const std::string perimeters : {"3", "4"}) {
+            INFO(generator << ", " << perimeters << " perimeters");
+            const auto sliced{slice(half_height_with({{"perimeter_generator", generator},
+                {"perimeters", perimeters}}), 10., 2)};
+            check_routed(*sliced, 2);
+        }
+}
+
+TEST_CASE("Routes G-code: Half height with other layer heights and filters", "[Routes][Gcode][HalfHeight]")
+{
+    SECTION("0.15 mm layers") {
+        const auto sliced{slice(half_height_with({{"layer_height", "0.15"}}))};
+        const Planned planned{sliced->print};
+        CHECK(report_of(planned, *sliced).routed_layers == layers_of(*sliced) - 1);
+        check_half_height(*sliced, 1, 0.15);
+    }
+    SECTION("travel settings") {
+        for (const bool ramping_lift : {false, true})
+            for (const bool wipe : {false, true}) {
+                INFO("ramped lift " << ramping_lift << ", wipe " << wipe);
+                check_routed(*slice(half_height_with(travel_items(ramping_lift, ramping_lift != wipe, wipe)), 10., 2), 2);
+            }
+    }
+    SECTION("firmware retraction with a lift") {
+        check_routed(*slice(half_height_with({{"use_firmware_retraction", "1"}, {"retract_lift", "0.2"}})), 1);
+    }
+    SECTION("a Z offset moves the whole print") {
+        const auto at_zero{slice(half_height_with({}))};
+        const auto shifted{slice(half_height_with({{"z_offset", "0.1"}}))};
+        const std::vector<Move> expected{extrusions_of(at_zero->gcode)};
+        const std::vector<Move> moves{extrusions_of(shifted->gcode)};
+        REQUIRE(moves.size() == expected.size());
+        std::size_t wrong{0};
+        for (std::size_t i = 0; i < moves.size(); ++i)
+            wrong += std::abs(moves[i].z_from - expected[i].z_from - 0.1) > ZTolerance ||
+                std::abs(moves[i].z_to - expected[i].z_to - 0.1) > ZTolerance;
+        CHECK(wrong == 0);
+    }
+    SECTION("cooling slowdown") {
+        check_routed(*slice(half_height_with({{"cooling", "1"}, {"slowdown_below_layer_time", "60"},
+            {"fan_below_layer_time", "60"}, {"min_print_speed", "5"}})), 1);
+    }
+    SECTION("pressure equalizer") {
+        check_routed(*slice(half_height_with({{"max_volumetric_extrusion_rate_slope_positive", "1.8"},
+            {"max_volumetric_extrusion_rate_slope_negative", "1.8"}, {"use_relative_e_distances", "1"},
+            {"layer_gcode", "G92 E0"}})), 1);
+    }
+    SECTION("arc fitting") {
+        check_routed(*slice(half_height_with({{"arc_fitting", "emit_center"}})), 1);
+    }
+}
+
+TEST_CASE("Routes G-code: Half height with skirt, brim, support and wipe tower far enough", "[Routes][Gcode][HalfHeight]")
+{
+    SECTION("skirt and brim") {
+        const auto sliced{slice(half_height_with({{"skirts", "2"}, {"skirt_distance", "6"}, {"skirt_height", "100"},
+            {"brim_width", "3"}}), 10., 2)};
+        REQUIRE(sliced->gcode.find(";TYPE:Skirt/Brim") != std::string::npos);
+        check_routed(*sliced, 2);
+    }
+    SECTION("a skirt lower than the lowered nozzle") {
+        check_routed(*slice(half_height_with({{"skirts", "1"}, {"skirt_distance", "0.5"}, {"skirt_height", "1"}})), 1);
+    }
+    SECTION("wipe tower") {
+        const auto sliced{with_wipe_tower(15.)};
+        REQUIRE(sliced->gcode.find(";TYPE:Wipe tower") != std::string::npos);
+        check_routed(*sliced, 2);
+    }
+    SECTION("a wipe tower enabled which is not printed") {
+        const auto sliced{slice(half_height_with(two_extruders({{"wipe_tower", "1"},
+            {"use_relative_e_distances", "1"}, {"layer_gcode", "G92 E0"}})))};
+        REQUIRE(sliced->gcode.find(";TYPE:Wipe tower") == std::string::npos);
+        check_routed(*sliced, 1);
+    }
+    SECTION("instances 3 mm apart") {
+        check_routed(*slice_placed(half_height_with({{"seam_position", "rear"}}), {cylinder()},
+            {{{100., 80.}, {100., 103.}}}), 2);
+    }
+    SECTION("sequential printing") {
+        const auto sliced{slice_placed(half_height_with({{"complete_objects", "1"}}), {cylinder(), cylinder()},
+            {{{60., 60.}}, {{140., 140.}}})};
+        const Planned planned{sliced->print};
+        for (std::size_t i = 0; i < 2; ++i) {
+            INFO("object " << i);
+            CHECK(report_of(planned, *sliced, i).normal.empty());
+            CHECK(report_of(planned, *sliced, i).routed_layers == layers_of(*sliced, i) - 1);
+        }
+        // One object after the other: each height comes twice, with one route each.
+        check_half_height(*sliced, 2);
+    }
+}
+
+TEST_CASE("Routes G-code: Half height beside finished material", "[Routes][Gcode][HalfHeight]")
+{
+    // The seam, where the nozzle is low on the external, is at the back (+Y).
+    const Items rear{{"seam_position", "rear"}};
+    SECTION("two instances 0.8 mm apart, centre line to centre line") {
+        // External centre lines at radius 9.775: 0.8 mm between those of the two walls.
+        const auto sliced{slice_placed(half_height_with(rear), {cylinder()}, {{{100., 80.}, {100., 100.35}}})};
+        check_refused(*sliced, Reason::NearbyMaterial);
+        CHECK(never_low(*sliced));
+    }
+    SECTION("two objects, the other one normal and with thinner layers") {
+        const auto sliced{slice_placed(half_height_with(rear), {cylinder(), cylinder()},
+            {{{100., 80.}}, {{100., 100.35}}}, [](Model &model) {
+                model.objects.back()->config.set_deserialize_strict("continuous_route", "off");
+                model.objects.back()->config.set_deserialize_strict("layer_height", "0.15");
+            })};
+        const Planned planned{sliced->print};
+        const Report &report{report_of(planned, *sliced, 0)};
+        // A layer of the other one stands above the nozzle, half a layer down, on some layers only.
+        std::size_t beside{0};
+        const auto &layers{sliced->print.objects()[0]->layers()};
+        for (std::size_t i = 1; i < layers.size(); ++i)
+            beside += std::any_of(sliced->print.objects()[1]->layers().begin(),
+                sliced->print.objects()[1]->layers().end(), [&](const Layer *other) {
+                    return other->print_z > layers[i]->print_z - layers[i]->height / 2. + EPSILON &&
+                        other->print_z < layers[i]->print_z + EPSILON;
+                });
+        REQUIRE(beside > 3);
+        REQUIRE(beside < layers.size() - 1);
+        CHECK(report.routed_layers == layers.size() - 1 - beside);
+        REQUIRE(report.normal.count(Reason::NearbyMaterial) == 1);
+        CHECK(report.normal.at(Reason::NearbyMaterial).first == beside);
+        check_clear_of_material(*sliced);
+    }
+    SECTION("support touching the wall") {
+        const Items support{{"support_material", "1"}, {"support_material_spacing", "0.5"},
+            {"support_material_xy_spacing", "0.15"}, {"raft_layers", "0"},
+            {"support_material_contact_distance", "0"}};
+        const auto sliced{slice_mesh(half_height_with(with(rear, support)), mushroom())};
+        REQUIRE(sliced->gcode.find(";TYPE:Support material") != std::string::npos);
+        const Planned planned{sliced->print};
+        const Report &report{report_of(planned, *sliced)};
+        // The support stands above the nozzle where one of its layers lies in the upper half of the layer.
+        std::size_t beside{0};
+        const PrintObject *object{sliced->print.objects().front()};
+        for (std::size_t i = 1; i < object->layers().size() && object->layers()[i]->print_z < 2.01; ++i)
+            beside += std::any_of(object->support_layers().begin(), object->support_layers().end(),
+                [layer = object->layers()[i]](const SupportLayer *support) {
+                    return support->print_z > layer->print_z - layer->height / 2. + EPSILON &&
+                        support->print_z < layer->print_z + EPSILON;
+                });
+        REQUIRE(beside >= 5);
+        REQUIRE(report.normal.count(Reason::NearbyMaterial) == 1);
+        CHECK(report.normal.at(Reason::NearbyMaterial).first == beside);
+        check_head_heights(*sliced);
+        check_clear_of_material(*sliced);
+
+        const auto away{slice_mesh(half_height_with(with(rear, with(support,
+            {{"support_material_xy_spacing", "2"}}))), mushroom())};
+        REQUIRE(away->gcode.find(";TYPE:Support material") != std::string::npos);
+        const Planned far_planned{away->print};
+        CHECK(report_of(far_planned, *away).routed_layers >= 8);
+        check_head_heights(*away);
+        check_clear_of_material(*away);
+    }
+    // Its distance is that between the two edges: 0.2 mm leaves 0.64 mm between the centre lines.
+    SECTION("a skirt close to the wall") {
+        const auto sliced{slice(half_height_with(with(rear,
+            {{"skirts", "1"}, {"skirt_distance", "0.2"}, {"skirt_height", "100"}})))};
+        const Planned planned{sliced->print};
+        const Report &report{report_of(planned, *sliced)};
+        CHECK(report.routed_layers == 0);
+        REQUIRE(report.normal.count(Reason::NearbyMaterial) == 1);
+        CHECK(report.normal.at(Reason::NearbyMaterial).first == layers_of(*sliced) - 1);
+        CHECK(never_low(*sliced));
+    }
+    SECTION("gap fill beside a routed loop") {
+        // Two loops in a bar leave a gap in the middle, between the two sides of the inner loop.
+        const Items bar{{"perimeters", "3"}, {"perimeter_generator", "classic"}, {"seam_position", "rear"},
+            {"internal_seam_offset", "25%"}};
+        const TriangleMesh mesh{make_cube(30., 2., 2.)};
+        const auto with_gap_fill{slice_mesh(half_height_with(with(bar, {{"gap_fill_enabled", "1"},
+            {"gap_fill_speed", "20"}})), mesh)};
+        REQUIRE(with_gap_fill->gcode.find(";TYPE:Gap fill") != std::string::npos);
+        check_refused(*with_gap_fill, Reason::NearbyMaterial);
+        CHECK(never_low(*with_gap_fill));
+
+        const auto without{slice_mesh(half_height_with(with(bar, {{"gap_fill_enabled", "0"}})), mesh)};
+        check_routed(*without, 1);
+    }
+    SECTION("a wipe tower close by") {
+        const auto sliced{with_wipe_tower(0.15)};
+        const Planned planned{sliced->print};
+        const Report &report{report_of(planned, *sliced)};
+        CHECK(report.routed_layers == 0);
+        CHECK(report.normal.count(Reason::NearbyMaterial) == 1);
+    }
+    SECTION("the walls of a ring which touch each other") {
+        const auto sliced{slice_mesh(half_height_with({{"perimeters", "2"}, {"perimeter_generator", "classic"}}),
+            wall_of_two_contours())};
+        const Planned planned{sliced->print};
+        CHECK(report_of(planned, *sliced).routed_layers == 0);
+        CHECK(report_of(planned, *sliced).normal.count(Reason::NearbyMaterial) == 1);
+        CHECK(never_low(*sliced));
+    }
+}
+
+TEST_CASE("Routes G-code: what Half height refuses", "[Routes][Gcode][HalfHeight]")
+{
+    SECTION("a thin wall") {
+        const auto sliced{slice_mesh(half_height_with({}), ring_mesh(10., 8.7))};
+        check_refused(*sliced, Reason::ThinWall);
+        CHECK(never_low(*sliced));
+    }
+    SECTION("infill before perimeters") {
+        const auto sliced{slice(half_height_with({{"infill_first", "1"}, {"fill_density", "15%"}}))};
+        check_refused(*sliced, Reason::InfillFirst);
+        CHECK(never_low(*sliced));
+    }
+    SECTION("infill on another extruder") {
+        const auto sliced{slice(half_height_with(two_extruders({{"fill_density", "15%"}, {"infill_extruder", "2"}})))};
+        const Planned planned{sliced->print};
+        CHECK(report_of(planned, *sliced).routed_layers == 0);
+        CHECK(report_of(planned, *sliced).normal.count(Reason::InfillFirst) == 1);
+        CHECK(never_low(*sliced));
+    }
+    SECTION("infill on the same extruder, after the perimeters") {
+        const auto sliced{slice(half_height_with({{"fill_density", "15%"}}))};
+        const Planned planned{sliced->print};
+        CHECK(report_of(planned, *sliced).normal.empty());
+        CHECK(report_of(planned, *sliced).routed_layers == layers_of(*sliced) - 1);
+        check_head_heights(*sliced);
+    }
+    SECTION("half a layer below the minimum layer height") {
+        const auto sliced{slice(half_height_with({{"layer_height", "0.1"}, {"min_layer_height", "0.07"}}))};
+        check_refused(*sliced, Reason::HalfTooThin);
+        CHECK(never_low(*sliced));
+    }
+    SECTION("a two-pass bridge at the same height") {
+        // A tube with a lid: the first layer of the lid is a bridge.
+        TriangleMesh lidded{ring_mesh(10., 8., 1.)};
+        TriangleMesh lid{make_cylinder(10., 0.4)};
+        lid.translate(0.f, 0.f, 1.f);
+        lidded.merge(lid);
+        const auto sliced{slice_placed(half_height_with({{"two_pass_bridge_scope", "bridge_infill_only"},
+            {"bottom_solid_layers", "2"}}), {cylinder(), lidded}, {{{60., 60.}}, {{140., 140.}}})};
+        const Planned planned{sliced->print};
+        const Report &report{report_of(planned, *sliced, 0)};
+        REQUIRE(report.normal.count(Reason::TwoPassBridge) == 1);
+        CHECK(report.normal.at(Reason::TwoPassBridge).first == 1);
+        CHECK(report.normal.at(Reason::TwoPassBridge).second == Approx(1.2));
+    }
+    SECTION("two loops: kept and counted, normal in Strict") {
+        const auto kept{slice(half_height_with({{"perimeters", "2"}}))};
+        const Planned planned{kept->print};
+        CHECK(report_of(planned, *kept).routed_layers == layers_of(*kept) - 1);
+        CHECK(report_of(planned, *kept).lined_up_layers == layers_of(*kept) - 1);
+        check_routed(*kept, 1);
+
+        const auto strict{slice(half_height_with({{"perimeters", "2"}, {"continuous_route_protection", "strict"}}))};
+        check_refused(*strict, Reason::StrictNotMet);
+        CHECK(never_low(*strict));
+    }
+}
+
+TEST_CASE("Routes G-code: the Z jerk limits the speed of a Half height route", "[Routes][Gcode][HalfHeight]")
+{
+    const Items fast{with(all_at_100, {{"default_acceleration", "20000"}, {"continuous_route_ramp_length", "2"}})};
+    for (const std::string jerk : {"0.4", "1"}) {
+        INFO("Z jerk " << jerk);
+        const auto sliced{slice(half_height_with(with(fast, {{"machine_max_jerk_z", jerk}})))};
+        const Planned planned{sliced->print};
+        const std::vector<GcodeLine> lines{parse(sliced->gcode)};
+        const std::vector<double> feedrates{route_feedrates(*sliced, lines)};
+        REQUIRE(feedrates.size() == layers_of(*sliced) - 1);
+        for (std::size_t i = 0; i < feedrates.size(); ++i) {
+            const Route *route{route_of(sliced->print, planned.planner, i + 1)};
+            REQUIRE(route != nullptr);
+            // Half a layer of 0.2 mm over 2 mm, or a little steeper where the first segment is longer.
+            REQUIRE(route->steepest_rise >= 0.049);
+            const double allowed{60. * std::stod(jerk) / route->steepest_rise};
+            REQUIRE(allowed < 6000.);
+            CHECK(feedrates[i] == Approx(allowed).margin(0.01));
+        }
+        // As the G-code has it: no move climbs faster than the jerk allows.
+        for (const Move &move : extrusions_of(sliced->gcode))
+            if (move.z_to > move.z_from + ZTolerance)
+                CHECK((move.z_to - move.z_from) / (move.to - move.from).norm() * feedrates.front() / 60. <=
+                    std::stod(jerk) * 1.03);
+    }
+}
+
+TEST_CASE("Routes G-code: no wait and no colour change while the nozzle is lowered", "[Routes][Gcode][HalfHeight]")
+{
+    for (const bool ramping_lift : {false, true}) {
+        INFO("ramped lift " << ramping_lift);
+        Items items{travel_items(ramping_lift, false, false)};
+        items.emplace_back("temperature_wait_for_region_change", "1");
+        items.emplace_back("fill_density", "15%");
+        items.emplace_back("infill_temperature_offset", "15");
+        // It parks the head and does not take it back.
+        items.emplace_back("color_change_gcode", "G1 Z20 F600\nG1 X10 Y10 F6000\nM600 ; change colour");
+        const auto sliced{slice_placed(half_height_with(items), {cylinder()}, {{{100., 100.}}}, [](Model &model) {
+            model.custom_gcode_per_print_z().gcodes.push_back({0.6, CustomGCode::ColorChange, 1, "#FF0000", ""});
+        })};
+        check_head_heights(*sliced);
+        double layer_z{0.};
+        std::size_t waits{0}, changes{0};
+        for (const GcodeLine &line : parse(sliced->gcode)) {
+            if (line.text.rfind(";Z:", 0) == 0)
+                layer_z = std::stod(line.text.substr(3));
+            const bool wait{line.text.rfind("M109", 0) == 0};
+            const bool change{line.text.rfind("M600", 0) == 0};
+            if (line.layer < 1 || !(wait || change))
+                continue;
+            INFO("layer " << line.layer << ": " << line.text << " at z " << line.z << " of " << layer_z);
+            CHECK(line.z >= layer_z - ZTolerance);
+            waits += wait;
+            changes += change;
+        }
+        CHECK(waits >= layers_of(*sliced) - 1);
+        CHECK(changes == 1);
     }
 }

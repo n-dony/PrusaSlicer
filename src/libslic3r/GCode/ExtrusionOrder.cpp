@@ -706,6 +706,7 @@ std::optional<FirstPoint> get_first_point(const std::vector<InfillRange> &infill
 std::optional<FirstPoint> get_first_point(const std::vector<Perimeter> &perimeters) {
     for (const Perimeter &perimeter : perimeters) {
         if (auto result = get_first_point(perimeter.smooth_path)) {
+            result->perimeter = perimeter.extrusion_entity;
             return result;
         }
     }
