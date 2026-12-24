@@ -168,6 +168,32 @@ bool is_near(const LoopData &loop, const LoopData &other)
     });
 }
 
+// Points along a gap fill, at most NeighbourSampleStep apart.
+void sample_gap_fill(const ExtrusionEntity &entity, std::vector<SamplePoint> &samples)
+{
+    const auto add = [&samples](const ExtrusionPath &path) {
+        if (path.role() != ExtrusionRole::GapFill)
+            return;
+        for (std::size_t i = 1; i < path.polyline.size(); ++i) {
+            const Vec2d a{unscaled(path.polyline.points[i - 1])};
+            const Vec2d direction{unscaled(path.polyline.points[i]) - a};
+            const int steps{std::max(1, int(std::ceil(direction.norm() / NeighbourSampleStep)))};
+            for (int step = 0; step <= steps; ++step)
+                samples.push_back({a + direction * (double(step) / steps), path.width()});
+        }
+    };
+    if (const auto *collection{dynamic_cast<const ExtrusionEntityCollection *>(&entity)}) {
+        for (const ExtrusionEntity *member : collection->entities)
+            sample_gap_fill(*member, samples);
+    } else if (const auto *loop{dynamic_cast<const ExtrusionLoop *>(&entity)}) {
+        std::for_each(loop->paths.begin(), loop->paths.end(), add);
+    } else if (const auto *multi{dynamic_cast<const ExtrusionMultiPath *>(&entity)}) {
+        std::for_each(multi->paths.begin(), multi->paths.end(), add);
+    } else if (const auto *path{dynamic_cast<const ExtrusionPath *>(&entity)}) {
+        add(*path);
+    }
+}
+
 // The loops from the external `start` inwards, while there is exactly one unused neighbour.
 std::vector<const LoopData *> chain_from(LoopData &start, std::vector<LoopData> &loops)
 {
@@ -330,6 +356,31 @@ WallSearch find_walls(const ExtrusionEntityCollection &island, const double laye
         });
     }
     return search;
+}
+
+bool gap_fill_between(
+    const std::vector<const ExtrusionLoop *> &externals, const std::vector<const ExtrusionEntity *> &fills
+)
+{
+    if (externals.size() < 2)
+        return false;
+    std::vector<SamplePoint> samples;
+    for (const ExtrusionEntity *fill : fills)
+        sample_gap_fill(*fill, samples);
+    if (samples.empty())
+        return false;
+
+    std::vector<LoopData> loops;
+    for (const ExtrusionLoop *loop : externals)
+        loops.push_back(prepare(*loop, 0.)); // of the loops only the geometry is used
+    return std::any_of(samples.begin(), samples.end(), [&loops](const SamplePoint &at) {
+        return std::count_if(loops.begin(), loops.end(), [&at](const LoopData &loop) {
+                   if (loop.samples.empty())
+                       return false;
+                   const Distance distance{distance_to(at, loop)};
+                   return distance.value <= NeighbourMaxDistance * distance.mean_width;
+               }) >= 2;
+    });
 }
 
 WallSearch find_thin_walls(

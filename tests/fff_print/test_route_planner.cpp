@@ -701,13 +701,14 @@ TEST_CASE("Routes planner: a thin wall is one path through both externals", "[Ro
 
 TEST_CASE("Routes planner: thin walls that are not routed", "[Routes][Planner]")
 {
-    // Classic, 1.3 mm: two externals with gap fill between them. The seam walk sees no wall there, and
-    // nothing is counted.
-    const auto gap{slice(ring(10., 8.7), {{"perimeter_generator", "classic"}})};
-    const Planned nothing{gap->print};
-    CHECK(routed_loops(gap->print, nothing.planner) == 0);
-    for (const auto &[object, report] : nothing.planner.reports())
-        CHECK(report.normal.empty());
+    // Classic, 1.3 mm: two externals with gap fill between them. The seam walk sees no wall there, but it
+    // is counted like the wall without the gap fill.
+    for (const char *perimeters : {"3", "2"}) {
+        INFO("perimeters " << perimeters);
+        const auto gap{slice(ring(10., 8.7), {{"perimeter_generator", "classic"}, {"perimeters", perimeters}})};
+        const Planned planned{gap->print};
+        check_all_normal(gap->print, planned.planner, Reason::TwoExternalsOnly);
+    }
 
     for (const char *generator : {"classic", "arachne"}) {
         INFO(generator);

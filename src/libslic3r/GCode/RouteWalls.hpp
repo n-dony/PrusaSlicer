@@ -45,6 +45,13 @@ struct WallSearch
 // The pointers are those of the loops in `island`.
 WallSearch find_walls(const ExtrusionEntityCollection &island, double layer_height);
 
+// For the warning only, no wall is made of it: a gap fill of `fills` lies against two of `externals`,
+// those find_walls() refused as SingleLoop. That is a thin wall of two externals which a wider gap fill
+// keeps apart.
+bool gap_fill_between(
+    const std::vector<const ExtrusionLoop *> &externals, const std::vector<const ExtrusionEntity *> &fills
+);
+
 // The thin walls of one layer: `two_externals` is set, loops[0] is the hole's external, back() the
 // contour's, and the members are those of the seam offset's wall walk, taken from the seam of the
 // contour's external. A chain is taken only if its neighbours also follow each other all the way round.

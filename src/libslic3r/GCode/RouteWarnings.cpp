@@ -23,7 +23,7 @@ std::string reason_text(const Reason reason)
     case Reason::BadValue:
         return _u8L("A continuous route setting is outside its limits on %1% layer(s), first at height %2% mm.");
     case Reason::TwoExternalsOnly:
-        return _u8L("The wall is two external perimeters with nothing between them on %1% layer(s), "
+        return _u8L("The wall is two external perimeters with no internal perimeter between them on %1% layer(s), "
                     "first at height %2% mm.");
     case Reason::NotNested:
         return _u8L("The perimeters do not follow each other all the way round on %1% layer(s), "

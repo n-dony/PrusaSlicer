@@ -365,9 +365,16 @@ LayerResult plan_layer(
 
     for (std::size_t i = 0; i < islands.size(); ++i) {
         const auto &[island, layer_region]{islands[i]};
+        std::vector<const ExtrusionLoop *> alone;
         for (const auto &[loop, issue] : searches[i].refused)
-            if (!is_thin(loop))
+            if (!is_thin(loop)) {
                 count(issue, {loop});
+                if (issue == WallIssue::SingleLoop)
+                    alone.push_back(loop);
+            }
+        // The warning only: single externals which are in fact a wall of two with gap fill between them.
+        if (gap_fill_between(alone, fills_of(layer, *island).entities))
+            result.reasons.insert(Reason::TwoExternalsOnly);
         for (const Wall &wall : searches[i].walls) {
             if (std::any_of(wall.loops.begin(), wall.loops.end(), is_thin))
                 continue;
