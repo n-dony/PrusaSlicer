@@ -170,6 +170,15 @@ public:
         return {m_line->points[vertex] + mitre * distance, m_sharp[vertex]};
     }
 
+    // A vertex of a corner lies within `distance` of s.
+    bool has_corner_within(const double s, const double distance) const
+    {
+        for (std::size_t i = 0; i < m_corner.size(); ++i)
+            if (m_corner[i] && std::abs(this->shortest(s, m_line->arc[i])) <= distance)
+                return true;
+        return false;
+    }
+
     // Signed curvature of the model here, positive where the loop turns left. Corners are not counted.
     double curvature(const double s) const
     {
@@ -390,6 +399,8 @@ std::optional<Trace> anchored(
     if (!half)
         return std::nullopt;
     double centre{half->back().walk};
+    std::optional<Trace> nearest;
+    double nearest_miss{std::numeric_limits<double>::infinity()};
     for (int i = 0; i < 8; ++i) {
         std::optional<Trace> way{trace(walk, other, centre, link, walks_from)};
         if (!way)
@@ -398,7 +409,21 @@ std::optional<Trace> anchored(
         const double missing{external.shortest(ends ? end.to_arc : end.from_arc, wanted)};
         if (std::abs(missing) <= AnchorTolerance)
             return way;
+        // Of a link that starts there only a late one: an early one would cut the fade over the ramp short.
+        if (std::abs(missing) < nearest_miss && (ends || missing < 0.)) {
+            nearest = std::move(way);
+            nearest_miss = std::abs(missing);
+        }
         centre += missing;
+    }
+    // Where a link ends is no continuous function of its centre: on the wall of a hole the partner point
+    // jumps by spacing x turn when it passes a vertex, and then no centre ends the link at `wanted`. Half of
+    // the largest such jump at a vertex that is no corner is taken as there. With a corner of the
+    // external along the link nothing is allowed.
+    if (nearest) {
+        const double spacing{(ends ? nearest->stations.back() : nearest->stations.front()).spacing};
+        if (nearest_miss <= spacing * CornerAngle / 2. && !external.has_corner_within(wanted, link + spacing))
+            return nearest;
     }
     return std::nullopt;
 }
@@ -761,7 +786,10 @@ void follow_scarf(Points &points, const Scarf &scarf, const std::size_t loop, co
     for (const double x : ramp_part)
         if (x > 0. && x <= scarf.ramp + ArcTolerance && lap + x < scarf.length - ArcTolerance)
             all.push_back(lap + x);
-    all.push_back(scarf.length);
+    // The pass ends where the link off the external starts, which the near miss of anchored() can put a
+    // sliver after the end of the fade. That sliver is left to the link to merge: its E would round to 0.
+    if (all.back() < lap + scarf.ramp - ArcTolerance || scarf.length - all.back() >= MinLinkStep)
+        all.push_back(scarf.length);
 
     for (std::size_t i = 1; i < all.size(); ++i) {
         const double x{all[i]};
@@ -857,8 +885,16 @@ bool is_usable(const std::vector<LoopLine> &loops)
     });
 }
 
+// A joint of Half height onto or off the hole's external of a thin wall, loop 0; the others are those of
+// the reference external.
+bool is_hole_joint(const Link &link, const std::size_t loops)
+{
+    return link.kind == LinkKind::Joint && loops >= 3 && std::max(link.from, link.to) == 1;
+}
+
 // All at full height, or Half height: crossings on the lower level, one joint onto the external, at full
-// height, one off it, crossings on the upper level, and narrowed beads at both ends.
+// height, one off it, crossings on the upper level, and narrowed beads at both ends. In a thin wall the
+// upper level also goes onto the hole's external, at full height, and off it.
 bool is_buildable(const Plan &plan, const std::size_t loops)
 {
     const bool halves{plan.first_level != Level::Full};
@@ -871,8 +907,11 @@ bool is_buildable(const Plan &plan, const std::size_t loops)
         if (link.from != loop || link.to >= loops || (link.to != loop + 1 && link.to + 1 != loop) || link.at < at)
             return false;
         if (halves && link.kind == LinkKind::Joint) {
-            const bool onto{level == Level::Lower && link.to + 1 == loops && link.level_after == Level::Full};
-            const bool off{level == Level::Full && link.from + 1 == loops && link.level_after == Level::Upper};
+            const bool hole{is_hole_joint(link, loops)};
+            const bool onto{level == (hole ? Level::Upper : Level::Lower) && link.level_after == Level::Full &&
+                link.to == (hole ? 0 : loops - 1)};
+            const bool off{level == Level::Full && link.level_after == Level::Upper &&
+                link.from == (hole ? 0 : loops - 1)};
             if (!onto && !off)
                 return false;
         } else if (link.level_after != level ||
@@ -964,6 +1003,8 @@ std::optional<Built> build(
     };
     std::vector<Trace> ways;
     std::vector<std::size_t> walks;
+    // Half height: where on the reference external the link onto it did end, which is where the ramp starts.
+    std::optional<double> ramp_from;
     for (const Link &link : plan.links) {
         const auto same_joint = [&link](const Link &other) {
             return link.kind == LinkKind::Joint && other.kind == LinkKind::Joint &&
@@ -985,26 +1026,32 @@ std::optional<Built> build(
         // Half height: the link onto the external ends at its place in the plan, which is the seam, and
         // the link off it starts a lap and the ramp later. The ramp, its fade and the end ramps of the
         // path only complete each other if they do; if that cannot be, the wall is not routed.
-        if (halves && link.kind == LinkKind::Joint) {
+        if (halves && link.kind == LinkKind::Joint && !is_hole_joint(link, loops.size())) {
             const bool onto{link.level_after == Level::Full};
             const double half{
                 on_external(shape.link, length, rings[link.from].length(), rings[link.to].length()) / 2.};
-            const double wanted{rings.back().wrap(reference_t0 + link.at + (onto ? half : -half))};
+            // The link off it starts a lap and the ramp after the one onto it did end.
+            const double wanted{rings.back().wrap(
+                !onto && ramp_from ? *ramp_from + shape.ramp : reference_t0 + link.at + (onto ? half : -half))};
             const std::size_t walked{walks.back()};
             std::optional<Trace> way{anchored(rings[walked], rings[walked == link.from ? link.to : link.from],
                 rings.back(), wanted, shape.link, walked == link.from, onto)};
             if (!way)
                 return std::nullopt;
             ways.back() = std::move(*way);
+            if (onto)
+                ramp_from = sides(ways.back(), ways.back().stations.back()).to_arc;
         }
     }
 
     // [i]: the joint onto loop i and off it, if it has an overlap to fade.
     std::vector<std::optional<Joint>> joints(rings.size());
-    // In Half height the ramp takes the place of the overlap.
-    for (auto entry{plan.links.begin()}; !halves && shape.overlap > 0. && entry != plan.links.end(); ++entry) {
+    // In Half height the ramp takes the place of the overlap on the reference external; the hole's external
+    // of a thin wall keeps it.
+    for (auto entry{plan.links.begin()}; shape.overlap > 0. && entry != plan.links.end(); ++entry) {
         // The first link of a joint leads onto the external.
-        if (entry->kind != LinkKind::Joint || joints[entry->to] || joints[entry->from])
+        if (entry->kind != LinkKind::Joint || (halves && !is_hole_joint(*entry, loops.size())) ||
+            joints[entry->to] || joints[entry->from])
             continue;
         const auto exit{std::find_if(std::next(entry), plan.links.end(), [&entry](const Link &link) {
             return link.kind == LinkKind::Joint && link.from == entry->to && link.to == entry->from;
@@ -1090,7 +1137,7 @@ std::optional<Built> build(
         // Length of the link in the wall coordinate.
         const double span{on_external(shape.link, length, source.length(), target.length())};
         const double exit{source.wrap(on_source(way.stations.front()))};
-        if (halves && level == Level::Full) {
+        if (halves && level == Level::Full && loop + 1 == loops.size()) {
             // The external of Half height: one lap and the ramp from where the link onto it ended.
             const Scarf scarf{&source, from, shape.ramp, length + source.shortest(from, exit), over, shape.steepness};
             if (over.empty() || scarf.length < length)
@@ -1101,8 +1148,13 @@ std::optional<Built> build(
         }
         // The level of the link itself: that of the internal it leaves or goes to.
         const Level on{link.level_after == Level::Full ? level : link.level_after};
-        const Bead bead{bead_of(on)};
-        const bool leaves_external{halves && link.kind == LinkKind::Joint && on == Level::Upper};
+        // Half height, onto or off the hole's external: the link is at full height all along, and the flow
+        // goes from the half bead of the internal to the full one of the external.
+        const bool hole{halves && is_hole_joint(link, loops.size())};
+        const Bead bead{bead_of(hole ? Level::Full : on)};
+        const auto height_of = [hole](const std::size_t of) { return hole && of != 0 ? bead_of(Level::Upper).height : 1.; };
+        const bool leaves_external{
+            halves && link.kind == LinkKind::Joint && !hole && on == Level::Upper};
 
         // A link of a joint with an overlap, and its pass. Any other joint or crossing dips by the taper.
         const Joint *joint{nullptr};
@@ -1113,7 +1165,7 @@ std::optional<Built> build(
             joint = joined ? &*joined : nullptr;
         }
         const bool crosses{link.kind == LinkKind::Crossing ||
-            (link.kind == LinkKind::Joint && !halves && !(shape.overlap > 0.))};
+            (link.kind == LinkKind::Joint && (!halves || hole) && !(shape.overlap > 0.))};
         const bool walks_external{walked == (early ? link.to : link.from)};
 
         double u_before{0.};
@@ -1125,8 +1177,9 @@ std::optional<Built> build(
             // The full flow goes from the bead of one loop to that of the other.
             const double middle{(u_before + u) / 2.};
             const double share{sigmoid(middle, shape.steepness)};
-            double section{(1. - share) * source.attributes(on_source(step)).mm3_per_mm +
-                           share * target.attributes(on_target(step)).mm3_per_mm};
+            double section{
+                (1. - share) * source.attributes(on_source(step)).mm3_per_mm * height_of(link.from) +
+                share * target.attributes(on_target(step)).mm3_per_mm * height_of(link.to)};
             if (joint != nullptr) {
                 const auto beside = [walks_external](const Station &at) { return walks_external ? at.walk : at.partner; };
                 const double before{beside(way.stations[i == 0 ? 0 : i - 1])};
@@ -1154,7 +1207,7 @@ std::optional<Built> build(
         t = link.at + span / 2.;
         level = link.level_after;
 
-        if (halves && link.kind == LinkKind::Joint && level == Level::Full) {
+        if (halves && link.kind == LinkKind::Joint && !hole && level == Level::Full) {
             over.clear();
             double x{0.};
             for (const Station &step : way.stations) {

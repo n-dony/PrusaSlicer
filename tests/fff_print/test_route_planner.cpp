@@ -720,7 +720,7 @@ TEST_CASE("Routes planner: thin walls that are not routed", "[Routes][Planner]")
 
 TEST_CASE("Routes planner: every thin wall of the walk is routed or counted", "[Routes][Planner]")
 {
-    for (const std::string route : {"half_loops", "one_crossing"})
+    for (const std::string route : {"half_loops", "one_crossing", "half_height"})
         for (const char *generator : {"classic", "arachne"}) {
             for (const double thickness : {0.9, 1.3, 1.7, 2.1, 2.5, 6.}) {
                 INFO(route << ", thickness " << thickness << ", " << generator);
@@ -1025,7 +1025,8 @@ TEST_CASE("Routes planner: the pot", "[.][Routes][PlannerPot]")
         SKIP("ROUTES_POT_3MF is not set");
 
     for (const auto &[route_name, protection] : {std::pair{"half_loops", "no_opening"}, std::pair{"half_loops", "strict"},
-             std::pair{"one_crossing", "no_opening"}, std::pair{"one_crossing", "strict"}}) {
+             std::pair{"one_crossing", "no_opening"}, std::pair{"one_crossing", "strict"},
+             std::pair{"half_height", "no_opening"}, std::pair{"half_height", "strict"}}) {
         Sliced sliced;
         ConfigSubstitutionContext context{ForwardCompatibilitySubstitutionRule::Disable};
         boost::optional<Semver> version;

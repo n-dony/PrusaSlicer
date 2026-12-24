@@ -351,11 +351,8 @@ LayerResult plan_layer(
     }
     for (const Wall &wall : thin.walls) {
         thin_loops.insert(wall.loops.begin(), wall.loops.end());
-        // STEP-25: Half height takes no thin walls yet.
-        if (object.config().continuous_route.value == ContinuousRoute::HalfHeight)
-            result.reasons.insert(Reason::ThinWall);
         // One path cannot be in two islands.
-        else if (const auto island{island_of(wall, layer)})
+        if (const auto island{island_of(wall, layer)})
             plan_wall(wall, *island->first, layer, *island->second, seam_placer, prefer_clockwise_movements, lowered,
                 result);
         else

@@ -63,7 +63,6 @@ TEST_CASE("Routes warnings: each reason has its line with layers, first height a
         {Reason::InfillFirst, {"Infill", "'Infill before perimeters'"}},
         {Reason::HalfTooThin, {"minimum layer height", "thicker layer"}},
         {Reason::NearbyMaterial, {"too close", "wipe tower"}},
-        {Reason::ThinWall, {"two visible sides", "'Half loops'"}},
         {Reason::TwoPassBridge, {"two-pass bridge", "Turn off 'Two-pass bridges'"}},
         {Reason::OuterOnly, {"Only the outer perimeters are in the route"}},
     };
