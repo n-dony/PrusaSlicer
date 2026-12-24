@@ -231,6 +231,9 @@ std::optional<PointOnPerimeter> offset_along_perimeter(
     const std::function<bool(const Perimeter&, const std::size_t)> &early_stop_condition
 );
 
+// Closest point to `point` (unscaled mm) on the closed perimeter chain: a vertex or a point on an edge.
+PointOnPerimeter project_point_to_perimeter(const Vec2d &point, const Perimeter &perimeter);
+
 unsigned get_point_value(const PointType point_type, const PointClassification point_classification);
 
 } // namespace Slic3r::Seams::Perimeters
