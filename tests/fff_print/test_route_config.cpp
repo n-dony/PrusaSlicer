@@ -9,6 +9,7 @@
 
 #include <boost/filesystem.hpp>
 
+#include "libslic3r/GCode/RouteDefaults.hpp"
 #include "libslic3r/Model.hpp"
 #include "libslic3r/Preset.hpp"
 #include "libslic3r/Print.hpp"
@@ -254,4 +255,75 @@ TEST_CASE("Route keys are not substituted into old projects", "[Routes][Config]"
         REQUIRE(back.has(key));
         CHECK(back.opt_serialize(key) == value);
     }
+}
+
+// STEP-22b: the flat of the nozzle is a printer setting, one value per nozzle.
+
+TEST_CASE("Nozzle flat diameter is a printer setting of each nozzle", "[Routes][Config]")
+{
+    REQUIRE(print_config_def.get("nozzle_flat_diameter") != nullptr);
+    CHECK(print_config_def.get("nozzle_flat_diameter")->type == coFloats);
+
+    DynamicPrintConfig config = DynamicPrintConfig::full_print_config();
+    REQUIRE(config.has("nozzle_flat_diameter"));
+    CHECK(config.opt_float("nozzle_flat_diameter", 0) == GCode::Routes::NozzleFlatDiameter);
+    CHECK(config.opt_serialize("nozzle_flat_diameter") == "1");
+
+    const auto contains = [](const std::vector<std::string> &options) {
+        return std::find(options.begin(), options.end(), "nozzle_flat_diameter") != options.end();
+    };
+    CHECK(contains(Preset::printer_options()));
+    CHECK(contains(Preset::nozzle_options()));
+    CHECK_FALSE(contains(Preset::print_options()));
+
+    // One value for each nozzle; a new one starts with that of the first, as other nozzle settings do.
+    config.set_deserialize_strict("nozzle_flat_diameter", "0.8");
+    config.set_num_extruders(3);
+    CHECK(config.opt_serialize("nozzle_flat_diameter") == "0.8,0.8,0.8");
+
+    config.set_deserialize_strict("nozzle_flat_diameter", "0.8,1.25,1");
+    DynamicPrintConfig back = DynamicPrintConfig::full_print_config();
+    REQUIRE_NOTHROW(back.load_from_ini_string(to_ini(config), ForwardCompatibilitySubstitutionRule::Disable));
+    CHECK(back.opt_serialize("nozzle_flat_diameter") == "0.8,1.25,1");
+
+    // An older project has no such key.
+    const ConfigSubstitutions substitutions = back.load_from_ini_string(
+        to_ini(DynamicPrintConfig::full_print_config(), {"nozzle_flat_diameter"}),
+        ForwardCompatibilitySubstitutionRule::Enable);
+    CHECK(substitutions.empty());
+}
+
+TEST_CASE("Nozzle flat diameter is validated", "[Routes][Config]")
+{
+    REQUIRE(print_config_def.get("nozzle_flat_diameter") != nullptr);
+    for (const std::string value : {"0", "-1", "1,0"}) {
+        const std::string message = validation_message("nozzle_flat_diameter", value);
+        INFO(value << ": " << message);
+        CHECK(Test::contains(message, "--nozzle-flat-diameter"));
+    }
+    for (const std::string value : {"0.4", "1", "1.5,1"}) {
+        const std::string message = validation_message("nozzle_flat_diameter", value);
+        INFO(value << ": " << message);
+        CHECK(message.empty());
+    }
+}
+
+TEST_CASE("Nozzle flat diameter re-exports only and is written to the G-code", "[Routes][Config]")
+{
+    REQUIRE(print_config_def.get("nozzle_flat_diameter") != nullptr);
+    DynamicPrintConfig config = DynamicPrintConfig::full_print_config();
+    Print print;
+    Model model;
+    Test::init_print({make_cube(10., 10., 1.)}, print, model, config);
+
+    Test::gcode(print);
+    print.apply(model, config);
+    REQUIRE(print.is_step_done(psGCodeExport));
+
+    config.set_deserialize_strict("nozzle_flat_diameter", "0.8");
+    print.apply(model, config);
+    CHECK_FALSE(print.is_step_done(psGCodeExport));
+    CHECK(print.is_step_done(psSkirtBrim));
+    CHECK(print.is_step_done(posPerimeters));
+    CHECK(Test::contains(Test::gcode(print), "; nozzle_flat_diameter = 0.8"));
 }

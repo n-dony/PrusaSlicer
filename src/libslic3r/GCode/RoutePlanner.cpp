@@ -220,6 +220,10 @@ void Planner::init(
         }
     }
 
+    if (change_route_for_test)
+        for (Route &route : m_routes)
+            change_route_for_test(route);
+
     for (std::size_t i = 0; i < m_routes.size(); ++i)
         for (const ExtrusionLoop *member : m_routes[i].members)
             m_table.emplace(member, i);

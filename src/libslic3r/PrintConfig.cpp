@@ -2949,6 +2949,18 @@ void PrintConfigDef::init_fff_params()
     def->sidetext = L("mm");
     def->set_default_value(new ConfigOptionFloats { 0.4 });
 
+    def = this->add("nozzle_flat_diameter", coFloats);
+    def->label = L("Nozzle flat diameter");
+    def->tooltip = L("Diameter of the flat at the tip of the nozzle, the ring around its opening. "
+                     "Measure it on your nozzle: it is larger than the nozzle diameter. It is meant to keep "
+                     "the lowered nozzle of a continuous route clear of material already printed, which only "
+                     "Half height needs. Half height is not built yet, so this value has no effect on the "
+                     "print yet.");
+    def->sidetext = L("mm");
+    def->min = 0;
+    def->mode = comExpert;
+    def->set_default_value(new ConfigOptionFloats { GCode::Routes::NozzleFlatDiameter });
+
     def = this->add("host_type", coEnum);
     def->label = L("Host Type");
     def->tooltip = L("Slic3r can upload G-code files to a printer host. This field must contain "
@@ -4891,7 +4903,7 @@ void PrintConfigDef::init_extruder_option_keys()
         "retract_before_wipe", "retract_restart_extra", "retract_before_travel", "wipe",
         "travel_slope", "travel_max_lift", "travel_ramping_lift", "travel_lift_before_obstacle",
         "retract_layer_change", "retract_length_toolchange", "retract_restart_extra_toolchange", "extruder_colour",
-        "default_filament_profile", "nozzle_high_flow"
+        "default_filament_profile", "nozzle_high_flow", "nozzle_flat_diameter"
     };
 
     m_extruder_retract_keys = {
@@ -6557,6 +6569,11 @@ std::string validate(const FullPrintConfig &cfg)
     for (double nd : cfg.nozzle_diameter.values)
         if (nd < 0.005)
             return "Invalid value for --nozzle-diameter";
+
+    // --nozzle-flat-diameter
+    for (double flat : cfg.nozzle_flat_diameter.values)
+        if (flat <= 0.)
+            return "Invalid value for --nozzle-flat-diameter: above 0 mm";
 
     // --perimeters
     if (cfg.perimeters.value < 0)
