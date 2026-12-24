@@ -3327,6 +3327,7 @@ void TabPrinter::build_extruder_pages(size_t n_before_extruders)
 
         auto optgroup = page->new_optgroup(L("Size"));
         optgroup->append_single_option_line("nozzle_diameter", "", extruder_idx);
+        optgroup->append_single_option_line("nozzle_flat_diameter", "", extruder_idx);
 
         optgroup->on_change = [this, extruder_idx](const t_config_option_key&opt_key, boost::any value)
         {
@@ -3472,7 +3473,7 @@ void TabPrinter::build_extruder_pages(size_t n_before_extruders)
                 auto dirty_options = m_presets->current_dirty_options(true);
 #if 1
                 dirty_options.erase(std::remove_if(dirty_options.begin(), dirty_options.end(), 
-                    [](const std::string& opt) { return opt.find("extruder_colour") != std::string::npos || opt.find("nozzle_diameter") != std::string::npos; }), dirty_options.end());
+                    [](const std::string& opt) { return opt.find("extruder_colour") != std::string::npos || opt.find("nozzle_diameter") != std::string::npos || opt.find("nozzle_flat_diameter") != std::string::npos; }), dirty_options.end());
                 return !dirty_options.empty();
 #else
                 // if we wont to apply enable status for each extruder separately

@@ -3,6 +3,9 @@
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/catch_approx.hpp>
 
+#include <functional>
+#include <set>
+
 #include <tbb/parallel_for.h>
 
 #include <boost/filesystem.hpp>
@@ -386,4 +389,259 @@ TEST_CASE("Routes planner: each slowed layer is counted once", "[Routes][Gcode]"
     tbb::parallel_for(std::size_t{0}, 50 * (layers - 1),
         [&](const std::size_t i) { planned.planner.count_slowed(loop_of(1 + i % (layers - 1))); });
     CHECK(slowed() == layers - 1);
+}
+
+// STEP-24: lowered starts. No topology builds a lowered path yet, so the export gets a hand-made one.
+
+namespace {
+
+// Makes the path of a route a lower stretch of half the layer, a ramp up and an upper rest. With
+// `all_low` the whole path stays on the lower half, which no route does.
+void lower_path(Route &route, const bool all_low)
+{
+    using Geometry::ArcWelder::Path;
+    Path points;
+    for (const GCode::SmoothPathElement &element : route.path)
+        points.insert(points.end(), element.path.begin() + (points.empty() ? 0 : 1), element.path.end());
+
+    const std::size_t lower_end{points.size() / 3};
+    const std::size_t ramp_end{points.size() / 2};
+    ExtrusionAttributes full{route.path.front().path_attributes};
+    ExtrusionAttributes half{full};
+    half.height = full.height / 2.f;
+    half.mm3_per_mm = full.mm3_per_mm / 2.;
+
+    const auto element = [&points](
+        const ExtrusionAttributes &attributes, const std::size_t first, const std::size_t last,
+        const auto &height_fraction
+    ) {
+        GCode::SmoothPathElement result{attributes, {}};
+        for (std::size_t i = first; i <= last; ++i) {
+            Geometry::ArcWelder::Segment segment{points[i]};
+            segment.height_fraction = height_fraction(i);
+            result.path.push_back(segment);
+        }
+        return result;
+    };
+    const auto lower = [](std::size_t) { return 0.f; };
+
+    if (all_low) {
+        route.path = {element(half, 0, points.size() - 1, lower)};
+        return;
+    }
+    route.path = {
+        element(half, 0, lower_end, lower),
+        element(full, lower_end, ramp_end, [=](const std::size_t i) {
+            return 0.5f + 0.5f * float(i - lower_end) / float(ramp_end - lower_end);
+        }),
+        element(half, ramp_end, points.size() - 1, [](std::size_t) { return 1.f; }),
+    };
+}
+
+// While one exists, every export gets lowered routes.
+struct LoweredRoutes
+{
+    explicit LoweredRoutes(const bool all_low = false)
+    {
+        Planner::change_route_for_test = [all_low](Route &route) { lower_path(route, all_low); };
+    }
+    ~LoweredRoutes() { Planner::change_route_for_test = {}; }
+};
+
+// Where the routes of each layer start in the G-code, all objects and instances.
+std::vector<std::vector<Vec2d>> route_starts(const Print &print)
+{
+    const Planned planned{print};
+    std::vector<std::vector<Vec2d>> starts;
+    for (const PrintObject *object : print.objects())
+        for (std::size_t layer = 1; layer < object->layers().size(); ++layer) {
+            starts.resize(std::max(starts.size(), layer + 1));
+            std::set<const Route *> routes;
+            for (const LayerRegion *region : object->layers()[layer]->regions())
+                for (const ExtrusionEntity *entity : region->perimeters().entities)
+                    if (const auto *island{dynamic_cast<const ExtrusionEntityCollection *>(entity)})
+                        for (const ExtrusionEntity *loop : island->entities)
+                            if (const Route *route{planned.planner.find(loop)})
+                                routes.insert(route);
+            for (const Route *route : routes)
+                for (const PrintInstance &instance : object->instances())
+                    starts[layer].push_back(
+                        unscaled(Point{route->path.front().path.front().point + instance.shift}));
+        }
+    return starts;
+}
+
+// Reads every move of the G-code, whatever wrote it, on the layers with routes (h = 0.2 mm). Each
+// route must start at z - h/2 and at z again afterwards; the head goes down only there, straight;
+// nothing goes below z - h/2; nothing moves sideways without extruding below the layer's height.
+void check_head_heights(const Sliced &sliced)
+{
+    constexpr double height{0.2};
+    constexpr double tolerance{0.001};
+    const std::vector<std::vector<Vec2d>> starts{route_starts(sliced.print)};
+    const std::vector<GcodeLine> lines{parse(sliced.gcode)};
+
+    const auto start_at = [&starts](const int layer, const Vec2d &point) -> std::size_t {
+        for (std::size_t i = 0; i < starts[layer].size(); ++i)
+            if ((starts[layer][i] - point).norm() < 0.002)
+                return i;
+        return std::size_t(-1);
+    };
+
+    double layer_z{0.};
+    bool arrived{false};
+    std::vector<std::set<std::size_t>> started(starts.size());
+    for (std::size_t i = 1; i < lines.size(); ++i) {
+        const GcodeLine &line{lines[i]};
+        const GcodeLine &before{lines[i - 1]};
+        if (line.text.rfind(";Z:", 0) == 0) {
+            layer_z = std::stod(line.text.substr(3));
+            arrived = false;
+        }
+        if (line.layer < 1 || line.layer >= int(starts.size()) ||
+            (line.text.rfind("G1 ", 0) != 0 && line.text.rfind("G0 ", 0) != 0))
+            continue;
+        INFO("line " << i << ", layer " << line.layer << " at z " << layer_z << ": " << line.text
+             << " from z " << before.z);
+        const Vec2d from{before.x, before.y};
+        const Vec2d to{line.x, line.y};
+        const bool moves_xy{(to - from).norm() > 0.0005};
+        const bool extrudes{line.kind == MoveKind::Extrusion};
+        const bool low{line.z < layer_z - tolerance};
+        const bool was_low{before.z < layer_z - tolerance};
+        const double floor_z{layer_z - height / 2. - tolerance};
+
+        // Downwards only to half a layer below, never further.
+        if (line.z < before.z - tolerance)
+            REQUIRE(line.z >= floor_z);
+        if (extrudes) {
+            REQUIRE(before.z >= floor_z);
+            REQUIRE(line.z >= floor_z);
+        }
+        if (arrived && !extrudes) {
+            // Travels and wipes keep the height of the layer.
+            if (moves_xy) {
+                REQUIRE_FALSE(low);
+                REQUIRE_FALSE(was_low);
+            } else if (low && line.z < before.z - tolerance) {
+                // The head goes down only above the start of a route.
+                REQUIRE(start_at(line.layer, to) != std::size_t(-1));
+            }
+        }
+        if (extrudes) {
+            const std::size_t start{start_at(line.layer, from)};
+            if (start != std::size_t(-1) && std::abs(before.z - (layer_z - height / 2.)) < tolerance)
+                started[line.layer].insert(start);
+        }
+        arrived = arrived || line.z >= layer_z - tolerance;
+    }
+    for (std::size_t layer = 1; layer < starts.size(); ++layer) {
+        INFO("layer " << layer);
+        REQUIRE_FALSE(starts[layer].empty());
+        CHECK(started[layer].size() == starts[layer].size());
+    }
+}
+
+Items travel_items(const bool ramping_lift, const bool retract_at_layer_change, const bool wipe)
+{
+    return {
+        {"travel_ramping_lift", ramping_lift ? "1" : "0"},
+        {"travel_max_lift", "0.4"},
+        {"travel_slope", "3"},
+        {"retract_lift", "0.2"},
+        {"retract_length", "0.8"},
+        {"retract_before_travel", "1"},
+        {"retract_layer_change", retract_at_layer_change ? "1" : "0"},
+        {"wipe", wipe ? "1" : "0"},
+    };
+}
+
+// Two cylinders, each an object of its own.
+std::unique_ptr<Sliced> slice_two(
+    const DynamicPrintConfig &config, const std::function<void(Model &)> &change)
+{
+    auto sliced{std::make_unique<Sliced>()};
+    sliced->config = config;
+    Test::init_print({make_cylinder(10., 2.), make_cylinder(10., 2.)}, sliced->print, sliced->model,
+        sliced->config);
+    change(sliced->model);
+    sliced->print.apply(sliced->model, sliced->config);
+    sliced->gcode = Test::gcode(sliced->print);
+    return sliced;
+}
+
+} // namespace
+
+TEST_CASE("Routes G-code: a lowered route starts half a layer down, above its start", "[Routes][Gcode]")
+{
+    const LoweredRoutes lowered;
+    for (const bool ramping_lift : {false, true})
+        for (const bool retract_at_layer_change : {false, true})
+            for (const bool wipe : {false, true}) {
+                INFO("ramped lift " << ramping_lift << ", retract at layer change "
+                     << retract_at_layer_change << ", wipe " << wipe);
+                // Two instances: each layer has a first and a later island.
+                const auto sliced{slice(
+                    config_with(travel_items(ramping_lift, retract_at_layer_change, wipe)), 10., 2)};
+                check_head_heights(*sliced);
+            }
+}
+
+TEST_CASE("Routes G-code: a lowered route after a tool change", "[Routes][Gcode]")
+{
+    const LoweredRoutes lowered;
+    for (const bool wipe_tower : {false, true})
+        for (const bool ramping_lift : {false, true}) {
+            INFO("wipe tower " << wipe_tower << ", ramped lift " << ramping_lift);
+            Items items{travel_items(ramping_lift, false, true)};
+            items.insert(items.end(), {
+                {"nozzle_diameter", "0.4,0.4"},
+                {"filament_diameter", "1.75,1.75"},
+                {"temperature", "200,200"},
+                {"first_layer_temperature", "200,200"},
+            });
+            if (wipe_tower)
+                items.insert(items.end(), {
+                    {"wipe_tower", "1"},
+                    {"use_relative_e_distances", "1"},
+                    {"layer_gcode", "G92 E0"},
+                });
+            else
+                items.emplace_back("toolchange_gcode", "T[next_extruder]\nG1 Z{layer_z+3} F600");
+            const auto sliced{slice_two(config_with(items), [](Model &model) {
+                model.objects.back()->config.set("extruder", 2);
+            })};
+            REQUIRE(sliced->gcode.find("\nT1") != std::string::npos);
+            REQUIRE((sliced->gcode.find(";TYPE:Wipe tower") != std::string::npos) == wipe_tower);
+            check_head_heights(*sliced);
+        }
+}
+
+TEST_CASE("Routes G-code: a lowered route after custom G-code", "[Routes][Gcode]")
+{
+    const LoweredRoutes lowered;
+    for (const bool ramping_lift : {false, true}) {
+        INFO("ramped lift " << ramping_lift);
+        Items items{travel_items(ramping_lift, false, false)};
+        // It moves the head without the knowledge of the writer.
+        items.emplace_back("layer_gcode", "G1 Z{layer_z+3} F600");
+        items.emplace_back("color_change_gcode", "M600 ; change colour");
+        const auto sliced{slice_two(config_with(items), [](Model &model) {
+            model.custom_gcode_per_print_z().gcodes.push_back(
+                {0.6, CustomGCode::ColorChange, 1, "#FF0000", ""});
+        })};
+        REQUIRE(sliced->gcode.find("M600 ; change colour") != std::string::npos);
+        check_head_heights(*sliced);
+    }
+}
+
+TEST_CASE("Routes G-code: the head is at the layer's height after a route", "[Routes][Gcode]")
+{
+    // A path that ends on the lower half: whatever a route does, the head must not leave it low.
+    const LoweredRoutes lowered{true};
+    for (const bool ramping_lift : {false, true}) {
+        INFO("ramped lift " << ramping_lift);
+        const auto sliced{slice(config_with(travel_items(ramping_lift, false, true)), 10., 2)};
+        check_head_heights(*sliced);
+    }
 }

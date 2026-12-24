@@ -676,16 +676,16 @@ std::vector<ExtruderExtrusions> get_extrusions(
     return extrusions;
 }
 
-std::optional<Geometry::ArcWelder::Segment> get_first_point(const SmoothPath &path) {
+std::optional<FirstPoint> get_first_point(const SmoothPath &path) {
     for (const SmoothPathElement & element : path) {
         if (!element.path.empty()) {
-            return element.path.front();
+            return FirstPoint{element.path.front(), element.path_attributes.height};
         }
     }
     return std::nullopt;
 }
 
-std::optional<Geometry::ArcWelder::Segment> get_first_point(const std::vector<SmoothPath> &smooth_paths) {
+std::optional<FirstPoint> get_first_point(const std::vector<SmoothPath> &smooth_paths) {
     for (const SmoothPath &path : smooth_paths) {
         if (auto result = get_first_point(path)) {
             return result;
@@ -694,7 +694,7 @@ std::optional<Geometry::ArcWelder::Segment> get_first_point(const std::vector<Sm
     return std::nullopt;
 }
 
-std::optional<Geometry::ArcWelder::Segment> get_first_point(const std::vector<InfillRange> &infill_ranges) {
+std::optional<FirstPoint> get_first_point(const std::vector<InfillRange> &infill_ranges) {
     for (const InfillRange &infill_range : infill_ranges) {
         if (auto result = get_first_point(infill_range.items)) {
             return result;
@@ -703,7 +703,7 @@ std::optional<Geometry::ArcWelder::Segment> get_first_point(const std::vector<In
     return std::nullopt;
 }
 
-std::optional<Geometry::ArcWelder::Segment> get_first_point(const std::vector<Perimeter> &perimeters) {
+std::optional<FirstPoint> get_first_point(const std::vector<Perimeter> &perimeters) {
     for (const Perimeter &perimeter : perimeters) {
         if (auto result = get_first_point(perimeter.smooth_path)) {
             return result;
@@ -712,7 +712,7 @@ std::optional<Geometry::ArcWelder::Segment> get_first_point(const std::vector<Pe
     return std::nullopt;
 }
 
-std::optional<Geometry::ArcWelder::Segment> get_first_point(const std::vector<IslandExtrusions> &extrusions) {
+std::optional<FirstPoint> get_first_point(const std::vector<IslandExtrusions> &extrusions) {
     for (const IslandExtrusions &island : extrusions) {
         if (island.infill_first) {
             if (auto result = get_first_point(island.infill_ranges)) {
@@ -733,7 +733,7 @@ std::optional<Geometry::ArcWelder::Segment> get_first_point(const std::vector<Is
     return std::nullopt;
 }
 
-std::optional<Geometry::ArcWelder::Segment> get_first_point(const std::vector<SliceExtrusions> &extrusions) {
+std::optional<FirstPoint> get_first_point(const std::vector<SliceExtrusions> &extrusions) {
     for (const SliceExtrusions &slice : extrusions) {
         if (auto result = get_first_point(slice.common_extrusions)) {
             return result;
@@ -742,7 +742,7 @@ std::optional<Geometry::ArcWelder::Segment> get_first_point(const std::vector<Sl
     return std::nullopt;
 }
 
-std::optional<Geometry::ArcWelder::Segment> get_first_point(const ExtruderExtrusions &extrusions) {
+std::optional<FirstPoint> get_first_point(const ExtruderExtrusions &extrusions) {
     for (const auto&[_, path] : extrusions.skirt) {
         if (auto result = get_first_point(path)) {
             return result;
@@ -755,7 +755,7 @@ std::optional<Geometry::ArcWelder::Segment> get_first_point(const ExtruderExtrus
     }
     for (const OverridenExtrusions &overriden_extrusions : extrusions.overriden_extrusions) {
         if (auto result = get_first_point(overriden_extrusions.slices_extrusions)) {
-            result->point += overriden_extrusions.instance_offset;
+            result->segment.point += overriden_extrusions.instance_offset;
             return result;
         }
     }
@@ -763,12 +763,12 @@ std::optional<Geometry::ArcWelder::Segment> get_first_point(const ExtruderExtrus
     for (const NormalExtrusions &normal_extrusions : extrusions.normal_extrusions) {
         for (const SupportPath &support_path : normal_extrusions.support_extrusions) {
             if (auto result = get_first_point(support_path.path)) {
-                result->point += normal_extrusions.instance_offset;
+                result->segment.point += normal_extrusions.instance_offset;
                 return result;
             }
         }
         if (auto result = get_first_point(normal_extrusions.slices_extrusions)) {
-            result->point += normal_extrusions.instance_offset;
+            result->segment.point += normal_extrusions.instance_offset;
             return result;
         }
     }
@@ -776,13 +776,13 @@ std::optional<Geometry::ArcWelder::Segment> get_first_point(const ExtruderExtrus
     return std::nullopt;
 }
 
-std::optional<Geometry::ArcWelder::Segment> get_first_point(const std::vector<ExtruderExtrusions> &extrusions) {
+std::optional<FirstPoint> get_first_point(const std::vector<ExtruderExtrusions> &extrusions) {
     if (extrusions.empty()) {
         return std::nullopt;
     }
 
     if (extrusions.front().wipe_tower_start) {
-        return {{*(extrusions.front().wipe_tower_start)}};
+        return FirstPoint{{*(extrusions.front().wipe_tower_start)}};
     }
 
     for (const ExtruderExtrusions &extruder_extrusions : extrusions) {

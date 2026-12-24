@@ -582,6 +582,8 @@ private:
 
         // Set for the elements of a continuous route: they share acceleration, temperature and cooling tag.
         std::optional<RouteMotion> route{};
+        // The first element of a route: the head goes to the start height of its path before it extrudes.
+        bool route_start{false};
     };
 
     // The speed of an extrusion of this role for which the caller gives none, mm/s; 0: automatic.
