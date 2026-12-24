@@ -71,15 +71,23 @@ template<class AddVolumes> std::unique_ptr<Sliced> process(const DynamicPrintCon
     return sliced;
 }
 
-// A tube with a thin wall: a cylinder with a negative volume inside.
-std::unique_ptr<Sliced> ring(std::initializer_list<ConfigBase::SetDeserializeItem> items, const double height = 2.)
+// A tube: a cylinder with a negative volume inside. `shift` moves the hole towards smaller X.
+std::unique_ptr<Sliced> tube(
+    const DynamicPrintConfig &config, const double wall, const double height = 2., const double shift = 0.
+)
 {
-    return process(plan_config(items), [height](ModelObject &object) {
+    return process(config, [=](ModelObject &object) {
         object.add_volume(make_cylinder(ring_radius, height));
-        TriangleMesh hole{make_cylinder(ring_radius - ring_wall, height + 2.)};
-        hole.translate(0.f, 0.f, -1.f);
+        TriangleMesh hole{make_cylinder(ring_radius - wall, height + 2.)};
+        hole.translate(float(-shift), 0.f, -1.f);
         object.add_volume(std::move(hole), ModelVolumeType::NEGATIVE_VOLUME);
     });
+}
+
+// A tube with a thin wall.
+std::unique_ptr<Sliced> ring(std::initializer_list<ConfigBase::SetDeserializeItem> items, const double height = 2.)
+{
+    return tube(plan_config(items), ring_wall, height);
 }
 
 void collect_loops(const ExtrusionEntity &entity, std::vector<const ExtrusionLoop *> &loops)
@@ -198,6 +206,58 @@ std::size_t internal_count(const Layer &layer)
 {
     const std::vector<const ExtrusionLoop *> loops{main_loops(layer)};
     return std::count_if(loops.begin(), loops.end(), [](const ExtrusionLoop *loop) { return !is_external(*loop); });
+}
+
+Report report_of(const Sliced &sliced, const Settings &settings, const Callbacks &callbacks)
+{
+    Report report;
+    plan_object(sliced.object(), settings, callbacks, []() {}, &report);
+    return report;
+}
+
+Settings half_loop(const InternalSeamOffsetHoles holes = isohAlternate) { return Settings{true, 50., true, holes}; }
+
+// The method puts every external seam, on the contour and on a hole, at the largest X of its loop, or at the
+// smallest X where `at_smallest` says so.
+Callbacks facing_seams(std::function<bool(std::size_t, std::optional<std::size_t>)> at_smallest = {})
+{
+    Callbacks callbacks;
+    callbacks.method_seam = [at_smallest](std::size_t layer, const Bead &bead, const PrintRegion &,
+                                          std::optional<std::size_t> sub_pass) -> std::optional<MethodSeam> {
+        const Vec2d place{extreme_x(*bead.loop, !(at_smallest && at_smallest(layer, sub_pass)))};
+        return MethodSeam{Point::new_scale(place.x(), place.y()), place, false, nullptr};
+    };
+    callbacks.finalize = [](std::size_t, const Bead &, const PrintRegion &, const LoopPoint &at)
+        -> boost::variant<Point, Seams::Scarf::Scarf> { return Point::new_scale(at.point.x(), at.point.y()); };
+    return callbacks;
+}
+
+// A square around the whole ring with every point of the given kind.
+Seams::Perimeters::Perimeter marked_square(
+    const Seams::Perimeters::PointType type, const Seams::Perimeters::PointClassification classification
+)
+{
+    using namespace Seams::Perimeters;
+    std::vector<Vec2d> positions{{84., 84.}, {116., 84.}, {116., 116.}, {84., 116.}};
+    return Perimeter{
+        0., 0, false, std::move(positions), std::vector<double>(4, 0.), std::vector<PointType>(4, type),
+        std::vector<PointClassification>(4, classification), std::vector<AngleType>(4, AngleType::smooth)
+    };
+}
+
+// The fake seams, with `perimeter` as the method's perimeter of every external.
+Callbacks on_perimeter(FakeSeams &seams, const Seams::Perimeters::Perimeter &perimeter)
+{
+    Callbacks callbacks{seams.callbacks()};
+    callbacks.method_seam = [method = callbacks.method_seam, &perimeter](
+                                std::size_t layer, const Bead &bead, const PrintRegion &region,
+                                std::optional<std::size_t> sub_pass
+                            ) {
+        std::optional<MethodSeam> seam{method(layer, bead, region, sub_pass)};
+        seam->perimeter = &perimeter;
+        return seam;
+    };
+    return callbacks;
 }
 
 } // namespace
@@ -425,4 +485,152 @@ TEST_CASE("Seam offset: planning can be canceled", "[SeamOffset][Plan]")
     CHECK_THROWS_AS(
         plan_object(sliced->object(), offset_of_2mm(), seams.callbacks(), []() { throw Canceled{}; }), Canceled
     );
+}
+
+TEST_CASE("Seam offset: an offset below the bead width touches on every layer", "[SeamOffset][Contacts]")
+{
+    const auto sliced{ring({})};
+    FakeSeams seams;
+    const Report small{report_of(*sliced, Settings{true, 0.2, false, isohAlternate}, seams.callbacks())};
+    CHECK(small.layers_touching == 10);
+    CHECK(small.first_touching_z == Approx(0.2));
+    CHECK(small.layers_on_overhang == 0);
+    CHECK(small.layers_on_blocker == 0);
+    CHECK(small.layers_hole_choice == 0);
+
+    const Report large{report_of(*sliced, offset_of_2mm(), seams.callbacks())};
+    CHECK(large.layers_touching == 0);
+    CHECK(large.first_touching_z == 0.);
+}
+
+TEST_CASE("Seam offset: both ends of a scarf are starts", "[SeamOffset][Contacts]")
+{
+    const auto sliced{ring({})};
+    FakeSeams seams;
+    Callbacks callbacks{seams.callbacks()};
+    // The ramp starts back at the height of the contour's seam, the full height stays at the offset.
+    callbacks.finalize = [](std::size_t, const Bead &, const PrintRegion &, const LoopPoint &at)
+        -> boost::variant<Point, Seams::Scarf::Scarf> {
+        Seams::Scarf::Scarf scarf{};
+        scarf.start_point = Point::new_scale(at.point.x(), 100.);
+        scarf.end_point = Point::new_scale(at.point.x(), at.point.y());
+        return scarf;
+    };
+    CHECK(report_of(*sliced, offset_of_2mm(), callbacks).layers_touching == 10);
+}
+
+TEST_CASE("Seam offset: the holes menu on a ring with two internals", "[SeamOffset][Contacts]")
+{
+    const auto sliced{tube(plan_config({}), 1.7)};
+    const PrintObject &object{sliced->object()};
+    std::size_t two_internals{0};
+    for (const Layer *layer : object.layers())
+        two_internals += internal_count(*layer) == 2 ? 1 : 0;
+    REQUIRE(two_internals == 10);
+
+    FakeSeams seams;
+    const Report alternate{report_of(*sliced, half_loop(), seams.callbacks())};
+    CHECK(alternate.layers_touching == 0);
+    CHECK(alternate.layers_hole_choice == 0);
+
+    const Report same{report_of(*sliced, half_loop(isohSame), seams.callbacks())};
+    CHECK(same.layers_touching == two_internals);
+    CHECK(same.layers_hole_choice == two_internals);
+}
+
+TEST_CASE("Seam offset: combined loops touch on the layers below", "[SeamOffset][Contacts]")
+{
+    const auto sliced{ring({
+        {"layer_height", "0.1"},
+        {"first_internal_perimeter_every_layers", "2"},
+        {"second_internal_perimeter_every_layers", "2"},
+    })};
+    const PrintObject &object{sliced->object()};
+    std::size_t lower_layers{0};
+    double first_lower_z{0.};
+    for (const Layer *layer : object.layers())
+        if (internal_count(*layer) == 0) {
+            if (lower_layers++ == 0)
+                first_lower_z = layer->print_z;
+        }
+    REQUIRE(lower_layers >= 8);
+
+    // The outer seam stays: nothing touches.
+    CHECK(report_of(*sliced, half_loop(), facing_seams()).layers_touching == 0);
+
+    // As rotating per loop with 2 positions: the two layers of a group have their outer seams half a turn apart,
+    // where the combined internal of the upper layer starts.
+    const auto every_other_layer = [](std::size_t layer, std::optional<std::size_t>) { return layer % 2 == 1; };
+    const Report report{report_of(*sliced, half_loop(), facing_seams(every_other_layer))};
+    CHECK(report.layers_touching == lower_layers);
+    CHECK(report.first_touching_z == Approx(first_lower_z));
+}
+
+TEST_CASE("Seam offset: external sub-layers are checked for contacts", "[SeamOffset][Contacts]")
+{
+    const auto sliced{ring({{"external_perimeter_sublayers", "2"}})};
+    std::size_t with_sub_layer{0};
+    for (const Layer *layer : sliced->object().layers())
+        with_sub_layer += sub_loops(*layer, 0).empty() ? 0 : 1;
+    REQUIRE(with_sub_layer >= 8);
+
+    // Externals on top of each other do not count.
+    CHECK(report_of(*sliced, half_loop(), facing_seams()).layers_touching == 0);
+
+    // The lower external starts where the internal does.
+    const auto lower_pass = [](std::size_t, std::optional<std::size_t> pass) { return pass.has_value(); };
+    CHECK(report_of(*sliced, half_loop(), facing_seams(lower_pass)).layers_touching == with_sub_layer);
+}
+
+TEST_CASE("Seam offset: facing internals which touch away from the outer seam", "[SeamOffset][Contacts]")
+{
+    // The wall is 6.3 mm at the outer seam and 1.7 mm opposite to it, where the walk does not look.
+    const auto sliced{tube(plan_config({}), 4., 2., 2.3)};
+    REQUIRE(sliced->object().layer_count() == 10);
+    const Report report{report_of(*sliced, half_loop(), facing_seams())};
+    // Not on the first layer: its narrower beads leave a gap there.
+    CHECK(report.layers_touching == 9);
+    CHECK(report.first_touching_z == Approx(0.4));
+    CHECK(report.layers_hole_choice == 0);
+}
+
+TEST_CASE("Seam offset: moved starts on a blocker or an overhang", "[SeamOffset][Contacts]")
+{
+    using Seams::Perimeters::PointClassification;
+    using Seams::Perimeters::PointType;
+    const auto sliced{ring({})};
+    FakeSeams seams;
+
+    const auto blocked{marked_square(PointType::blocker, PointClassification::common)};
+    const Report on_blocker{report_of(*sliced, offset_of_2mm(), on_perimeter(seams, blocked))};
+    CHECK(on_blocker.layers_on_blocker == 10);
+    CHECK(on_blocker.first_blocker_z == Approx(0.2));
+    CHECK(on_blocker.layers_on_overhang == 0);
+    CHECK(on_blocker.layers_touching == 0);
+
+    const auto overhanging{marked_square(PointType::common, PointClassification::overhang)};
+    const Report on_overhang{report_of(*sliced, offset_of_2mm(), on_perimeter(seams, overhanging))};
+    CHECK(on_overhang.layers_on_overhang == 10);
+    CHECK(on_overhang.first_overhang_z == Approx(0.2));
+    CHECK(on_overhang.layers_on_blocker == 0);
+
+    // One wall line on each side of a thick wall: both externals keep the method's seam.
+    const auto thick{tube(plan_config({{"perimeters", "1"}}), 6.)};
+    const Report kept{report_of(*thick, offset_of_2mm(), on_perimeter(seams, blocked))};
+    CHECK(kept.layers_on_blocker == 0);
+}
+
+TEST_CASE("Seam offset: a moved start on a bridge path is on an overhang", "[SeamOffset][Contacts]")
+{
+    // A disc overhanging a narrower one: the perimeters of its first layer, at z = 2.2, bridge.
+    const auto sliced{process(plan_config({}), [](ModelObject &object) {
+        object.add_volume(make_cylinder(8., 2.));
+        TriangleMesh top{make_cylinder(12., 1.)};
+        top.translate(0.f, 0.f, 2.f);
+        object.add_volume(std::move(top));
+    })};
+    FakeSeams seams;
+    const Report report{report_of(*sliced, offset_of_2mm(), seams.callbacks())};
+    CHECK(report.layers_on_overhang == 1);
+    CHECK(report.first_overhang_z == Approx(2.2));
 }
