@@ -3,10 +3,18 @@
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/catch_approx.hpp>
 
+#include <algorithm>
 #include <cmath>
+#include <memory>
+#include <optional>
 #include <vector>
 
 #include "libslic3r/GCode/RouteClearance.hpp"
+#include "libslic3r/GCode/RouteMaterial.hpp"
+#include "libslic3r/Layer.hpp"
+#include "libslic3r/Model.hpp"
+#include "libslic3r/Print.hpp"
+#include "test_data.hpp"
 
 using namespace Slic3r;
 using namespace Slic3r::GCode::Routes;
@@ -147,4 +155,113 @@ TEST_CASE("Routes clearance: the lowered segments of a path", "[Routes][Clearanc
     // A scarf goes up from below: its segments count like a ramp.
     CHECK(lowered_segments({{full, {point(0., 0.f), point(1., 1.f)}}}, print_z).size() == 1);
     CHECK(lowered_segments({{full, {point(0., 1.f), point(1., 1.f)}}}, print_z).empty());
+}
+
+// The finished material of a print.
+
+namespace {
+
+struct Processed
+{
+    Print print;
+    Model model;
+    DynamicPrintConfig config;
+};
+
+std::unique_ptr<Processed> process(
+    const std::vector<std::pair<std::string, std::string>> &items, std::vector<TriangleMesh> meshes
+)
+{
+    auto result{std::make_unique<Processed>()};
+    result->config = DynamicPrintConfig::full_print_config_with({{"layer_height", "0.2"},
+        {"first_layer_height", "0.2"}, {"nozzle_diameter", "0.4"}, {"skirts", "0"}, {"fill_density", "0"},
+        {"top_solid_layers", "0"}, {"bottom_solid_layers", "0"}, {"perimeters", "2"}});
+    for (const auto &[key, value] : items)
+        result->config.set_deserialize_strict(key, value);
+    Test::init_print(std::move(meshes), result->print, result->model, result->config);
+    result->print.process();
+    return result;
+}
+
+// The lines near the whole plate while a route of nothing is printed on this layer of the first object.
+std::vector<FinishedLine> lines_at(const Print &print, const std::size_t layer, const double nozzle_z)
+{
+    const PrintObject *object{print.objects().front()};
+    const BoundingBoxf everywhere{Vec2d{-1000., -1000.}, Vec2d{1000., 1000.}};
+    const std::optional<std::vector<FinishedLine>> lines{FinishedMaterial{print}.lines_near(
+        {object, object->layers()[layer], {}, {}}, 0, everywhere, nozzle_z, 1.)};
+    REQUIRE(lines.has_value());
+    return *lines;
+}
+
+double highest(const std::vector<FinishedLine> &lines)
+{
+    double top{0.};
+    for (const FinishedLine &line : lines)
+        top = std::max(top, line.top_z);
+    return top;
+}
+
+std::size_t lower_than(const std::vector<FinishedLine> &lines, const double top)
+{
+    return std::count_if(lines.begin(), lines.end(), [top](const FinishedLine &l) { return l.top_z < top; });
+}
+
+} // namespace
+
+TEST_CASE("Routes material: brim and skirt are there up to their height", "[Routes][Clearance]")
+{
+    const auto without{process({}, {make_cube(20., 20., 2.)})};
+    // Nothing of the object stands above its own layer minus half a layer, but the layer itself.
+    const std::size_t own{lines_at(without->print, 3, 0.7).size()};
+    CHECK(own > 0);
+
+    const auto brim{process({{"brim_width", "3"}}, {make_cube(20., 20., 2.)})};
+    REQUIRE_FALSE(brim->print.brim().empty());
+    // Below the first layer's height the brim is in the way, above it not.
+    CHECK(lower_than(lines_at(brim->print, 0, 0.1), 0.21) > lines_at(without->print, 0, 0.1).size());
+    CHECK(lines_at(brim->print, 3, 0.7).size() == own);
+
+    const auto skirt{process({{"skirts", "1"}, {"skirt_height", "3"}}, {make_cube(20., 20., 2.)})};
+    REQUIRE_FALSE(skirt->print.skirt().empty());
+    // Three layers high, 0.6 mm.
+    CHECK(lines_at(skirt->print, 2, 0.5).size() > lines_at(without->print, 2, 0.5).size());
+    CHECK(lines_at(skirt->print, 3, 0.7).size() == own);
+}
+
+TEST_CASE("Routes material: objects printed one after the other stand complete", "[Routes][Clearance]")
+{
+    for (const bool sequential : {false, true}) {
+        INFO("sequential " << sequential);
+        const auto sliced{process({{"complete_objects", sequential ? "1" : "0"}},
+            {make_cube(20., 20., 2.), make_cube(20., 20., 5.)})};
+        const std::vector<FinishedLine> lines{lines_at(sliced->print, 1, 0.3)};
+        REQUIRE_FALSE(lines.empty());
+        CHECK(highest(lines) == Approx(sequential ? 5. : 0.4));
+    }
+}
+
+TEST_CASE("Routes material: what belongs to the route is left out on its own layer only", "[Routes][Clearance]")
+{
+    const auto sliced{process({}, {make_cube(20., 20., 2.)})};
+    const PrintObject *object{sliced->print.objects().front()};
+    const Layer *layer{object->layers()[3]};
+    OwnRoute own{object, layer, {}, {}};
+    for (const ExtrusionEntity *island : layer->regions().front()->perimeters().entities)
+        for (const ExtrusionEntity *loop : static_cast<const ExtrusionEntityCollection *>(island)->entities)
+            own.loops.push_back(loop);
+    const BoundingBoxf everywhere{Vec2d{-1000., -1000.}, Vec2d{1000., 1000.}};
+    const FinishedMaterial material{sliced->print};
+    CHECK(material.lines_near(own, 0, everywhere, 0.7, 1.)->empty());
+    // Seen from half a layer higher up, the same loops of the layer above are finished material.
+    CHECK_FALSE(material.lines_near(own, 0, everywhere, 0.5, 1.)->empty());
+    // A straight bead along an axis, as every side of a cube is, is seen from beside it too.
+    const std::vector<FinishedLine> all{lines_at(sliced->print, 3, 0.7)};
+    REQUIRE_FALSE(all.empty());
+    for (const FinishedLine &line : all) {
+        const Vec2d middle{(line.from + line.to) / 2.};
+        const BoundingBoxf beside{middle - Vec2d{.01, .01}, middle + Vec2d{.01, .01}};
+        CHECK_FALSE(material.lines_near({object, layer, {}, {}}, 0, beside, 0.7, 1.)->empty());
+    }
+    CHECK_FALSE(material.two_pass_bridge_at(layer->print_z));
 }

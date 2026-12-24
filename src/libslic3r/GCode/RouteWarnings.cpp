@@ -13,17 +13,6 @@ namespace Slic3r::GCode::Routes {
 
 namespace {
 
-// The routes that RoutePlanner does not build yet. Remove the case of a route when it is switched on.
-std::string not_built_line(const ContinuousRoute route)
-{
-    switch (route) {
-    case ContinuousRoute::HalfHeight:
-        return _u8L("Continuous route: 'Half height' is not built yet. All walls are printed normally. "
-                    "'Half loops' can be used instead.");
-    default: return {};
-    }
-}
-
 // Why walls are printed normally, with the number of layers (%1%) and the first height (%2%).
 std::string reason_text(const Reason reason)
 {
@@ -63,6 +52,11 @@ std::string reason_text(const Reason reason)
     case Reason::NearbyMaterial:
         return _u8L("Finished material is too close for the lowered nozzle on %1% layer(s), "
                     "first at height %2% mm.");
+    case Reason::ThinWall:
+        return _u8L("Half height takes no wall with two visible sides on %1% layer(s), first at height %2% mm.");
+    case Reason::TwoPassBridge:
+        return _u8L("A two-pass bridge, for which the nozzle goes down before it travels, is printed at the same "
+                    "height on %1% layer(s), first at height %2% mm.");
     }
     return {};
 }
@@ -93,8 +87,7 @@ std::string advice_text(const Reason reason, const WarningSettings &settings)
         std::string text;
         if (settings.route == ContinuousRoute::HalfLoops) {
             text = _u8L("With Half loops, Strict needs an odd number of perimeters, 3 or more.") + " ";
-            if (not_built_line(ContinuousRoute::OneCrossing).empty())
-                text += _u8L("One crossing meets Strict from 3 perimeters on.") + " ";
+            text += _u8L("One crossing meets Strict from 3 perimeters on.") + " ";
         }
         return text + _u8L("'No lined-up opening' for 'Continuous route: joint protection' keeps the route.");
     }
@@ -104,11 +97,17 @@ std::string advice_text(const Reason reason, const WarningSettings &settings)
     case Reason::SubLayers:
         return _u8L("Set 'External perimeter sub-layers' to 1.");
     case Reason::InfillFirst:
-        return _u8L("Turn off 'Infill before perimeters' and use one extruder for infill and perimeters.");
+        return _u8L("Turn off 'Infill before perimeters' and wiping into the infill or the object, and use one "
+                    "extruder for infill and perimeters.");
     case Reason::HalfTooThin:
         return _u8L("Use a thicker layer.");
     case Reason::NearbyMaterial:
-        return _u8L("Move support, skirt, brim, the wipe tower and other objects further from the wall.");
+        return _u8L("Move support, skirt, brim, the wipe tower and other objects further from the wall. Gap fill "
+                    "and other walls of the same part beside the wall count too.");
+    case Reason::ThinWall:
+        return _u8L("'Half loops' or 'One crossing' can route such a wall.");
+    case Reason::TwoPassBridge:
+        return _u8L("Turn off 'Two-pass bridges' to route these layers.");
     case Reason::NotNested:
     case Reason::Overhang:
     case Reason::FuzzySkin: return {};
@@ -121,9 +120,6 @@ std::string advice_text(const Reason reason, const WarningSettings &settings)
 std::string warning_text(const std::string &object_name, const Report &report, const WarningSettings &settings)
 {
     const std::string name{Slic3r::format(_u8L("Object name: %1%"), object_name)};
-    // Nothing that the report may hold would help while the route cannot be chosen at all.
-    if (const std::string not_built{not_built_line(settings.route)}; !not_built.empty())
-        return name + "\n" + not_built;
 
     std::string lines;
     for (const auto &[reason, counted] : report.normal) {
@@ -135,11 +131,14 @@ std::string warning_text(const std::string &object_name, const Report &report, c
         lines += "\n" + Slic3r::format(_u8L("The route is kept although all its joints line up on %1% layer(s)."),
                             report.lined_up_layers) +
             " " + _u8L("Another 'Internal seam offset' may separate them, except on a wall of two perimeters.");
-    if (report.slowed_layers > 0)
-        lines += "\n" + Slic3r::format(_u8L("The speed of the route is lowered for its bends on %1% layer(s)."),
+    if (report.slowed_layers > 0) {
+        lines += "\n" + Slic3r::format(_u8L("The speed of the route is lowered for its bends or its ramp on %1% layer(s)."),
                             report.slowed_layers) +
             " " + _u8L("A longer 'Continuous route: link length' or a lower 'Continuous route: curve steepness' "
-                       "allows more speed.");
+                       "allows more speed at bends.");
+        if (settings.route == ContinuousRoute::HalfHeight)
+            lines += " " + _u8L("A longer 'Continuous route: ramp length' allows more speed on the ramp.");
+    }
     // It slows the internal and the external stretches of a route separately (D22).
     if (settings.pressure_equalizer && report.routed_layers > 0)
         lines += "\n" + Slic3r::format(_u8L("Pressure equalizer is on: the speed is no longer steady inside the "

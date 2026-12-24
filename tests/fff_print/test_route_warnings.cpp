@@ -33,12 +33,6 @@ const std::string some_walls{"Continuous route: some walls are printed normally.
 
 WarningSettings settings_of(const ContinuousRoute route) { return {route, isohAlternate, false}; }
 
-// False while the route is left out of RoutePlanner and its warning says so.
-bool is_built(const ContinuousRoute route)
-{
-    return !has(warning_text("part", {}, settings_of(route)), "not built");
-}
-
 } // namespace
 
 TEST_CASE("Routes warnings: a report with nothing to say gives no warning", "[Routes][Warnings]")
@@ -69,9 +63,11 @@ TEST_CASE("Routes warnings: each reason has its line with layers, first height a
         {Reason::InfillFirst, {"Infill", "'Infill before perimeters'"}},
         {Reason::HalfTooThin, {"minimum layer height", "thicker layer"}},
         {Reason::NearbyMaterial, {"too close", "wipe tower"}},
+        {Reason::ThinWall, {"two visible sides", "'Half loops'"}},
+        {Reason::TwoPassBridge, {"two-pass bridge", "Turn off 'Two-pass bridges'"}},
     };
     // A new reason needs a line here and a text in RouteWarnings.
-    REQUIRE(expected.size() == std::size_t(Reason::NearbyMaterial) + 1);
+    REQUIRE(expected.size() == std::size_t(Reason::TwoPassBridge) + 1);
     for (const auto &[reason, parts] : expected) {
         const std::string text{text_of(reason)};
         INFO("reason " << int(reason) << ": " << text);
@@ -117,7 +113,7 @@ TEST_CASE("Routes warnings: routes kept, slowed and under the pressure equalizer
     text = warning_text("part", report, {});
     INFO(text);
     CHECK(lines_of(text) == 3);
-    CHECK(has(text, "speed of the route is lowered for its bends on 4 layer(s)."));
+    CHECK(has(text, "speed of the route is lowered for its bends or its ramp on 4 layer(s)."));
     CHECK_FALSE(has(text, "flow change"));
 
     report.slowed_layers = 0;
@@ -162,29 +158,24 @@ TEST_CASE("Routes warnings: what meets Strict", "[Routes][Warnings]")
     const std::string half_loops{text_of(Reason::StrictNotMet)};
     INFO(half_loops);
     CHECK(has(half_loops, "odd number of perimeters"));
-    // One crossing is named only once it can be chosen.
-    CHECK(has(half_loops, "One crossing meets Strict") == is_built(ContinuousRoute::OneCrossing));
+    CHECK(has(half_loops, "One crossing meets Strict"));
 }
 
-TEST_CASE("Routes warnings: a route that is not built yet says so", "[Routes][Warnings]")
+TEST_CASE("Routes warnings: every route of the menu is built", "[Routes][Warnings]")
 {
-    // Remove a route from this list when RoutePlanner builds it.
-    for (const auto &[route, name] : {std::pair{ContinuousRoute::HalfHeight, std::string{"'Half height'"}}}) {
-        for (const bool refused : {false, true}) {
-            Report report;
-            if (refused)
-                report.normal[Reason::NoOffset] = {3, 0.4};
-            const std::string text{warning_text("part", report, settings_of(route))};
-            INFO(text);
-            CHECK(has(text, "Object name: part"));
-            CHECK(has(text, name + " is not built yet"));
-            CHECK(has(text, "All walls are printed normally."));
-            // Nothing else would help.
-            CHECK(lines_of(text) == 2);
-        }
+    for (const ContinuousRoute route :
+         {ContinuousRoute::HalfLoops, ContinuousRoute::OneCrossing, ContinuousRoute::HalfHeight}) {
+        CHECK(warning_text("part", {}, settings_of(route)).empty());
     }
-    CHECK(is_built(ContinuousRoute::HalfLoops));
     CHECK(warning_text("part", {}, settings_of(ContinuousRoute::Off)).empty());
+    for (const std::string key : {"continuous_route", "continuous_route_ramp_length", "nozzle_flat_diameter"}) {
+        const ConfigOptionDef *def{print_config_def.get(key)};
+        REQUIRE(def != nullptr);
+        INFO(key << ": " << def->tooltip);
+        CHECK_FALSE(has(def->tooltip, "not built"));
+        for (const std::string &label : def->enum_def ? def->enum_def->labels() : std::vector<std::string>{})
+            CHECK_FALSE(has(label, "not built"));
+    }
 }
 
 // The warnings of the G-code export.
@@ -300,7 +291,7 @@ TEST_CASE("Routes warnings: the speed line comes after the last layer", "[Routes
         const std::vector<std::string> warnings{export_warnings(sliced->print)};
         REQUIRE(warnings.size() == 1);
         INFO(warnings.front());
-        CHECK(has(warnings.front(), "lowered for its bends on " +
+        CHECK(has(warnings.front(), "lowered for its bends or its ramp on " +
             std::to_string(layers_above_first(sliced->print)) + " layer(s)."));
         CHECK(lines_of(warnings.front()) == 3);
     }
@@ -319,18 +310,5 @@ TEST_CASE("Routes warnings: the pressure equalizer", "[Routes][Warnings][Gcode]"
         CHECK(has(warnings.front(), "the speed is no longer steady inside the route"));
         CHECK(has(warnings.front(), "on " + std::to_string(layers_above_first(sliced->print)) + " layer(s)."));
         CHECK(lines_of(warnings.front()) == 3);
-    }
-}
-
-TEST_CASE("Routes warnings: choosing a route that is not built is not silent", "[Routes][Warnings][Gcode]")
-{
-    // Remove a route from this list when RoutePlanner builds it.
-    for (const std::string route : {"half_height"}) {
-        INFO(route);
-        const std::vector<std::string> warnings{
-            export_warnings(cylinders(with(steady, {{"continuous_route", route}}))->print)};
-        REQUIRE(warnings.size() == 1);
-        INFO(warnings.front());
-        CHECK(has(warnings.front(), "is not built yet"));
     }
 }

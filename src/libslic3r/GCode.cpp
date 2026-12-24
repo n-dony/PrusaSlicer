@@ -3162,7 +3162,11 @@ LayerResult GCodeGenerator::process_layer(
         return result;
     }
     // Below the layer's height as far as the element it starts says, which may be a part of the layer.
-    const Vec3crd first_point{to_3d(first->segment.point, scaled(print_z + (first->segment.height_fraction - 1.0) * first->height))};
+    // A route is travelled to at the height of its layer: _extrude() takes the nozzle down, after what
+    // may wait or run custom G-code before its first move.
+    const double first_depth{first->perimeter != nullptr && m_routes.find(first->perimeter) != nullptr ?
+        0. : (first->segment.height_fraction - 1.0) * first->height};
+    const Vec3crd first_point{to_3d(first->segment.point, scaled(print_z + first_depth))};
     const PrintInstance* first_instance{get_first_instance(extrusions, instances_to_print)};
     m_label_objects.update(first_instance);
 
@@ -4094,6 +4098,11 @@ GCodeGenerator::RouteMotion GCodeGenerator::route_motion(const GCode::Routes::Ro
     double limit{std::numeric_limits<double>::infinity()};
     if (bend_acceleration > 0)
         limit = std::sqrt(bend_acceleration * route.tightest_bend);
+    // A ramp starts the Z axis at once: at this speed it needs no more than the Z jerk of the printer.
+    // The ramp length is the owner's and stays.
+    const std::vector<double> &z_jerk{m_config.machine_max_jerk_z.values};
+    if (route.steepest_rise > 0 && !z_jerk.empty() && z_jerk.front() > 0)
+        limit = std::min(limit, z_jerk.front() / route.steepest_rise);
     slowed = limit < speed;
 
     return {std::min(speed, limit), sent};
@@ -4151,14 +4160,16 @@ std::string GCodeGenerator::_extrude(
     }
 
     // A route may start below the height of its layer. Whichever way the head got here (travel, ramped
-    // layer change, unknown position after a tool change or custom G-code), it goes to that height now,
-    // straight down, and not while extruding.
+    // layer change, unknown position after a tool change or custom G-code), it goes to that height,
+    // straight down, and not while extruding. A lowered start goes down only after the custom G-code and
+    // the temperature wait below, which run at the height of the layer.
+    const bool lowered_start{emit_modifiers.route_start && path.front().height_fraction < 1.f};
     if (emit_modifiers.route_start)
-        gcode += m_writer.travel_to_z(m_last_layer_z + (path.front().height_fraction - 1.0) * path_attr.height,
-            "move to the start height of the route");
+        gcode += m_writer.travel_to_z(m_last_layer_z, "move to the start height of the route");
 
     // compensate retraction
-    gcode += this->unretract();
+    if (!lowered_start)
+        gcode += this->unretract();
 
     if (m_writer.multiple_extruders && !has_active_instance) {
         gcode += m_label_objects.maybe_change_instance(m_writer);
@@ -4212,6 +4223,16 @@ std::string GCodeGenerator::_extrude(
                 }
             }
         }
+    }
+
+    if (lowered_start) {
+        // Custom G-code may have moved the head without the writer knowing: back to the start of the
+        // route first, then down.
+        const std::string comment{"move to the start height of the route"};
+        gcode += m_writer.travel_to_xy_force(this->point_to_gcode(path.front().point), comment);
+        gcode += m_writer.travel_to_z_force(m_last_layer_z, comment);
+        gcode += m_writer.travel_to_z(m_last_layer_z + (path.front().height_fraction - 1.0) * path_attr.height, comment);
+        gcode += this->unretract();
     }
 
     if (this->on_first_layer()) {
