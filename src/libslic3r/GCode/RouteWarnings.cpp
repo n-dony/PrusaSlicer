@@ -57,6 +57,8 @@ std::string reason_text(const Reason reason)
     case Reason::TwoPassBridge:
         return _u8L("A two-pass bridge, for which the nozzle goes down before it travels, is printed at the same "
                     "height on %1% layer(s), first at height %2% mm.");
+    case Reason::OuterOnly:
+        return _u8L("Only the outer perimeters are in the route on %1% layer(s), first at height %2% mm.");
     }
     return {};
 }
@@ -79,6 +81,10 @@ std::string advice_text(const Reason reason, const WarningSettings &settings)
         if (settings.holes == isohSame)
             text += " " + _u8L("On a thin wall, 'Same as outer' needs room for both joints: use Alternate or "
                                "Opposite for 'Internal seam offset: holes'.");
+        // With two internals or more the links between them are at the offset, and so can be the hole's joint.
+        else if (settings.route == ContinuousRoute::OneCrossing)
+            text += " " + _u8L("On a thin wall with two internal perimeters or more, One crossing needs the hole's "
+                               "joint away from the offset: try 'Same as outer' for 'Internal seam offset: holes'.");
         return text;
     }
     case Reason::Corner:
@@ -108,6 +114,8 @@ std::string advice_text(const Reason reason, const WarningSettings &settings)
         return _u8L("'Half loops' or 'One crossing' can route such a wall.");
     case Reason::TwoPassBridge:
         return _u8L("Turn off 'Two-pass bridges' to route these layers.");
+    case Reason::OuterOnly:
+        return _u8L("Those further in do not follow them all the way round and are printed as usual.");
     case Reason::NotNested:
     case Reason::Overhang:
     case Reason::FuzzySkin: return {};
@@ -120,6 +128,9 @@ std::string advice_text(const Reason reason, const WarningSettings &settings)
 std::string warning_text(const std::string &object_name, const Report &report, const WarningSettings &settings)
 {
     const std::string name{Slic3r::format(_u8L("Object name: %1%"), object_name)};
+    // The planner leaves the whole print alone then and reports nothing.
+    if (settings.spiral_vase)
+        return name + "\n" + _u8L("Continuous route: 'Spiral vase' is on. All walls are printed normally.");
 
     std::string lines;
     for (const auto &[reason, counted] : report.normal) {
@@ -168,7 +179,7 @@ std::vector<std::string> route_warnings(const Print &print, const Planner &plann
         std::string text{warning_text(
             object->model_object()->name,
             report == planner.reports().end() ? Report{} : report->second,
-            {route, object_config.internal_seam_offset_holes.value, pressure_equalizer}
+            {route, object_config.internal_seam_offset_holes.value, pressure_equalizer, config.spiral_vase.value}
         )};
         if (!text.empty())
             result.push_back(std::move(text));

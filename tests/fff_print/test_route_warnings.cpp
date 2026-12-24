@@ -65,9 +65,10 @@ TEST_CASE("Routes warnings: each reason has its line with layers, first height a
         {Reason::NearbyMaterial, {"too close", "wipe tower"}},
         {Reason::ThinWall, {"two visible sides", "'Half loops'"}},
         {Reason::TwoPassBridge, {"two-pass bridge", "Turn off 'Two-pass bridges'"}},
+        {Reason::OuterOnly, {"Only the outer perimeters are in the route"}},
     };
     // A new reason needs a line here and a text in RouteWarnings.
-    REQUIRE(expected.size() == std::size_t(Reason::TwoPassBridge) + 1);
+    REQUIRE(expected.size() == std::size_t(Reason::OuterOnly) + 1);
     for (const auto &[reason, parts] : expected) {
         const std::string text{text_of(reason)};
         INFO("reason " << int(reason) << ": " << text);
@@ -151,6 +152,27 @@ TEST_CASE("Routes warnings: no room names the holes setting when it is Same as o
     const std::string text{text_of(Reason::NoRoom, {ContinuousRoute::HalfLoops, isohSame, false})};
     INFO(text);
     CHECK(has(text, "use Alternate or Opposite for 'Internal seam offset: holes'"));
+}
+
+TEST_CASE("Routes warnings: no room with One crossing names the holes setting for thin walls", "[Routes][Warnings]")
+{
+    CHECK_FALSE(has(text_of(Reason::NoRoom), "One crossing"));
+    const std::string text{text_of(Reason::NoRoom, settings_of(ContinuousRoute::OneCrossing))};
+    INFO(text);
+    CHECK(has(text, "'Same as outer' for 'Internal seam offset: holes'"));
+    CHECK(lines_of(text) == 3);
+}
+
+TEST_CASE("Routes warnings: spiral vase prints all walls normally", "[Routes][Warnings]")
+{
+    WarningSettings settings;
+    settings.spiral_vase = true;
+    const std::string text{warning_text("part", {}, settings)};
+    INFO(text);
+    CHECK(has(text, "Object name: part"));
+    CHECK(has(text, "Spiral vase"));
+    CHECK(has(text, "All walls are printed normally."));
+    CHECK(lines_of(text) == 2);
 }
 
 TEST_CASE("Routes warnings: what meets Strict", "[Routes][Warnings]")
@@ -310,5 +332,28 @@ TEST_CASE("Routes warnings: the pressure equalizer", "[Routes][Warnings][Gcode]"
         CHECK(has(warnings.front(), "the speed is no longer steady inside the route"));
         CHECK(has(warnings.front(), "on " + std::to_string(layers_above_first(sliced->print)) + " layer(s)."));
         CHECK(lines_of(warnings.front()) == 3);
+    }
+}
+
+TEST_CASE("Routes warnings: spiral vase is reported once per object", "[Routes][Warnings][Gcode]")
+{
+    const auto sliced{cylinders(with(steady,
+        {{"spiral_vase", "1"}, {"perimeters", "1"}, {"use_relative_e_distances", "0"}}))};
+    const std::vector<std::string> warnings{export_warnings(sliced->print)};
+    REQUIRE(warnings.size() == 1);
+    INFO(warnings.front());
+    CHECK(has(warnings.front(), "Spiral vase"));
+}
+
+TEST_CASE("Routes warnings: fuzzy skin is named, not what follows from it", "[Routes][Warnings][Gcode]")
+{
+    for (const std::string generator : {"classic", "arachne"}) {
+        INFO(generator);
+        const auto sliced{cylinders(with(steady, {{"fuzzy_skin", "external"}, {"perimeter_generator", generator}}))};
+        const std::vector<std::string> warnings{export_warnings(sliced->print)};
+        REQUIRE(warnings.size() == 1);
+        INFO(warnings.front());
+        CHECK(has(warnings.front(), "Fuzzy skin"));
+        CHECK_FALSE(has(warnings.front(), "all the way round"));
     }
 }

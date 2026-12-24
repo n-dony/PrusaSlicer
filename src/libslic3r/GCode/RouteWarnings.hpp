@@ -23,6 +23,7 @@ struct WarningSettings
     ContinuousRoute route{ContinuousRoute::HalfLoops};
     InternalSeamOffsetHoles holes{isohAlternate};
     bool pressure_equalizer{false};
+    bool spiral_vase{false};
 };
 
 // The warning of one object; empty: there is nothing to say.
