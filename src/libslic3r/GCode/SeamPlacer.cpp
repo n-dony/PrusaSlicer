@@ -206,9 +206,9 @@ void Placer::init(
         const Offset::Settings offset{Offset::Settings::from_config(print_object->config())};
         // Spiral vase bypasses the seam code.
         if (offset.enabled && !print_object->print()->config().spiral_vase.value) {
-            Offset::Report report;
-            this->planned_seams.merge(this->plan_seams(*print_object, offset, throw_if_canceled, report));
-            this->reports.emplace_back(print_object, report);
+            Offset::ReportWithout report_without;
+            this->planned_seams.merge(this->plan_seams(*print_object, offset, throw_if_canceled, report_without));
+            this->reports.emplace_back(print_object, std::move(report_without));
         }
     }
 
@@ -772,7 +772,7 @@ Offset::SeamTable Placer::plan_seams(
     const PrintObject &print_object,
     const Offset::Settings &settings,
     const std::function<void(void)> &throw_if_canceled,
-    Offset::Report &report
+    Offset::ReportWithout &report_without
 ) const {
     const std::vector<std::vector<SeamPerimeterChoice>> &seams{this->seams_per_object.at(&print_object)};
     const bool thick_bridges{print_object.config().thick_bridges.value};
@@ -836,7 +836,15 @@ Offset::SeamTable Placer::plan_seams(
         );
     };
 
-    return Offset::plan_object(print_object, settings, callbacks, throw_if_canceled, &report);
+    return Offset::plan_object(print_object, settings, callbacks, throw_if_canceled, nullptr, &report_without);
+}
+
+std::vector<std::pair<const PrintObject *, Offset::Report>> Placer::offset_reports(const Offset::Joined &joined) const
+{
+    std::vector<std::pair<const PrintObject *, Offset::Report>> result;
+    for (const auto &[print_object, report_without] : this->reports)
+        result.emplace_back(print_object, report_without(joined));
+    return result;
 }
 
 int get_perimeter_count(const Layer *layer){

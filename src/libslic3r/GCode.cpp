@@ -1438,7 +1438,9 @@ void GCodeGenerator::_do_export(Print& print, GCodeOutputStream &file, Thumbnail
     const Seams::Params params{Seams::Placer::get_params(print.full_print_config())};
     m_seam_placer.init(print.objects(), params, throw_if_canceled_func);
     m_routes.init(print.objects(), m_seam_placer, print.config(), throw_if_canceled_func);
-    for (const auto &[print_object, report] : m_seam_placer.offset_reports()) {
+    // A route prints the loops of its wall as one path: they have no seams of their own to warn about.
+    const auto in_route = [this](const ExtrusionLoop *loop) { return m_routes.find(loop) != nullptr; };
+    for (const auto &[print_object, report] : m_seam_placer.offset_reports(in_route)) {
         const std::string warning{seam_offset_warning(*print_object, report)};
         if (!warning.empty()) {
             BOOST_LOG_TRIVIAL(warning) << warning;

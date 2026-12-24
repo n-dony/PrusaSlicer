@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <limits>
 #include <map>
+#include <memory>
 #include <utility>
 
 #include <boost/container/static_vector.hpp>
@@ -276,6 +277,8 @@ struct PlannedLoop
     const ExtrusionLoop *loop;
     boost::variant<Point, Scarf::Scarf> seam;
     Starts starts;
+    // A start which the plan moved is on an overhang, or on a painted blocker.
+    bool on_overhang{}, on_blocker{};
 };
 
 // What the levels of one layer give.
@@ -285,16 +288,17 @@ struct LayerPlan
     std::vector<PlannedLoop> loops;
     // The combined loops of the layers above which reach into this layer. Their seams are planned there.
     std::vector<const ExtrusionLoop *> upper_loops;
-    bool on_overhang{}, on_blocker{}, hole_choice_conflict{};
+    // The two loops of each place where the holes menu gives both the same target.
+    std::vector<std::pair<const ExtrusionLoop *, const ExtrusionLoop *>> hole_choice_conflicts;
 };
 
 // Judges a start which the plan moved by its path and by the closest point of the perimeters of the method's
 // seams. Only those know the painting.
 void judge_moved_start(
-    LayerPlan &layer_plan, const Start &start, const std::vector<const Perimeters::Perimeter *> &perimeters
+    PlannedLoop &planned, const Start &start, const std::vector<const Perimeters::Perimeter *> &perimeters
 )
 {
-    layer_plan.on_overhang = layer_plan.on_overhang || start.bridge;
+    planned.on_overhang = planned.on_overhang || start.bridge;
 
     const Perimeters::Perimeter *closest{nullptr};
     Perimeters::PointOnPerimeter at;
@@ -314,10 +318,10 @@ void judge_moved_start(
 
     // A point on an edge is on an overhang or blocked when both ends of the edge are.
     const std::vector<Perimeters::PointClassification> &classes{closest->point_classifications};
-    layer_plan.on_overhang = layer_plan.on_overhang ||
+    planned.on_overhang = planned.on_overhang ||
         (classes[at.previous_index] == Perimeters::PointClassification::overhang &&
          classes[at.next_index] == Perimeters::PointClassification::overhang);
-    layer_plan.on_blocker = layer_plan.on_blocker ||
+    planned.on_blocker = planned.on_blocker ||
         (closest->point_types[at.previous_index] == Perimeters::PointType::blocker &&
          closest->point_types[at.next_index] == Perimeters::PointType::blocker);
 }
@@ -351,7 +355,8 @@ void plan_one_level(
     }
 
     const LevelPlan plan{plan_level(level.beads, externals, z_low, z_high, settings)};
-    layer_plan.hole_choice_conflict = layer_plan.hole_choice_conflict || plan.hole_choice_conflict;
+    for (const auto &[hole, neighbour] : plan.hole_choice_pairs)
+        layer_plan.hole_choice_conflicts.emplace_back(level.beads[hole].loop, level.beads[neighbour].loop);
 
     for (const Placement &placement : plan.placements) {
         const Bead &bead{level.beads[placement.bead]};
@@ -362,27 +367,30 @@ void plan_one_level(
             placement.keep_method_seam ?
                 std::move(method_seams.at(placement.bead)) :
                 callbacks.finalize(layer_index, bead, *level.regions[placement.bead], placement.at)};
-        const Starts starts{starts_of(bead, seam)};
+        PlannedLoop planned{bead.loop, std::move(seam), {}};
+        planned.starts = starts_of(bead, planned.seam);
         if (!placement.keep_method_seam)
-            for (const Start &start : starts)
-                judge_moved_start(layer_plan, start, perimeters);
-        layer_plan.loops.push_back({bead.loop, std::move(seam), starts});
+            for (const Start &start : planned.starts)
+                judge_moved_start(planned, start, perimeters);
+        layer_plan.loops.push_back(std::move(planned));
     }
 }
 
 using StartsByLoop = std::unordered_map<const ExtrusionLoop *, const Starts *>;
 
 // True when two loops printed in the layer start together. Two combined loops from above are compared on
-// their own layer.
-bool starts_together(const LayerPlan &layer_plan, const StartsByLoop &starts_by_loop)
+// their own layer. `starts_by_loop` holds no joined loop.
+bool starts_together(const LayerPlan &layer_plan, const StartsByLoop &starts_by_loop, const Joined &joined)
 {
     for (std::size_t i{0}; i < layer_plan.loops.size(); ++i) {
+        if (joined(layer_plan.loops[i].loop))
+            continue;
         const Starts &starts{layer_plan.loops[i].starts};
         for (std::size_t j{i + 1}; j < layer_plan.loops.size(); ++j)
-            if (touch(starts, layer_plan.loops[j].starts))
+            if (!joined(layer_plan.loops[j].loop) && touch(starts, layer_plan.loops[j].starts))
                 return true;
         for (const ExtrusionLoop *loop : layer_plan.upper_loops) {
-            // A loop without a place has no known start.
+            // A loop without a place, or a joined one, has no known start.
             const auto upper{starts_by_loop.find(loop)};
             if (upper != starts_by_loop.end() && touch(starts, *upper->second))
                 return true;
@@ -394,13 +402,15 @@ bool starts_together(const LayerPlan &layer_plan, const StartsByLoop &starts_by_
 Report make_report(
     const PrintObject &print_object,
     const std::vector<LayerPlan> &layer_plans,
-    const std::function<void()> &throw_if_canceled
+    const std::function<void()> &throw_if_canceled,
+    const Joined &joined
 )
 {
     StartsByLoop starts_by_loop;
     for (const LayerPlan &layer_plan : layer_plans)
         for (const PlannedLoop &planned : layer_plan.loops)
-            starts_by_loop.emplace(planned.loop, &planned.starts);
+            if (!joined(planned.loop))
+                starts_by_loop.emplace(planned.loop, &planned.starts);
 
     Report report;
     // Layers are visited from the bottom: the first one counted gives the height.
@@ -412,13 +422,19 @@ Report make_report(
         throw_if_canceled();
         const LayerPlan &layer_plan{layer_plans[i]};
         const double z{print_object.layers()[i]->print_z};
-        if (starts_together(layer_plan, starts_by_loop))
+        if (starts_together(layer_plan, starts_by_loop, joined))
             count(report.layers_touching, report.first_touching_z, z);
-        if (layer_plan.on_overhang)
+        const auto any_loop = [&](bool PlannedLoop::*flag) {
+            return std::any_of(layer_plan.loops.begin(), layer_plan.loops.end(), [&](const PlannedLoop &planned) {
+                return planned.*flag && !joined(planned.loop);
+            });
+        };
+        if (any_loop(&PlannedLoop::on_overhang))
             count(report.layers_on_overhang, report.first_overhang_z, z);
-        if (layer_plan.on_blocker)
+        if (any_loop(&PlannedLoop::on_blocker))
             count(report.layers_on_blocker, report.first_blocker_z, z);
-        if (layer_plan.hole_choice_conflict)
+        if (std::any_of(layer_plan.hole_choice_conflicts.begin(), layer_plan.hole_choice_conflicts.end(),
+                [&](const auto &pair) { return !joined(pair.first) && !joined(pair.second); }))
             count(report.layers_hole_choice, report.first_hole_choice_z, z);
     }
     return report;
@@ -431,11 +447,14 @@ SeamTable plan_object(
     const Settings &settings,
     const Callbacks &callbacks,
     const std::function<void()> &throw_if_canceled,
-    Report *report
+    Report *report,
+    ReportWithout *report_without
 )
 {
     const bool prefer_clockwise{print_object.print()->config().prefer_clockwise_movements.value};
-    std::vector<LayerPlan> layer_plans(print_object.layer_count());
+    // Shared with `report_without`, which outlives this call.
+    const auto plans{std::make_shared<std::vector<LayerPlan>>(print_object.layer_count())};
+    std::vector<LayerPlan> &layer_plans{*plans};
 
     tbb::parallel_for(
         tbb::blocked_range<std::size_t>(0, print_object.layer_count()),
@@ -467,7 +486,11 @@ SeamTable plan_object(
     );
 
     if (report != nullptr)
-        *report = make_report(print_object, layer_plans, throw_if_canceled);
+        *report = make_report(print_object, layer_plans, throw_if_canceled, [](const ExtrusionLoop *) { return false; });
+    if (report_without != nullptr)
+        *report_without = [&print_object, plans, throw_if_canceled](const Joined &joined) {
+            return make_report(print_object, *plans, throw_if_canceled, joined);
+        };
 
     SeamTable table;
     for (LayerPlan &layer_plan : layer_plans)

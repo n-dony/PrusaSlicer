@@ -3,6 +3,7 @@
 
 #include <cstddef>
 #include <map>
+#include <utility>
 #include <vector>
 
 #include "libslic3r/AABBTreeLines.hpp"
@@ -93,6 +94,8 @@ struct LevelPlan
     std::vector<Placement> placements;
     // "Same" or "opposite" put a hole's external at the same target as its neighbour in the wall.
     bool hole_choice_conflict{false};
+    // The two beads of each such conflict: the hole's external and its neighbour.
+    std::vector<std::pair<std::size_t, std::size_t>> hole_choice_pairs;
 };
 
 // The beads crossed going through the wall from `seam` on the external bead `from`, `from` first.

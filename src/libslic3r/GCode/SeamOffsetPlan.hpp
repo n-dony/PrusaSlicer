@@ -63,14 +63,21 @@ struct Report
     double first_touching_z{}, first_overhang_z{}, first_blocker_z{}, first_hole_choice_z{};
 };
 
+// True for a loop which has no start of its own, as one which a continuous route prints with its wall.
+using Joined = std::function<bool(const ExtrusionLoop *)>;
+// The report of a planned object which leaves out the starts of the joined loops. The object must be as it
+// was planned.
+using ReportWithout = std::function<Report(const Joined &)>;
+
 // The seams of every closed perimeter loop of the object which plan_level() places, external sub-layers included.
-// `report`, when given, is overwritten. It does not change the seams.
+// `report` and `report_without`, when given, are overwritten. They do not change the seams.
 SeamTable plan_object(
     const PrintObject &print_object,
     const Settings &settings,
     const Callbacks &callbacks,
     const std::function<void()> &throw_if_canceled,
-    Report *report = nullptr
+    Report *report = nullptr,
+    ReportWithout *report_without = nullptr
 );
 
 // The beads of the main pass of one layer, followed by the combined beads of the layers above which reach

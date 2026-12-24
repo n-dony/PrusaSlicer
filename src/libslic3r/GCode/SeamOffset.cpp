@@ -243,8 +243,10 @@ LevelPlan plan_level(
                 const double difference{
                     arc / bead.length - alternating_arc(k - 1, neighbour) / neighbour.length
                 };
-                if (std::abs(std::remainder(difference, 1.)) < EPSILON)
+                if (std::abs(std::remainder(difference, 1.)) < EPSILON) {
                     plan.hole_choice_conflict = true;
+                    plan.hole_choice_pairs.emplace_back(walk[k], walk[k - 1]);
+                }
             }
         }
     }
