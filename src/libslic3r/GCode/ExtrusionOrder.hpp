@@ -189,6 +189,7 @@ struct FirstPoint
 {
     Geometry::ArcWelder::Segment segment;
     double height{0.}; // mm; 0 for the start of the wipe tower, which is at the layer's height
+    const ExtrusionEntity *perimeter{nullptr}; // where the point is that of a perimeter
 };
 
 std::optional<FirstPoint> get_first_point(const std::vector<ExtruderExtrusions> &extrusions);

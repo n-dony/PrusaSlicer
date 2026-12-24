@@ -25,8 +25,7 @@ struct WarningSettings
     bool pressure_equalizer{false};
 };
 
-// The warning of one object; empty: there is nothing to say. A route that is not built yet says so,
-// whatever the report holds.
+// The warning of one object; empty: there is nothing to say.
 std::string warning_text(const std::string &object_name, const Report &report, const WarningSettings &settings);
 
 // The warnings of all objects of `print` that have a route on, one per object at most. To be called

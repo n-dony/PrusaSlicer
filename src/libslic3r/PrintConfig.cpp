@@ -2952,10 +2952,9 @@ void PrintConfigDef::init_fff_params()
     def = this->add("nozzle_flat_diameter", coFloats);
     def->label = L("Nozzle flat diameter");
     def->tooltip = L("Diameter of the flat at the tip of the nozzle, the ring around its opening. "
-                     "Measure it on your nozzle: it is larger than the nozzle diameter. It is meant to keep "
-                     "the lowered nozzle of a continuous route clear of material already printed, which only "
-                     "Half height needs. Half height is not built yet, so this value has no effect on the "
-                     "print yet.");
+                     "Measure it on your nozzle: it is larger than the nozzle diameter. It keeps the lowered "
+                     "nozzle of a continuous route clear of material already printed, which only Half height "
+                     "needs. A value smaller than the real flat lets the nozzle run into the print.");
     def->sidetext = L("mm");
     def->min = 0;
     def->mode = comExpert;
@@ -3478,15 +3477,13 @@ void PrintConfigDef::init_fff_params()
     def->category = L("Layers and Perimeters");
     def->tooltip = L("Prints all perimeters of a wall as one unbroken extrusion per layer, always advancing the same way "
                      "round, at one speed.\n"
-                     "'Half height' is not built yet: it prints the object with normal perimeters, and a warning "
-                     "says so.\n"
                      "Off: normal perimeters.\n"
                      "Half loops: full layer height, the path changes perimeter by crossing its own earlier pass.\n"
                      "One crossing: the external perimeter is joined to the others at a single place, and the internal "
                      "perimeters follow one another at the offset. With two perimeters it is the same as Half loops.\n"
-                     "Half height (not built yet): the internal perimeters in the lower half of the layer, a ramp up, "
-                     "the external perimeter in one pass of full height, the internal perimeters in the upper half, "
-                     "then infill.\n"
+                     "Half height: the internal perimeters in the lower half of the layer, a ramp up, the external "
+                     "perimeter in one pass of full height, the internal perimeters in the upper half, then infill. "
+                     "The nozzle goes below the layer height, so check your 'Nozzle flat diameter' first.\n"
                      "A route needs 'Internal seam offset' above 0; with 0 the object is printed normally. The slicer "
                      "never changes the offset.\n"
                      "Printed normally: the first layer (also on a raft), walls with a single perimeter, bridges and "
@@ -3494,21 +3491,24 @@ void PrintConfigDef::init_fff_params()
                      "side all the way round, thin walls with no internal perimeter between their two external ones, "
                      "and walls without room for the transitions or with a corner they cannot follow.\n"
                      "Combined perimeters, external perimeter sub-layers, spiral vase and fuzzy skin do not work with a "
-                     "route. Half height also needs half a layer at or above the minimum layer height, free space around "
-                     "the wall, and perimeters printed before infill.\n"
+                     "route. Half height also needs half a layer at or above the minimum layer height, perimeters "
+                     "printed before infill and by the same extruder, and free space around the wall: support, skirt, "
+                     "brim, the wipe tower, gap fill, other walls and other objects must stay half the nozzle flat "
+                     "diameter, half their line width and 0.1 mm away from the lowered nozzle. It does not take thin "
+                     "walls with two visible sides, nor layers printed at the height of a two-pass bridge. What "
+                     "custom G-code extrudes is not checked.\n"
                      "Gap fill and open perimeters are printed as usual, outside the route. A warning gives the reason "
                      "when a wall is printed normally; the first layer and single perimeters are not reported.\n"
-                     "Inside a route the speed is the lowest of its perimeter speeds, lowered further for bends; "
+                     "Inside a route the speed is the lowest of its perimeter speeds, lowered further for bends and, "
+                     "in Half height, so that the ramp stays within the Z jerk of the printer; "
                      "acceleration and temperature offset are those of the external perimeter. Scarf seams and arc "
                      "fitting are not used.");
     def->set_enum<ContinuousRoute>({
         { "off",            L("Off") },
         { "half_loops",     L("Half loops") },
         { "one_crossing",   L("One crossing") },
-        { "half_height",    L("Half height (not built)") }
+        { "half_height",    L("Half height") }
     });
-    // Wider than the default drop-down, so that "(not built)" is not cut off.
-    def->width = 22;
     def->mode = comAdvanced;
     def->set_default_value(new ConfigOptionEnum<ContinuousRoute>(ContinuousRoute::Off));
 
@@ -3558,8 +3558,8 @@ void PrintConfigDef::init_fff_params()
     def->label = L("Continuous route: ramp length");
     def->category = L("Layers and Perimeters");
     def->tooltip = L("Half height only: length of the straight ramp on which the nozzle rises to the full layer height "
-                     "while extruding. Above 0.\n"
-                     "Half height is not built yet, so this setting has no effect for now.");
+                     "while extruding. Above 0. A short ramp lowers the speed of the route, so that the nozzle "
+                     "rises no faster than the Z jerk of the printer allows.");
     def->sidetext = L("mm");
     def->min = 0;
     def->mode = comAdvanced;

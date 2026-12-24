@@ -29,7 +29,7 @@ struct Route
     SmoothPath path;
     double max_mm3_per_mm, tightest_bend;
     // The steepest climb of the path, mm of Z per mm of path: what the speed has to respect for the Z
-    // jerk (STEP-24). 0: it stays at one height.
+    // jerk. 0: it stays at one height.
     double steepest_rise{0.};
 };
 
@@ -40,7 +40,7 @@ struct Report
     // Layers and first z of each reason. StrictNotMet is that of the protection (STEP-17).
     std::map<Reason, std::pair<std::size_t, double>> normal;
     std::size_t routed_layers{};
-    std::size_t slowed_layers{}; // D27, counted by count_slowed() during the export
+    std::size_t slowed_layers{}; // D27 and the Z jerk, counted by count_slowed() during the export
     // Layers with a route that is kept although all its joints line up (STEP-17, default protection).
     std::size_t lined_up_layers{};
 };

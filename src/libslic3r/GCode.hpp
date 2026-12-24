@@ -323,7 +323,7 @@ private:
         double   speed;
         unsigned acceleration;
     };
-    // `slowed`: the bends of the route lowered the speed (D27).
+    // `slowed`: the bends of the route (D27) or its ramp (Z jerk) lowered the speed.
     RouteMotion route_motion(const GCode::Routes::Route &route, bool &slowed) const;
 
     std::string extrude_smooth_path(
