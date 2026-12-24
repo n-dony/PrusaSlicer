@@ -79,10 +79,10 @@ std::string advice_text(const Reason reason, const WarningSettings &settings)
         if (settings.holes == isohSame)
             text += " " + _u8L("On a thin wall, 'Same as outer' needs room for both joints: use Alternate or "
                                "Opposite for 'Internal seam offset: holes'.");
-        // With two internals or more the links between them are at the offset, and so can be the hole's joint.
-        else if (settings.route == ContinuousRoute::OneCrossing)
-            text += " " + _u8L("On a thin wall with two internal perimeters or more, One crossing needs the hole's "
-                               "joint away from the offset: try 'Same as outer' for 'Internal seam offset: holes'.");
+        // With two internals or more a link between them is at the offset, and so can be the hole's joint.
+        else if (settings.route != ContinuousRoute::HalfLoops)
+            text += " " + _u8L("On a thin wall with two internal perimeters or more, the hole's joint may have to be "
+                               "away from the offset: try 'Same as outer' for 'Internal seam offset: holes'.");
         return text;
     }
     case Reason::Corner:
