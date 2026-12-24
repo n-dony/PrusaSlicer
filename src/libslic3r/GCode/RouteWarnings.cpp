@@ -52,8 +52,6 @@ std::string reason_text(const Reason reason)
     case Reason::NearbyMaterial:
         return _u8L("Finished material is too close for the lowered nozzle on %1% layer(s), "
                     "first at height %2% mm.");
-    case Reason::ThinWall:
-        return _u8L("Half height takes no wall with two visible sides on %1% layer(s), first at height %2% mm.");
     case Reason::TwoPassBridge:
         return _u8L("A two-pass bridge, for which the nozzle goes down before it travels, is printed at the same "
                     "height on %1% layer(s), first at height %2% mm.");
@@ -110,8 +108,6 @@ std::string advice_text(const Reason reason, const WarningSettings &settings)
     case Reason::NearbyMaterial:
         return _u8L("Move support, skirt, brim, the wipe tower and other objects further from the wall. Gap fill "
                     "and other walls of the same part beside the wall count too.");
-    case Reason::ThinWall:
-        return _u8L("'Half loops' or 'One crossing' can route such a wall.");
     case Reason::TwoPassBridge:
         return _u8L("Turn off 'Two-pass bridges' to route these layers.");
     case Reason::OuterOnly:

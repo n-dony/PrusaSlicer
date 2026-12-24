@@ -181,6 +181,10 @@ bool is_valid(const Plan &plan, const Request &request, std::string *why)
     std::vector<double> lap(loops, length);
     std::vector<bool> overlapped(loops - 1, false); // [i]: a joint between loops i and i + 1 is counted
     std::vector<bool> joined(loops - 1, false); // [i]: loops i and i + 1
+    // Half height on a thin wall: the overlap of the hole's joint, which the upper half of the loop beside
+    // the hole leaves to it.
+    const bool thin_halves{request.thin.has_value() && plan.first_level != Level::Full && loops >= 3};
+    double left_to_hole{0.};
     double at{plan.start};
     std::size_t loop{plan.first_loop};
     Level level{plan.first_level};
@@ -203,6 +207,10 @@ bool is_valid(const Plan &plan, const Request &request, std::string *why)
             lap[link.to] += overlap;
             lap[link.from] -= overlap;
         }
+        if (thin_halves && link.kind == LinkKind::Joint && link.to == 0) {
+            left_to_hole = joint_overlap(request, 0, 1);
+            lap[0] += left_to_hole;
+        }
         // Half height (levels and end ramps), onto the reference external from the lower half: it is covered
         // one link length and the ramp more than a lap, the fade over the ramp included.
         if (link.kind == LinkKind::Joint && plan.end_ramps && level != Level::Full &&
@@ -223,7 +231,11 @@ bool is_valid(const Plan &plan, const Request &request, std::string *why)
         const double lower{covered[i][index_of(Level::Lower)]};
         const double upper{covered[i][index_of(Level::Upper)]};
         const bool once_at_full_height{is(full, lap[i]) && is(lower, 0.) && is(upper, 0.)};
-        const bool once_in_each_half{is(full, 0.) && is(lower, length) && is(upper, length)};
+        const bool once_in_each_half{
+            is(full, 0.) && is(lower, length) && is(upper, i == 1 ? length - left_to_hole : length)};
+        // Both externals of a thin wall are printed in one pass of full height.
+        if (thin_halves && (i == 0 || i + 1 == loops) && !once_at_full_height)
+            return broken("an external of a thin wall is not printed once at full height");
         if (!once_at_full_height && !once_in_each_half)
             return broken("a loop is not covered exactly once per level");
     }

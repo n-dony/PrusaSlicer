@@ -20,7 +20,7 @@ namespace Slic3r::GCode::Routes {
 // OuterOnly is no refusal: the wall has a route, over its outer perimeters only.
 enum class Reason {
     NoOffset, BadValue, TwoExternalsOnly, NotNested, Overhang, NoRoom, Corner, StrictNotMet,
-    Combined, SubLayers, FuzzySkin, InfillFirst, HalfTooThin, NearbyMaterial, ThinWall, TwoPassBridge,
+    Combined, SubLayers, FuzzySkin, InfillFirst, HalfTooThin, NearbyMaterial, TwoPassBridge,
     OuterOnly
 };
 
