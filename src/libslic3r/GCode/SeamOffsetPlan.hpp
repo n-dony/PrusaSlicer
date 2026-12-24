@@ -49,12 +49,28 @@ struct Callbacks
 
 using SeamTable = std::unordered_map<const ExtrusionLoop *, boost::variant<Point, Scarf::Scarf>>;
 
+// What the plan could not avoid. A layer counts once in each number; a height is the print_z of the lowest
+// such layer.
+struct Report
+{
+    // Two loops of overlapping heights start together.
+    std::size_t layers_touching{};
+    // A start which the plan moved is on an overhang, or on a painted blocker.
+    std::size_t layers_on_overhang{};
+    std::size_t layers_on_blocker{};
+    // The holes menu put a hole's external at the target of its neighbour in the wall.
+    std::size_t layers_hole_choice{};
+    double first_touching_z{}, first_overhang_z{}, first_blocker_z{};
+};
+
 // The seams of every closed perimeter loop of the object which plan_level() places, external sub-layers included.
+// `report`, when given, is overwritten. It does not change the seams.
 SeamTable plan_object(
     const PrintObject &print_object,
     const Settings &settings,
     const Callbacks &callbacks,
-    const std::function<void()> &throw_if_canceled
+    const std::function<void()> &throw_if_canceled,
+    Report *report = nullptr
 );
 
 // The beads of the main pass of one layer, followed by the combined beads of the layers above which reach

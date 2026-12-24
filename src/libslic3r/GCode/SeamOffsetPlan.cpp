@@ -1,9 +1,11 @@
 #include "libslic3r/GCode/SeamOffsetPlan.hpp"
 
 #include <algorithm>
+#include <limits>
 #include <map>
 #include <utility>
 
+#include <boost/container/static_vector.hpp>
 #include <oneapi/tbb/blocked_range.h>
 #include <oneapi/tbb/parallel_for.h>
 
@@ -227,11 +229,102 @@ Level sub_level(const Level &main, const Layer &layer, const std::size_t pass, c
     return level;
 }
 
-using LayerSeams = std::vector<std::pair<const ExtrusionLoop *, boost::variant<Point, Scarf::Scarf>>>;
+// D12: start points closer than this, in mean bead widths, start together.
+constexpr double start_together{1.5};
+
+// A point where a loop can be seen to start: its seam, or an end of its scarf. With the path there.
+struct Start
+{
+    Vec2d point;
+    double width, z_low, z_high;
+    bool bridge;
+};
+
+using Starts = boost::container::static_vector<Start, 2>;
+
+Starts starts_of(const Bead &bead, const boost::variant<Point, Scarf::Scarf> &seam)
+{
+    Starts starts;
+    const auto add = [&](const Point &point) {
+        const Vec2d at{unscaled(point)};
+        const auto [distance, line, projected]{bead.lines.distance_from_lines_extra<false>(at)};
+        const Bead::Span &span{bead.spans[bead.span_of_line[line]]};
+        starts.push_back({at, span.width, span.z_low, span.z_high, span.bridge});
+    };
+    if (const Point *point{boost::get<Point>(&seam)}) {
+        add(*point);
+    } else {
+        const Scarf::Scarf &scarf{boost::get<Scarf::Scarf>(seam)};
+        add(scarf.start_point);
+        add(scarf.end_point);
+    }
+    return starts;
+}
+
+bool touch(const Starts &first, const Starts &second)
+{
+    for (const Start &a : first)
+        for (const Start &b : second)
+            if (a.z_low < b.z_high - EPSILON && a.z_high > b.z_low + EPSILON &&
+                (a.point - b.point).norm() < start_together * (a.width + b.width) / 2.)
+                return true;
+    return false;
+}
+
+struct PlannedLoop
+{
+    const ExtrusionLoop *loop;
+    boost::variant<Point, Scarf::Scarf> seam;
+    Starts starts;
+};
+
+// What the levels of one layer give.
+struct LayerPlan
+{
+    // Main pass and external sub-layers.
+    std::vector<PlannedLoop> loops;
+    // The combined loops of the layers above which reach into this layer. Their seams are planned there.
+    std::vector<const ExtrusionLoop *> upper_loops;
+    bool on_overhang{}, on_blocker{}, hole_choice_conflict{};
+};
+
+// Judges a start which the plan moved by its path and by the closest point of the perimeters of the method's
+// seams. Only those know the painting.
+void judge_moved_start(
+    LayerPlan &layer_plan, const Start &start, const std::vector<const Perimeters::Perimeter *> &perimeters
+)
+{
+    layer_plan.on_overhang = layer_plan.on_overhang || start.bridge;
+
+    const Perimeters::Perimeter *closest{nullptr};
+    Perimeters::PointOnPerimeter at;
+    double closest_distance{std::numeric_limits<double>::max()};
+    for (const Perimeters::Perimeter *perimeter : perimeters) {
+        const Perimeters::PointOnPerimeter candidate{
+            Perimeters::project_point_to_perimeter(start.point, *perimeter)};
+        const double distance{(candidate.position - start.point).squaredNorm()};
+        if (distance < closest_distance) {
+            closest = perimeter;
+            at = candidate;
+            closest_distance = distance;
+        }
+    }
+    if (closest == nullptr)
+        return;
+
+    // A point on an edge is on an overhang or blocked when both ends of the edge are.
+    const std::vector<Perimeters::PointClassification> &classes{closest->point_classifications};
+    layer_plan.on_overhang = layer_plan.on_overhang ||
+        (classes[at.previous_index] == Perimeters::PointClassification::overhang &&
+         classes[at.next_index] == Perimeters::PointClassification::overhang);
+    layer_plan.on_blocker = layer_plan.on_blocker ||
+        (closest->point_types[at.previous_index] == Perimeters::PointType::blocker &&
+         closest->point_types[at.next_index] == Perimeters::PointType::blocker);
+}
 
 // Appends the seams of one level.
 void plan_one_level(
-    LayerSeams &seams,
+    LayerPlan &layer_plan,
     const Level &level,
     const std::size_t layer_index,
     const double z_low,
@@ -243,6 +336,7 @@ void plan_one_level(
 {
     std::map<std::size_t, ExternalSeam> externals;
     std::map<std::size_t, boost::variant<Point, Scarf::Scarf>> method_seams;
+    std::vector<const Perimeters::Perimeter *> perimeters;
     for (std::size_t i{0}; i < level.beads.size(); ++i) {
         const Bead &bead{level.beads[i]};
         if (!bead.external || bead.loop == nullptr || !bead.on_this_layer)
@@ -250,24 +344,84 @@ void plan_one_level(
         if (std::optional<MethodSeam> method{
                 callbacks.method_seam(layer_index, bead, *level.regions[i], sub_pass)}) {
             externals.emplace(i, ExternalSeam{method->place, method->painted});
+            if (method->perimeter != nullptr && !method->perimeter->positions.empty())
+                perimeters.push_back(method->perimeter);
             method_seams.emplace(i, std::move(method->seam));
         }
     }
 
     const LevelPlan plan{plan_level(level.beads, externals, z_low, z_high, settings)};
+    layer_plan.hole_choice_conflict = layer_plan.hole_choice_conflict || plan.hole_choice_conflict;
 
     for (const Placement &placement : plan.placements) {
         const Bead &bead{level.beads[placement.bead]};
         // The internals of a sub-layer are printed on the main pass.
         if (sub_pass && !bead.external)
             continue;
-        seams.emplace_back(
-            bead.loop,
+        boost::variant<Point, Scarf::Scarf> seam{
             placement.keep_method_seam ?
                 std::move(method_seams.at(placement.bead)) :
-                callbacks.finalize(layer_index, bead, *level.regions[placement.bead], placement.at)
-        );
+                callbacks.finalize(layer_index, bead, *level.regions[placement.bead], placement.at)};
+        const Starts starts{starts_of(bead, seam)};
+        if (!placement.keep_method_seam)
+            for (const Start &start : starts)
+                judge_moved_start(layer_plan, start, perimeters);
+        layer_plan.loops.push_back({bead.loop, std::move(seam), starts});
     }
+}
+
+using StartsByLoop = std::unordered_map<const ExtrusionLoop *, const Starts *>;
+
+// True when two loops printed in the layer start together. Two combined loops from above are compared on
+// their own layer.
+bool starts_together(const LayerPlan &layer_plan, const StartsByLoop &starts_by_loop)
+{
+    for (std::size_t i{0}; i < layer_plan.loops.size(); ++i) {
+        const Starts &starts{layer_plan.loops[i].starts};
+        for (std::size_t j{i + 1}; j < layer_plan.loops.size(); ++j)
+            if (touch(starts, layer_plan.loops[j].starts))
+                return true;
+        for (const ExtrusionLoop *loop : layer_plan.upper_loops) {
+            // A loop without a place has no known start.
+            const auto upper{starts_by_loop.find(loop)};
+            if (upper != starts_by_loop.end() && touch(starts, *upper->second))
+                return true;
+        }
+    }
+    return false;
+}
+
+Report make_report(
+    const PrintObject &print_object,
+    const std::vector<LayerPlan> &layer_plans,
+    const std::function<void()> &throw_if_canceled
+)
+{
+    StartsByLoop starts_by_loop;
+    for (const LayerPlan &layer_plan : layer_plans)
+        for (const PlannedLoop &planned : layer_plan.loops)
+            starts_by_loop.emplace(planned.loop, &planned.starts);
+
+    Report report;
+    // Layers are visited from the bottom: the first one counted gives the height.
+    const auto count = [](std::size_t &layers, double &first_z, const double z) {
+        if (layers++ == 0)
+            first_z = z;
+    };
+    for (std::size_t i{0}; i < layer_plans.size(); ++i) {
+        throw_if_canceled();
+        const LayerPlan &layer_plan{layer_plans[i]};
+        const double z{print_object.layers()[i]->print_z};
+        if (starts_together(layer_plan, starts_by_loop))
+            count(report.layers_touching, report.first_touching_z, z);
+        if (layer_plan.on_overhang)
+            count(report.layers_on_overhang, report.first_overhang_z, z);
+        if (layer_plan.on_blocker)
+            count(report.layers_on_blocker, report.first_blocker_z, z);
+        if (layer_plan.hole_choice_conflict)
+            ++report.layers_hole_choice;
+    }
+    return report;
 }
 
 } // namespace
@@ -276,11 +430,12 @@ SeamTable plan_object(
     const PrintObject &print_object,
     const Settings &settings,
     const Callbacks &callbacks,
-    const std::function<void()> &throw_if_canceled
+    const std::function<void()> &throw_if_canceled,
+    Report *report
 )
 {
     const bool prefer_clockwise{print_object.print()->config().prefer_clockwise_movements.value};
-    std::vector<LayerSeams> seams_per_layer(print_object.layer_count());
+    std::vector<LayerPlan> layer_plans(print_object.layer_count());
 
     tbb::parallel_for(
         tbb::blocked_range<std::size_t>(0, print_object.layer_count()),
@@ -289,8 +444,11 @@ SeamTable plan_object(
                 throw_if_canceled();
                 const Layer &layer{*print_object.layers()[i]};
                 const Level main{main_level(print_object, i, prefer_clockwise)};
+                for (const Bead &bead : main.beads)
+                    if (!bead.on_this_layer && bead.loop != nullptr)
+                        layer_plans[i].upper_loops.push_back(bead.loop);
                 plan_one_level(
-                    seams_per_layer[i], main, i, layer.print_z - layer.height, layer.print_z, std::nullopt,
+                    layer_plans[i], main, i, layer.print_z - layer.height, layer.print_z, std::nullopt,
                     settings, callbacks
                 );
 
@@ -300,7 +458,7 @@ SeamTable plan_object(
                         continue;
                     const double z_high{sub_pass_top(layer, pass)};
                     plan_one_level(
-                        seams_per_layer[i], level, i, z_high - layer.height / double(layer.external_resolution()),
+                        layer_plans[i], level, i, z_high - layer.height / double(layer.external_resolution()),
                         z_high, pass, settings, callbacks
                     );
                 }
@@ -308,10 +466,13 @@ SeamTable plan_object(
         }
     );
 
+    if (report != nullptr)
+        *report = make_report(print_object, layer_plans, throw_if_canceled);
+
     SeamTable table;
-    for (LayerSeams &seams : seams_per_layer)
-        for (auto &[loop, seam] : seams)
-            table.emplace(loop, std::move(seam));
+    for (LayerPlan &layer_plan : layer_plans)
+        for (PlannedLoop &planned : layer_plan.loops)
+            table.emplace(planned.loop, std::move(planned.seam));
     return table;
 }
 
