@@ -170,6 +170,26 @@ TEST_CASE("Routes fallback: only an overhang speed or fan that acts refuses a wa
     }
 }
 
+TEST_CASE("Routes fallback: an overhang slowdown below 5 percent of the route speed refuses nothing",
+          "[Routes][Fallback]")
+{
+    // The external of the 45 degree cone lies far enough out to be printed at the overhang speed itself
+    // when all four of them are equal. The route speed is that of the external, 30 mm/s: 28.6 is 4.7 %
+    // slower, 28.4 is 5.3 % slower.
+    const auto speeds = [](const std::string &value) {
+        return with(speed_on, {{"overhang_speed_0", value}, {"overhang_speed_1", value},
+                               {"overhang_speed_2", value}, {"overhang_speed_3", value}});
+    };
+    for (const std::string generator : {"classic", "arachne"}) {
+        INFO(generator);
+        const Items base{{"perimeter_generator", generator}};
+        check_all_routed(*process(with(base, speeds("28.6")), cone(45.)));
+        check_all_refused(*process(with(base, speeds("28.4")), cone(45.)), Reason::Overhang);
+        // The fan has no such allowance: with it raised, the small slowdown does not help.
+        check_all_refused(*process(with(with(base, speeds("28.6")), fan_on), cone(45.)), Reason::Overhang);
+    }
+}
+
 TEST_CASE("Routes fallback: an external centre line outside the layer below", "[Routes][Fallback]")
 {
     for (const std::string generator : {"classic", "arachne"}) {
