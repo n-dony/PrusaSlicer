@@ -321,6 +321,14 @@ WallSearch find_walls(const ExtrusionEntityCollection &island, const double laye
         for (LoopData &loop : loops)
             if (loop.external && !loop.used && loop.loop->is_clockwise() == hole_side)
                 add_wall(chain_from(loop, loops), loops, search);
+    // Only now is it known which loops no chain has taken.
+    for (Wall &wall : search.walls) {
+        const auto innermost{std::find_if(loops.begin(), loops.end(),
+            [&wall](const LoopData &loop) { return loop.loop == wall.loops.front(); })};
+        wall.inner_left_out = std::any_of(loops.begin(), loops.end(), [&innermost](const LoopData &other) {
+            return !other.used && !other.external && is_near(*innermost, other);
+        });
+    }
     return search;
 }
 

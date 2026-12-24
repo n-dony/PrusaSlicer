@@ -16,6 +16,8 @@
 #include "libslic3r/Flow.hpp"
 #include "libslic3r/GCode/RouteGeometry.hpp"
 #include "libslic3r/GCode/RouteOneCrossing.hpp"
+#include "libslic3r/GCode/RouteProtection.hpp"
+#include "libslic3r/Tesselate.hpp"
 #include "libslic3r/libslic3r.h"
 
 #include "route_fixtures.hpp"
@@ -49,6 +51,16 @@ double distance(const double a, const double b)
 Request request(const std::size_t loops)
 {
     return {std::vector<double>(loops, Length), Length / 2., {LinkLength, Overlap, 3., 0., 12.}};
+}
+
+// A thin wall with all loops as long as the external.
+Request thin_request(const std::size_t internals, const double offset, const HoleSeam holes,
+                     const std::optional<double> painted = std::nullopt)
+{
+    Request asked{request(internals + 2)};
+    asked.offset = offset;
+    asked.thin = ThinWall{holes, painted};
+    return asked;
 }
 
 bool is_same(const Plan &a, const Plan &b)
@@ -107,13 +119,14 @@ struct Wall3
     Built built;
 };
 
-Wall3 built_wall(std::vector<LoopLine> loops, const double offset_fraction, const double overlap, const double seam_arc)
+Wall3 built_wall(std::vector<LoopLine> loops, const double offset_fraction, const double overlap, const double seam_arc,
+                 const std::optional<ThinWall> thin = std::nullopt)
 {
     Wall3 wall{std::move(loops), {}, {}, {LinkLength, overlap, 3., 0., 12.}, {}};
     for (const LoopLine &loop : wall.loops)
         wall.lengths.push_back(loop.arc.back());
     const PlanResult planned{
-        one_crossing({wall.lengths, offset_fraction * wall.lengths.back(), wall.shape})};
+        one_crossing({wall.lengths, offset_fraction * wall.lengths.back(), wall.shape, thin})};
     REQUIRE(planned.plan.has_value());
     wall.plan = *planned.plan;
     const std::optional<Built> built{build(wall.loops, wall.plan, wall.shape, seam_arc)};
@@ -150,18 +163,18 @@ std::vector<Pass> passes_at(
 
 // Across the wall, at the place of the two end ramps, the beads of all passes lie side by side and fill
 // the loops from `low` to `high` (the outer faces of the two outermost internals), neither over each
-// other nor apart. Taken at the middle of each segment of the start ramp, where its flow holds.
+// other nor apart. Taken in the middle of each segment of the start ramp, where its flow holds.
 void check_ramps_fill(
     const Wall3 &wall, const std::function<double(const Vec2d &)> &radius, const double low, const double high,
-    const double tolerance)
+    const double tolerance, const std::size_t beads)
 {
     const double length{wall.lengths.back()};
     const double half{on_external(LinkLength, length, wall.lengths[wall.lengths.size() - 3],
         wall.lengths[wall.lengths.size() - 2]) / 2.};
-    const std::size_t loops{wall.lengths.size()};
     std::size_t places{0};
     for (std::size_t i = 1; wall.built.samples[i].t <= wall.plan.start + half + 1e-9; ++i) {
-        const double t{(wall.built.samples[i - 1].t + wall.built.samples[i].t) / 2.};
+        // Beside the middle of the segment: exactly there, a pass of another lap can have one of its points.
+        const double t{wall.built.samples[i - 1].t + 0.49 * (wall.built.samples[i].t - wall.built.samples[i - 1].t)};
         const std::vector<Pass> passes{passes_at(wall, t, radius)};
         INFO("t " << t);
         // The external is there as well: it is not between low and high.
@@ -169,7 +182,7 @@ void check_ramps_fill(
         std::copy_if(passes.begin(), passes.end(), std::back_inserter(inner), [&](const Pass &pass) {
             return pass.radius > low - tolerance && pass.radius < high + tolerance;
         });
-        REQUIRE(inner.size() == loops);
+        REQUIRE(inner.size() == beads);
         double face{low};
         for (const Pass &pass : inner) {
             CHECK(std::abs(pass.radius - pass.flow * bead_spacing() / 2. - face) <= tolerance);
@@ -309,6 +322,225 @@ TEST_CASE("one_crossing refuses what does not fit and moves nothing", "[Routes][
     CHECK(one_crossing(small).refusal == Refusal::NoRoom);
 }
 
+TEST_CASE("one_crossing on a thin wall: both externals joined, the internals by links at the offset",
+    "[Routes][OneCrossing]")
+{
+    for (const double offset : {0.5 * Length, 0.25 * Length, 0.1 * Length, 40., 0.75 * Length})
+        for (const HoleSeam holes : {HoleSeam::Alternate, HoleSeam::SameAsOuter, HoleSeam::Opposite})
+            for (std::size_t internals = 1; internals <= 4; ++internals) {
+                INFO("internals " << internals << ", offset " << offset << ", holes " << int(holes));
+                const Request asked{thin_request(internals, offset, holes)};
+                const std::size_t loops{internals + 2};
+                const PlanResult result{one_crossing(asked)};
+                if (internals == 1) {
+                    // There is no parallel link: the plan of Half loops.
+                    const PlanResult half{half_loops(asked)};
+                    CHECK(result.refusal == half.refusal);
+                    REQUIRE(result.plan.has_value() == half.plan.has_value());
+                    if (result.plan)
+                        CHECK(is_same(*result.plan, *half.plan));
+                    continue;
+                }
+                const double place{holes == HoleSeam::Alternate ? (internals % 2 == 1 ? offset : 0.) :
+                                   holes == HoleSeam::SameAsOuter ? 0. : Length / 2.};
+                // On the internal beside the hole the joint and the parallel link must not meet.
+                const bool fits{distance(place, offset) >= Overlap / 2. + LinkLength};
+                CHECK(result.plan.has_value() == fits);
+                CHECK(result.refusal == (fits ? Refusal::None : Refusal::NoRoom));
+                if (!result.plan)
+                    continue;
+                const Plan &plan{*result.plan};
+
+                std::string why;
+                const bool valid{is_valid(plan, asked, &why)};
+                INFO(why);
+                CHECK(valid);
+                // From the internal beside the contour to that beside the hole, both ends at the offset.
+                CHECK(plan.first_loop == internals);
+                CHECK(plan.end_ramps);
+                CHECK(distance(plan.start, offset) < 1e-9);
+                CHECK(distance(plan.end, offset) < 1e-9);
+                CHECK(plan.end - plan.start == Approx(double(loops) * Length));
+
+                REQUIRE(plan.links.size() == internals + 3);
+                CHECK(plan.links[0].kind == LinkKind::Joint);
+                CHECK(plan.links[0].from == internals);
+                CHECK(plan.links[0].to == internals + 1);
+                CHECK(distance(plan.links[0].at + Overlap / 2., 0.) < 1e-9);
+                CHECK(plan.links[1].kind == LinkKind::Joint);
+                CHECK(plan.links[1].to == internals);
+                CHECK(plan.links[1].at - plan.links[0].at == Approx(Length + Overlap));
+                for (std::size_t i = 2; i <= internals; ++i) {
+                    INFO("link " << i);
+                    CHECK(plan.links[i].kind == LinkKind::Plain);
+                    CHECK(plan.links[i].from == internals + 2 - i);
+                    CHECK(plan.links[i].to == internals + 1 - i);
+                    CHECK(distance(plan.links[i].at, offset) < 1e-9);
+                }
+                const Link &onto{plan.links[internals + 1]}, &off{plan.links[internals + 2]};
+                CHECK(onto.kind == LinkKind::Joint);
+                CHECK(onto.from == 1);
+                CHECK(onto.to == 0);
+                CHECK(distance(onto.at + Overlap / 2., place) < 1e-9);
+                CHECK(off.kind == LinkKind::Joint);
+                CHECK(off.to == 1);
+                CHECK(off.at - onto.at == Approx(Length + Overlap));
+                // No lined-up opening.
+                CHECK(most_joined_pairs(plan, asked) < loops - 1);
+            }
+    CHECK(one_crossing(thin_request(0, Length / 2., HoleSeam::Alternate)).refusal == Refusal::TooFewLoops);
+}
+
+TEST_CASE("one_crossing on a thin wall refuses a hole joint at the offset and moves nothing",
+    "[Routes][OneCrossing]")
+{
+    const double offset{0.3 * Length};
+    const double needed{Overlap / 2. + LinkLength};
+    for (std::size_t internals = 2; internals <= 4; ++internals) {
+        INFO("internals " << internals);
+        for (const double away : {0., 3., needed - 0.001}) {
+            for (const double painted : {offset - away, offset + away}) {
+                INFO("painted " << painted);
+                CHECK(one_crossing(thin_request(internals, offset, HoleSeam::Alternate, painted)).refusal ==
+                      Refusal::NoRoom);
+            }
+        }
+        for (const double painted : {offset - needed - 0.001, offset + needed + 0.001, offset + Length / 2.}) {
+            INFO("painted " << painted);
+            const Request asked{thin_request(internals, offset, HoleSeam::Alternate, painted)};
+            const PlanResult result{one_crossing(asked)};
+            REQUIRE(result.plan.has_value());
+            CHECK(distance(result.plan->links[internals + 1].at + Overlap / 2., painted) < 1e-9);
+            std::string why;
+            const bool valid{is_valid(*result.plan, asked, &why)};
+            INFO(why);
+            CHECK(valid);
+        }
+        // The joint of the contour's external needs the same room.
+        for (const double near : {0., needed - 0.001, Length - needed + 0.001})
+            CHECK(one_crossing(thin_request(internals, near, HoleSeam::Opposite)).refusal == Refusal::NoRoom);
+    }
+
+    // The hole's loops are shorter: each link is measured between its own two loops.
+    const std::vector<double> lengths{2. * PI * 3.8, 2. * PI * 4.2, 2. * PI * 4.6, 2. * PI * 5.};
+    const double length{lengths.back()};
+    const double room{on_external(Overlap, length, lengths[0], lengths[1]) / 2. +
+        on_external(LinkLength, length, lengths[0], lengths[1]) / 2. +
+        on_external(LinkLength, length, lengths[1], lengths[2]) / 2.};
+    Request small{lengths, length / 2., {LinkLength, Overlap, 3., 0., 12.}, ThinWall{}};
+    small.thin->painted = length / 2. + room + 0.001;
+    CHECK(one_crossing(small).plan.has_value());
+    small.thin->painted = length / 2. + room - 0.001;
+    CHECK(one_crossing(small).refusal == Refusal::NoRoom);
+}
+
+TEST_CASE("One crossing on a thin wall: the path holds its loops and its end ramps fill the gaps",
+    "[Routes][OneCrossing]")
+{
+    const double s{bead_spacing()};
+    const auto round = [](const Vec2d &point) { return point.norm(); };
+    for (const std::size_t internals : {2, 3, 4}) {
+        INFO("internals " << internals);
+        // Both externals counter-clockwise, as the planner turns them; the hole's is the innermost.
+        std::vector<LoopLine> loops;
+        for (std::size_t i = 0; i < internals + 2; ++i)
+            loops.push_back(circle(10. - double(internals + 1 - i) * s, false));
+        const ThinWall thin{HoleSeam::SameAsOuter};
+        const Wall3 wall{built_wall(loops, 0.5, 3.75, 0., thin)};
+
+        const double outer_internal{10. - s}, inner_internal{10. - double(internals) * s};
+        check_ramps_fill(wall, round, inner_internal - s / 2., outer_internal + s / 2., 0.02, internals + 1);
+        const std::vector<Sample> &samples{wall.built.samples};
+        CHECK(samples.front().loop == internals);
+        CHECK(samples.back().loop == 1);
+        // Towards the contour's external at the start, towards the hole's at the end.
+        CHECK(samples.front().point.norm() == Approx(outer_internal + s / 2.).margin(0.002));
+        CHECK(samples.back().point.norm() == Approx(inner_internal - s / 2.).margin(0.002));
+
+        double own{0.};
+        for (const double length : wall.lengths)
+            own += length * bead_section();
+        CHECK(volume_of(built_wall(loops, 0.5, 0., 0., thin).built.samples) == Approx(own).epsilon(0.005));
+    }
+}
+
+namespace {
+
+// A ring of 10 mm outer radius and 2 mm height.
+TriangleMesh thin_ring(const double inner_radius)
+{
+    const auto circle_of = [](const double radius, const bool clockwise) {
+        Polygon result;
+        for (int i = 0; i < 180; ++i) {
+            const double angle{(clockwise ? -2. : 2.) * PI * i / 180};
+            result.points.emplace_back(Point::new_scale(radius * std::cos(angle), radius * std::sin(angle)));
+        }
+        return result;
+    };
+    ExPolygon shape;
+    shape.contour = circle_of(10., false);
+    shape.holes = {circle_of(inner_radius, true)};
+
+    constexpr double height{2.};
+    indexed_triangle_set its;
+    const auto add_triangles = [&its](const std::vector<Vec3d> &vertices) {
+        for (std::size_t i = 0; i + 2 < vertices.size(); i += 3) {
+            const int first{int(its.vertices.size())};
+            for (std::size_t k = 0; k < 3; ++k)
+                its.vertices.emplace_back(vertices[i + k].cast<float>());
+            its.indices.emplace_back(first, first + 1, first + 2);
+        }
+    };
+    add_triangles(triangulate_expolygon_3d(shape, height, NORMALS_UP));
+    add_triangles(triangulate_expolygon_3d(shape, 0., NORMALS_DOWN));
+    its_merge(its, wall_strip(shape.contour, 0., height));
+    its_merge(its, wall_strip(shape.holes.front(), 0., height));
+    its_merge_vertices(its);
+    return TriangleMesh{its};
+}
+
+} // namespace
+
+TEST_CASE("One crossing G-code: a thin wall is one unbroken extrusion", "[Routes][OneCrossing]")
+{
+    struct Ring
+    {
+        double thickness;
+        const char *generator, *holes;
+        std::size_t loops;
+    };
+    for (const Ring &ring : {Ring{1.3, "arachne", "alternate", 3}, Ring{1.7, "classic", "alternate", 4},
+             Ring{1.7, "arachne", "alternate", 4}, Ring{2.1, "arachne", "same", 5},
+             Ring{2.5, "classic", "alternate", 6}, Ring{2.5, "arachne", "alternate", 6}}) {
+        INFO(ring.thickness << " mm, " << ring.generator);
+        const auto sliced{slice_mesh(config_with({
+            {"continuous_route", "one_crossing"},
+            {"perimeter_generator", ring.generator},
+            {"internal_seam_offset_holes", ring.holes},
+        }), thin_ring(10. - ring.thickness))};
+        const Planned planned{sliced->print};
+        const std::vector<GcodeLine> lines{parse(sliced->gcode)};
+        const std::vector<Vec2d> centres{centres_of(sliced->print)};
+        const std::size_t layers{sliced->print.objects().front()->layers().size()};
+        for (std::size_t layer = 1; layer < layers; ++layer) {
+            INFO("layer " << layer);
+            const Route *route{route_of(sliced->print, planned.planner, layer)};
+            REQUIRE(route != nullptr);
+            CHECK(route->members.size() == ring.loops);
+            const WallRange range{wall_ranges(lines, int(layer), centres).front()};
+            REQUIRE_FALSE(range.empty);
+            const Breaks breaks{breaks_in(lines, range)};
+            CHECK(breaks.travels == 0);
+            CHECK(breaks.retractions == 0);
+            CHECK(breaks.accelerations == 0);
+            CHECK(breaks.temperatures == 0);
+            CHECK(breaks.speed_changes == 0);
+            CHECK(extruded_volume(lines, range, sliced->config) ==
+                  Approx(RouteTest::volume_of(*route)).epsilon(0.005));
+        }
+    }
+}
+
 TEST_CASE("One crossing: the end ramps fill what the links leave free", "[Routes][OneCrossing]")
 {
     const double s{bead_spacing()};
@@ -325,7 +557,7 @@ TEST_CASE("One crossing: the end ramps fill what the links leave free", "[Routes
             const double inner{25. + (hole ? 1. : -1.) * double(count - 1) * s};
             const double beside{25. + (hole ? s : -s)};
             const double low{std::min(inner, beside) - s / 2.}, high{std::max(inner, beside) + s / 2.};
-            check_ramps_fill(wall, round, low, high, count == 3 ? 0.003 : 0.02);
+            check_ramps_fill(wall, round, low, high, count == 3 ? 0.003 : 0.02, count);
 
             // The path starts half a spacing from the loop beside the external, towards it, and ends
             // half a spacing inside the innermost one: the side its link leaves free.

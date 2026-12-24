@@ -63,6 +63,8 @@ std::string reason_text(const Reason reason)
     case Reason::NearbyMaterial:
         return _u8L("Finished material is too close for the lowered nozzle on %1% layer(s), "
                     "first at height %2% mm.");
+    case Reason::OuterOnly:
+        return _u8L("Only the outer perimeters are in the route on %1% layer(s), first at height %2% mm.");
     }
     return {};
 }
@@ -85,6 +87,10 @@ std::string advice_text(const Reason reason, const WarningSettings &settings)
         if (settings.holes == isohSame)
             text += " " + _u8L("On a thin wall, 'Same as outer' needs room for both joints: use Alternate or "
                                "Opposite for 'Internal seam offset: holes'.");
+        // With two internals or more the links between them are at the offset, and so can be the hole's joint.
+        else if (settings.route == ContinuousRoute::OneCrossing)
+            text += " " + _u8L("On a thin wall with two internal perimeters or more, One crossing needs the hole's "
+                               "joint away from the offset: try 'Same as outer' for 'Internal seam offset: holes'.");
         return text;
     }
     case Reason::Corner:
@@ -109,6 +115,8 @@ std::string advice_text(const Reason reason, const WarningSettings &settings)
         return _u8L("Use a thicker layer.");
     case Reason::NearbyMaterial:
         return _u8L("Move support, skirt, brim, the wipe tower and other objects further from the wall.");
+    case Reason::OuterOnly:
+        return _u8L("Those further in do not follow them all the way round and are printed as usual.");
     case Reason::NotNested:
     case Reason::Overhang:
     case Reason::FuzzySkin: return {};
@@ -121,6 +129,9 @@ std::string advice_text(const Reason reason, const WarningSettings &settings)
 std::string warning_text(const std::string &object_name, const Report &report, const WarningSettings &settings)
 {
     const std::string name{Slic3r::format(_u8L("Object name: %1%"), object_name)};
+    // The planner leaves the whole print alone then and reports nothing.
+    if (settings.spiral_vase)
+        return name + "\n" + _u8L("Continuous route: 'Spiral vase' is on. All walls are printed normally.");
     // Nothing that the report may hold would help while the route cannot be chosen at all.
     if (const std::string not_built{not_built_line(settings.route)}; !not_built.empty())
         return name + "\n" + not_built;
@@ -169,7 +180,7 @@ std::vector<std::string> route_warnings(const Print &print, const Planner &plann
         std::string text{warning_text(
             object->model_object()->name,
             report == planner.reports().end() ? Report{} : report->second,
-            {route, object_config.internal_seam_offset_holes.value, pressure_equalizer}
+            {route, object_config.internal_seam_offset_holes.value, pressure_equalizer, config.spiral_vase.value}
         )};
         if (!text.empty())
             result.push_back(std::move(text));
