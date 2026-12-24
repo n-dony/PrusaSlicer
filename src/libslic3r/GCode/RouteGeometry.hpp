@@ -71,10 +71,14 @@ double crossing_flow(double u, const Shape &shape);
 // end): the two beads lie side by side and their flows add up. Without such a link nothing is returned.
 // Half height (a plan of half_height()): the path on the lower and upper level has half beads, at half the
 // layer height and at the full one; its end ramps share their places with the links onto and off the
-// external. The link onto the external ends at its place in the plan. There the external climbs from half
-// to full height on a straight ramp of shape.ramp mm, its flow rising with it, laps at full height and
-// fades over its own ramp. The ramp and the fade are cut at the same places, in segments of about 1 mm
-// (FINDING-15), so that the two add up to one bead. shape.overlap is not used.
+// external. The link onto the external ends at its place in the plan; on a wall without a corner there it
+// may miss that place by spacing x CornerAngle / 2, as on a hole no link ends everywhere. There the
+// external climbs from half to full height on a straight ramp of shape.ramp mm, its flow rising with it,
+// laps at full height and fades over its own ramp. The ramp and the fade are cut at the same places, in
+// segments of about 1 mm (FINDING-15), so that the two add up to one bead. shape.overlap is not used on
+// that external.
+// A thin wall in Half height also has a joint on the hole's external, loop 0, from the upper level: its
+// links and the external are at full height without a ramp, faded by joint_flows() over shape.overlap.
 std::optional<Built> build(
     const std::vector<LoopLine> &loops, const Plan &plan, const Shape &shape, double reference_t0
 );

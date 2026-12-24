@@ -3485,6 +3485,8 @@ void PrintConfigDef::init_fff_params()
                      "perimeters follow one another at the offset. With two perimeters it is the same as Half loops.\n"
                      "Half height: the internal perimeters in the lower half of the layer, a ramp up, the external "
                      "perimeter in one pass of full height, the internal perimeters in the upper half, then infill. "
+                     "On a thin wall with two visible sides, the hole's external perimeter is printed in full height "
+                     "on the way through the upper half. "
                      "The nozzle goes below the layer height, so check your 'Nozzle flat diameter' first. On a printer "
                      "with several nozzles fixed on one head, the idle nozzle is lowered too and nothing checks that "
                      "it clears the print.\n"
@@ -3498,9 +3500,8 @@ void PrintConfigDef::init_fff_params()
                      "route. Half height also needs half a layer at or above the minimum layer height, perimeters "
                      "printed before infill and by the same extruder, and free space around the wall: support, skirt, "
                      "brim, the wipe tower, gap fill, other walls and other objects must stay half the nozzle flat "
-                     "diameter, half their line width and 0.1 mm away from the lowered nozzle. It does not take thin "
-                     "walls with two visible sides, nor layers printed at the height of a two-pass bridge. What "
-                     "custom G-code extrudes is not checked.\n"
+                     "diameter, half their line width and 0.1 mm away from the lowered nozzle. It does not take layers "
+                     "printed at the height of a two-pass bridge. What custom G-code extrudes is not checked.\n"
                      "Gap fill and open perimeters are printed as usual, outside the route. A warning gives the reason "
                      "when a wall is printed normally; the first layer and single perimeters are not reported.\n"
                      "Inside a route the speed is the lowest of its perimeter speeds, lowered further for bends and, "
@@ -3551,7 +3552,8 @@ void PrintConfigDef::init_fff_params()
     def->category = L("Layers and Perimeters");
     def->tooltip = L("Length over which the path runs over its own start on the external perimeter, as a percentage of "
                      "the link length. A longer overlap leaves a longer hollow behind the outer joint. In Half "
-                     "height the ramp takes the overlap's place on the external perimeter of the contour.");
+                     "height the ramp takes the overlap's place on the external perimeter of the contour; the hole "
+                     "of a thin wall keeps the overlap.");
     def->sidetext = L("%");
     def->min = 0;
     def->max = 100;

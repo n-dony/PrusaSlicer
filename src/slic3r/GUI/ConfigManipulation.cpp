@@ -337,7 +337,7 @@ void ConfigManipulation::toggle_print_fff_options(DynamicPrintConfig* config)
         const ContinuousRoute route   = config->opt_enum<ContinuousRoute>("continuous_route");
         const bool          route_on  = can_route && route != ContinuousRoute::Off;
         toggle_field("continuous_route", can_route);
-        // The overlap stays enabled in Half height: thin walls will use it for the hole's joint.
+        // The overlap stays enabled in Half height: thin walls use it for the hole's joint.
         for (auto el : { "continuous_route_protection", "continuous_route_link_length", "continuous_route_overlap",
                          "continuous_route_steepness" })
             toggle_field(el, route_on);
