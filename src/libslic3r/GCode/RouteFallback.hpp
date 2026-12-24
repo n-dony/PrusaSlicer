@@ -18,7 +18,7 @@ namespace Slic3r::GCode::Routes {
 
 // Why a wall or an object is printed normally. RoutePlanner counts them and RouteWarnings names them.
 enum class Reason {
-    NoOffset, NearestSeam, BadValue, TwoExternalsOnly, NotNested, Overhang, NoRoom, Corner, StrictNotMet,
+    NoOffset, BadValue, TwoExternalsOnly, NotNested, Overhang, NoRoom, Corner, StrictNotMet,
     Combined, SubLayers, FuzzySkin, InfillFirst, HalfTooThin, NearbyMaterial
 };
 
