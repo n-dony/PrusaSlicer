@@ -679,7 +679,7 @@ std::vector<ExtruderExtrusions> get_extrusions(
 std::optional<FirstPoint> get_first_point(const SmoothPath &path) {
     for (const SmoothPathElement & element : path) {
         if (!element.path.empty()) {
-            return FirstPoint{element.path.front(), element.path_attributes.height};
+            return FirstPoint{element.path.front()};
         }
     }
     return std::nullopt;
