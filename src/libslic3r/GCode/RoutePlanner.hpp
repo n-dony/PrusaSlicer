@@ -12,6 +12,7 @@
 
 #include "libslic3r/ExtrusionEntity.hpp"
 #include "libslic3r/GCode/RouteFallback.hpp"
+#include "libslic3r/GCode/RouteGeometry.hpp"
 #include "libslic3r/GCode/SmoothPath.hpp"
 #include "libslic3r/Print.hpp"
 
@@ -28,9 +29,11 @@ struct Route
     const ExtrusionLoop *carrier;
     SmoothPath path;
     double max_mm3_per_mm, tightest_bend;
-    // The steepest climb of the path, mm of Z per mm of path: what the speed has to respect for the Z
-    // jerk. 0: it stays at one height.
+    // The steepest climb of the path, mm of Z per mm of path: what the speed on the ramp has to respect for
+    // the Z jerk. 0: it stays at one height.
     double steepest_rise{0.};
+    // [i]: what limits the speed of path[i], a link or the ramp (STEP-35). Empty: nothing limits any.
+    std::vector<Limit> limits{};
 };
 
 // What the planner and the export counted in one object. The warnings of STEP-18 (RouteWarnings) read

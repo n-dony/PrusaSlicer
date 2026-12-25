@@ -17,8 +17,9 @@ namespace Slic3r::GCode::Routes {
 // are the middles of the fades, each as long as the link onto and off the external.
 // A thin wall: the internals are the loops between the two externals, and the reference external is the
 // contour's. In the upper half only, at the innermost internal, the path goes onto the hole's external,
-// which it prints at full height as a joint with an overlap and without a ramp, centred on
-// hole_joint_place(), and back. So nothing is laid below the height of the layer after it.
+// which it prints at full height as a joint without a ramp and back: the two links cross, both centred on
+// hole_joint_place() (shape.overlap is not read by either Half height). So nothing is laid below the height
+// of the layer after it.
 // NoRoom if two links and the ramp do not fit into half a lap; else as below. Nothing is moved.
 
 // Half height (route B of the prototype, variant b1): every internal is printed whole. The path starts on

@@ -318,12 +318,13 @@ private:
         const Point &first_point,
         const bool first_layer
     );
-    // The speed (mm/s) and the acceleration (0: none is sent) of a whole continuous route.
+    // The speeds (mm/s) of a continuous route, one for each element of its path, and its acceleration (0:
+    // none is sent).
     struct RouteMotion {
-        double   speed;
-        unsigned acceleration;
+        std::vector<double> speeds;
+        unsigned            acceleration;
     };
-    // `slowed`: the bends of the route (D27) or its ramp (Z jerk) lowered the speed.
+    // `slowed`: the bends of its links (D27) or its ramp (Z jerk) lowered the speed somewhere.
     RouteMotion route_motion(const GCode::Routes::Route &route, bool &slowed) const;
 
     std::string extrude_smooth_path(

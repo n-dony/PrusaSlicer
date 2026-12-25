@@ -7,6 +7,7 @@
 #include <cmath>
 #include <cstddef>
 #include <initializer_list>
+#include <limits>
 #include <memory>
 #include <sstream>
 #include <string>
@@ -304,6 +305,42 @@ inline std::string body_of(const std::string &gcode)
 {
     const std::size_t begin{gcode.find('\n') + 1};
     return gcode.substr(begin, gcode.find("; prusaslicer_config = begin") - begin);
+}
+
+// STEP-35: a route runs at one speed and is slowed only on its links and its ramp. `moves`: the end (in the
+// object) and the F of each extrusion of one wall, in print order. Returns how many of them end off the path of
+// `route`, or are not at the highest F of the wall although their part of the path is on no link and does not
+// climb.
+inline std::size_t slowed_off_limits(const std::vector<std::pair<Vec2d, double>> &moves, const Route &route)
+{
+    // The points of the path: whether the segment ending there may be slowed.
+    std::vector<std::pair<Vec2d, bool>> path;
+    for (std::size_t i = 0; i < route.path.size(); ++i) {
+        const bool limited{!route.limits.empty() &&
+            (route.limits[i].bend < std::numeric_limits<double>::infinity() || route.limits[i].climbs)};
+        for (std::size_t j = i == 0 ? 0 : 1; j < route.path[i].path.size(); ++j)
+            path.emplace_back(unscaled(route.path[i].path[j].point), limited);
+    }
+    double top{0.};
+    for (const auto &[point, f] : moves)
+        top = std::max(top, f);
+    std::size_t wrong{0}, next{1};
+    for (const auto &[point, f] : moves) {
+        std::size_t at{next};
+        while (at < path.size() && (path[at].first - point).norm() > 0.0015)
+            ++at;
+        if (at == path.size()) {
+            ++wrong;
+            continue;
+        }
+        // Several points of the path may have become one move: it may be slow if one of them may.
+        bool limited{false};
+        for (std::size_t k = next; k <= at; ++k)
+            limited = limited || path[k].second;
+        wrong += !limited && f < top - 0.01;
+        next = at + 1;
+    }
+    return wrong;
 }
 
 } // namespace RouteTest

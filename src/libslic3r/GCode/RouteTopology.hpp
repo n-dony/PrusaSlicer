@@ -86,7 +86,7 @@ double on_external(double distance, double external_length, double length_a, dou
 
 // Each loop is covered exactly once per level it is printed on (once at full height, or once in each
 // half); at a joint between full height passes the external is covered one lap plus the overlap and the
-// loop beside it one lap minus it (both Half heights on a thin wall: of its upper half, at the hole's external);
+// loop beside it one lap minus it (the hole's joint of a thin wall in both Half heights has no overlap);
 // in a plan with end ramps, the reference external reached from a lower half (both Half heights) is covered one
 // lap, the ramp and one link length. Each pair of neighbours is joined by a link, `at` increases strictly,
 // and the path ends at the wall coordinate where it began (not asked of a plan with end ramps). `why`

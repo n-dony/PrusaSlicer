@@ -38,6 +38,8 @@ constexpr int BendPoints{200};
 constexpr double ArcTolerance{1e-6};
 // mm: a joint link of Half height ends on its external this close to its place.
 constexpr double AnchorTolerance{1e-3};
+// Shares of the layer height: a segment that rises by more is on the ramp.
+constexpr double ClimbTolerance{1e-9};
 // An end ramp at a corner of the model goes on only with points this many times further forwards than
 // sideways (14 degrees off the loop at most).
 constexpr double CornerForward{4.};
@@ -543,6 +545,24 @@ struct Points
     }
 };
 
+// What merge_short() collects of a segment. Its bend is that of its longest part: a sliver of a link merged
+// into the straight side behind it must not slow that side, and the other way round.
+struct Span
+{
+    double length{0.}, volume{0.};
+    double longest{0.}, bend{std::numeric_limits<double>::infinity()};
+
+    void add(const Span &other)
+    {
+        length += other.length;
+        volume += other.volume;
+        if (other.longest > longest) {
+            longest = other.longest;
+            bend = other.bend;
+        }
+    }
+};
+
 // Merges the segments shorter than MinLinkStep in or next to a link with a neighbour, so that the
 // rounding of G-code cannot bend them into a kink. Of the two ends the one held less goes, two corners
 // both stay. The last point of an element of one height is held like a corner: a segment never takes the
@@ -551,16 +571,15 @@ std::vector<Sample> merge_short(const Points &points)
 {
     std::vector<Sample> samples{points.samples.front()};
     std::vector<Mark> marks{points.marks.front()};
-    std::vector<std::pair<double, double>> pieces{{0., 0.}}; // length and volume of the segment ending there
-    double length{0.}, volume{0.};                           // of the segment being made
+    std::vector<Span> pieces{{}}; // the segment ending there
+    Span span;                    // the segment being made
     for (std::size_t i = 1; i < points.samples.size(); ++i) {
         const Sample &sample{points.samples[i]};
         Mark mark{points.marks[i]};
         if (i + 1 < points.samples.size() && points.samples[i + 1].height != sample.height)
             mark.keep = Keep::Corner;
         const double step{(sample.point - points.samples[i - 1].point).norm()};
-        length += step;
-        volume += step * sample.section;
+        span.add({step, step * sample.section, step, sample.bend});
         bool dropped{false};
         while ((marks.back().link || mark.link) && (sample.point - samples.back().point).norm() < MinLinkStep) {
             if (mark.keep != Keep::Corner && mark.keep <= marks.back().keep) {
@@ -569,8 +588,7 @@ std::vector<Sample> merge_short(const Points &points)
             }
             if (marks.back().keep == Keep::Corner)
                 break;
-            length += pieces.back().first;
-            volume += pieces.back().second;
+            span.add(pieces.back());
             samples.pop_back();
             marks.pop_back();
             pieces.pop_back();
@@ -578,10 +596,11 @@ std::vector<Sample> merge_short(const Points &points)
         if (dropped)
             continue;
         samples.push_back(sample);
-        samples.back().section = volume / length;
+        samples.back().section = span.volume / span.length;
+        samples.back().bend = span.bend;
         marks.push_back(mark);
-        pieces.emplace_back(length, volume);
-        length = volume = 0.;
+        pieces.push_back(span);
+        span = {};
     }
     return samples;
 }
@@ -1066,14 +1085,12 @@ std::optional<Built> build(
         }
     }
 
-    // [i]: the joint onto loop i and off it, if it has an overlap to fade.
+    // [i]: the joint onto loop i and off it, if it has an overlap to fade. Half height has none: on the
+    // reference external the ramp takes the place of the overlap, and the links of the hole's joint cross.
     std::vector<std::optional<Joint>> joints(rings.size());
-    // In Half height the ramp takes the place of the overlap on the reference external; the hole's external
-    // of a thin wall keeps it.
-    for (auto entry{plan.links.begin()}; shape.overlap > 0. && entry != plan.links.end(); ++entry) {
+    for (auto entry{plan.links.begin()}; !halves && shape.overlap > 0. && entry != plan.links.end(); ++entry) {
         // The first link of a joint leads onto the external.
-        if (entry->kind != LinkKind::Joint || (halves && !is_hole_joint(*entry, loops.size())) ||
-            joints[entry->to] || joints[entry->from])
+        if (entry->kind != LinkKind::Joint || joints[entry->to] || joints[entry->from])
             continue;
         const auto exit{std::find_if(std::next(entry), plan.links.end(), [&entry](const Link &link) {
             return link.kind == LinkKind::Joint && link.from == entry->to && link.to == entry->from;
@@ -1179,11 +1196,10 @@ std::optional<Built> build(
         }
         // The level of the link itself: that of the internal it leaves or goes to.
         const Level on{link.level_after == Level::Full ? level : link.level_after};
-        // Half height, onto or off the hole's external: the link is at full height all along, and the flow
-        // goes from the half bead of the internal to the full one of the external.
+        // Half height, onto or off the hole's external: the link is at the height of the layer all along, and
+        // its bead is that of the wall it is on: half a bead on the internal, a full one on the external.
         const bool hole{halves && is_hole_joint(link, loops.size())};
         const Bead bead{bead_of(hole ? Level::Full : on)};
-        const auto height_of = [hole](const std::size_t of) { return hole && of != 0 ? bead_of(Level::Upper).height : 1.; };
         const bool leaves_external{
             halves && link.kind == LinkKind::Joint && !hole && on == Level::Upper};
 
@@ -1196,8 +1212,9 @@ std::optional<Built> build(
             joint = joined ? &*joined : nullptr;
         }
         const bool crosses{link.kind == LinkKind::Crossing ||
-            (link.kind == LinkKind::Joint && (!halves || hole) && !(shape.overlap > 0.))};
+            (link.kind == LinkKind::Joint && !halves && !(shape.overlap > 0.))};
         const bool walks_external{walked == (early ? link.to : link.from)};
+        const double bend{tightest_bend(way, rings[walked], shape.link, shape.steepness)};
 
         double u_before{0.};
         for (std::size_t i = 0; i < way.stations.size(); ++i) {
@@ -1208,10 +1225,18 @@ std::optional<Built> build(
             // The full flow goes from the bead of one loop to that of the other.
             const double middle{(u_before + u) / 2.};
             const double share{sigmoid(middle, shape.steepness)};
+            const bool left{middle >= 0.5};
             double section{
-                (1. - share) * source.attributes(on_source(step)).mm3_per_mm * height_of(link.from) +
-                share * target.attributes(on_target(step)).mm3_per_mm * height_of(link.to)};
-            if (joint != nullptr) {
+                (1. - share) * source.attributes(on_source(step)).mm3_per_mm +
+                share * target.attributes(on_target(step)).mm3_per_mm};
+            double height{bead.height};
+            if (hole) {
+                // No mixing and no thinning: the two links cross, and what one of them lacks on a wall the
+                // other has.
+                height = bead_of((left ? link.to : link.from) == 0 ? Level::Full : Level::Upper).height;
+                section = left ? target.attributes(on_target(step)).mm3_per_mm :
+                                 source.attributes(on_source(step)).mm3_per_mm;
+            } else if (joint != nullptr) {
                 const auto beside = [walks_external](const Station &at) { return walks_external ? at.walk : at.partner; };
                 const double before{beside(way.stations[i == 0 ? 0 : i - 1])};
                 section *= joint->flow(before + joint->external->shortest(before, beside(step)) / 2., early);
@@ -1221,15 +1246,14 @@ std::optional<Built> build(
                 // The external is printed in full where the link leaves it: the bead grows on its way in.
                 section = share * target.attributes(on_target(step)).mm3_per_mm;
             }
-            const bool left{middle >= 0.5};
             const Keep keep{rings[walked].at_sharp_vertex(step.walk) ? Keep::Corner :
                 i == 0 || i + 1 == way.stations.size() ? Keep::LinkEnd : Keep::No};
-            points.add({start + (end - start) * weight, link.at + (u - 0.5) * span, section * bead.height, bead.z,
+            points.add({start + (end - start) * weight, link.at + (u - 0.5) * span, section * height, bead.z,
                 left ? link.to : link.from, left ? target.segment(on_target(step)) : source.segment(on_source(step)),
-                bead.height}, {true, keep});
+                height, bend}, {true, keep});
             u_before = u;
         }
-        built.tightest_bend = std::min(built.tightest_bend, tightest_bend(way, rings[walked], shape.link, shape.steepness));
+        built.tightest_bend = std::min(built.tightest_bend, bend);
 
         loop = link.to;
         at = link.at;
@@ -1276,10 +1300,13 @@ std::optional<Built> build(
 }
 
 SmoothPath to_smooth_path(
-    const std::vector<Sample> &samples, const std::vector<LoopLine> &loops, const double layer_height
+    const std::vector<Sample> &samples, const std::vector<LoopLine> &loops, const double layer_height,
+    std::vector<Limit> *limits
 )
 {
     SmoothPath path;
+    if (limits != nullptr)
+        limits->clear();
     std::size_t loop{0};
     for (std::size_t i = 1; i < samples.size(); ++i) {
         const Sample &sample{samples[i]};
@@ -1291,11 +1318,15 @@ SmoothPath to_smooth_path(
         const auto height_fraction = [&](const double z) {
             return float(1. - (1. - z) * layer_height / attributes.height);
         };
+        const Sample &previous{samples[i - 1]};
+        const Limit limit{sample.bend, sample.z > previous.z + ClimbTolerance};
         if (path.empty() || sample.loop != loop || attributes.width != path.back().path_attributes.width ||
-            attributes.height != path.back().path_attributes.height) {
+            attributes.height != path.back().path_attributes.height ||
+            (limits != nullptr && !(limit == limits->back()))) {
             attributes.overhang_attributes.reset();
-            const Sample &previous{samples[i - 1]};
             path.push_back({attributes, {}});
+            if (limits != nullptr)
+                limits->push_back(limit);
             path.back().path.push_back({Point{scaled<coord_t>(previous.point)}, 0.f,
                 Geometry::ArcWelder::Orientation::CCW, height_fraction(previous.z), 1.f});
             loop = sample.loop;

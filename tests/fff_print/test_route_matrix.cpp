@@ -4,7 +4,8 @@
 // back from the G-code:
 //  - every loop is either in a route or printed move for move as with Off;
 //  - the filament of the wall extrusions of each layer is what its planned routes ask for;
-//  - each route is one extrusion at one speed, going one way round, within the height of its layer;
+//  - each route is one extrusion, slowed only on its links and its ramp, going one way round, within the
+//    height of its layer;
 //  - every link crosses at a place the plan allows: the joint of an external at 0 (or at the place the
 //    holes menu names), a crossing at 0 or at the owner's offset; protection is checked on those places;
 //  - the layer counts of the warning are those found in the G-code.
@@ -269,7 +270,7 @@ SO::AddVolumes shape_of(const Shape_ shape)
 
 DynamicPrintConfig config_of(const Case &c, const bool off)
 {
-    // One speed for every perimeter: a route below it was slowed for its bends or its ramp.
+    // One speed for every perimeter: a move of a route below it was slowed for a bend or for the ramp.
     return RT::config_with({
         {"continuous_route", off ? "off" : route_names[c.route]},
         {"continuous_route_protection", protection_names[c.protection]},
@@ -497,13 +498,16 @@ bool check_route(
     const bool thin{route.members.front()->paths.front().role().is_external_perimeter()};
     INFO("route of " << count << " loops, thin " << thin);
 
-    // One extrusion at one speed.
+    // One extrusion, slowed only on its links and its ramp.
     const RT::Breaks breaks{RT::breaks_in(lines, {stretch.front().line, stretch.back().line, false})};
     CHECK(breaks.travels == 0);
     CHECK(breaks.retractions == 0);
     CHECK(breaks.accelerations == 0);
     CHECK(breaks.temperatures == 0);
-    CHECK(breaks.speed_changes == 0);
+    std::vector<std::pair<Vec2d, double>> speeds;
+    for (const Move &move : stretch)
+        speeds.emplace_back(move.to, lines[move.line].f);
+    CHECK(RT::slowed_off_limits(speeds, route) == 0);
 
     // Within the height of its layer.
     const bool halves{c.route == HalfHeight || c.route == HalfHeightHalfLoops};
@@ -657,7 +661,8 @@ bool check_route(
                 const double onto{on_reference(link, a, b)};
                 return {centre - onto / 2., centre + DefaultRampLength + onto / 2.};
             }
-            const double shift{on_reference(overlap, a, b)};
+            // In both Half heights the two links of the hole's joint cross, without an overlap.
+            const double shift{halves && hole_joint ? 0. : on_reference(overlap, a, b)};
             return {centre - shift / 2., centre + shift / 2.};
         }
         if (c.route == HalfLoops || (c.route == OneCrossing && !one))
@@ -762,7 +767,7 @@ Warned warned_of(const Print &print)
                 result.reasons.push_back(line.substr(0, line.find('.', size_t(match.position()))));
             } else if (line.find("line up") != std::string::npos) {
                 result.lined_up += layers;
-            } else if (line.find("speed of the route is lowered") != std::string::npos) {
+            } else if (line.find("route is slowed at its links") != std::string::npos) {
                 result.slowed += layers;
             }
         }
@@ -872,8 +877,10 @@ Seen check_case(const Case &c)
             lined = check_route(c, *nearest, lines, stretch, off_moves[layer], object.layers()[layer]->print_z,
                         object.layers()[layer]->height, config, object.config(), seen) ||
                 lined;
-            slowed = slowed || lines[stretch.front().line].f < AskedFeedrate - 0.5;
-            CHECK(lines[stretch.front().line].f <= AskedFeedrate + 0.5);
+            for (const Move &move : stretch) {
+                slowed = slowed || lines[move.line].f < AskedFeedrate - 0.5;
+                REQUIRE(lines[move.line].f <= AskedFeedrate + 0.5);
+            }
         }
         seen.routed_layers += !routes.empty();
         seen.slowed_layers += slowed;
