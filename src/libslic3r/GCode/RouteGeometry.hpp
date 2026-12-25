@@ -2,6 +2,7 @@
 #define libslic3r_RouteGeometry_hpp_
 
 #include <cstddef>
+#include <limits>
 #include <optional>
 #include <utility>
 #include <vector>
@@ -36,6 +37,16 @@ struct Sample
     // Height of the element of the segment ending here, as a share of the layer height: 0.5 for a half
     // bead of Half height.
     double height{1.};
+    // Tightest bend (mm) of the link the segment ending here belongs to; infinity: it is on no link.
+    double bend{std::numeric_limits<double>::infinity()};
+};
+
+// What limits the speed of one element of the path of a route besides the speed of the route (STEP-35).
+struct Limit
+{
+    double bend{std::numeric_limits<double>::infinity()}; // mm, of its link; infinity: it is on no link
+    bool climbs{false};                                    // on the ramp: Z rises
+    bool operator==(const Limit &other) const { return bend == other.bend && climbs == other.climbs; }
 };
 
 struct Built
@@ -78,10 +89,12 @@ double crossing_flow(double u, const Shape &shape);
 // may miss that place by spacing x CornerAngle / 2, as on a hole no link ends everywhere. There the
 // external climbs from half to full height on a straight ramp of shape.ramp mm, its flow rising with it,
 // laps at full height and fades over its own ramp. The ramp and the fade are cut at the same places, in
-// segments of about 1 mm (FINDING-15), so that the two add up to one bead. shape.overlap is not used on
-// that external.
-// A thin wall in Half height also has a joint on the hole's external, loop 0, from the upper level: its
-// links and the external are at full height without a ramp, faded by joint_flows() over shape.overlap.
+// segments of about 1 mm (FINDING-15), so that the two add up to one bead.
+// A thin wall in Half height also has a joint on the hole's external, loop 0, from the upper level, at the
+// height of the layer and without a ramp. Its two links cross. Each has the bead of the wall it is on: up to
+// its middle that of the loop it leaves, after it that of the loop it goes to, so half a bead on the internal
+// and a full one on the external (STEP-36). Half height reads neither shape.overlap nor, at this joint,
+// shape.taper.
 std::optional<Built> build(
     const std::vector<LoopLine> &loops, const Plan &plan, const Shape &shape, double reference_t0,
     Refusal *refusal = nullptr
@@ -89,7 +102,12 @@ std::optional<Built> build(
 
 // One element per stretch of one loop, width and height, with the attributes of that loop and without
 // its overhang attributes. The first point of an element repeats the last point of the previous one.
-SmoothPath to_smooth_path(const std::vector<Sample> &samples, const std::vector<LoopLine> &loops, double layer_height);
+// With `limits`, an element also ends where what limits its speed changes, and (*limits)[i] is that of
+// element i.
+SmoothPath to_smooth_path(
+    const std::vector<Sample> &samples, const std::vector<LoopLine> &loops, double layer_height,
+    std::vector<Limit> *limits = nullptr
+);
 
 } // namespace Slic3r::GCode::Routes
 

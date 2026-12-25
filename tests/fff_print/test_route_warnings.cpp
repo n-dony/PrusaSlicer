@@ -138,7 +138,7 @@ TEST_CASE("Routes warnings: routes kept, slowed and under the pressure equalizer
     text = warning_text("part", report, {});
     INFO(text);
     CHECK(lines_of(text) == 4);
-    CHECK(has(text, "speed of the route is lowered for its bends or its ramp on 4 layer(s)."));
+    CHECK(has(text, "route is slowed at its links or on its ramp on 4 layer(s)."));
     CHECK_FALSE(has(text, "flow change"));
 
     report.slowed_layers = 0;
@@ -393,7 +393,7 @@ TEST_CASE("Routes warnings: the speed line comes after the last layer", "[Routes
         const std::vector<std::string> warnings{export_warnings(sliced->print)};
         REQUIRE(warnings.size() == 1);
         INFO(warnings.front());
-        CHECK(has(warnings.front(), "lowered for its bends or its ramp on " +
+        CHECK(has(warnings.front(), "slowed at its links or on its ramp on " +
             std::to_string(layers_above_first(sliced->print)) + " layer(s)."));
         CHECK(has(warnings.front(), "A route is printed on " +
             std::to_string(layers_above_first(sliced->print)) + " layer(s)."));

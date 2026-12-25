@@ -3717,8 +3717,10 @@ std::string GCodeGenerator::extrude_smooth_path(
         }
 
         emit_modifiers.route_start = route.has_value() && el_it == smooth_path.begin();
+        // A continuous route has a speed of its own for each element.
+        const double element_speed{route ? route->speeds[std::size_t(el_it - smooth_path.begin())] : speed};
 
-        gcode += this->_extrude(el_it->path_attributes, el_it->path, description, speed, emit_modifiers);
+        gcode += this->_extrude(el_it->path_attributes, el_it->path, description, element_speed, emit_modifiers);
     }
 
     // reset acceleration
@@ -3799,7 +3801,7 @@ std::string GCodeGenerator::extrude_perimeters(
             const RouteMotion motion{this->route_motion(*route, slowed)};
             if (slowed)
                 m_routes.count_slowed(perimeter.extrusion_entity);
-            gcode += this->extrude_smooth_path(perimeter.smooth_path, false, comment_perimeter, motion.speed, 0, motion);
+            gcode += this->extrude_smooth_path(perimeter.smooth_path, false, comment_perimeter, -1.0, 0, motion);
             // A route ends at the height of its layer. Should one not, the head must not wipe or travel
             // from below it.
             gcode += m_writer.travel_to_z(m_last_layer_z, "back to the height of the layer");
@@ -4093,17 +4095,24 @@ GCodeGenerator::RouteMotion GCodeGenerator::route_motion(const GCode::Routes::Ro
         bend_acceleration = std::min(sent, highest);
     }
 
-    double limit{std::numeric_limits<double>::infinity()};
-    if (bend_acceleration > 0)
-        limit = std::sqrt(bend_acceleration * route.tightest_bend);
-    // A ramp starts the Z axis at once: at this speed it needs no more than the Z jerk of the printer.
-    // The ramp length is the owner's and stays.
+    // STEP-35: the route runs at `speed`, and only its links and its ramp are slowed; the firmware brakes
+    // before them. A ramp starts the Z axis at once: on it, the speed needs no more than the Z jerk of the
+    // printer. The ramp length is the owner's and stays.
     const std::vector<double> &z_jerk{m_config.machine_max_jerk_z.values};
-    if (route.steepest_rise > 0 && !z_jerk.empty() && z_jerk.front() > 0)
-        limit = std::min(limit, z_jerk.front() / route.steepest_rise);
-    slowed = limit < speed;
+    const double jerk{z_jerk.empty() ? 0. : z_jerk.front()};
+    assert(route.limits.empty() || route.limits.size() == route.path.size());
+    std::vector<double> speeds(route.path.size(), speed);
+    slowed = false;
+    for (std::size_t i = 0; i < route.limits.size(); ++i) {
+        const GCode::Routes::Limit &limit{route.limits[i]};
+        if (bend_acceleration > 0)
+            speeds[i] = std::min(speeds[i], std::sqrt(bend_acceleration * limit.bend)); // no link: infinite
+        if (limit.climbs && jerk > 0)
+            speeds[i] = std::min(speeds[i], jerk / route.steepest_rise);
+        slowed = slowed || speeds[i] < speed;
+    }
 
-    return {std::min(speed, limit), sent};
+    return {std::move(speeds), sent};
 }
 
 std::string GCodeGenerator::_extrude(
@@ -4294,7 +4303,11 @@ std::string GCodeGenerator::_extrude(
         gcode += buf;
     }
 
-    if (last_was_wipe_tower || m_last_width != path_attr.width) {
+    // A continuous route has one width tag, the one of its moves (below), and only when the width changes.
+    if (emit_modifiers.route) {
+        if (last_was_wipe_tower)
+            m_last_width = 0.f; // The tag of the wipe tower is the last one written.
+    } else if (last_was_wipe_tower || m_last_width != path_attr.width) {
         m_last_width = path_attr.width;
         gcode += std::string(";") + GCodeProcessor::reserved_tag(GCodeProcessor::ETags::Width)
                + float_to_string_decimal_point(m_last_width) + "\n";

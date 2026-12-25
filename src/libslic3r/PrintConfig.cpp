@@ -3481,7 +3481,7 @@ void PrintConfigDef::init_fff_params()
     def->label = L("Continuous route");
     def->category = L("Layers and Perimeters");
     def->tooltip = L("Prints all perimeters of a wall as one unbroken extrusion per layer, always advancing the same way "
-                     "round, at one speed.\n"
+                     "round.\n"
                      "Off: normal perimeters.\n"
                      "Half loops: full layer height, the path changes perimeter by crossing its own earlier pass.\n"
                      "One crossing: the external perimeter is joined to the others at a single place, and the internal "
@@ -3520,10 +3520,11 @@ void PrintConfigDef::init_fff_params()
                      "printed at the height of a two-pass bridge. What custom G-code extrudes is not checked.\n"
                      "Gap fill and open perimeters are printed as usual, outside the route. A warning gives the reason "
                      "when a wall is printed normally; the first layer and single perimeters are not reported.\n"
-                     "Inside a route the speed is the lowest of its perimeter speeds, lowered further for bends and, "
-                     "in both Half heights, so that the ramp stays within the Z jerk of the printer; "
-                     "acceleration and temperature offset are those of the external perimeter. Scarf seams are not "
-                     "used. A route is written without arcs, even with arc fitting on.");
+                     "A route runs at the lowest of its perimeter speeds. It is slowed only at its links, where it "
+                     "changes perimeter, for their bends, and, in both Half heights, on the ramp, which stays "
+                     "within the Z jerk of the printer; acceleration and temperature offset are those of the "
+                     "external perimeter. Scarf seams are not used. A route is written without arcs, even with arc "
+                     "fitting on.");
     def->set_enum<ContinuousRoute>({
         { "off",            L("Off") },
         { "half_loops",     L("Half loops") },
@@ -3560,8 +3561,8 @@ void PrintConfigDef::init_fff_params()
     def->label = L("Continuous route: link length");
     def->category = L("Layers and Perimeters");
     def->tooltip = L("Length over which the path moves from one perimeter to the next. Short links make tighter bends, "
-                     "which lowers the speed of the route. At least 1 mm. A wall without room for its links is printed "
-                     "normally.");
+                     "which are printed slower; the rest of the route keeps its speed. At least 1 mm. A wall without "
+                     "room for its links is printed normally.");
     def->sidetext = L("mm");
     def->min = 1;
     def->mode = comAdvanced;
@@ -3571,9 +3572,10 @@ void PrintConfigDef::init_fff_params()
     def->label = L("Continuous route: overlap");
     def->category = L("Layers and Perimeters");
     def->tooltip = L("Length over which the path runs over its own start on the external perimeter, as a percentage of "
-                     "the link length. A longer overlap leaves a longer hollow behind the outer joint. In Half "
-                     "height the ramp takes the overlap's place on the external perimeter of the contour; the hole "
-                     "of a thin wall keeps the overlap.");
+                     "the link length. A longer overlap leaves a longer hollow behind the outer joint. Neither Half "
+                     "height uses it: on the external perimeter of the contour the ramp takes its place, and on the "
+                     "hole's external perimeter of a thin wall the two links of the joint cross, each with the line "
+                     "width and height of the perimeter it is on.");
     def->sidetext = L("%");
     def->min = 0;
     def->max = 100;
@@ -3584,8 +3586,8 @@ void PrintConfigDef::init_fff_params()
     def->label = L("Continuous route: ramp length");
     def->category = L("Layers and Perimeters");
     def->tooltip = L("Both Half heights only: length of the straight ramp on which the nozzle rises to the full "
-                     "layer height while extruding. Above 0. A short ramp lowers the speed of the route, so that "
-                     "the nozzle rises no faster than the Z jerk of the printer allows.");
+                     "layer height while extruding. Above 0. A short ramp is printed slower, so that the nozzle "
+                     "rises no faster than the Z jerk of the printer allows; the rest of the route keeps its speed.");
     def->sidetext = L("mm");
     def->min = 0;
     def->mode = comAdvanced;
@@ -3594,7 +3596,8 @@ void PrintConfigDef::init_fff_params()
     def = this->add("continuous_route_crossing_taper", coPercent);
     def->label = L("Continuous route: crossing taper");
     def->category = L("Layers and Perimeters");
-    def->tooltip = L("Lowers the flow where two passes of the wall cross; 0 % = full flow.");
+    def->tooltip = L("Lowers the flow where two passes of the wall cross; 0 % = full flow. Half height has no "
+                     "crossing, and the hole's joint of a thin wall in both Half heights is not tapered.");
     def->sidetext = L("%");
     def->min = 0;
     def->max = 100;
@@ -3605,8 +3608,9 @@ void PrintConfigDef::init_fff_params()
     def->label = L("Continuous route: curve steepness");
     def->category = L("Layers and Perimeters");
     def->tooltip = L("How sharply the S-shaped curve takes the path from one perimeter to the next. A lower value is a "
-                     "gentler bend: it allows more speed and leaves slightly more of a dent at the outer seam. A higher "
-                     "value is a sharper bend: less speed and slightly less dent. From 6 to 20; the default is 12.");
+                     "gentler bend: the links are printed faster and leave slightly more of a dent at the outer seam. "
+                     "A higher value is a sharper bend: slower links and slightly less dent. From 6 to 20; the default "
+                     "is 12.");
     def->min = GCode::Routes::MinSigmoidSteepness;
     def->max = GCode::Routes::MaxSigmoidSteepness;
     def->mode = comAdvanced;

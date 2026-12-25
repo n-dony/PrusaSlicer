@@ -656,8 +656,9 @@ TEST_CASE("half_height_half_loops goes onto the hole's external of a thin wall o
         {2, HoleSeam::Opposite, 0.25, true},
         // The crossing of the internals is there.
         {2, HoleSeam::Opposite, 0.5, false},
-        // Three internals: the hole's joint at the offset is too close to the second crossing.
-        {3, HoleSeam::Alternate, 0.5, false},
+        // Three internals: the hole's joint takes no overlap, so it has room here beside the second crossing.
+        {3, HoleSeam::Alternate, 0.5, true},
+        {3, HoleSeam::Opposite, 0.46, false},
         {3, HoleSeam::SameAsOuter, 0.5, true},
         {3, HoleSeam::Opposite, 0.25, true},
     };
@@ -679,7 +680,6 @@ TEST_CASE("half_height_half_loops goes onto the hole's external of a thin wall o
         CHECK(valid);
 
         const double length{request.lengths.back()};
-        const double overlap{on_external(request.shape.overlap, length, request.lengths[0], request.lengths[1])};
         // The joints in order: onto the contour's external, off it, onto the hole's, off it.
         std::vector<const Link *> joints;
         for (const Link &link : plan.links)
@@ -694,8 +694,9 @@ TEST_CASE("half_height_half_loops goes onto the hole's external of a thin wall o
         CHECK(is(*joints[1], external, beside, Level::Upper));
         CHECK(is(*joints[2], 1, 0, Level::Full));
         CHECK(is(*joints[3], 0, 1, Level::Upper));
-        CHECK(joints[3]->at - joints[2]->at == Approx(length + overlap));
-        CHECK(apart(joints[2]->at + overlap / 2., hole_joint_place(request), length) < 1e-9);
+        // One lap apart, whatever the overlap: the two links of the hole's joint cross.
+        CHECK(joints[3]->at - joints[2]->at == Approx(length));
+        CHECK(apart(joints[2]->at, hole_joint_place(request), length) < 1e-9);
         // All lower halves come before the first full height, the upper ones after the contour's external.
         for (const Link &link : plan.links)
             if (link.kind == LinkKind::Crossing)
@@ -738,8 +739,8 @@ TEST_CASE("A Half height path of a thin wall prints both externals at full heigh
                     on_full += (sample->point - std::prev(sample)->point).norm();
                 }
             }
-            // One lap and the overlap: the follow of the loop and half of each link.
-            CHECK(on_full == Approx(loops.front().arc.back() + overlap).margin(0.5));
+            // One lap, whatever the overlap: the follow of the loop and half of each link.
+            CHECK(on_full == Approx(loops.front().arc.back()).margin(0.5));
 
             const GCode::SmoothPath path{to_smooth_path(built->samples, loops, LayerHeight)};
             double volume{0.};
@@ -752,8 +753,7 @@ TEST_CASE("A Half height path of a thin wall prints both externals at full heigh
             double expected{0.};
             for (const LoopLine &loop : loops)
                 expected += loop.arc.back() * bead_area();
-            // With an overlap the internal beside the hole misses a little, as in Half loops.
-            CHECK(volume == Approx(expected).epsilon(overlap > 0. ? 0.02 : 0.003));
+            CHECK(volume == Approx(expected).epsilon(0.003));
         }
 }
 
@@ -919,6 +919,76 @@ double volume_of(const Built &built, const std::vector<LoopLine> &loops)
 
 } // namespace
 
+TEST_CASE("The two links of the hole's joint cross, each with the bead of the wall it is on", "[Routes][HalfHeight]")
+{
+    // The owner's pot: a wide internal between two externals, layer 0.15.
+    const double internal_area{LayerHeight * Flow::rounded_rectangle_extrusion_spacing(0.65f, float(LayerHeight))};
+    std::vector<LoopLine> loops{thin_circles(3)};
+    for (ExtrusionAttributes &attributes : loops[1].attributes)
+        attributes = {ExtrusionRole::Perimeter, ExtrusionFlow{internal_area, 0.65f, float(LayerHeight)}};
+    double expected_volume{0.};
+    for (const LoopLine &loop : loops)
+        expected_volume += loop.arc.back() * loop.attributes.front().mm3_per_mm;
+
+    for (const Order &order : Orders) {
+        INFO(order.name);
+        Request request{thin_request_of(loops, HoleSeam::Alternate)};
+        request.shape.overlap = 0.;
+        const std::optional<Built> reference{build(loops, plan_of(request, order.plan), request.shape, 0.)};
+        REQUIRE(reference.has_value());
+        for (const double overlap : {0.1, 3.75})
+            for (const double taper : {0., 1.}) {
+                INFO("overlap " << overlap << ", taper " << taper);
+                request.shape.overlap = overlap;
+                request.shape.taper = taper;
+                const Plan plan{plan_of(request, order.plan)};
+                const std::optional<Built> built{build(loops, plan, request.shape, 0.)};
+                REQUIRE(built.has_value());
+                // Neither the overlap nor the taper is read.
+                REQUIRE(built->samples.size() == reference->samples.size());
+                std::size_t differ{0};
+                for (std::size_t i = 0; i < built->samples.size(); ++i) {
+                    const Sample &a{built->samples[i]}, &b{reference->samples[i]};
+                    differ += (a.point - b.point).norm() > 1e-9 || std::abs(a.section - b.section) > 1e-12 ||
+                        a.z != b.z || a.height != b.height || a.loop != b.loop;
+                }
+                CHECK(differ == 0);
+
+                // Onto the hole's external and off it: one lap apart, so in the same stretch of wall.
+                std::vector<const Link *> hole;
+                for (const Link &link : plan.links)
+                    if (link.kind == LinkKind::Joint && std::max(link.from, link.to) == 1)
+                        hole.push_back(&link);
+                REQUIRE(hole.size() == 2);
+                CHECK(hole[1]->at - hole[0]->at == Approx(request.lengths.back()));
+
+                const double span{span_of(request, 0, 1)};
+                for (const Link *link : hole) {
+                    std::size_t from_source{0}, to_target{0};
+                    for (std::size_t i = 1; i < built->samples.size(); ++i) {
+                        const Sample &sample{built->samples[i]};
+                        const double t{(sample.t + built->samples[i - 1].t) / 2.};
+                        const double u{(t - link->at) / span + 0.5};
+                        if (u <= 0. || u >= 1. || sample.t <= built->samples[i - 1].t)
+                            continue;
+                        // Up to the middle the bead of the wall it leaves, after it that of the wall it goes to.
+                        const std::size_t wall{u < 0.5 ? link->from : link->to};
+                        const double height{wall == 0 ? 1. : 0.5};
+                        INFO("u " << u << " from loop " << link->from << " to " << link->to);
+                        CHECK(sample.loop == wall);
+                        CHECK(sample.height == height);
+                        CHECK(sample.section == Approx(height * loops[wall].attributes.front().mm3_per_mm));
+                        CHECK(sample.z == 1.);
+                        ++(u < 0.5 ? from_source : to_target);
+                    }
+                    CHECK(from_source > 5);
+                    CHECK(to_target > 5);
+                }
+                CHECK(volume_of(*built, loops) == Approx(expected_volume).epsilon(0.003));
+            }
+    }
+}
+
 TEST_CASE("half_height lays every internal whole, innermost first and innermost last", "[Routes][HalfHeight]")
 {
     for (std::size_t loops = 2; loops <= 8; ++loops) {
@@ -1056,8 +1126,9 @@ TEST_CASE("half_height of whole walls takes the hole's external of a thin wall i
                 const std::size_t loops{internals + 2};
                 const Request request{thin_request_of(thin_circles(loops), holes, fraction)};
                 const PlanResult result{half_height(request)};
-                // Alternate: the joint of the hole is at the offset behind an odd number of internals, else at the seam.
-                const bool fits{holes == HoleSeam::Opposite || (holes == HoleSeam::Alternate && internals % 2 == 1)};
+                // Without an overlap the joint at the seam has room beside the links of the upper half, 5.5 mm behind
+                // it. With one internal the contour's joint and ramp are there too.
+                const bool fits{internals > 1 || holes != HoleSeam::SameAsOuter};
                 if (!fits) {
                     CHECK(result.refusal == Refusal::NoRoom);
                     continue;
@@ -1072,7 +1143,6 @@ TEST_CASE("half_height of whole walls takes the hole's external of a thin wall i
 
                 const double length{request.lengths.back()};
                 const std::size_t beside{loops - 2}, external{loops - 1};
-                const double overlap{on_external(request.shape.overlap, length, request.lengths[0], request.lengths[1])};
                 const double onto{span_of(request, beside, external)};
                 // From the innermost internal out to the external and back, onto the hole's and back.
                 std::vector<std::size_t> expected;
@@ -1089,8 +1159,8 @@ TEST_CASE("half_height of whole walls takes the hole's external of a thin wall i
                 CHECK(on.level_after == Level::Full);
                 CHECK(off.kind == LinkKind::Joint);
                 CHECK(off.level_after == Level::Upper);
-                CHECK(off.at - on.at == Approx(length + overlap));
-                CHECK(apart(on.at + overlap / 2., hole_joint_place(request), length) < 1e-9);
+                CHECK(off.at - on.at == Approx(length));
+                CHECK(apart(on.at, hole_joint_place(request), length) < 1e-9);
                 // The last lap: after the last link between internals.
                 CHECK(on.at > plan.links[plan.links.size() - 3].at);
                 // Off the contour's external a lap and the ramp after the path got onto it, then whole laps.
@@ -1101,6 +1171,16 @@ TEST_CASE("half_height of whole walls takes the hole's external of a thin wall i
                     CHECK(link.kind != LinkKind::Crossing);
 
                 const Joined touched{joined(plan, request)};
+                // With the hole's joint at the seam, where the links of the upper half are, all pairs are
+                // joined there: the protection rules are not met, which is warned about.
+                if (internals > 1 && apart(hole_joint_place(request), 0., length) < 1e-9) {
+                    CHECK(touched.all_pairs);
+                    CHECK(touched.all_loops);
+                    // The slicer's own check sees it, so it is warned about.
+                    CHECK(most_joined_pairs(plan, request) + 1 >= loops);
+                    CHECK(most_joined_loops(plan, request) >= loops);
+                    continue;
+                }
                 CHECK_FALSE(touched.all_pairs);
                 CHECK_FALSE(touched.all_loops);
                 CHECK(most_joined_pairs(plan, request) + 1 < loops);
@@ -1116,10 +1196,9 @@ TEST_CASE("half_height keeps the hole's joint of a thin wall clear of the links 
         const std::size_t loops{internals + 2};
         Request request{thin_request_of(thin_circles(loops), HoleSeam::Alternate)};
         const double length{request.lengths.back()};
-        const double overlap{on_external(request.shape.overlap, length, request.lengths[0], request.lengths[1])};
         // The place of the upper links, and the room the joint needs beside them.
         const double upper{span_of(request, loops - 2, loops - 1) / 2. + 3.};
-        const double room{(overlap + span_of(request, 0, 1)) / 2. + span_of(request, 1, 2) / 2.};
+        const double room{span_of(request, 0, 1) / 2. + span_of(request, 1, 2) / 2.};
         for (const double side : {-1., 1.}) {
             INFO("side " << side);
             request.thin->painted = upper + side * (room + 0.001);

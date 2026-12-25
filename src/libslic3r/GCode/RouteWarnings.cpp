@@ -157,10 +157,10 @@ std::string warning_text(const std::string &object_name, const Report &report, c
             " " + _u8L("Half height cannot meet Strict on a wall with infill; 'Half height + half loops' meets it "
                        "from 3 perimeters on.");
     if (report.slowed_layers > 0) {
-        lines += "\n" + Slic3r::format(_u8L("The speed of the route is lowered for its bends or its ramp on %1% layer(s)."),
+        lines += "\n" + Slic3r::format(_u8L("The route is slowed at its links or on its ramp on %1% layer(s)."),
                             report.slowed_layers) +
             " " + _u8L("A longer 'Continuous route: link length' or a lower 'Continuous route: curve steepness' "
-                       "allows more speed at bends.");
+                       "allows more speed at the links.");
         if (prints_half_heights(settings.route))
             lines += " " + _u8L("A longer 'Continuous route: ramp length' allows more speed on the ramp.");
     }

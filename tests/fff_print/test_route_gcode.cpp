@@ -53,19 +53,48 @@ void check_feedrate(const Sliced &sliced, const std::vector<GcodeLine> &lines, c
         REQUIRE(f == Approx(feedrate).margin(0.01));
 }
 
-// The F the bends of the routes of this print allow at this acceleration, on each layer above the first.
-void check_bend_limit(const Sliced &sliced, const double acceleration)
+// The speeds in the wall of each layer above the first of a route at 100 mm/s, at this acceleration: that,
+// and on each link what its own bend allows. Returns the slowest of each layer, that of its tightest bend.
+std::vector<double> check_bend_limit(const Sliced &sliced, const double acceleration)
 {
     const Planned planned{sliced.print};
-    const std::vector<double> feedrates{route_feedrates(sliced, parse(sliced.gcode))};
-    REQUIRE(feedrates.size() == sliced.print.objects().front()->layers().size() - 1);
-    for (std::size_t i = 0; i < feedrates.size(); ++i) {
-        const Route *route{route_of(sliced.print, planned.planner, i + 1)};
+    const std::vector<GcodeLine> lines{parse(sliced.gcode)};
+    const std::size_t layers{sliced.print.objects().front()->layers().size()};
+    std::vector<double> slowest;
+    for (std::size_t layer = 1; layer < layers; ++layer) {
+        INFO("layer " << layer);
+        const Route *route{route_of(sliced.print, planned.planner, layer)};
         REQUIRE(route != nullptr);
         const double expected{60. * std::sqrt(acceleration * route->tightest_bend)};
         REQUIRE(expected < 6000.);
-        CHECK(feedrates[i] == Approx(expected).margin(0.01));
+        std::vector<double> allowed{6000.};
+        for (const Limit &limit : route->limits)
+            allowed.push_back(std::min(6000., 60. * std::sqrt(acceleration * limit.bend)));
+        for (const WallRange &range : wall_ranges(lines, int(layer), centres_of(sliced.print))) {
+            REQUIRE_FALSE(range.empty);
+            const Breaks breaks{breaks_in(lines, range)};
+            REQUIRE(breaks.travels == 0);
+            REQUIRE(breaks.retractions == 0);
+            REQUIRE(breaks.accelerations == 0);
+            REQUIRE(breaks.temperatures == 0);
+            double low{1e9}, high{0.};
+            std::size_t unknown{0};
+            for (std::size_t i = range.first; i <= range.last; ++i) {
+                if (lines[i].kind != MoveKind::Extrusion)
+                    continue;
+                const double f{lines[i].f};
+                low = std::min(low, f);
+                high = std::max(high, f);
+                unknown += std::none_of(allowed.begin(), allowed.end(),
+                    [f](const double value) { return std::abs(value - f) < 0.01; });
+            }
+            CHECK(unknown == 0);
+            CHECK(low == Approx(expected).margin(0.01));
+            CHECK(high == Approx(6000.));
+            slowest.push_back(low);
+        }
     }
+    return slowest;
 }
 
 const Items all_at_100{
@@ -107,6 +136,176 @@ TriangleMesh l_mesh()
     its_merge_vertices(its);
     return TriangleMesh{its};
 }
+
+// The extrusions of the walls of one instance on one layer, in print order: index into the lines.
+std::vector<std::size_t> extrusions_in(const std::vector<GcodeLine> &lines, const WallRange &range)
+{
+    std::vector<std::size_t> result;
+    for (std::size_t i = range.first; i <= range.last; ++i)
+        if (lines[i].kind == MoveKind::Extrusion)
+            result.push_back(i);
+    return result;
+}
+
+double distance_to_segment(const Vec2d &point, const Vec2d &a, const Vec2d &b)
+{
+    const Vec2d along{b - a};
+    const double share{along.squaredNorm() > 0. ? std::clamp((point - a).dot(along) / along.squaredNorm(), 0., 1.) : 0.};
+    return (a + along * share - point).norm();
+}
+
+double length_of(const std::vector<GcodeLine> &lines, const std::size_t i)
+{
+    return std::hypot(lines[i].x - lines[i - 1].x, lines[i].y - lines[i - 1].y);
+}
+
+} // namespace
+
+TEST_CASE("Routes G-code: a route slows only at its links", "[Routes][Gcode]")
+{
+    const auto sliced{slice(config_with(all_at_100))};
+    const Planned planned{sliced->print};
+    const std::vector<GcodeLine> lines{parse(sliced->gcode)};
+    const Vec2d centre{centres_of(sliced->print).front()};
+    const std::size_t layers{sliced->print.objects().front()->layers().size()};
+
+    for (std::size_t layer = 1; layer < layers; ++layer) {
+        INFO("layer " << layer);
+        const Route *route{route_of(sliced->print, planned.planner, layer)};
+        REQUIRE(route != nullptr);
+        // The loop a G-code line ends on, or -1 between two perimeters. The cylinder is centred.
+        const auto loop_at = [&](const std::size_t i) {
+            const Vec2d point{Vec2d{lines[i].x, lines[i].y} - centre};
+            for (std::size_t loop = 0; loop < route->members.size(); ++loop) {
+                const Polyline polyline{route->members[loop]->polygon().split_at_first_point()};
+                for (std::size_t k = 1; k < polyline.size(); ++k)
+                    if (distance_to_segment(point, unscaled(polyline.points[k - 1]), unscaled(polyline.points[k])) <
+                        0.02)
+                        return int(loop);
+            }
+            return -1;
+        };
+
+        // The stretches below the route speed: from where to where, how long, at which speeds.
+        struct Stretch { std::size_t first, last; double length; std::set<double> f; };
+        std::vector<Stretch> slow;
+        double fast{0.}, total{0.};
+        const std::vector<std::size_t> moves{extrusions_in(lines, wall_ranges(lines, int(layer), {centre}).front())};
+        bool open{false};
+        for (const std::size_t i : moves) {
+            const double length{length_of(lines, i)};
+            total += length;
+            REQUIRE(lines[i].f <= 6000.01);
+            if (lines[i].f > 5999.5) {
+                // Between two perimeters the route is always on a link, so below its speed.
+                INFO("from " << lines[i - 1].x << " " << lines[i - 1].y << " to " << lines[i].x << " " << lines[i].y);
+                REQUIRE((loop_at(i - 1) >= 0 && loop_at(i) >= 0));
+                fast += length;
+                open = false;
+                continue;
+            }
+            if (!open)
+                slow.push_back({i, i, 0., {}});
+            open = true;
+            slow.back().last = i;
+            slow.back().length += length;
+            slow.back().f.insert(lines[i].f);
+        }
+        // Three perimeters in Half loops: two crossings and the joint's two links.
+        REQUIRE(slow.size() == 4);
+        double lowest{6000.};
+        std::set<double> speeds;
+        for (const Stretch &stretch : slow) {
+            CHECK(stretch.length <= 5.5);
+            // From one perimeter to another one.
+            CHECK(loop_at(stretch.first - 1) >= 0);
+            CHECK(loop_at(stretch.last) >= 0);
+            CHECK(loop_at(stretch.first - 1) != loop_at(stretch.last));
+            CHECK(stretch.f.size() == 1);
+            lowest = std::min(lowest, *stretch.f.begin());
+            speeds.insert(*stretch.f.begin());
+        }
+        CHECK(fast > 0.8 * total);
+        // Each link has the speed of its own bend: the tightest one that of the route's tightest bend.
+        CHECK(lowest == Approx(60. * std::sqrt(1500. * route->tightest_bend)).margin(0.01));
+        CHECK(speeds.size() > 1);
+    }
+}
+
+TEST_CASE("Routes G-code: the cooling slowdown raises no limited speed", "[Routes][Gcode]")
+{
+    // Links and ramp are limited, the rest runs at 100 mm/s. Combined infill gives the cooling its sub-layers.
+    const Items limited{with(all_at_100, {{"continuous_route", "half_height"}, {"machine_max_jerk_z", "1"},
+        {"fill_density", "20%"}, {"infill_every_layers", "2"}, {"min_print_speed", "5"},
+        {"fan_below_layer_time", "60"}})};
+    struct At { double x, y, z, f; };
+    const auto walls = [](const DynamicPrintConfig &config) {
+        std::vector<At> result;
+        for (const GcodeLine &line : parse(slice(config)->gcode))
+            if (line.layer > 0 && is_wall(line))
+                result.push_back({line.x, line.y, line.z, line.f});
+        return result;
+    };
+    for (const std::string logic : {"uniform_cooling", "consistent_surface", "proportional"})
+        for (const std::string combine : {"group_time", "top_layer_ceiling"}) {
+            const Items items{with(limited, {{"cooling_slowdown_logic", logic}, {"cooling_combine_logic", combine}})};
+            const std::vector<At> free{walls(config_with(with(items, {{"cooling", "0"}})))};
+            // A layer and the one combined under it take about 9 s, the upper one of them alone 6 s: a mild
+            // slowdown, then one which reaches every move.
+            const std::string mild{combine == "group_time" ? "9" : "6.5"};
+            for (const std::string &below : {mild, std::string{"60"}}) {
+                INFO(logic << ", " << combine << ", slowdown below " << below << " s");
+                const std::vector<At> cooled{walls(config_with(
+                    with(items, {{"cooling", "1"}, {"slowdown_below_layer_time", below}})))};
+                REQUIRE(cooled.size() == free.size());
+                std::size_t raised{0}, slowed{0}, fastest{0}, kept{0};
+                for (std::size_t i = 0; i < free.size(); ++i) {
+                    REQUIRE(std::abs(cooled[i].x - free[i].x) < 1e-6);
+                    REQUIRE(std::abs(cooled[i].y - free[i].y) < 1e-6);
+                    // F is rewritten in whole mm/min.
+                    raised += cooled[i].f > free[i].f + 1.;
+                    slowed += cooled[i].f < free[i].f - 1.;
+                    fastest += free[i].f > 5999.;
+                    kept += free[i].f < 5999. && cooled[i].f > free[i].f - 1.;
+                }
+                CHECK(raised == 0);
+                CHECK(slowed > 0);
+                CHECK(fastest > free.size() / 4);
+                // A mild slowdown of the fast stretches leaves the limited ones as they are.
+                if (logic == "uniform_cooling" && below == mild)
+                    CHECK(kept > 0);
+            }
+        }
+}
+
+TEST_CASE("Routes G-code: one width tag in a route, and only when the width changes", "[Routes][Gcode]")
+{
+    for (const std::string route : {"half_loops", "one_crossing", "half_height", "half_height_half_loops"}) {
+        INFO(route);
+        const auto sliced{slice(config_with({{"continuous_route", route}}))};
+        std::size_t tags{0}, repeated{0}, doubled{0};
+        std::string width;
+        bool moved{true};
+        for (const GcodeLine &line : parse(sliced->gcode)) {
+            if (line.kind == MoveKind::Extrusion || line.kind == MoveKind::Travel)
+                moved = true;
+            if (line.text.rfind(";WIDTH:", 0) != 0)
+                continue;
+            if (line.layer > 0) {
+                ++tags;
+                repeated += line.text == width;
+                doubled += !moved;
+            }
+            width = line.text;
+            moved = false;
+        }
+        CHECK(tags > 10);
+        CHECK(repeated == 0);
+        CHECK(doubled == 0);
+    }
+}
+
+namespace {
 
 } // namespace
 
@@ -264,8 +463,7 @@ TEST_CASE("Routes G-code: a gentler bend allows more speed", "[Routes][Gcode]")
         INFO("steepness " << steepness);
         const auto sliced{slice(config_with(with(all_at_100,
             {{"default_acceleration", "1000"}, {"continuous_route_steepness", steepness}})))};
-        check_bend_limit(*sliced, 1000.);
-        const std::vector<double> of_layers{route_feedrates(*sliced, parse(sliced->gcode))};
+        const std::vector<double> of_layers{check_bend_limit(*sliced, 1000.)};
         REQUIRE_FALSE(of_layers.empty());
         feedrates.push_back(of_layers.front());
     }
@@ -298,7 +496,8 @@ TEST_CASE("Routes G-code: a rounded inner corner does not slow an Arachne wall",
         REQUIRE(route != nullptr);
         // The object is centred: the inner corner of the L is at (-5, -5) from its middle.
         REQUIRE((joint_of(*route).centre - Vec2d{-5., -5.}).norm() < 2.);
-        const std::vector<double> of_layers{route_feedrates(*sliced, parse(sliced->gcode))};
+        // The slowest link.
+        const std::vector<double> of_layers{check_bend_limit(*sliced, 1500.)};
         REQUIRE_FALSE(of_layers.empty());
         feedrates.push_back(of_layers.front());
     }
@@ -473,6 +672,8 @@ void lower_path(Route &route, const bool all_low)
     };
     const auto lower = [](std::size_t) { return 0.f; };
 
+    // The hand-made path has no links and no ramp that its speed would know of.
+    route.limits.clear();
     if (all_low) {
         route.path = {element(half, 0, points.size() - 1, lower)};
         return;
@@ -758,6 +959,7 @@ struct Move
     double z_from, z_to, layer_z, height, width;
     int layer;
     std::size_t run; // extrusions without a travel or a retraction between them
+    double f;        // mm/min
 };
 
 std::vector<Move> extrusions_of(const std::string &gcode)
@@ -783,19 +985,12 @@ std::vector<Move> extrusions_of(const std::string &gcode)
         broken = false;
         const GcodeLine &before{lines[i - 1]};
         moves.push_back({{before.x, before.y}, {line.x, line.y}, before.z, line.z, layer_z, height, width,
-            line.layer, run});
+            line.layer, run, line.f});
     }
     return moves;
 }
 
 constexpr double ZTolerance{0.0011};
-
-double distance_to_segment(const Vec2d &point, const Vec2d &a, const Vec2d &b)
-{
-    const Vec2d along{b - a};
-    const double share{along.squaredNorm() > 0. ? std::clamp((point - a).dot(along) / along.squaredNorm(), 0., 1.) : 0.};
-    return (a + along * share - point).norm();
-}
 
 // An independent reader of D24: no lowered extrusion passes closer to another extrusion which stands
 // higher than its nozzle than the flat, half that bead and the margin allow. The other one may be printed
@@ -1355,30 +1550,38 @@ TEST_CASE("Routes G-code: what Half height refuses", "[Routes][Gcode][HalfHeight
     }
 }
 
-TEST_CASE("Routes G-code: the Z jerk limits the speed of a Half height route", "[Routes][Gcode][HalfHeight]")
+TEST_CASE("Routes G-code: the Z jerk limits the speed of the ramp of a Half height route", "[Routes][Gcode][HalfHeight]")
 {
+    // The acceleration is high enough that no bend limits anything.
     const Items fast{with(all_at_100, {{"default_acceleration", "20000"}, {"continuous_route_ramp_length", "2"}})};
     for (const std::string jerk : {"0.4", "1"}) {
         INFO("Z jerk " << jerk);
         const auto sliced{slice(half_height_with(with(fast, {{"machine_max_jerk_z", jerk}})))};
         const Planned planned{sliced->print};
-        const std::vector<GcodeLine> lines{parse(sliced->gcode)};
-        const std::vector<double> feedrates{route_feedrates(*sliced, lines)};
-        REQUIRE(feedrates.size() == layers_of(*sliced) - 1);
-        for (std::size_t i = 0; i < feedrates.size(); ++i) {
-            const Route *route{route_of(sliced->print, planned.planner, i + 1)};
+        std::size_t climbing{0}, level{0};
+        for (const Move &move : extrusions_of(sliced->gcode)) {
+            if (move.layer < 1)
+                continue;
+            const Route *route{route_of(sliced->print, planned.planner, std::size_t(move.layer))};
             REQUIRE(route != nullptr);
             // Half a layer of 0.2 mm over 2 mm, or a little steeper where the first segment is longer.
             REQUIRE(route->steepest_rise >= 0.049);
             const double allowed{60. * std::stod(jerk) / route->steepest_rise};
             REQUIRE(allowed < 6000.);
-            CHECK(feedrates[i] == Approx(allowed).margin(0.01));
-        }
-        // As the G-code has it: no move climbs faster than the jerk allows.
-        for (const Move &move : extrusions_of(sliced->gcode))
-            if (move.z_to > move.z_from + ZTolerance)
-                CHECK((move.z_to - move.z_from) / (move.to - move.from).norm() * feedrates.front() / 60. <=
+            INFO("layer " << move.layer << ", z " << move.z_from << " to " << move.z_to);
+            if (move.z_to > move.z_from + ZTolerance) {
+                ++climbing;
+                REQUIRE(move.f == Approx(allowed).margin(0.01));
+                // As the G-code has it: no move climbs faster than the jerk allows.
+                CHECK((move.z_to - move.z_from) / (move.to - move.from).norm() * move.f / 60. <=
                     std::stod(jerk) * 1.03);
+            } else {
+                ++level;
+                REQUIRE(move.f == Approx(6000.));
+            }
+        }
+        CHECK(climbing >= 2 * (layers_of(*sliced) - 1));
+        CHECK(level > 10 * climbing);
     }
 }
 
@@ -1445,14 +1648,12 @@ TEST_CASE("Routes G-code: Half height on thin walls", "[Routes][Gcode][HalfHeigh
     SECTION("1.7 mm, two internals") {
         for (const std::string generator : {"classic", "arachne"}) {
             INFO(generator);
-            Items items{with(rear, {{"perimeter_generator", generator}, {"gap_fill_enabled", "0"}})};
-            // Whole walls: with Alternate, the hole's joint would be at the seam behind two internals.
-            if (route == "half_height") {
-                const auto at_seam{slice_mesh(configured(items), ring_mesh(10., 8.3))};
-                check_refused(*at_seam, Reason::NoRoom);
-                CHECK(never_low(*at_seam));
-                items.emplace_back("internal_seam_offset_holes", "opposite");
-            }
+            const Items items{with(rear, {{"perimeter_generator", generator}, {"gap_fill_enabled", "0"}})};
+            // Whole walls: with Alternate, the hole's joint is at the seam behind two internals. Without an
+            // overlap it has room there (STEP-36); Opposite keeps it off the seam.
+            if (route == "half_height")
+                check_thin(*slice_mesh(configured(with(items, {{"internal_seam_offset_holes", "opposite"}})),
+                    ring_mesh(10., 8.3)));
             check_thin(*slice_mesh(configured(items), ring_mesh(10., 8.3)));
         }
     }
@@ -1489,7 +1690,8 @@ TEST_CASE("Routes G-code: Half height on thin walls", "[Routes][Gcode][HalfHeigh
 }
 
 // Without an offset, Alternate and Same as outer put the hole's joint at the outer seam, where the joints
-// of the contour are: Opposite has room.
+// of the contour are. With one internal they meet on it, and only Opposite has room. With two the hole's
+// joint, which takes no overlap (STEP-36), has its own room 5.5 mm behind the links of the upper half.
 TEST_CASE("Routes G-code: Half height without an internal seam offset", "[Routes][Gcode][HalfHeight]")
 {
     const Items zero{{"internal_seam_offset", "0"}, {"seam_position", "rear"}};
@@ -1501,21 +1703,22 @@ TEST_CASE("Routes G-code: Half height without an internal seam offset", "[Routes
                  std::pair{8.3, "arachne"}}) {
             INFO(generator << ", inner radius " << inner);
             const Items items{with(zero, {{"perimeter_generator", generator}, {"gap_fill_enabled", "0"}})};
-            for (const std::string holes : {"alternate", "same"}) {
+            for (const std::string holes : {"alternate", "same", "opposite"}) {
                 INFO(holes);
-                const auto refused{slice_mesh(half_height_with(with(items, {{"internal_seam_offset_holes", holes}})),
+                const auto sliced{slice_mesh(half_height_with(with(items, {{"internal_seam_offset_holes", holes}})),
                     ring_mesh(10., inner))};
-                check_refused(*refused, Reason::NoRoom);
-                CHECK(never_low(*refused));
+                if (holes != "opposite" && inner == 8.7) {
+                    check_refused(*sliced, Reason::NoRoom);
+                    CHECK(never_low(*sliced));
+                    continue;
+                }
+                const Planned planned{sliced->print};
+                CHECK(report_of(planned, *sliced).normal.empty());
+                REQUIRE(report_of(planned, *sliced).routed_layers == layers_of(*sliced) - 1);
+                check_head_heights(*sliced);
+                check_half_height_routes(*sliced, 0.2, 1, true);
+                check_clear_of_material(*sliced);
             }
-            const auto sliced{slice_mesh(half_height_with(with(items, {{"internal_seam_offset_holes", "opposite"}})),
-                ring_mesh(10., inner))};
-            const Planned planned{sliced->print};
-            CHECK(report_of(planned, *sliced).normal.empty());
-            REQUIRE(report_of(planned, *sliced).routed_layers == layers_of(*sliced) - 1);
-            check_head_heights(*sliced);
-            check_half_height_routes(*sliced, 0.2, 1, true);
-            check_clear_of_material(*sliced);
         }
     }
 }
@@ -1536,4 +1739,89 @@ TEST_CASE("Routes G-code: Half height routes a round hole on every layer", "[Rou
     const Report &report{report_of(planned, *sliced)};
     CHECK(report.normal.empty());
     check_half_height(*sliced, 2);
+}
+
+TEST_CASE("Routes G-code: the hole's join of a thin wall does not follow the overlap or the crossing taper",
+    "[Routes][Gcode][HalfHeight]")
+{
+    const std::string route = GENERATE(as<std::string>{}, "half_height", "half_height_half_loops");
+    INFO(route);
+    // 1.3 mm, one internal: no crossing anywhere else in the wall.
+    const auto sliced = [&route](const std::string &overlap, const std::string &taper) {
+        return slice_mesh(half_height_with({{"continuous_route", route}, {"seam_position", "rear"},
+            {"perimeter_generator", "arachne"}, {"continuous_route_overlap", overlap},
+            {"continuous_route_crossing_taper", taper}}), ring_mesh(10., 8.7));
+    };
+    const auto reference{sliced("0%", "0%")};
+    CHECK(body_of(sliced("2%", "0%")->gcode) == body_of(reference->gcode));
+    CHECK(body_of(sliced("75%", "0%")->gcode) == body_of(reference->gcode));
+    CHECK(body_of(sliced("75%", "100%")->gcode) == body_of(reference->gcode));
+    CHECK(body_of(sliced("0%", "100%")->gcode) == body_of(reference->gcode));
+}
+
+TEST_CASE("Routes G-code: each link of the hole's join is as wide and high as the wall it is on",
+    "[Routes][Gcode][HalfHeight]")
+{
+    const auto sliced{slice_mesh(half_height_with({{"seam_position", "rear"}, {"perimeter_generator", "arachne"},
+        {"continuous_route_overlap", "75%"}, {"external_perimeter_extrusion_width", "0.45"},
+        {"perimeter_extrusion_width", "0.55"}}), ring_mesh(10., 8.7))};
+    const Planned planned{sliced->print};
+    const Route *route{route_of(sliced->print, planned.planner, 1)};
+    REQUIRE(route != nullptr);
+    REQUIRE(route->members.size() == 3);
+    const Vec2d centre{centres_of(sliced->print).front()};
+    // Innermost first: the hole's external, the internal.
+    // The widths as written: a half bead is half the flow at half the height, 0.1 (1 - pi/4) mm less wide
+    // than its loop's bead.
+    double radius[2], narrowest[2]{1e9, 1e9}, widest[2]{0., 0.}; // Arachne varies the width along a loop
+    for (std::size_t i = 0; i < 2; ++i) {
+        radius[i] = unscaled(route->members[i]->paths.front().polyline.points.front()).norm();
+        for (const ExtrusionPath &path : route->members[i]->paths) {
+            narrowest[i] = std::min(narrowest[i], double(path.width()));
+            widest[i] = std::max(widest[i], double(path.width()));
+        }
+    }
+    narrowest[1] -= 0.1 * (1. - 0.25 * PI);
+    widest[1] -= 0.1 * (1. - 0.25 * PI);
+    REQUIRE(radius[0] < radius[1]);
+    // A link: moves between the two perimeters, from one of them to the other. The end ramps also reach in
+    // between, but come back to their own.
+    const auto at_radius = [&centre](const Vec2d &point) { return (point - centre).norm(); };
+    const std::vector<Move> moves{extrusions_of(sliced->gcode)};
+    const auto between = [&](const Move &move) {
+        const double r{at_radius((move.from + move.to) / 2.)};
+        return move.layer >= 1 && r > radius[0] + 0.03 && r < radius[1] - 0.03;
+    };
+    std::size_t on_hole{0}, on_internal{0}, links{0};
+    for (std::size_t first = 0; first < moves.size();) {
+        if (!between(moves[first])) {
+            ++first;
+            continue;
+        }
+        std::size_t end{first + 1};
+        while (end < moves.size() && between(moves[end]) && moves[end].run == moves[first].run)
+            ++end;
+        const bool from_hole{at_radius(moves[first].from) < radius[0] + 0.06};
+        const bool to_internal{at_radius(moves[end - 1].to) > radius[1] - 0.06};
+        const bool from_internal{at_radius(moves[first].from) > radius[1] - 0.06};
+        const bool to_hole{at_radius(moves[end - 1].to) < radius[0] + 0.06};
+        if ((from_hole && to_internal) || (from_internal && to_hole)) {
+            ++links;
+            for (std::size_t i = first; i < end; ++i) {
+                const Move &move{moves[i]};
+                const double r{at_radius((move.from + move.to) / 2.)};
+                const bool nearer_hole{r < (radius[0] + radius[1]) / 2.};
+                INFO("layer " << move.layer << " at radius " << r << " of " << radius[0] << " and " << radius[1]);
+                CHECK(move.height == Approx(nearer_hole ? 0.2 : 0.1));
+                const int wall{nearer_hole ? 0 : 1};
+                CHECK(move.width >= narrowest[wall] - 0.002);
+                CHECK(move.width <= widest[wall] + 0.002);
+                ++(nearer_hole ? on_hole : on_internal);
+            }
+        }
+        first = end;
+    }
+    CHECK(links == 2 * (layers_of(*sliced) - 1));
+    CHECK(on_hole > 10);
+    CHECK(on_internal > 10);
 }

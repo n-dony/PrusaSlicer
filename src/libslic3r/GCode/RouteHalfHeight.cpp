@@ -25,7 +25,7 @@ struct Halves
     std::size_t innermost; // the innermost internal; in a thin wall the hole's external lies inside it
     double onto;           // the links onto and off the external, in mm of the wall coordinate
     bool thin;
-    double hole, hole_overlap; // thin walls: hole_joint_place() and the overlap of that joint
+    double hole; // thin walls: hole_joint_place()
 };
 
 // From 0 to below the length.
@@ -56,30 +56,30 @@ Refusal take(const Request &request, Halves &halves)
         !(2. * request.shape.link + ramp < length / 2.))
         return Refusal::NoRoom;
     halves = {length, ramp, Tolerance * length, loops - 1, loops - 2, thin ? std::size_t{1} : std::size_t{0},
-        span(request, loops - 2), thin, thin ? hole_joint_place(request) : 0.,
-        thin ? on_external(request.shape.overlap, length, request.lengths[0], request.lengths[1]) : 0.};
+        span(request, loops - 2), thin, thin ? hole_joint_place(request) : 0.};
     return Refusal::None;
 }
 
 // A thin wall with one internal: the hole's joint must not meet the contour's joint and ramp on it.
 bool hole_fits_beside_the_contour(const Request &request, const Halves &wall)
 {
-    const double half{(wall.hole_overlap + span(request, 0)) / 2.}; // half of all the joint takes
+    const double half{span(request, 0) / 2.}; // half of all the joint takes
     const double from{wrapped(wall.hole - half, wall.length)};
     return !(from < wall.ramp + wall.onto - wall.tolerance ||
         from + 2. * half > wall.length - wall.onto + wall.tolerance);
 }
 
-// The joint onto the hole's external, at full height and with an overlap, at the first place behind `t`,
-// the end of the last link, which leaves room for it: onto it half the overlap before the centre of the
-// joint, off it one lap and the overlap later. Returns the end of the link off it.
+// The joint onto the hole's external, at full height, at the first place behind `t`, the end of the last
+// link, which leaves room for it: onto it at the centre of the joint, off it one lap later, so that the two
+// links lie in the same stretch of wall and cross, whatever the overlap (STEP-36). Returns the end of the
+// link off it.
 double add_hole_joint(Plan &plan, const Request &request, const Halves &wall, const double t)
 {
     const double half{span(request, 0) / 2.};
-    const double way{wrapped(wall.hole - wall.hole_overlap / 2. - (t + half), wall.length)};
+    const double way{wrapped(wall.hole - (t + half), wall.length)};
     const double at{t + half + (way > wall.length - wall.tolerance ? 0. : way)};
     plan.links.push_back({at, wall.innermost, 0, LinkKind::Joint, Level::Full});
-    const double off{at + wall.length + wall.hole_overlap};
+    const double off{at + wall.length};
     plan.links.push_back({off, 0, wall.innermost, LinkKind::Joint, Level::Upper});
     return off + half;
 }
@@ -94,7 +94,7 @@ PlanResult half_height_half_loops(const Request &request)
     const double length{wall.length}, ramp{wall.ramp}, tolerance{wall.tolerance}, onto{wall.onto};
     const std::size_t external{wall.external}, beside{wall.beside}, innermost{wall.innermost};
     const bool thin{wall.thin};
-    const double hole{wall.hole}, hole_overlap{wall.hole_overlap};
+    const double hole{wall.hole};
 
     // The crossing between loops i and i + 1, the same in both halves.
     std::vector<double> places(beside, wrapped(request.offset, length));
@@ -117,8 +117,7 @@ PlanResult half_height_half_loops(const Request &request)
                 return {std::nullopt, Refusal::NoRoom};
         } else {
             const double way{wrapped(places[innermost] - hole, length)};
-            const double half{(hole_overlap + span(request, 0)) / 2.};
-            if (std::min(way, length - way) < half + span(request, innermost) / 2. - tolerance)
+            if (std::min(way, length - way) < (span(request, 0) + span(request, innermost)) / 2. - tolerance)
                 return {std::nullopt, Refusal::NoRoom};
         }
     }
@@ -179,8 +178,7 @@ PlanResult half_height(const Request &request)
                 return {std::nullopt, Refusal::NoRoom};
         } else {
             const double way{wrapped(wall.hole - (ramp + onto / 2.), length)};
-            const double half{(wall.hole_overlap + span(request, 0)) / 2.};
-            if (std::min(way, length - way) < half + span(request, innermost) / 2. - tolerance)
+            if (std::min(way, length - way) < (span(request, 0) + span(request, innermost)) / 2. - tolerance)
                 return {std::nullopt, Refusal::NoRoom};
         }
     }

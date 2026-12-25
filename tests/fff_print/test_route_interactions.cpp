@@ -385,6 +385,8 @@ struct Output
     std::vector<Vec2d> centres; // of every instance of every object
     std::map<std::pair<int, int>, std::vector<Run>> walls; // (layer, instance)
 
+    mutable std::shared_ptr<RT::Planned> plan; // made when first asked for
+
     int layers() const { return int(z.size()); }
     int first_wall_layer() const { return walls.empty() ? -1 : walls.begin()->first.first; }
     bool has(const std::string &part) const { return gcode.find(part) != std::string::npos; }
@@ -463,8 +465,32 @@ double filament_volume(const Output &out, const int layer, const int instance = 
     return volume;
 }
 
+// The route which prints the wall of this instance (of all objects, in order) on the layer at `z`.
+const Route *route_at(const Output &out, const double z, int instance)
+{
+    if (!out.plan)
+        out.plan = std::make_shared<RT::Planned>(out.sliced->print);
+    for (const PrintObject *object : out.sliced->print.objects()) {
+        if (instance >= int(object->instances().size())) {
+            instance -= int(object->instances().size());
+            continue;
+        }
+        for (const Layer *layer : object->layers())
+            if (std::abs(layer->print_z - z) < 1e-4)
+                for (const LayerRegion *region : layer->regions())
+                    for (const ExtrusionEntity *entity : region->perimeters().entities)
+                        if (const auto *island{dynamic_cast<const ExtrusionEntityCollection *>(entity)})
+                            for (const ExtrusionEntity *loop : island->entities)
+                                if (const Route *route{out.plan->planner.find(loop)})
+                                    return route;
+        break;
+    }
+    return nullptr;
+}
+
 // The wall of this instance on this layer is one route: one unbroken extrusion, no acceleration or
-// temperature command inside, within the height of its layer and, if `steady`, at one speed.
+// temperature command inside, within the height of its layer and, if `steady`, slowed only on its links and
+// its ramp.
 void check_route(const Output &out, const int layer, const RouteUnderTest &route, const int instance = 0,
                  const bool steady = true)
 {
@@ -476,9 +502,16 @@ void check_route(const Output &out, const int layer, const RouteUnderTest &route
     const RT::Breaks breaks{RT::breaks_in(out.lines, {run.first, run.last, false})};
     CHECK(breaks.accelerations == 0);
     CHECK(breaks.temperatures == 0);
-    if (steady)
-        CHECK(breaks.speed_changes == 0);
     const double top{out.z[layer]};
+    if (steady) {
+        const Route *planned{route_at(out, top, instance)};
+        REQUIRE(planned != nullptr);
+        std::vector<std::pair<Vec2d, double>> moves;
+        for (std::size_t i = run.first; i <= run.last; ++i)
+            if (out.lines[i].kind == RT::MoveKind::Extrusion)
+                moves.emplace_back(Vec2d{out.lines[i].x, out.lines[i].y} - out.centres[instance], out.lines[i].f);
+        CHECK(RT::slowed_off_limits(moves, *planned) == 0);
+    }
     const double half{route.lowered ? 0.1 : 0.};
     double lowest{1e9}, highest{-1e9};
     for (std::size_t i = run.first; i <= run.last; ++i) {
@@ -571,14 +604,14 @@ double ramp_start_angle(const Output &out, const int layer, const bool thin)
 
     double climbed{0.}, lapped{0.};
     std::size_t i{first};
-    // Width tags stand between the moves of a link; they carry the place of the move before them.
-    const auto comment = [&out](const std::size_t at) { return out.lines[at].text.rfind(';', 0) == 0; };
+    // Width tags and speeds stand between the moves; they carry the place of the move before them.
+    const auto no_move = [&out](const std::size_t at) { return out.lines[at].kind == RT::MoveKind::Other; };
     for (; i <= run.last && out.lines[i - 1].z < top - 1e-4; ++i) {
         CHECK(out.lines[i].z >= out.lines[i - 1].z);
         climbed += (point(i) - point(i - 1)).norm();
     }
     CHECK(climbed == Approx(out.config.opt_float("continuous_route_ramp_length")).margin(0.15));
-    for (; i <= run.last && (comment(i) || on_contour(out, out.lines[i], thin)); ++i) {
+    for (; i <= run.last && (no_move(i) || on_contour(out, out.lines[i], thin)); ++i) {
         CHECK(out.lines[i].z == Approx(top).margin(1e-3));
         lapped += (point(i) - point(i - 1)).norm();
     }
@@ -738,7 +771,7 @@ TEST_CASE("Routes interactions: each built route takes the cylinder and the 1.7 
     }
 }
 
-TEST_CASE("Routes interactions: one speed per route after the cooling slowdown", "[Routes][Interactions]")
+TEST_CASE("Routes interactions: a route is slowed only at its links and ramp after the cooling slowdown", "[Routes][Interactions]")
 {
     for (const Case &c : cases()) {
         for (const std::string logic : {"uniform_cooling", "consistent_surface", "proportional"}) {

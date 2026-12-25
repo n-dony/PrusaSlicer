@@ -262,9 +262,11 @@ void plan_wall(
         result.reasons.insert(refusal == Refusal::NoRoom ? Reason::NoRoom : Reason::Corner); // D18
         return;
     }
-    Route route{wall.loops, nullptr, to_smooth_path(built->samples, lines, layer.height), 0.,
-        built->tightest_bend};
+    std::vector<Limit> limits;
+    GCode::SmoothPath path{to_smooth_path(built->samples, lines, layer.height, &limits)};
+    Route route{wall.loops, nullptr, std::move(path), 0., built->tightest_bend};
     route.steepest_rise = built->steepest_rise * layer.height;
+    route.limits = std::move(limits);
     // D24. One instance too close to something: the wall is normal at all of them.
     if (halves) {
         const OwnRoute own{layer.object(), &layer, {wall.loops.begin(), wall.loops.end()}, std::move(fills.entities)};
