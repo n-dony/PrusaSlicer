@@ -37,15 +37,17 @@ struct Sample
     // Height of the element of the segment ending here, as a share of the layer height: 0.5 for a half
     // bead of Half height.
     double height{1.};
-    // Tightest bend (mm) of the link the segment ending here belongs to; infinity: it is on no link.
+    // Tightest bend (mm) of the link or end bead the segment ending here belongs to; infinity: it is on
+    // neither.
     double bend{std::numeric_limits<double>::infinity()};
 };
 
 // What limits the speed of one element of the path of a route besides the speed of the route (STEP-35).
 struct Limit
 {
-    double bend{std::numeric_limits<double>::infinity()}; // mm, of its link; infinity: it is on no link
-    bool climbs{false};                                    // on the ramp: Z rises
+    // mm, of its link or end bead; infinity: it is on neither.
+    double bend{std::numeric_limits<double>::infinity()};
+    bool climbs{false}; // on the ramp: Z rises
     bool operator==(const Limit &other) const { return bend == other.bend && climbs == other.climbs; }
 };
 

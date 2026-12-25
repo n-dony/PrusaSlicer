@@ -1585,6 +1585,92 @@ TEST_CASE("Routes G-code: the Z jerk limits the speed of the ramp of a Half heig
     }
 }
 
+namespace {
+
+// The radius (mm) of the tightest bend of a path, read off its vertices: at each, the circle through it and
+// the first vertices at least `reach` mm before and after it along the path. Only bends whose middle is
+// within the first `length` mm of the path are taken.
+double tightest_radius_of(const std::vector<Vec2d> &points, const double length, const double reach)
+{
+    std::vector<double> arc{0.};
+    for (std::size_t i = 1; i < points.size(); ++i)
+        arc.push_back(arc.back() + (points[i] - points[i - 1]).norm());
+    double radius{std::numeric_limits<double>::infinity()};
+    for (std::size_t i = 1; i + 1 < points.size() && arc[i] <= length; ++i) {
+        std::size_t before{i - 1}, after{i + 1};
+        while (before > 0 && arc[i] - arc[before] < reach)
+            --before;
+        while (after + 1 < points.size() && arc[after] - arc[i] < reach)
+            ++after;
+        const Vec2d a{points[i] - points[before]}, b{points[after] - points[i]}, c{points[after] - points[before]};
+        const double twice_area{std::abs(a.x() * b.y() - a.y() * b.x())};
+        if (twice_area > 0.)
+            radius = std::min(radius, a.norm() * b.norm() * c.norm() / (2. * twice_area));
+    }
+    return radius;
+}
+
+} // namespace
+
+TEST_CASE("Routes G-code: the narrowed beads at the two ends of a route are no faster than their bend allows",
+    "[Routes][Gcode][HalfHeight]")
+{
+    constexpr double acceleration{1500.};
+    for (const std::string route : {"half_height", "half_height_half_loops", "one_crossing"})
+        for (const double link : {2., 5.}) {
+            // A fine resolution: the facets of the circle would else read as bends of their own.
+            const auto sliced{slice(half_height_with(with(all_at_100, {{"continuous_route", route},
+                {"continuous_route_link_length", std::to_string(link)}, {"gcode_resolution", "0.001"}})))};
+            const std::vector<GcodeLine> lines{parse(sliced->gcode)};
+            const Vec2d centre{centres_of(sliced->print).front()};
+            const std::size_t layers{sliced->print.objects().front()->layers().size()};
+            for (std::size_t layer = 1; layer < layers; ++layer) {
+                const std::vector<std::size_t> moves{
+                    extrusions_in(lines, wall_ranges(lines, int(layer), {centre}).front())};
+                REQUIRE(moves.size() > 100);
+                double slowest{6000.}, widest{0.};
+                for (const std::size_t i : moves) {
+                    slowest = std::min(slowest, lines[i].f);
+                    if (length_of(lines, i) > 0.1)
+                        widest = std::max(widest, lines[i].e / length_of(lines, i));
+                }
+                for (const bool at_start : {true, false}) {
+                    INFO(route << ", link " << link << " mm, layer " << layer << (at_start ? ", start" : ", end"));
+                    // The wall from this end on.
+                    std::vector<std::size_t> from_end{moves};
+                    if (!at_start)
+                        std::reverse(from_end.begin(), from_end.end());
+                    const auto point = [&lines](const std::size_t i) { return Vec2d{lines[i].x, lines[i].y}; };
+                    std::vector<Vec2d> points{point(at_start ? from_end.front() - 1 : from_end.front())};
+                    for (const std::size_t i : from_end)
+                        points.push_back(point(at_start ? i : i - 1));
+                    // This is a narrowed bead: it has next to no plastic at its tip.
+                    const std::size_t tip{from_end.front()};
+                    REQUIRE(lines[tip].e / length_of(lines, tip) < 0.1 * widest);
+
+                    const double radius{tightest_radius_of(points, link, 0.12 * link)};
+                    const double allowed{60. * std::sqrt(acceleration * radius)};
+                    // The bend is what limits it, not the speed of the route.
+                    REQUIRE(allowed < 0.9 * 6000.);
+                    // The moves of the bead, which is one link long; the last one of them may reach past it.
+                    double done{0.};
+                    for (const std::size_t i : from_end) {
+                        done += length_of(lines, i);
+                        if (done > 0.9 * link)
+                            break;
+                        INFO("F" << lines[i].f << ", radius " << radius << " mm allows F" << allowed);
+                        // The radius read off points rounded to 0.001 mm is good to some 15 percent.
+                        REQUIRE(lines[i].f <= 1.08 * allowed);
+                        // Not slower than its own curve asks, which bends about half as much as a link: the
+                        // links, or the ramp, are slower.
+                        REQUIRE(lines[i].f >= 0.75 * allowed);
+                        REQUIRE(lines[i].f > 1.1 * slowest);
+                    }
+                }
+            }
+        }
+}
+
 TEST_CASE("Routes G-code: no wait and no colour change while the nozzle is lowered", "[Routes][Gcode][HalfHeight]")
 {
     for (const bool ramping_lift : {false, true}) {

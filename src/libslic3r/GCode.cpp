@@ -4095,9 +4095,9 @@ GCodeGenerator::RouteMotion GCodeGenerator::route_motion(const GCode::Routes::Ro
         bend_acceleration = std::min(sent, highest);
     }
 
-    // STEP-35: the route runs at `speed`, and only its links and its ramp are slowed; the firmware brakes
-    // before them. A ramp starts the Z axis at once: on it, the speed needs no more than the Z jerk of the
-    // printer. The ramp length is the owner's and stays.
+    // STEP-35: the route runs at `speed`, and only its links, its end beads and its ramp are slowed; the
+    // firmware brakes before them. A ramp starts the Z axis at once: on it, the speed needs no more than the
+    // Z jerk of the printer. The ramp length is the owner's and stays.
     const std::vector<double> &z_jerk{m_config.machine_max_jerk_z.values};
     const double jerk{z_jerk.empty() ? 0. : z_jerk.front()};
     assert(route.limits.empty() || route.limits.size() == route.path.size());
