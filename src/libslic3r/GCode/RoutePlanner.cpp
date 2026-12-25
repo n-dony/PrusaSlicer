@@ -169,7 +169,7 @@ void plan_wall(
     const PrintRegion &region,
     const Seams::Placer &seam_placer,
     const bool prefer_clockwise_movements,
-    const LoweredChecks *lowered, // of Half height, else nullptr
+    const LoweredChecks *lowered, // of both Half heights, else nullptr
     LayerResult &result
 )
 {
@@ -180,7 +180,8 @@ void plan_wall(
     }
 
     const PrintObjectConfig &config{layer.object()->config()};
-    const bool halves{config.continuous_route.value == ContinuousRoute::HalfHeight};
+    const ContinuousRoute menu{config.continuous_route.value};
+    const bool halves{prints_half_heights(menu)};
     IslandFills fills;
     if (halves) {
         fills = fills_of(layer, island);
@@ -238,8 +239,10 @@ void plan_wall(
             request.thin->painted = nearest_on(lines.back(), point).second - seam_arc;
         }
     }
-    const bool one{config.continuous_route.value == ContinuousRoute::OneCrossing};
-    const PlanResult planned{halves ? half_height(request) : one ? one_crossing(request) : half_loops(request)};
+    const PlanResult planned{menu == ContinuousRoute::HalfHeight          ? half_height(request) :
+                             menu == ContinuousRoute::HalfHeightHalfLoops ? half_height_half_loops(request) :
+                             menu == ContinuousRoute::OneCrossing         ? one_crossing(request) :
+                                                                            half_loops(request)};
     if (!planned.plan) {
         result.reasons.insert(Reason::NoRoom); // the walls of two loops or more are taken
         return;
@@ -407,7 +410,7 @@ void Planner::init(
     // The finished material is collected once for all objects, and only if a route lowers the nozzle.
     std::optional<LoweredChecks> lowered;
     if (std::any_of(print.objects().begin(), print.objects().end(), [](const PrintObject *object) {
-            return object->config().continuous_route.value == ContinuousRoute::HalfHeight;
+            return prints_half_heights(object->config().continuous_route.value);
         })) {
         const auto &gcodes{print.model().custom_gcode_per_print_z().gcodes};
         const bool switches{std::any_of(gcodes.begin(), gcodes.end(),

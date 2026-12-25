@@ -221,11 +221,14 @@ struct RouteUnderTest
     const char *name;    // value of "continuous_route"
     bool thin_walls;     // takes the 1.7 mm ring
     bool lowered{false}; // has levels half a layer down
+    bool lines_up{false}; // on a wall with infill all its joints are at one place, which is warned about
 };
 const std::vector<RouteUnderTest> built_routes{
     {"half_loops", true},
     {"one_crossing", true},
-    {"half_height", true, true},
+    // Its hole joint has no room on the 1.7 mm ring with the default holes setting.
+    {"half_height", false, true, true},
+    {"half_height_half_loops", true, true},
 };
 
 // A tube: outer radius, wall and height in mm.
@@ -823,7 +826,14 @@ TEST_CASE("Routes interactions: the pressure equalizer", "[Routes][Interactions]
         const std::vector<std::string> warnings{route_warnings_of(out)};
         REQUIRE(warnings.size() == 1);
         CHECK(warnings.front().find("speed is no longer steady") != std::string::npos);
-        CHECK(route_warnings_of(without).empty());
+        const std::vector<std::string> otherwise{route_warnings_of(without)};
+        if (c.route->lines_up) {
+            REQUIRE(otherwise.size() == 1);
+            CHECK(otherwise.front().find("all its joints line up") != std::string::npos);
+            CHECK(otherwise.front().find("speed is") == std::string::npos);
+        } else {
+            CHECK(otherwise.empty());
+        }
     }
 }
 

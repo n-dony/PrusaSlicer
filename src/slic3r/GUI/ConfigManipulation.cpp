@@ -341,10 +341,10 @@ void ConfigManipulation::toggle_print_fff_options(DynamicPrintConfig* config)
         for (auto el : { "continuous_route_protection", "continuous_route_link_length", "continuous_route_overlap",
                          "continuous_route_steepness" })
             toggle_field(el, route_on);
-        toggle_field("continuous_route_ramp_length", route_on && route == ContinuousRoute::HalfHeight);
-        // In One crossing the taper has no effect when the path overlaps its start.
+        toggle_field("continuous_route_ramp_length", route_on && prints_half_heights(route));
+        // One crossing and Half height have no crossing when their joints overlap: the taper has no effect then.
         toggle_field("continuous_route_crossing_taper",
-                     route_on && !(route == ContinuousRoute::OneCrossing &&
+                     route_on && !((route == ContinuousRoute::OneCrossing || route == ContinuousRoute::HalfHeight) &&
                                    config->option<ConfigOptionPercent>("continuous_route_overlap")->value > 0));
     }
     toggle_field("reverse_internal_perimeters_at", have_perimeters && config->opt_bool("reverse_internal_perimeters"));

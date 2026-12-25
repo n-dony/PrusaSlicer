@@ -245,7 +245,8 @@ static const t_config_enum_values s_keys_map_ContinuousRoute {
     { "off",            int(ContinuousRoute::Off)         },
     { "half_loops",     int(ContinuousRoute::HalfLoops)   },
     { "one_crossing",   int(ContinuousRoute::OneCrossing) },
-    { "half_height",    int(ContinuousRoute::HalfHeight)  }
+    { "half_height",    int(ContinuousRoute::HalfHeight)  },
+    { "half_height_half_loops", int(ContinuousRoute::HalfHeightHalfLoops) }
 };
 CONFIG_OPTION_ENUM_DEFINE_STATIC_MAPS(ContinuousRoute)
 
@@ -2953,8 +2954,9 @@ void PrintConfigDef::init_fff_params()
     def->label = L("Nozzle flat diameter");
     def->tooltip = L("Diameter of the flat at the tip of the nozzle, the ring around its opening. "
                      "Measure it on your nozzle: it is larger than the nozzle diameter. It keeps the lowered "
-                     "nozzle of a continuous route clear of material already printed, which only Half height "
-                     "needs. A value smaller than the real flat lets the nozzle run into the print.");
+                     "nozzle of a continuous route clear of material already printed, which only Half height and "
+                     "Half height + half loops need. A value smaller than the real flat lets the nozzle run into the "
+                     "print.");
     def->sidetext = L("mm");
     def->min = 0;
     def->mode = comAdvanced;
@@ -3483,41 +3485,47 @@ void PrintConfigDef::init_fff_params()
                      "Half loops: full layer height, the path changes perimeter by crossing its own earlier pass.\n"
                      "One crossing: the external perimeter is joined to the others at a single place, and the internal "
                      "perimeters follow one another at the offset. With two perimeters it is the same as Half loops.\n"
-                     "Half height: the internal perimeters in the lower half of the layer, a ramp up, the external "
-                     "perimeter in one pass of full height, the internal perimeters in the upper half, then infill. "
-                     "On a thin wall with two visible sides, the hole's external perimeter is printed in full height "
-                     "on the way through the upper half. "
-                     "The internal perimeters are printed twice, so it takes much longer to print. "
+                     "Half height: the internal perimeters in the lower half of the layer, from the innermost one "
+                     "outwards, a ramp up, the external perimeter in one pass of full height, the internal perimeters "
+                     "again in the upper half, from the outside inwards, then infill. Each perimeter is printed whole. "
+                     "The path changes perimeter beside the outer seam: in the lower half just before it, in the upper "
+                     "half just behind the ramp. On a thin wall with two visible sides, the hole's external perimeter "
+                     "is printed in full height on the way through the upper half; the place of that joint is the only "
+                     "thing the 'Internal seam offset' can change in Half height.\n"
+                     "Half height + half loops: as Half height, but each internal perimeter is printed in two parts in "
+                     "each half, and the path crosses its own earlier pass where the 'Internal seam offset' says; with "
+                     "several internal perimeters only the first crossing is at the offset.\n"
+                     "Both print the internal perimeters twice, so it takes much longer to print. "
                      "The nozzle goes below the layer height, so check your 'Nozzle flat diameter' first. On a printer "
                      "with several nozzles fixed on one head, the idle nozzle is lowered too and nothing checks that "
-                     "it clears the print. At the joint a step of half a layer stays under the ramp; with several "
-                     "internal perimeters only the first crossing is at the offset; the move up to the next layer is "
-                     "made as your printer settings say.\n"
+                     "it clears the print. At the joint a step of half a layer stays under the ramp; the move up to the "
+                     "next layer is made as your printer settings say.\n"
                      "A route needs 'Internal seam offset' above 0; with 0 the object is printed normally. The slicer "
                      "never changes the offset. On a wall of two perimeters the offset value has no effect: Half "
-                     "loops and One crossing start opposite the seam, Half height at the seam. The offset must still "
-                     "be above 0.\n"
+                     "loops and One crossing start opposite the seam, both Half heights at the seam. The offset must "
+                     "still be above 0.\n"
                      "Printed normally: the first layer (also on a raft), walls with a single perimeter, bridges and "
                      "overhangs (also where dynamic overhang speed or fan would act), perimeters that do not run side by "
                      "side all the way round, thin walls with no internal perimeter between their two external ones, "
                      "and walls without room for the transitions or with a corner they cannot follow.\n"
                      "Combined perimeters, external perimeter sub-layers, spiral vase and fuzzy skin do not work with a "
-                     "route. Half height also needs half a layer at or above the minimum layer height, perimeters "
+                     "route. Both Half heights also need half a layer at or above the minimum layer height, perimeters "
                      "printed before infill and by the same extruder, and free space around the wall: support, skirt, "
                      "brim, the wipe tower, gap fill, other walls and other objects must stay half the nozzle flat "
-                     "diameter, half their line width and 0.1 mm away from the lowered nozzle. It does not take layers "
+                     "diameter, half their line width and 0.1 mm away from the lowered nozzle. They do not take layers "
                      "printed at the height of a two-pass bridge. What custom G-code extrudes is not checked.\n"
                      "Gap fill and open perimeters are printed as usual, outside the route. A warning gives the reason "
                      "when a wall is printed normally; the first layer and single perimeters are not reported.\n"
                      "Inside a route the speed is the lowest of its perimeter speeds, lowered further for bends and, "
-                     "in Half height, so that the ramp stays within the Z jerk of the printer; "
+                     "in both Half heights, so that the ramp stays within the Z jerk of the printer; "
                      "acceleration and temperature offset are those of the external perimeter. Scarf seams are not "
                      "used. A route is written without arcs, even with arc fitting on.");
     def->set_enum<ContinuousRoute>({
         { "off",            L("Off") },
         { "half_loops",     L("Half loops") },
         { "one_crossing",   L("One crossing") },
-        { "half_height",    L("Half height") }
+        { "half_height",    L("Half height") },
+        { "half_height_half_loops", L("Half height + half loops") }
     });
     def->mode = comAdvanced;
     def->set_default_value(new ConfigOptionEnum<ContinuousRoute>(ContinuousRoute::Off));
@@ -3531,6 +3539,9 @@ void PrintConfigDef::init_fff_params()
                      "issued.\n"
                      "Strict: no place where every perimeter has a joint, a crossing, a start or an end. A wall that "
                      "cannot meet this is printed normally, with a warning.\n"
+                     "Half height changes perimeter at the outer seam, so on a wall with infill its joints line up "
+                     "(Strict prints such a wall normally), while on a thin wall with two visible sides it meets both "
+                     "rules.\n"
                      "A wall of two perimeters meets neither rule. With Half loops, Strict needs an odd number of "
                      "perimeters. Holes of a thin wall follow 'Internal seam offset: holes'; 'Same as outer' needs room "
                      "for both joints, else the wall is printed normally.");
@@ -3568,9 +3579,9 @@ void PrintConfigDef::init_fff_params()
     def = this->add("continuous_route_ramp_length", coFloat);
     def->label = L("Continuous route: ramp length");
     def->category = L("Layers and Perimeters");
-    def->tooltip = L("Half height only: length of the straight ramp on which the nozzle rises to the full layer height "
-                     "while extruding. Above 0. A short ramp lowers the speed of the route, so that the nozzle "
-                     "rises no faster than the Z jerk of the printer allows.");
+    def->tooltip = L("Both Half heights only: length of the straight ramp on which the nozzle rises to the full "
+                     "layer height while extruding. Above 0. A short ramp lowers the speed of the route, so that "
+                     "the nozzle rises no faster than the Z jerk of the printer allows.");
     def->sidetext = L("mm");
     def->min = 0;
     def->mode = comAdvanced;
@@ -6648,9 +6659,9 @@ std::string validate(const FullPrintConfig &cfg)
         return "Invalid value for --continuous-route-link-length: at least 1 mm";
     if (cfg.continuous_route_overlap.value < 0 || cfg.continuous_route_overlap.value > 100)
         return "Invalid value for --continuous-route-overlap: 0% to 100%";
-    // Only Half height has a ramp.
+    // Only the two Half heights have a ramp.
     if (cfg.continuous_route_ramp_length.value < 0 ||
-        (cfg.continuous_route_ramp_length.value == 0 && cfg.continuous_route.value == ContinuousRoute::HalfHeight))
+        (cfg.continuous_route_ramp_length.value == 0 && prints_half_heights(cfg.continuous_route.value)))
         return "Invalid value for --continuous-route-ramp-length: above 0 mm";
     if (cfg.continuous_route_crossing_taper.value < 0 || cfg.continuous_route_crossing_taper.value > 100)
         return "Invalid value for --continuous-route-crossing-taper: 0% to 100%";

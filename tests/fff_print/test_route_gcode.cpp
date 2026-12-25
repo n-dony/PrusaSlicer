@@ -2,6 +2,7 @@
 
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/catch_approx.hpp>
+#include <catch2/generators/catch_generators.hpp>
 
 #include <functional>
 #include <map>
@@ -162,7 +163,7 @@ TEST_CASE("Routes G-code: a wall is one unbroken extrusion with one speed", "[Ro
 
 TEST_CASE("Routes G-code: the width shown inside a route is that of the bead", "[Routes][Gcode]")
 {
-    for (const std::string route : {"half_loops", "one_crossing", "half_height"}) {
+    for (const std::string route : {"half_loops", "one_crossing", "half_height", "half_height_half_loops"}) {
         INFO(route);
         const auto sliced{slice(config_with({{"continuous_route", route}}))};
         const std::vector<GcodeLine> lines{parse(sliced->gcode)};
@@ -1011,11 +1012,11 @@ Items two_extruders(const Items &more)
 
 // Two cylinders, the second one with extruder 2, and a wipe tower whose near edge is `gap` mm behind the
 // first one, where its seam is.
-std::unique_ptr<Sliced> with_wipe_tower(const double gap)
+std::unique_ptr<Sliced> with_wipe_tower(const double gap, const std::string &route)
 {
     return slice_placed(
-        half_height_with(two_extruders({{"wipe_tower", "1"}, {"use_relative_e_distances", "1"},
-            {"layer_gcode", "G92 E0"}, {"seam_position", "rear"}})),
+        half_height_with(two_extruders({{"continuous_route", route}, {"wipe_tower", "1"},
+            {"use_relative_e_distances", "1"}, {"layer_gcode", "G92 E0"}, {"seam_position", "rear"}})),
         {cylinder(), cylinder()}, {{{100., 100.}}, {{60., 70.}}}, [gap](Model &model) {
             model.objects.back()->config.set("extruder", 2);
             model.wipe_tower().position = Vec2d{70., 110. + gap};
@@ -1027,13 +1028,76 @@ std::unique_ptr<Sliced> with_wipe_tower(const double gap)
 
 TEST_CASE("Routes G-code: Half height on a cylinder", "[Routes][Gcode][HalfHeight]")
 {
+    for (const std::string route : {"half_height", "half_height_half_loops"})
+        for (const std::string generator : {"classic", "arachne"})
+            for (const std::string perimeters : {"3", "4"}) {
+                INFO(route << ", " << generator << ", " << perimeters << " perimeters");
+                const auto sliced{slice(half_height_with({{"continuous_route", route},
+                    {"perimeter_generator", generator}, {"perimeters", perimeters}}), 10., 2)};
+                check_routed(*sliced, 2);
+            }
+}
+
+TEST_CASE("Routes G-code: Half height starts and ends on the innermost perimeter", "[Routes][Gcode][HalfHeight]")
+{
     for (const std::string generator : {"classic", "arachne"})
         for (const std::string perimeters : {"3", "4"}) {
             INFO(generator << ", " << perimeters << " perimeters");
             const auto sliced{slice(half_height_with({{"perimeter_generator", generator},
-                {"perimeters", perimeters}}), 10., 2)};
-            check_routed(*sliced, 2);
+                {"perimeters", perimeters}}))};
+            const Planned planned{sliced->print};
+            const Vec2d centre{centres_of(sliced->print).front()};
+            const std::vector<Move> moves{extrusions_of(sliced->gcode)};
+            std::size_t routes{0};
+            for (std::size_t first = 0; first < moves.size();) {
+                std::size_t end{first + 1};
+                while (end < moves.size() && moves[end].run == moves[first].run)
+                    ++end;
+                const Move &start{moves[first]};
+                if (start.layer >= 1 && start.z_from < start.layer_z - ZTolerance) {
+                    INFO("layer " << start.layer);
+                    ++routes;
+                    const Route *route{route_of(sliced->print, planned.planner, start.layer)};
+                    REQUIRE(route != nullptr);
+                    const double innermost{unscaled(route->members.front()->as_polyline().points.front()).norm()};
+                    const double next{unscaled(route->members[1]->as_polyline().points.front()).norm()};
+                    const double spacing{next - innermost};
+                    REQUIRE(spacing > 0.3);
+                    // The narrowed beads of the two ends lie on the innermost loop, on its side towards the infill.
+                    for (const Vec2d &point : {start.from, start.to, moves[end - 1].from, moves[end - 1].to}) {
+                        const double radius{(point - centre).norm()};
+                        CHECK(radius >= innermost - spacing / 2. - 0.02);
+                        CHECK(radius <= innermost + 0.02);
+                    }
+                }
+                first = end;
+            }
+            CHECK(routes == layers_of(*sliced) - 1);
         }
+}
+
+TEST_CASE("Routes G-code: Half height with gap fill just inside the innermost perimeter",
+    "[Routes][Gcode][HalfHeight]")
+{
+    // A bar of three loops: the fourth does not fit, and gap fill takes its place between the two long sides
+    // of the innermost one.
+    const TriangleMesh mesh{make_cube(30., 2.7, 2.)};
+    for (const std::string route : {"half_height", "half_height_half_loops"}) {
+        INFO(route);
+        const Items bar{{"continuous_route", route}, {"perimeters", "4"}, {"perimeter_generator", "classic"},
+            {"seam_position", "rear"}, {"internal_seam_offset", "25%"}, {"gap_fill_speed", "20"}};
+        const auto with_gap_fill{slice_mesh(half_height_with(with(bar, {{"gap_fill_enabled", "1"}})), mesh)};
+        REQUIRE(with_gap_fill->gcode.find(";TYPE:Gap fill") != std::string::npos);
+        check_refused(*with_gap_fill, Reason::NearbyMaterial);
+        CHECK(never_low(*with_gap_fill));
+
+        const auto without{slice_mesh(half_height_with(with(bar, {{"gap_fill_enabled", "0"}})), mesh)};
+        const Planned planned{without->print};
+        check_routed(*without, 1);
+        const Route *route_on_bar{route_of(without->print, planned.planner, 1)};
+        REQUIRE(route_on_bar != nullptr);
+        CHECK(route_on_bar->members.size() == 3);
+    }
 }
 
 TEST_CASE("Routes G-code: Half height with other layer heights and filters", "[Routes][Gcode][HalfHeight]")
@@ -1082,32 +1146,37 @@ TEST_CASE("Routes G-code: Half height with other layer heights and filters", "[R
 
 TEST_CASE("Routes G-code: Half height with skirt, brim, support and wipe tower far enough", "[Routes][Gcode][HalfHeight]")
 {
+    const std::string route = GENERATE(as<std::string>{}, "half_height", "half_height_half_loops");
+    INFO(route);
+    const auto configured = [&route](const Items &items) {
+        return half_height_with(with({{"continuous_route", route}}, items));
+    };
     SECTION("skirt and brim") {
-        const auto sliced{slice(half_height_with({{"skirts", "2"}, {"skirt_distance", "6"}, {"skirt_height", "100"},
+        const auto sliced{slice(configured({{"skirts", "2"}, {"skirt_distance", "6"}, {"skirt_height", "100"},
             {"brim_width", "3"}}), 10., 2)};
         REQUIRE(sliced->gcode.find(";TYPE:Skirt/Brim") != std::string::npos);
         check_routed(*sliced, 2);
     }
     SECTION("a skirt lower than the lowered nozzle") {
-        check_routed(*slice(half_height_with({{"skirts", "1"}, {"skirt_distance", "0.5"}, {"skirt_height", "1"}})), 1);
+        check_routed(*slice(configured({{"skirts", "1"}, {"skirt_distance", "0.5"}, {"skirt_height", "1"}})), 1);
     }
     SECTION("wipe tower") {
-        const auto sliced{with_wipe_tower(15.)};
+        const auto sliced{with_wipe_tower(15., route)};
         REQUIRE(sliced->gcode.find(";TYPE:Wipe tower") != std::string::npos);
         check_routed(*sliced, 2);
     }
     SECTION("a wipe tower enabled which is not printed") {
-        const auto sliced{slice(half_height_with(two_extruders({{"wipe_tower", "1"},
+        const auto sliced{slice(configured(two_extruders({{"wipe_tower", "1"},
             {"use_relative_e_distances", "1"}, {"layer_gcode", "G92 E0"}})))};
         REQUIRE(sliced->gcode.find(";TYPE:Wipe tower") == std::string::npos);
         check_routed(*sliced, 1);
     }
     SECTION("instances 3 mm apart") {
-        check_routed(*slice_placed(half_height_with({{"seam_position", "rear"}}), {cylinder()},
+        check_routed(*slice_placed(configured({{"seam_position", "rear"}}), {cylinder()},
             {{{100., 80.}, {100., 103.}}}), 2);
     }
     SECTION("sequential printing") {
-        const auto sliced{slice_placed(half_height_with({{"complete_objects", "1"}}), {cylinder(), cylinder()},
+        const auto sliced{slice_placed(configured({{"complete_objects", "1"}}), {cylinder(), cylinder()},
             {{{60., 60.}}, {{140., 140.}}})};
         const Planned planned{sliced->print};
         for (std::size_t i = 0; i < 2; ++i) {
@@ -1122,16 +1191,21 @@ TEST_CASE("Routes G-code: Half height with skirt, brim, support and wipe tower f
 
 TEST_CASE("Routes G-code: Half height beside finished material", "[Routes][Gcode][HalfHeight]")
 {
+    const std::string route = GENERATE(as<std::string>{}, "half_height", "half_height_half_loops");
+    INFO(route);
+    const auto configured = [&route](const Items &items) {
+        return half_height_with(with({{"continuous_route", route}}, items));
+    };
     // The seam, where the nozzle is low on the external, is at the back (+Y).
     const Items rear{{"seam_position", "rear"}};
     SECTION("two instances 0.8 mm apart, centre line to centre line") {
         // External centre lines at radius 9.775: 0.8 mm between those of the two walls.
-        const auto sliced{slice_placed(half_height_with(rear), {cylinder()}, {{{100., 80.}, {100., 100.35}}})};
+        const auto sliced{slice_placed(configured(rear), {cylinder()}, {{{100., 80.}, {100., 100.35}}})};
         check_refused(*sliced, Reason::NearbyMaterial);
         CHECK(never_low(*sliced));
     }
     SECTION("two objects, the other one normal and with thinner layers") {
-        const auto sliced{slice_placed(half_height_with(rear), {cylinder(), cylinder()},
+        const auto sliced{slice_placed(configured(rear), {cylinder(), cylinder()},
             {{{100., 80.}}, {{100., 100.35}}}, [](Model &model) {
                 model.objects.back()->config.set_deserialize_strict("continuous_route", "off");
                 model.objects.back()->config.set_deserialize_strict("layer_height", "0.15");
@@ -1158,7 +1232,7 @@ TEST_CASE("Routes G-code: Half height beside finished material", "[Routes][Gcode
         const Items support{{"support_material", "1"}, {"support_material_spacing", "0.5"},
             {"support_material_xy_spacing", "0.15"}, {"raft_layers", "0"},
             {"support_material_contact_distance", "0"}};
-        const auto sliced{slice_mesh(half_height_with(with(rear, support)), mushroom())};
+        const auto sliced{slice_mesh(configured(with(rear, support)), mushroom())};
         REQUIRE(sliced->gcode.find(";TYPE:Support material") != std::string::npos);
         const Planned planned{sliced->print};
         const Report &report{report_of(planned, *sliced)};
@@ -1177,7 +1251,7 @@ TEST_CASE("Routes G-code: Half height beside finished material", "[Routes][Gcode
         check_head_heights(*sliced);
         check_clear_of_material(*sliced);
 
-        const auto away{slice_mesh(half_height_with(with(rear, with(support,
+        const auto away{slice_mesh(configured(with(rear, with(support,
             {{"support_material_xy_spacing", "2"}}))), mushroom())};
         REQUIRE(away->gcode.find(";TYPE:Support material") != std::string::npos);
         const Planned far_planned{away->print};
@@ -1187,7 +1261,7 @@ TEST_CASE("Routes G-code: Half height beside finished material", "[Routes][Gcode
     }
     // Its distance is that between the two edges: 0.2 mm leaves 0.64 mm between the centre lines.
     SECTION("a skirt close to the wall") {
-        const auto sliced{slice(half_height_with(with(rear,
+        const auto sliced{slice(configured(with(rear,
             {{"skirts", "1"}, {"skirt_distance", "0.2"}, {"skirt_height", "100"}})))};
         const Planned planned{sliced->print};
         const Report &report{report_of(planned, *sliced)};
@@ -1201,24 +1275,24 @@ TEST_CASE("Routes G-code: Half height beside finished material", "[Routes][Gcode
         const Items bar{{"perimeters", "3"}, {"perimeter_generator", "classic"}, {"seam_position", "rear"},
             {"internal_seam_offset", "25%"}};
         const TriangleMesh mesh{make_cube(30., 2., 2.)};
-        const auto with_gap_fill{slice_mesh(half_height_with(with(bar, {{"gap_fill_enabled", "1"},
+        const auto with_gap_fill{slice_mesh(configured(with(bar, {{"gap_fill_enabled", "1"},
             {"gap_fill_speed", "20"}})), mesh)};
         REQUIRE(with_gap_fill->gcode.find(";TYPE:Gap fill") != std::string::npos);
         check_refused(*with_gap_fill, Reason::NearbyMaterial);
         CHECK(never_low(*with_gap_fill));
 
-        const auto without{slice_mesh(half_height_with(with(bar, {{"gap_fill_enabled", "0"}})), mesh)};
+        const auto without{slice_mesh(configured(with(bar, {{"gap_fill_enabled", "0"}})), mesh)};
         check_routed(*without, 1);
     }
     SECTION("a wipe tower close by") {
-        const auto sliced{with_wipe_tower(0.15)};
+        const auto sliced{with_wipe_tower(0.15, route)};
         const Planned planned{sliced->print};
         const Report &report{report_of(planned, *sliced)};
         CHECK(report.routed_layers == 0);
         CHECK(report.normal.count(Reason::NearbyMaterial) == 1);
     }
     SECTION("the walls of a ring which touch each other") {
-        const auto sliced{slice_mesh(half_height_with({{"perimeters", "2"}, {"perimeter_generator", "classic"}}),
+        const auto sliced{slice_mesh(configured({{"perimeters", "2"}, {"perimeter_generator", "classic"}}),
             wall_of_two_contours())};
         const Planned planned{sliced->print};
         CHECK(report_of(planned, *sliced).routed_layers == 0);
@@ -1342,6 +1416,11 @@ TEST_CASE("Routes G-code: no wait and no colour change while the nozzle is lower
 
 TEST_CASE("Routes G-code: Half height on thin walls", "[Routes][Gcode][HalfHeight]")
 {
+    const std::string route = GENERATE(as<std::string>{}, "half_height", "half_height_half_loops");
+    INFO(route);
+    const auto configured = [&route](const Items &items) {
+        return half_height_with(with({{"continuous_route", route}}, items));
+    };
     const Items rear{{"seam_position", "rear"}};
     // Every layer above the first is one route, and STEP-24's checks hold.
     const auto check_thin = [](const Sliced &sliced) {
@@ -1357,7 +1436,7 @@ TEST_CASE("Routes G-code: Half height on thin walls", "[Routes][Gcode][HalfHeigh
         for (const std::string protection : {"no_opening", "strict"})
             for (const std::string clockwise : {"0", "1"}) {
                 INFO(protection << ", clockwise " << clockwise);
-                check_thin(*slice_mesh(half_height_with(with(rear, {{"perimeter_generator", "arachne"},
+                check_thin(*slice_mesh(configured(with(rear, {{"perimeter_generator", "arachne"},
                     {"continuous_route_protection", protection}, {"prefer_clockwise_movements", clockwise}})),
                     ring_mesh(10., 8.7)));
             }
@@ -1365,14 +1444,21 @@ TEST_CASE("Routes G-code: Half height on thin walls", "[Routes][Gcode][HalfHeigh
     SECTION("1.7 mm, two internals") {
         for (const std::string generator : {"classic", "arachne"}) {
             INFO(generator);
-            check_thin(*slice_mesh(half_height_with(with(rear,
-                {{"perimeter_generator", generator}, {"gap_fill_enabled", "0"}})), ring_mesh(10., 8.3)));
+            Items items{with(rear, {{"perimeter_generator", generator}, {"gap_fill_enabled", "0"}})};
+            // Whole walls: with Alternate, the hole's joint would be at the seam behind two internals.
+            if (route == "half_height") {
+                const auto at_seam{slice_mesh(configured(items), ring_mesh(10., 8.3))};
+                check_refused(*at_seam, Reason::NoRoom);
+                CHECK(never_low(*at_seam));
+                items.emplace_back("internal_seam_offset_holes", "opposite");
+            }
+            check_thin(*slice_mesh(configured(items), ring_mesh(10., 8.3)));
         }
     }
     SECTION("travel settings, two islands, the route after the other") {
         for (const bool ramping_lift : {false, true}) {
             INFO("ramped lift " << ramping_lift);
-            const auto sliced{slice_placed(half_height_with(with(travel_items(ramping_lift, true, true),
+            const auto sliced{slice_placed(configured(with(travel_items(ramping_lift, true, true),
                 {{"perimeter_generator", "arachne"}, {"seam_position", "rear"}})), {ring_mesh(10., 8.7)},
                 {{{100., 100.}, {130., 100.}}})};
             check_head_heights(*sliced);
@@ -1383,19 +1469,19 @@ TEST_CASE("Routes G-code: Half height on thin walls", "[Routes][Gcode][HalfHeigh
     SECTION("what keeps the nozzle up") {
         const Items arachne{with(rear, {{"perimeter_generator", "arachne"}})};
         // 0.8 mm between the centre lines of the two walls.
-        const auto beside{slice_placed(half_height_with(arachne), {ring_mesh(10., 8.7)},
+        const auto beside{slice_placed(configured(arachne), {ring_mesh(10., 8.7)},
             {{{100., 80.}, {100., 100.35}}})};
         check_refused(*beside, Reason::NearbyMaterial);
         CHECK(never_low(*beside));
-        const auto skirt{slice_mesh(half_height_with(with(arachne,
+        const auto skirt{slice_mesh(configured(with(arachne,
             {{"skirts", "1"}, {"skirt_distance", "0.2"}, {"skirt_height", "100"}})), ring_mesh(10., 8.7))};
         check_refused(*skirt, Reason::NearbyMaterial);
         CHECK(never_low(*skirt));
-        const auto same{slice_mesh(half_height_with(with(arachne, {{"internal_seam_offset_holes", "same"}})),
+        const auto same{slice_mesh(configured(with(arachne, {{"internal_seam_offset_holes", "same"}})),
             ring_mesh(10., 8.7))};
         check_refused(*same, Reason::NoRoom);
         CHECK(never_low(*same));
-        const auto two{slice_mesh(half_height_with(arachne), ring_mesh(10., 9.1))};
+        const auto two{slice_mesh(configured(arachne), ring_mesh(10., 9.1))};
         check_refused(*two, Reason::TwoExternalsOnly);
         CHECK(never_low(*two));
     }
@@ -1403,10 +1489,15 @@ TEST_CASE("Routes G-code: Half height on thin walls", "[Routes][Gcode][HalfHeigh
 
 TEST_CASE("Routes G-code: Half height routes a round hole on every layer", "[Routes][Gcode][HalfHeight]")
 {
+    const std::string route = GENERATE(as<std::string>{}, "half_height", "half_height_half_loops");
+    INFO(route);
+    const auto configured = [&route](const Items &items) {
+        return half_height_with(with({{"continuous_route", route}}, items));
+    };
     // A tube with a wall of 6 mm: the walls of its contour and of its hole. Arachne's vertices fall elsewhere
     // on each layer relative to the aligned seam.
     const auto sliced{slice_mesh(
-        half_height_with({{"perimeter_generator", "arachne"}, {"seam_position", "aligned"}}),
+        configured({{"perimeter_generator", "arachne"}, {"seam_position", "aligned"}}),
         ring_mesh(15., 9., 3.2))};
     const Planned planned{sliced->print};
     const Report &report{report_of(planned, *sliced)};
