@@ -145,7 +145,12 @@ enum SeamRotationHoleOffset { srhoOpposite, srhoSame };
 enum SeamRotationSublayers { srsGroup, srsLoop };
 enum StaggeredInnerSeamsMode { sismDepth, sismHalfLoop };
 enum InternalSeamOffsetHoles { isohAlternate, isohSame, isohOpposite };
-enum class ContinuousRoute { Off, HalfLoops, OneCrossing, HalfHeight };
+enum class ContinuousRoute { Off, HalfLoops, OneCrossing, HalfHeight, HalfHeightHalfLoops };
+// Whether the route lays its internal perimeters in two halves of the layer height.
+inline bool prints_half_heights(const ContinuousRoute route)
+{
+    return route == ContinuousRoute::HalfHeight || route == ContinuousRoute::HalfHeightHalfLoops;
+}
 enum class RouteProtection { NoOpening, Strict };
 
 enum SeamPosition {

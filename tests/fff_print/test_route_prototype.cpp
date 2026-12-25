@@ -123,11 +123,15 @@ Profile built_profile(const std::string &params)
     const double link{number(params, "link_length")};
     // Route B has a ramp of its own length in the place of the overlap.
     const bool halves{params.find("\"continuous_route\": \"half_height\"") != std::string::npos};
+    // Variant b1 lays the internals whole, b3 in two parts.
+    const bool whole{params.find("\"variant\": \"b1\"") != std::string::npos};
     const Shape shape{link, halves ? 0. : link * number(params, "overlap") / 100.,
         halves ? number(params, "ramp_length") : 3., number(params, "taper_fraction"), number(params, "steepness")};
 
     const bool crosses_once{params.find("\"continuous_route\": \"one_crossing\"") != std::string::npos};
-    const auto plan_of{halves ? half_height : crosses_once ? one_crossing : half_loops};
+    const auto plan_of{halves       ? (whole ? half_height : half_height_half_loops) :
+                       crosses_once ? one_crossing :
+                                      half_loops};
     const PlanResult planned{plan_of({lengths, number(params, "offset_fraction") * lengths.back(), shape})};
     REQUIRE(planned.plan.has_value());
     const std::optional<Built> built{build(loops, *planned.plan, shape, lengths.back() * seam / (2. * PI))};
@@ -273,7 +277,8 @@ double middle_flow_difference(const Profile &built, const Profile &reference, co
 TEST_CASE("Half height matches the prototype of route B", "[Routes][Prototype]")
 {
     const std::vector<std::string> names{
-        "half_height_n3_ramp3", "half_height_n3_ramp5", "half_height_n4_ramp3", "half_height_n4_ramp5"};
+        "half_height_n3_ramp3", "half_height_n3_ramp5", "half_height_n4_ramp3", "half_height_n4_ramp5",
+        "half_height_whole_n3_ramp3", "half_height_whole_n4_ramp3"};
     check_references(names);
     for (const std::string &name : names) {
         const Reference reference{read_reference(name)};

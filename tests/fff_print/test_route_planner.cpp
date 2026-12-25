@@ -331,7 +331,7 @@ TEST_CASE("Routes planner: offset 0 prints the object normally", "[Routes][Plann
 {
     // 100 % is a whole turn of the loop: no offset either.
     for (const std::string offset : {"0", "0%", "100%"}) {
-        for (const std::string route : {"half_loops", "one_crossing", "half_height"}) {
+        for (const std::string route : {"half_loops", "one_crossing", "half_height", "half_height_half_loops"}) {
             INFO(route << ", offset " << offset);
             const auto sliced{slice(cylinder(), {{"internal_seam_offset", offset}, {"continuous_route", route}})};
             const Planned planned{sliced->print};
@@ -381,12 +381,12 @@ TEST_CASE("Routes planner: per-object values outside the limits", "[Routes][Plan
 
 TEST_CASE("Routes planner: a ramp length of 0 refuses Half height only", "[Routes][Planner]")
 {
-    for (const std::string route : {"half_loops", "one_crossing", "half_height"}) {
+    for (const std::string route : {"half_loops", "one_crossing", "half_height", "half_height_half_loops"}) {
         INFO(route);
         const auto sliced{slice(cylinder(), {{"continuous_route", route}}, {{{"continuous_route_ramp_length", "0"}}})};
         const Planned planned{sliced->print};
         const PrintObject *object{sliced->print.objects().front()};
-        if (route == "half_height") {
+        if (route == "half_height" || route == "half_height_half_loops") {
             check_all_normal(sliced->print, planned.planner, Reason::BadValue);
         } else {
             CHECK(routes(*object, planned.planner).size() == object->layers().size() - 1);
@@ -398,13 +398,16 @@ TEST_CASE("Routes planner: a ramp length of 0 refuses Half height only", "[Route
 
 TEST_CASE("Routes planner: Half height routes a cylinder", "[Routes][Planner]")
 {
-    const auto sliced{slice(cylinder(), {{"continuous_route", "half_height"}})};
-    const Planned planned{sliced->print};
-    const PrintObject *object{sliced->print.objects().front()};
-    REQUIRE(routes(*object, planned.planner).size() == object->layers().size() - 1);
-    CHECK(planned.planner.reports().at(object).normal.empty());
-    for (const auto &[island, route] : routes(*object, planned.planner))
-        CHECK(route->steepest_rise > 0.);
+    for (const std::string value : {"half_height", "half_height_half_loops"}) {
+        INFO(value);
+        const auto sliced{slice(cylinder(), {{"continuous_route", value}})};
+        const Planned planned{sliced->print};
+        const PrintObject *object{sliced->print.objects().front()};
+        REQUIRE(routes(*object, planned.planner).size() == object->layers().size() - 1);
+        CHECK(planned.planner.reports().at(object).normal.empty());
+        for (const auto &[island, route] : routes(*object, planned.planner))
+            CHECK(route->steepest_rise > 0.);
+    }
 }
 
 TEST_CASE("Routes planner: walls that cannot take a route", "[Routes][Planner]")
@@ -736,7 +739,7 @@ TEST_CASE("Routes planner: thin walls that are not routed", "[Routes][Planner]")
 
 TEST_CASE("Routes planner: every thin wall of the walk is routed or counted", "[Routes][Planner]")
 {
-    for (const std::string route : {"half_loops", "one_crossing", "half_height"})
+    for (const std::string route : {"half_loops", "one_crossing", "half_height", "half_height_half_loops"})
         for (const char *generator : {"classic", "arachne"}) {
             for (const double thickness : {0.9, 1.3, 1.7, 2.1, 2.5, 6.}) {
                 INFO(route << ", thickness " << thickness << ", " << generator);
@@ -1042,7 +1045,8 @@ TEST_CASE("Routes planner: the pot", "[.][Routes][PlannerPot]")
 
     for (const auto &[route_name, protection] : {std::pair{"half_loops", "no_opening"}, std::pair{"half_loops", "strict"},
              std::pair{"one_crossing", "no_opening"}, std::pair{"one_crossing", "strict"},
-             std::pair{"half_height", "no_opening"}, std::pair{"half_height", "strict"}}) {
+             std::pair{"half_height", "no_opening"}, std::pair{"half_height", "strict"},
+             std::pair{"half_height_half_loops", "no_opening"}, std::pair{"half_height_half_loops", "strict"}}) {
         Sliced sliced;
         ConfigSubstitutionContext context{ForwardCompatibilitySubstitutionRule::Disable};
         boost::optional<Semver> version;

@@ -26,7 +26,7 @@ struct Plan
     std::size_t first_loop; // 0-based, 0 = innermost (thin wall: the hole's external)
     Level first_level{Level::Full};
     std::vector<Link> links; // strictly increasing `at`
-    bool end_ramps{false};   // narrowed beads at both ends (One crossing, Half height)
+    bool end_ramps{false};   // narrowed beads at both ends (One crossing, both Half heights)
 };
 
 struct Shape
@@ -86,8 +86,8 @@ double on_external(double distance, double external_length, double length_a, dou
 
 // Each loop is covered exactly once per level it is printed on (once at full height, or once in each
 // half); at a joint between full height passes the external is covered one lap plus the overlap and the
-// loop beside it one lap minus it (Half height on a thin wall: of its upper half, at the hole's external);
-// in a plan with end ramps, the reference external reached from a lower half (Half height) is covered one
+// loop beside it one lap minus it (both Half heights on a thin wall: of its upper half, at the hole's external);
+// in a plan with end ramps, the reference external reached from a lower half (both Half heights) is covered one
 // lap, the ramp and one link length. Each pair of neighbours is joined by a link, `at` increases strictly,
 // and the path ends at the wall coordinate where it began (not asked of a plan with end ramps). `why`
 // gets the first rule that is broken.

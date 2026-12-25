@@ -69,7 +69,8 @@ double crossing_flow(double u, const Shape &shape);
 // plan.start and plan.end, so the path reaches half a link beyond both. Each ramp fills what a Plain link
 // of the plan at the same place leaves of it (off the first loop at the start, onto the last loop at the
 // end): the two beads lie side by side and their flows add up. Without such a link nothing is returned.
-// Half height (a plan of half_height()): the path on the lower and upper level has half beads, at half the
+// Half height (a plan of half_height() or half_height_half_loops()): the path on the lower and upper level has
+// half beads, at half the
 // layer height and at the full one; its end ramps share their places with the links onto and off the
 // external. The link onto the external ends at its place in the plan; on a wall without a corner there it
 // may miss that place by spacing x CornerAngle / 2, as on a hole no link ends everywhere. There the

@@ -187,9 +187,10 @@ TEST_CASE("Routes warnings: no room with One crossing names the holes setting fo
     CHECK(lines_of(text) == 4);
 }
 
-TEST_CASE("Routes warnings: no room with Half height names the holes setting for thin walls", "[Routes][Warnings]")
+TEST_CASE("Routes warnings: no room with half loops in Half height names the holes setting for thin walls",
+          "[Routes][Warnings]")
 {
-    const std::string text{text_of(Reason::NoRoom, settings_of(ContinuousRoute::HalfHeight))};
+    const std::string text{text_of(Reason::NoRoom, settings_of(ContinuousRoute::HalfHeightHalfLoops))};
     INFO(text);
     CHECK(has(text, "'Same as outer' for 'Internal seam offset: holes'"));
 }
@@ -217,7 +218,8 @@ TEST_CASE("Routes warnings: what meets Strict", "[Routes][Warnings]")
 TEST_CASE("Routes warnings: every route of the menu is built", "[Routes][Warnings]")
 {
     for (const ContinuousRoute route :
-         {ContinuousRoute::HalfLoops, ContinuousRoute::OneCrossing, ContinuousRoute::HalfHeight}) {
+         {ContinuousRoute::HalfLoops, ContinuousRoute::OneCrossing, ContinuousRoute::HalfHeight,
+          ContinuousRoute::HalfHeightHalfLoops}) {
         CHECK(warning_text("part", {}, settings_of(route)).empty());
     }
     CHECK(warning_text("part", {}, settings_of(ContinuousRoute::Off)).empty());
@@ -229,6 +231,47 @@ TEST_CASE("Routes warnings: every route of the menu is built", "[Routes][Warning
         for (const std::string &label : def->enum_def ? def->enum_def->labels() : std::vector<std::string>{})
             CHECK_FALSE(has(label, "not built"));
     }
+}
+
+// Whole walls have their joints beside the outer seam, wherever the offset is: no text may send the user
+// to the offset.
+TEST_CASE("Routes warnings: Half height says that its joints line up at the outer seam", "[Routes][Warnings]")
+{
+    const auto names_offset = [](const std::string &text) {
+        return has(text, "'Internal seam offset'") || has(text, "at the offset") || has(text, "offset may");
+    };
+    Report report;
+    report.routed_layers = 9;
+    report.lined_up_layers = 9;
+    const std::string lined{warning_text("part", report, settings_of(ContinuousRoute::HalfHeight))};
+    INFO(lined);
+    CHECK(has(lined, "Half height changes perimeter at the outer seam"));
+    CHECK(has(lined, "'Half height + half loops' separates the joints from 3 perimeters on."));
+    CHECK_FALSE(names_offset(lined));
+
+    const std::string strict{text_of(Reason::StrictNotMet, settings_of(ContinuousRoute::HalfHeight))};
+    INFO(strict);
+    CHECK(has(strict, "Half height cannot meet Strict on a wall with infill"));
+    CHECK(has(strict, "'Half height + half loops'"));
+    CHECK(has(strict, "'No lined-up opening'"));
+    CHECK_FALSE(names_offset(strict));
+
+    const std::string no_room{text_of(Reason::NoRoom, settings_of(ContinuousRoute::HalfHeight))};
+    INFO(no_room);
+    CHECK(has(no_room, "'Continuous route: link length'"));
+    CHECK(has(no_room, "use 'Opposite' for 'Internal seam offset: holes'"));
+    CHECK_FALSE(has(no_room, "Same as outer"));
+    CHECK_FALSE(names_offset(no_room));
+    // With Opposite there is nothing to say about the holes.
+    const std::string opposite{
+        text_of(Reason::NoRoom, {ContinuousRoute::HalfHeight, isohOpposite, false})};
+    INFO(opposite);
+    CHECK_FALSE(has(opposite, "thin wall"));
+
+    // With half loops the joints are apart from 3 perimeters on, by the offset.
+    const std::string half_loops{warning_text("part", report, settings_of(ContinuousRoute::HalfHeightHalfLoops))};
+    INFO(half_loops);
+    CHECK(has(half_loops, "Another 'Internal seam offset' may separate them"));
 }
 
 // The warnings of the G-code export.

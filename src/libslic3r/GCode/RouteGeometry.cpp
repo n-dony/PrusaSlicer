@@ -892,9 +892,10 @@ bool is_hole_joint(const Link &link, const std::size_t loops)
     return link.kind == LinkKind::Joint && loops >= 3 && std::max(link.from, link.to) == 1;
 }
 
-// All at full height, or Half height: crossings on the lower level, one joint onto the external, at full
-// height, one off it, crossings on the upper level, and narrowed beads at both ends. In a thin wall the
-// upper level also goes onto the hole's external, at full height, and off it.
+// All at full height, or Half height: links between internals (crossings or parallel ones) on the lower
+// level, one joint onto the external, at full height, one off it, links on the upper level, and narrowed
+// beads at both ends. In a thin wall the upper level also goes onto the hole's external, at full height,
+// and off it.
 bool is_buildable(const Plan &plan, const std::size_t loops)
 {
     const bool halves{plan.first_level != Level::Full};
@@ -914,8 +915,7 @@ bool is_buildable(const Plan &plan, const std::size_t loops)
                 link.from == (hole ? 0 : loops - 1)};
             if (!onto && !off)
                 return false;
-        } else if (link.level_after != level ||
-                   (halves && (link.kind != LinkKind::Crossing || level == Level::Full))) {
+        } else if (link.level_after != level || (halves && level == Level::Full)) {
             return false;
         }
         loop = link.to;

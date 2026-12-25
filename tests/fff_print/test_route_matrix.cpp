@@ -52,7 +52,7 @@ enum Shape_ {
     Cube, LShape, Cylinder, Ring09, Ring17, Ring3, Ring6, Eccentric, TwoHoles, ConeHole, Overhang, Bridge, Gt2Teeth
 };
 enum Generator { Classic, Arachne };
-enum Menu { HalfLoops, OneCrossing, HalfHeight };
+enum Menu { HalfLoops, OneCrossing, HalfHeight, HalfHeightHalfLoops };
 enum Protection { Keep, Strict };
 enum Offset { Half, Quarter, Mm10, None };
 enum Holes { Alternate, Same, Opposite };
@@ -72,78 +72,105 @@ constexpr std::array<const char *, 13> shape_names{"cube", "L", "cylinder", "0.9
     "3 mm ring", "6 mm ring", "eccentric ring", "plate with two holes", "cone hole", "overhang", "bridge",
     "gt2 teeth"};
 constexpr std::array<const char *, 2> generator_names{"classic", "arachne"};
-constexpr std::array<const char *, 3> route_names{"half_loops", "one_crossing", "half_height"};
+constexpr std::array<const char *, 4> route_names{
+    "half_loops", "one_crossing", "half_height", "half_height_half_loops"};
 constexpr std::array<const char *, 2> protection_names{"no_opening", "strict"};
 constexpr std::array<const char *, 4> offset_names{"50%", "25%", "10", "0"};
 constexpr std::array<const char *, 3> holes_names{"alternate", "same", "opposite"};
 
 // shape, generator, route, protection, offset, link length in mm, perimeters, holes menu
 const std::vector<Case> cases{
-    {Cube, Arachne, HalfHeight, Strict, Quarter, 3, 2, Same},
-    {Cube, Classic, HalfHeight, Strict, Half, 10, 5, Same},
+    {Cube, Arachne, HalfHeightHalfLoops, Strict, Quarter, 3, 2, Same},
+    {Cube, Classic, HalfHeightHalfLoops, Strict, Half, 10, 5, Same},
     {Cube, Arachne, HalfLoops, Keep, None, 3, 2, Same},
     {Cube, Classic, HalfLoops, Strict, Half, 5, 3, Alternate},
     {Cube, Classic, OneCrossing, Keep, Mm10, 10, 4, Opposite},
-    {LShape, Arachne, HalfHeight, Keep, None, 10, 5, Same},
-    {LShape, Classic, HalfHeight, Keep, Quarter, 10, 2, Opposite},
+    {LShape, Arachne, HalfHeightHalfLoops, Keep, None, 10, 5, Same},
+    {LShape, Classic, HalfHeightHalfLoops, Keep, Quarter, 10, 2, Opposite},
     {LShape, Arachne, HalfLoops, Strict, Half, 3, 3, Alternate},
     {LShape, Arachne, HalfLoops, Keep, Mm10, 5, 4, Alternate},
     {LShape, Classic, OneCrossing, Strict, Mm10, 5, 5, Same},
-    {Cylinder, Classic, HalfHeight, Strict, Mm10, 5, 4, Same},
+    {Cylinder, Classic, HalfHeightHalfLoops, Strict, Mm10, 5, 4, Same},
     {Cylinder, Arachne, HalfLoops, Keep, Quarter, 3, 3, Alternate},
     {Cylinder, Classic, HalfLoops, Keep, None, 5, 3, Opposite},
     {Cylinder, Arachne, OneCrossing, Keep, Half, 10, 2, Opposite},
     {Cylinder, Classic, OneCrossing, Strict, Mm10, 3, 5, Opposite},
-    {Ring09, Classic, HalfHeight, Strict, Half, 5, 5, Alternate},
+    {Ring09, Classic, HalfHeightHalfLoops, Strict, Half, 5, 5, Alternate},
     {Ring09, Arachne, HalfLoops, Strict, Quarter, 3, 2, Same},
     {Ring09, Classic, HalfLoops, Strict, Mm10, 3, 3, Same},
     {Ring09, Classic, HalfLoops, Strict, None, 3, 2, Same},
     {Ring09, Arachne, OneCrossing, Keep, Quarter, 10, 4, Opposite},
-    {Ring17, Arachne, HalfHeight, Keep, Quarter, 10, 5, Opposite},
-    {Ring17, Classic, HalfHeight, Strict, Quarter, 10, 2, Opposite},
-    {Ring17, Classic, HalfHeight, Strict, None, 5, 5, Same},
+    {Ring17, Arachne, HalfHeightHalfLoops, Keep, Quarter, 10, 5, Opposite},
+    {Ring17, Classic, HalfHeightHalfLoops, Strict, Quarter, 10, 2, Opposite},
+    {Ring17, Classic, HalfHeightHalfLoops, Strict, None, 5, 5, Same},
     {Ring17, Arachne, HalfLoops, Strict, Mm10, 3, 3, Same},
     {Ring17, Classic, OneCrossing, Keep, Half, 5, 4, Alternate},
-    {Ring3, Arachne, HalfHeight, Strict, Mm10, 3, 2, Alternate},
-    {Ring3, Classic, HalfHeight, Keep, Quarter, 3, 5, Alternate},
+    {Ring3, Arachne, HalfHeightHalfLoops, Strict, Mm10, 3, 2, Alternate},
+    {Ring3, Classic, HalfHeightHalfLoops, Keep, Quarter, 3, 5, Alternate},
     {Ring3, Arachne, HalfLoops, Strict, Mm10, 10, 4, Same},
     {Ring3, Classic, HalfLoops, Keep, None, 10, 2, Opposite},
     {Ring3, Classic, OneCrossing, Keep, Half, 5, 3, Opposite},
-    {Ring6, Arachne, HalfHeight, Strict, Mm10, 3, 4, Alternate},
-    {Ring6, Classic, HalfHeight, Keep, None, 5, 5, Same},
-    {Ring6, Classic, HalfHeight, Keep, Mm10, 3, 5, Opposite},
+    {Ring6, Arachne, HalfHeightHalfLoops, Strict, Mm10, 3, 4, Alternate},
+    {Ring6, Classic, HalfHeightHalfLoops, Keep, None, 5, 5, Same},
+    {Ring6, Classic, HalfHeightHalfLoops, Keep, Mm10, 3, 5, Opposite},
     {Ring6, Classic, HalfLoops, Keep, Quarter, 5, 2, Opposite},
     {Ring6, Classic, OneCrossing, Keep, Half, 10, 3, Same},
-    {Eccentric, Arachne, HalfHeight, Keep, Half, 3, 5, Same},
-    {Eccentric, Classic, HalfHeight, Strict, Quarter, 3, 4, Alternate},
+    {Eccentric, Arachne, HalfHeightHalfLoops, Keep, Half, 3, 5, Same},
+    {Eccentric, Classic, HalfHeightHalfLoops, Strict, Quarter, 3, 4, Alternate},
     {Eccentric, Classic, HalfLoops, Strict, None, 3, 3, Opposite},
     {Eccentric, Classic, HalfLoops, Keep, Quarter, 5, 3, Opposite},
     {Eccentric, Arachne, OneCrossing, Strict, Mm10, 10, 2, Alternate},
-    {TwoHoles, Arachne, HalfHeight, Keep, Mm10, 3, 3, Opposite},
+    {TwoHoles, Arachne, HalfHeightHalfLoops, Keep, Mm10, 3, 3, Opposite},
     {TwoHoles, Classic, HalfLoops, Strict, Quarter, 10, 4, Alternate},
     {TwoHoles, Classic, HalfLoops, Keep, None, 5, 4, Same},
     {TwoHoles, Classic, HalfLoops, Keep, Mm10, 10, 5, Opposite},
     {TwoHoles, Classic, OneCrossing, Strict, Half, 5, 2, Same},
-    {ConeHole, Arachne, HalfHeight, Strict, Half, 10, 5, Opposite},
+    {ConeHole, Arachne, HalfHeightHalfLoops, Strict, Half, 10, 5, Opposite},
     {ConeHole, Arachne, HalfLoops, Strict, Mm10, 3, 2, Alternate},
     {ConeHole, Arachne, OneCrossing, Keep, Half, 3, 4, Alternate},
     {ConeHole, Classic, OneCrossing, Keep, Quarter, 5, 3, Same},
     {ConeHole, Classic, OneCrossing, Keep, None, 5, 2, Alternate},
-    {Overhang, Arachne, HalfHeight, Strict, None, 5, 2, Same},
-    {Overhang, Classic, HalfHeight, Keep, Mm10, 10, 3, Opposite},
-    {Overhang, Classic, HalfHeight, Strict, Mm10, 10, 2, Alternate},
+    {Overhang, Arachne, HalfHeightHalfLoops, Strict, None, 5, 2, Same},
+    {Overhang, Classic, HalfHeightHalfLoops, Keep, Mm10, 10, 3, Opposite},
+    {Overhang, Classic, HalfHeightHalfLoops, Strict, Mm10, 10, 2, Alternate},
     {Overhang, Arachne, HalfLoops, Strict, Quarter, 5, 5, Same},
     {Overhang, Classic, OneCrossing, Keep, Half, 3, 4, Alternate},
-    {Bridge, Arachne, HalfHeight, Strict, Mm10, 10, 2, Same},
-    {Bridge, Arachne, HalfHeight, Keep, Half, 5, 3, Same},
+    {Bridge, Arachne, HalfHeightHalfLoops, Strict, Mm10, 10, 2, Same},
+    {Bridge, Arachne, HalfHeightHalfLoops, Keep, Half, 5, 3, Same},
     {Bridge, Arachne, HalfLoops, Strict, Quarter, 5, 4, Opposite},
     {Bridge, Arachne, OneCrossing, Strict, None, 5, 2, Same},
     {Bridge, Classic, OneCrossing, Keep, Half, 3, 5, Alternate},
-    {Gt2Teeth, Arachne, HalfHeight, Strict, Quarter, 3, 4, Opposite},
-    {Gt2Teeth, Classic, HalfHeight, Keep, Quarter, 10, 3, Same},
+    {Gt2Teeth, Arachne, HalfHeightHalfLoops, Strict, Quarter, 3, 4, Opposite},
+    {Gt2Teeth, Classic, HalfHeightHalfLoops, Keep, Quarter, 10, 3, Same},
     {Gt2Teeth, Classic, HalfLoops, Keep, Half, 5, 2, Opposite},
     {Gt2Teeth, Arachne, OneCrossing, Strict, Mm10, 3, 5, Alternate},
     {Gt2Teeth, Classic, OneCrossing, Strict, None, 3, 4, Alternate},
+    // The same rows for Half height with whole walls.
+    {Cube, Arachne, HalfHeight, Strict, Quarter, 3, 2, Same},
+    {Cube, Classic, HalfHeight, Strict, Half, 10, 5, Same},
+    {LShape, Arachne, HalfHeight, Keep, None, 10, 5, Same},
+    {LShape, Classic, HalfHeight, Keep, Quarter, 10, 2, Opposite},
+    {Cylinder, Classic, HalfHeight, Strict, Mm10, 5, 4, Same},
+    {Ring09, Classic, HalfHeight, Strict, Half, 5, 5, Alternate},
+    {Ring17, Arachne, HalfHeight, Keep, Quarter, 10, 5, Opposite},
+    {Ring17, Classic, HalfHeight, Strict, Quarter, 10, 2, Opposite},
+    {Ring17, Classic, HalfHeight, Strict, None, 5, 5, Same},
+    {Ring3, Arachne, HalfHeight, Strict, Mm10, 3, 2, Alternate},
+    {Ring3, Classic, HalfHeight, Keep, Quarter, 3, 5, Alternate},
+    {Ring6, Arachne, HalfHeight, Strict, Mm10, 3, 4, Alternate},
+    {Ring6, Classic, HalfHeight, Keep, None, 5, 5, Same},
+    {Ring6, Classic, HalfHeight, Keep, Mm10, 3, 5, Opposite},
+    {Eccentric, Arachne, HalfHeight, Keep, Half, 3, 5, Same},
+    {Eccentric, Classic, HalfHeight, Strict, Quarter, 3, 4, Alternate},
+    {TwoHoles, Arachne, HalfHeight, Keep, Mm10, 3, 3, Opposite},
+    {ConeHole, Arachne, HalfHeight, Strict, Half, 10, 5, Opposite},
+    {Overhang, Arachne, HalfHeight, Strict, None, 5, 2, Same},
+    {Overhang, Classic, HalfHeight, Keep, Mm10, 10, 3, Opposite},
+    {Overhang, Classic, HalfHeight, Strict, Mm10, 10, 2, Alternate},
+    {Bridge, Arachne, HalfHeight, Strict, Mm10, 10, 2, Same},
+    {Bridge, Arachne, HalfHeight, Keep, Half, 5, 3, Same},
+    {Gt2Teeth, Arachne, HalfHeight, Strict, Quarter, 3, 4, Opposite},
+    {Gt2Teeth, Classic, HalfHeight, Keep, Quarter, 10, 3, Same},
     // Added by hand: the pairwise part routes few thin walls. All layers of these are routed.
     {Ring17, Classic, HalfLoops, Keep, Quarter, 5, 3, Opposite},
     {Ring17, Arachne, HalfLoops, Keep, Half, 3, 3, Same},
@@ -151,7 +178,7 @@ const std::vector<Case> cases{
     {Ring17, Classic, OneCrossing, Keep, Quarter, 3, 4, Same},
     {Ring17, Classic, OneCrossing, Strict, Quarter, 3, 2, Opposite},
 };
-constexpr std::size_t first_thin_case{65};
+constexpr std::size_t first_thin_case{90};
 
 std::string name_of(const Case &c)
 {
@@ -479,7 +506,8 @@ bool check_route(
     CHECK(breaks.speed_changes == 0);
 
     // Within the height of its layer.
-    const double lowest_allowed{c.route == HalfHeight ? top - layer_height / 2. : top};
+    const bool halves{c.route == HalfHeight || c.route == HalfHeightHalfLoops};
+    const double lowest_allowed{halves ? top - layer_height / 2. : top};
     double lowest{1e9}, highest{-1e9};
     for (const Move &move : stretch)
         for (const double z : {lines[move.line - 1].z, lines[move.line].z}) {
@@ -625,7 +653,7 @@ bool check_route(
         if (inner + 1 == external || hole_joint) {
             const double centre{hole_joint ? hole_place : 0.};
             const std::size_t a{hole_joint ? 0 : external}, b{hole_joint ? 1 : external - 1};
-            if (c.route == HalfHeight && !hole_joint) {
+            if (halves && !hole_joint) {
                 const double onto{on_reference(link, a, b)};
                 return {centre - onto / 2., centre + DefaultRampLength + onto / 2.};
             }
@@ -636,7 +664,13 @@ bool check_route(
             return {0., offset};
         if (c.route == OneCrossing)
             return {offset};
-        // Half height (LIMITS 14): the first crossing at the offset, the next ones one link length apart.
+        // Half height: whole laps, so the links of the lower half are just before the seam and those of the upper
+        // half just after the ramp.
+        if (c.route == HalfHeight) {
+            const double onto{on_reference(link, external, external - 1)};
+            return {-onto / 2., DefaultRampLength + onto / 2.};
+        }
+        // Half height + half loops (LIMITS 14): the first crossing at the offset, the next ones one link length apart.
         double at{offset};
         for (std::size_t i = external - 2; i > inner; --i)
             at += (on_reference(link, i, i + 1) + on_reference(link, i - 1, i)) / 2. + CrossingGap;
@@ -674,7 +708,7 @@ bool check_route(
     // Every loop is taken: the joints twice, the other pairs as often as the route asks.
     for (std::size_t inner = 0; inner + 1 < count; ++inner) {
         const bool joint{inner + 1 == external || (thin && inner == 0)};
-        const std::size_t expected{joint ? 2u : c.route == HalfHeight ? 4u : one ? 1u : 2u};
+        const std::size_t expected{joint ? 2u : c.route == HalfHeightHalfLoops ? 4u : one ? 1u : 2u};
         INFO("links between loops " << inner << " and " << inner + 1);
         CHECK(per_pair[inner] == expected);
     }
@@ -693,8 +727,8 @@ bool check_route(
     }
     const std::size_t last_loop{on};
     for (const auto &[end, loop] : {std::pair{path.front().first, first_loop}, std::pair{path.back().first, last_loop}})
-        all.push_back({coordinate(end, loop), 0., loop, loop, false, c.route == HalfHeight && loop < external});
-    const auto [most_loops, most_pairs]{most_joined(all, lap, c.route == HalfHeight)};
+        all.push_back({coordinate(end, loop), 0., loop, loop, false, halves && loop < external});
+    const auto [most_loops, most_pairs]{most_joined(all, lap, halves)};
     if (c.protection == Strict)
         CHECK(most_loops < count);
     return most_pairs + 1 >= count;
@@ -904,7 +938,7 @@ Seen check_case(const Case &c)
 
 TEST_CASE("Routes matrix: the list covers every pair of values", "[Routes][Matrix]")
 {
-    constexpr std::array<int, 8> sizes{13, 2, 3, 2, 4, 3, 4, 3};
+    constexpr std::array<int, 8> sizes{13, 2, 4, 2, 4, 3, 4, 3};
     constexpr std::size_t offset{4};
     const auto values = [](const Case &c) {
         return std::array<int, 8>{c.shape, c.generator, c.route, c.protection, c.offset,

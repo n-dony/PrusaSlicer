@@ -96,7 +96,8 @@ TEST_CASE("Route config ini round trip", "[Routes][Config]")
     require_route_keys();
 
     // In the order of the enum values.
-    const std::vector<std::string> routes      = {"off", "half_loops", "one_crossing", "half_height"};
+    const std::vector<std::string> routes      = {"off", "half_loops", "one_crossing", "half_height",
+                                                  "half_height_half_loops"};
     const std::vector<std::string> protections = {"no_opening", "strict"};
 
     for (std::size_t route = 0; route < routes.size(); ++route)
@@ -194,9 +195,11 @@ TEST_CASE("A ramp length of 0 is refused for Half height only", "[Routes][Config
         INFO(route << ": " << message);
         CHECK(message.empty());
     }
-    const std::string message = validation_message("continuous_route_ramp_length", "0", "half_height");
-    INFO(message);
-    CHECK(Test::contains(message, "--continuous-route-ramp-length"));
+    for (const std::string route : {"half_height", "half_height_half_loops"}) {
+        const std::string message = validation_message("continuous_route_ramp_length", "0", route);
+        INFO(route << ": " << message);
+        CHECK(Test::contains(message, "--continuous-route-ramp-length"));
+    }
 }
 
 TEST_CASE("The nozzle flat is shown in the mode of the route options", "[Routes][Config]")
