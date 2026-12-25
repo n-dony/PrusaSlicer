@@ -339,6 +339,7 @@ struct Trace
 {
     std::vector<Station> stations; // in print direction
     bool walks_from;               // the walked loop is the one the link leaves
+    std::size_t middle{0};         // the station at the centre of the link
 };
 
 std::optional<Trace> trace(
@@ -354,6 +355,7 @@ std::optional<Trace> trace(
 
     Trace result{std::move(*before), walks_from};
     std::reverse(result.stations.begin(), result.stations.end());
+    result.middle = result.stations.size();
     result.stations.push_back(middle);
     result.stations.insert(result.stations.end(), after->begin(), after->end());
 
@@ -384,6 +386,25 @@ Sides sides(const Trace &way, const Station &at)
 {
     return way.walks_from ? Sides{at.point, at.partner_point, at.walk, at.partner} :
                             Sides{at.partner_point, at.point, at.partner, at.walk};
+}
+
+// The way along the loop its link leaves (`leaves`) or goes to, between arc `centre` there and an end of
+// the link: from `centre` to the end (`after`), else from the start to `centre`. Half a link can cover
+// more than half of a short loop, where shortest() alone takes the other way round: the stations say
+// which way it is.
+double half_way(const Ring &ring, const Trace &way, const bool leaves, const double centre, const bool after)
+{
+    const auto arc = [&way, leaves](const std::size_t i) {
+        const Sides at{sides(way, way.stations[i])};
+        return leaves ? at.from_arc : at.to_arc;
+    };
+    const std::size_t first{after ? way.middle : 0};
+    const std::size_t last{after ? way.stations.size() - 1 : way.middle};
+    double about{after ? ring.shortest(centre, arc(way.middle)) : ring.shortest(arc(way.middle), centre)};
+    for (std::size_t i = first; i < last; ++i)
+        about += ring.shortest(arc(i), arc(i + 1));
+    const double near{after ? ring.shortest(centre, arc(last)) : ring.shortest(arc(first), centre)};
+    return near + ring.length() * std::round((about - near) / ring.length());
 }
 
 // The link which ends (`ends`) or starts on `external`, one of its two loops, at arc `wanted` of it.
@@ -973,7 +994,8 @@ double crossing_flow(const double u, const Shape &shape)
 }
 
 std::optional<Built> build(
-    const std::vector<LoopLine> &loops, const Plan &plan, const Shape &shape, const double reference_t0
+    const std::vector<LoopLine> &loops, const Plan &plan, const Shape &shape, const double reference_t0,
+    Refusal *refusal
 )
 {
     if (!is_usable(loops) || !is_buildable(plan, loops.size()) || !(shape.link > 0.))
@@ -1084,22 +1106,28 @@ std::optional<Built> build(
     double at{plan.start};
     double centre{place(loop, at)};
     double from{centre};
+    double ahead{0.}; // the way on the loop from `centre` to `from`
     double t{plan.start};
     Level level{plan.first_level};
     // Half height: where the link onto the external came in, as Scarf::over.
     std::vector<std::pair<double, double>> over;
 
-    // Follow the loop up to arc `to`, next to the event at `next_at` placed at `next_centre`.
-    const auto follow_to = [&](const double next_at, const double next_centre, const double to, const double next_t) {
+    // Follow the loop up to arc `to`, `behind` mm before the centre `next_centre` of the event at `next_at`.
+    const auto follow_to = [&](const double next_at, const double next_centre, const double to, const double behind,
+                               const double next_t) {
         const Ring &ring{rings[loop]};
         // Between the two centres lies the way round the loop that is closest to the share of the lap the
         // plan asks for.
         const double way{ring.wrap(next_centre - centre)};
         const double laps{std::round(((next_at - at) * ring.length() / length - way) / ring.length())};
         const double between{way + laps * ring.length()};
-        const double distance{between - ring.shortest(centre, from) - ring.shortest(to, next_centre)};
-        if (distance < -ArcTolerance)
+        const double distance{between - ahead - behind};
+        // What the events at both ends take of the loop lies over each other: the loop is too short.
+        if (distance < -ArcTolerance) {
+            if (refusal != nullptr)
+                *refusal = Refusal::NoRoom;
             return false;
+        }
         // The path is on an external only between the two links of its joint.
         follow(points, ring, loop, from, std::max(0., distance), t, next_t, joints[loop] ? &*joints[loop] : nullptr,
             bead_of(level));
@@ -1121,6 +1149,7 @@ std::optional<Built> build(
         const double span{add_ramp(*starts_beside, End::Start)};
         const Trace &way{ways[*starts_beside]};
         from = rings[loop].wrap(sides(way, way.stations.back()).from_arc);
+        ahead = half_way(rings[loop], way, true, centre, true);
         t = plan.start + span / 2.;
     }
 
@@ -1143,8 +1172,10 @@ std::optional<Built> build(
             if (over.empty() || scarf.length < length)
                 return std::nullopt;
             follow_scarf(points, scarf, loop, t, link.at - span / 2.);
-        } else if (!follow_to(link.at, place(link.from, link.at), exit, link.at - span / 2.)) {
-            return std::nullopt;
+        } else {
+            const double next{place(link.from, link.at)};
+            if (!follow_to(link.at, next, exit, half_way(source, way, true, next, false), link.at - span / 2.))
+                return std::nullopt;
         }
         // The level of the link itself: that of the internal it leaves or goes to.
         const Level on{link.level_after == Level::Full ? level : link.level_after};
@@ -1204,6 +1235,7 @@ std::optional<Built> build(
         at = link.at;
         centre = place(loop, at);
         from = target.wrap(on_target(way.stations.back()));
+        ahead = half_way(target, way, false, centre, true);
         t = link.at + span / 2.;
         level = link.level_after;
 
@@ -1219,14 +1251,15 @@ std::optional<Built> build(
 
     const double last{place(loop, plan.end)};
     // The path ends on the loop at the place of the end, or where its end ramp starts there.
-    double to{last}, to_t{plan.end};
+    double to{last}, behind{0.}, to_t{plan.end};
     if (ends_beside) {
         const Link &link{plan.links[*ends_beside]};
         const Trace &way{ways[*ends_beside]};
         to = rings[loop].wrap(sides(way, way.stations.front()).to_arc);
+        behind = half_way(rings[loop], way, false, last, false);
         to_t -= on_external(shape.link, length, rings[link.from].length(), rings[link.to].length()) / 2.;
     }
-    if (!follow_to(plan.end, last, to, to_t))
+    if (!follow_to(plan.end, last, to, behind, to_t))
         return std::nullopt;
     if (ends_beside)
         add_ramp(*ends_beside, End::Finish);

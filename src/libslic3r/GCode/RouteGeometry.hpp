@@ -63,8 +63,10 @@ double crossing_flow(double u, const Shape &shape);
 // external, and `reference_t0` is the arc length on it where the wall coordinate is 0. Nothing is
 // returned if a link cannot be followed (neither of its loops has the other beside it all along; the two
 // links of a joint have to follow the same one), if two links overlap on one pass, or if the plan has
-// levels other than those of Half height (below). A joint with an overlap fades its two passes by
-// joint_flows(); a crossing, and a joint without an overlap, dips by crossing_flow().
+// levels other than those of Half height (below). Nothing either if a loop is too short for the links on
+// it, their halves lying over each other; `refusal`, if given, is then set to NoRoom.
+// A joint with an overlap fades its two passes by joint_flows(); a crossing, and a joint without an
+// overlap, dips by crossing_flow().
 // End ramps: a plan with them starts and ends with a narrowed bead, one link long, whose middle is at
 // plan.start and plan.end, so the path reaches half a link beyond both. Each ramp fills what a Plain link
 // of the plan at the same place leaves of it (off the first loop at the start, onto the last loop at the
@@ -81,7 +83,8 @@ double crossing_flow(double u, const Shape &shape);
 // A thin wall in Half height also has a joint on the hole's external, loop 0, from the upper level: its
 // links and the external are at full height without a ramp, faded by joint_flows() over shape.overlap.
 std::optional<Built> build(
-    const std::vector<LoopLine> &loops, const Plan &plan, const Shape &shape, double reference_t0
+    const std::vector<LoopLine> &loops, const Plan &plan, const Shape &shape, double reference_t0,
+    Refusal *refusal = nullptr
 );
 
 // One element per stretch of one loop, width and height, with the attributes of that loop and without

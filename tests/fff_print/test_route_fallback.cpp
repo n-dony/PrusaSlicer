@@ -327,6 +327,16 @@ TEST_CASE("Routes fallback: a 4 mm tube has no room", "[Routes][Fallback]")
           layers_with(*sliced, planned.planner, Reason::Corner) == layers - 1);
 }
 
+TEST_CASE("Routes fallback: an innermost perimeter too short for the links has no room", "[Routes][Fallback]")
+{
+    // Twelve perimeters fill the cube to its centre, and the innermost loop is about 3.3 mm long: with the
+    // seam at some places of it, the two halves of a 5 mm link take more than a lap.
+    const auto sliced{process({{"continuous_route", "half_height"}, {"perimeters", "12"}, {"layer_height", "0.15"},
+        {"first_layer_height", "0.15"}, {"seam_position", "random"}}, make_cube(10.47, 10.47, 6.))};
+    const Planned planned{sliced->print};
+    CHECK(layers_with(*sliced, planned.planner, Reason::NoRoom) > 0);
+}
+
 TEST_CASE("Routes fallback: refused walls are left to today's code", "[Routes][Fallback][Gcode]")
 {
     const auto body = [](const Items &items, const TriangleMesh &mesh) {

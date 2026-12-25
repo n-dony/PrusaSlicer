@@ -16,6 +16,7 @@
 #include "libslic3r/GCode/RouteDefaults.hpp"
 #include "libslic3r/GCode/RouteGeometry.hpp"
 #include "libslic3r/GCode/RouteHalfHeight.hpp"
+#include "libslic3r/GCode/RouteOneCrossing.hpp"
 #include "libslic3r/GCode/RouteProtection.hpp"
 #include "libslic3r/libslic3r.h"
 
@@ -1150,5 +1151,48 @@ TEST_CASE("The two orders of Half height are one with two loops and on a thin wa
             if (whole.plan)
                 CHECK(same_plan(*whole.plan, *halves.plan));
         }
+    }
+}
+
+TEST_CASE("A link which takes half a short loop or more adds no lap on it", "[Routes][HalfHeight]")
+{
+    // Twelve squares filled to the centre. On sharp corners half a link can take half of the innermost loop
+    // or more, and the shortest way round it is then not the way the link went.
+    const struct
+    {
+        const char *name;
+        Planning plan;
+        double link, innermost;
+        double excess; // most mm of full bead beyond the loops; One crossing is normally short of them
+        bool too_short; // for some places of the seam
+    } cases[]{{"half height", half_height, 3., 1.35, 1., false}, {"half height", half_height, 3., 1.425, 1., false},
+        {"one crossing", one_crossing, 3., 1.35, -1., false}, {"half height", half_height, 5., 3.25, 1., true}};
+    for (const auto &wall : cases) {
+        std::vector<LoopLine> loops;
+        for (std::size_t i = 0; i < 12; ++i)
+            loops.push_back(square(15. - wall.innermost / 8. - double(i) * spacing(),
+                i == 11 ? ExtrusionRole::ExternalPerimeter : ExtrusionRole::Perimeter));
+        Request request{request_of(loops)};
+        request.shape.link = wall.link;
+        request.shape.overlap = 0.75 * wall.link;
+        const Plan plan{plan_of(request, wall.plan)};
+        double expected{0.};
+        for (const LoopLine &loop : loops)
+            expected += loop.arc.back() * bead_area();
+        std::size_t refused{0};
+        for (int i = 0; i < 16; ++i) {
+            INFO(wall.name << ", link " << wall.link << ", innermost " << wall.innermost << ", seam " << i << "/16");
+            Refusal refusal{Refusal::None};
+            const std::optional<Built> built{
+                build(loops, plan, request.shape, i / 16. * loops.back().arc.back(), &refusal)};
+            if (built) {
+                CHECK((volume_of(*built, loops) - expected) / bead_area() <= wall.excess);
+            } else {
+                CHECK(refusal == Refusal::NoRoom);
+                ++refused;
+            }
+        }
+        CHECK((refused > 0) == wall.too_short);
+        CHECK(refused < 16);
     }
 }
