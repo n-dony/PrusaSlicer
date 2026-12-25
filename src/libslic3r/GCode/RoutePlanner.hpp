@@ -43,6 +43,8 @@ struct Report
     std::size_t slowed_layers{}; // D27 and the Z jerk, counted by count_slowed() during the export
     // Layers with a route that is kept although all its joints line up (STEP-17, default protection).
     std::size_t lined_up_layers{};
+    // Layers with a route of Half height that is kept although Strict is not met.
+    std::size_t strict_unmet_layers{};
 };
 
 class Planner

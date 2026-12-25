@@ -37,6 +37,7 @@ struct LayerResult
     std::vector<Route> routes;
     std::set<Reason> reasons;
     bool lined_up{}; // a route is kept although all its joints line up (STEP-17)
+    bool strict_unmet{}; // a route of Half height is kept although Strict is not met
 };
 
 Shape shape_of(const PrintObjectConfig &config)
@@ -213,8 +214,8 @@ void plan_wall(
     const double length{lengths.back()};
 
     // The wall coordinate is 0 at the seam of the external; D19: of a scarf, at its full-height point.
-    // The position of the nozzle matters only to "Nearest" without an internal seam offset, and without
-    // an offset no wall comes here.
+    // The position of the nozzle matters only to "Nearest" without an internal seam offset, which only Half
+    // height takes: the route is planned before the export, so its seam is then nearest to (0, 0) of the object.
     const boost::variant<Point, Seams::Scarf::Scarf> seam{
         seam_placer.place_seam(&layer, &region, external, flipped, Point::Zero())};
     const Seams::Scarf::Scarf *scarf{boost::get<Seams::Scarf::Scarf>(&seam)};
@@ -247,9 +248,11 @@ void plan_wall(
         result.reasons.insert(Reason::NoRoom); // the walls of two loops or more are taken
         return;
     }
-    // STEP-17: Strict leaves a wall that cannot meet it, the default keeps it and counts a line-up.
+    // STEP-17: Strict leaves a wall that cannot meet it, the default keeps it and counts a line-up. Half
+    // height cannot meet it on a wall with infill: there the route is kept and counted instead.
     const bool strict{config.continuous_route_protection.value == RouteProtection::Strict};
-    if (strict && most_joined_loops(*planned.plan, request) >= lines.size()) {
+    const bool strict_unmet{strict && most_joined_loops(*planned.plan, request) >= lines.size()};
+    if (strict_unmet && menu != ContinuousRoute::HalfHeight) {
         result.reasons.insert(Reason::StrictNotMet);
         return;
     }
@@ -282,6 +285,7 @@ void plan_wall(
     if (wall.inner_left_out)
         result.reasons.insert(Reason::OuterOnly); // D16
     result.lined_up = result.lined_up || (!strict && most_joined_pairs(*planned.plan, request) + 1 >= lines.size());
+    result.strict_unmet = result.strict_unmet || strict_unmet;
 }
 
 // The island which holds all loops of the wall, and its region; nothing if they are in several.
@@ -445,6 +449,8 @@ void Planner::init(
                 ++report.normal.try_emplace(reason, 0, layers[i]->print_z).first->second.first;
             if (results[i].lined_up)
                 ++report.lined_up_layers;
+            if (results[i].strict_unmet)
+                ++report.strict_unmet_layers;
             if (!results[i].routes.empty())
                 ++report.routed_layers;
             std::move(results[i].routes.begin(), results[i].routes.end(), std::back_inserter(m_routes));

@@ -271,8 +271,8 @@ const PrintRegion &region_of(const Layer &layer, const ExtrusionLoop *loop)
 // Where the walk starts: the seam of the external, of a scarf at its full-height point.
 Vec2d seam_of(const Layer &layer, const Seams::Offset::Bead &external, const Seams::Placer &seam_placer)
 {
-    // The position of the nozzle matters only to "Nearest" without an internal seam offset, and without
-    // an offset no wall is routed.
+    // The position of the nozzle matters only to "Nearest" without an internal seam offset. The planner
+    // takes the same seam then.
     const boost::variant<Point, Seams::Scarf::Scarf> seam{seam_placer.place_seam(
         &layer, &region_of(layer, external.loop), *external.loop, external.flipped, Point::Zero())};
     const Seams::Scarf::Scarf *scarf{boost::get<Seams::Scarf::Scarf>(&seam)};

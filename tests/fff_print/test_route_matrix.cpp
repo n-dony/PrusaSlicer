@@ -729,7 +729,8 @@ bool check_route(
     for (const auto &[end, loop] : {std::pair{path.front().first, first_loop}, std::pair{path.back().first, last_loop}})
         all.push_back({coordinate(end, loop), 0., loop, loop, false, halves && loop < external});
     const auto [most_loops, most_pairs]{most_joined(all, lap, halves)};
-    if (c.protection == Strict)
+    // Half height keeps a route which does not meet Strict, and warns.
+    if (c.protection == Strict && c.route != HalfHeight)
         CHECK(most_loops < count);
     return most_pairs + 1 >= count;
 }
@@ -792,8 +793,9 @@ Seen check_case(const Case &c)
     const std::vector<std::vector<Move>> off_moves{wall_moves_of(off_lines, centre, layers)};
     const RT::Planned planned{print};
 
-    // With no offset nothing changes, and every layer above the first is warned about.
-    if (c.offset == None)
+    // With no offset nothing changes, and every layer above the first is warned about. Half height needs none.
+    const bool no_offset{c.offset == None && c.route != HalfHeight};
+    if (no_offset)
         CHECK(RT::body_of(gcode) == RT::body_of(off_gcode));
 
     std::vector<std::size_t> normal; // layers with a wall of two loops or more printed normally
@@ -808,7 +810,7 @@ Seen check_case(const Case &c)
             if (const Route *route{planned.planner.find(entity)})
                 routes.insert(route);
         }
-        if (layer == 0 || c.offset == None)
+        if (layer == 0 || no_offset)
             CHECK(routes.empty());
 
         // Every loop outside a route is printed move for move as with Off.
@@ -907,7 +909,7 @@ Seen check_case(const Case &c)
                 }
             }
         }
-        if (wall_left || (c.offset == None && layer > 0 && !off_moves[layer].empty()))
+        if (wall_left || (no_offset && layer > 0 && !off_moves[layer].empty()))
             normal.push_back(layer);
     }
     seen.normal_layers = normal.size();

@@ -1341,7 +1341,7 @@ TEST_CASE("Routes G-code: what Half height refuses", "[Routes][Gcode][HalfHeight
         CHECK(report.normal.at(Reason::TwoPassBridge).first == 1);
         CHECK(report.normal.at(Reason::TwoPassBridge).second == Approx(1.2));
     }
-    SECTION("two loops: kept and counted, normal in Strict") {
+    SECTION("two loops: kept and counted, in Strict too") {
         const auto kept{slice(half_height_with({{"perimeters", "2"}}))};
         const Planned planned{kept->print};
         CHECK(report_of(planned, *kept).routed_layers == layers_of(*kept) - 1);
@@ -1349,8 +1349,9 @@ TEST_CASE("Routes G-code: what Half height refuses", "[Routes][Gcode][HalfHeight
         check_routed(*kept, 1);
 
         const auto strict{slice(half_height_with({{"perimeters", "2"}, {"continuous_route_protection", "strict"}}))};
-        check_refused(*strict, Reason::StrictNotMet);
-        CHECK(never_low(*strict));
+        const Planned other{strict->print};
+        CHECK(report_of(other, *strict).strict_unmet_layers == layers_of(*strict) - 1);
+        check_routed(*strict, 1);
     }
 }
 
@@ -1484,6 +1485,38 @@ TEST_CASE("Routes G-code: Half height on thin walls", "[Routes][Gcode][HalfHeigh
         const auto two{slice_mesh(configured(arachne), ring_mesh(10., 9.1))};
         check_refused(*two, Reason::TwoExternalsOnly);
         CHECK(never_low(*two));
+    }
+}
+
+// Without an offset, Alternate and Same as outer put the hole's joint at the outer seam, where the joints
+// of the contour are: Opposite has room.
+TEST_CASE("Routes G-code: Half height without an internal seam offset", "[Routes][Gcode][HalfHeight]")
+{
+    const Items zero{{"internal_seam_offset", "0"}, {"seam_position", "rear"}};
+    SECTION("a cylinder") {
+        check_routed(*slice(half_height_with(zero)), 1);
+    }
+    SECTION("thin walls, one internal and two") {
+        for (const auto &[inner, generator] : {std::pair{8.7, "arachne"}, std::pair{8.3, "classic"},
+                 std::pair{8.3, "arachne"}}) {
+            INFO(generator << ", inner radius " << inner);
+            const Items items{with(zero, {{"perimeter_generator", generator}, {"gap_fill_enabled", "0"}})};
+            for (const std::string holes : {"alternate", "same"}) {
+                INFO(holes);
+                const auto refused{slice_mesh(half_height_with(with(items, {{"internal_seam_offset_holes", holes}})),
+                    ring_mesh(10., inner))};
+                check_refused(*refused, Reason::NoRoom);
+                CHECK(never_low(*refused));
+            }
+            const auto sliced{slice_mesh(half_height_with(with(items, {{"internal_seam_offset_holes", "opposite"}})),
+                ring_mesh(10., inner))};
+            const Planned planned{sliced->print};
+            CHECK(report_of(planned, *sliced).normal.empty());
+            REQUIRE(report_of(planned, *sliced).routed_layers == layers_of(*sliced) - 1);
+            check_head_heights(*sliced);
+            check_half_height_routes(*sliced, 0.2, 1, true);
+            check_clear_of_material(*sliced);
+        }
     }
 }
 
