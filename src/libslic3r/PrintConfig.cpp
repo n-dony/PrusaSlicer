@@ -3520,11 +3520,11 @@ void PrintConfigDef::init_fff_params()
                      "printed at the height of a two-pass bridge. What custom G-code extrudes is not checked.\n"
                      "Gap fill and open perimeters are printed as usual, outside the route. A warning gives the reason "
                      "when a wall is printed normally; the first layer and single perimeters are not reported.\n"
-                     "A route runs at the lowest of its perimeter speeds. It is slowed only at its links, where it "
-                     "changes perimeter, for their bends, and, in both Half heights, on the ramp, which stays "
-                     "within the Z jerk of the printer; acceleration and temperature offset are those of the "
-                     "external perimeter. Scarf seams are not used. A route is written without arcs, even with arc "
-                     "fitting on.");
+                     "A route runs at the lowest of its perimeter speeds. It is slowed only for the bends of its "
+                     "links, where it changes perimeter, and of the narrowed beads at its start and end, where it "
+                     "has them, and, in both Half heights, on the ramp, which stays within the Z jerk of the "
+                     "printer; acceleration and temperature offset are those of the external perimeter. Scarf "
+                     "seams are not used. A route is written without arcs, even with arc fitting on.");
     def->set_enum<ContinuousRoute>({
         { "off",            L("Off") },
         { "half_loops",     L("Half loops") },

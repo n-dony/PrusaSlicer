@@ -32,7 +32,8 @@ struct Route
     // The steepest climb of the path, mm of Z per mm of path: what the speed on the ramp has to respect for
     // the Z jerk. 0: it stays at one height.
     double steepest_rise{0.};
-    // [i]: what limits the speed of path[i], a link or the ramp (STEP-35). Empty: nothing limits any.
+    // [i]: what limits the speed of path[i], a link, an end bead or the ramp (STEP-35). Empty: nothing
+    // limits any.
     std::vector<Limit> limits{};
 };
 

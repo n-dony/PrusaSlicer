@@ -451,23 +451,17 @@ std::optional<Trace> anchored(
     return std::nullopt;
 }
 
-// Smallest radius of curvature of the path of a link, as ringlib.tightest_bend of the prototype: the
-// curvature of the walked loop, and the sideways sigmoid from it to the other one.
-double tightest_bend(const Trace &link, const Ring &walk, const double length, const double steepness)
+// Smallest radius of curvature of a path which moves sideways beside a loop along the sigmoid of a link,
+// as ringlib.tightest_bend of the prototype: the curvature of the loop and that of the move. The path runs
+// `walked` mm along the loop from arc `start`. At one of its ends it is on the loop and at the other
+// `distance` mm beside it: at the far end if it `grows`. `side` is 1 if that is left of the loop, -1 if
+// right.
+double bend_radius(const Ring &ring, const double start, const double walked, const double distance,
+    const double side, const bool grows, const double length, const double steepness)
 {
-    const double start{link.stations.front().walk};
-    const double walked{link.stations.back().walk - start};
     // The sideways move is spread over the link length, which is measured on the middle line. A walked
     // loop that cuts inside a corner is shorter, and would make the bend look tighter than it is.
     const double span{std::max(walked, length)};
-    double distance{0.};
-    for (const Station &at : link.stations)
-        distance += (at.point - at.partner_point).norm();
-    distance /= double(link.stations.size());
-
-    // On which side of the walked loop the other one lies: the curvature counts towards it.
-    const Station &centre{link.stations[link.stations.size() / 2]};
-    const double side{cross2(walk.direction(centre.walk), Vec2d{centre.partner_point - centre.point}) >= 0. ? 1. : -1.};
 
     const auto logistic = [steepness](const double u) { return 1. / (1. + std::exp(-steepness * (u - 0.5))); };
     const double range{logistic(1.) - logistic(0.)};
@@ -478,17 +472,33 @@ double tightest_bend(const Trace &link, const Ring &walk, const double length, c
         const double value{sigmoid(u, steepness)};
         const double slope{steepness * g * (1. - g) / range / span};
         const double bend{steepness * steepness * g * (1. - g) * (1. - 2. * g) / range / (span * span)};
-        // Offset from the walked loop and its two derivatives along that loop.
-        const double offset{distance * (link.walks_from ? value : 1. - value)};
-        const double first{(link.walks_from ? distance : -distance) * slope};
-        const double second{(link.walks_from ? distance : -distance) * bend};
-        const double base{side * walk.curvature(start + u * walked)};
+        // Offset from the loop and its two derivatives along that loop. The curvature of the loop counts
+        // towards the side of the offset.
+        const double offset{distance * (grows ? value : 1. - value)};
+        const double first{(grows ? distance : -distance) * slope};
+        const double second{(grows ? distance : -distance) * bend};
+        const double base{side * ring.curvature(start + u * walked)};
         const double stretch{1. - base * offset};
         const double curvature{std::abs(stretch * (base * stretch + second) + 2. * base * first * first) /
                                std::pow(stretch * stretch + first * first, 1.5)};
         highest = std::max(highest, curvature);
     }
     return highest > 0. ? 1. / highest : std::numeric_limits<double>::infinity();
+}
+
+// Tightest bend of the path of a link: from the walked loop to the other one, or the other way round.
+double tightest_bend(const Trace &link, const Ring &walk, const double length, const double steepness)
+{
+    const double start{link.stations.front().walk};
+    double distance{0.};
+    for (const Station &at : link.stations)
+        distance += (at.point - at.partner_point).norm();
+    distance /= double(link.stations.size());
+    // On which side of the walked loop the other one lies.
+    const Station &centre{link.stations[link.stations.size() / 2]};
+    const double side{cross2(walk.direction(centre.walk), Vec2d{centre.partner_point - centre.point}) >= 0. ? 1. : -1.};
+    return bend_radius(
+        walk, start, link.stations.back().walk - start, distance, side, link.walks_from, length, steepness);
 }
 
 // The external joint of a route with an overlap: onto the external and off it again one lap and the
@@ -855,8 +865,9 @@ enum class End { Start, Finish };
 // sigmoid of the link, on the side of its loop that faces away from the other one, where the pass of
 // the link leaves room for it: half of what is missing to a full bead beside the loop, mitred at the
 // corners of the model. `centre` is the wall coordinate of the middle of the ramp, `bead` that of the
-// level it is on.
-void ramp(
+// level it is on. The bead curves like a link, half as far to the side: its samples have the tightest bend
+// of that curve (STEP-35), which is returned.
+double ramp(
     Points &points, const Trace &way, const End end, const Ring &ring, const std::size_t loop,
     const Ring &walked, const double centre, const double span, const Shape &shape, const Bead bead
 )
@@ -867,12 +878,28 @@ void ramp(
     const double away{
         cross2(ring.direction(end == End::Start ? middle.from_arc : middle.to_arc), other) > 0. ? -1. : 1.};
 
+    // The way of the bead along its loop, and how far from the loop its narrow tip lies.
+    const auto arc_of = [&way, end](const Station &step) {
+        const Sides at{sides(way, step)};
+        return end == End::Start ? at.from_arc : at.to_arc;
+    };
+    const double begin{arc_of(way.stations.front())};
+    double run{0.}, distance{0.}, previous{begin};
+    for (const Station &step : way.stations) {
+        const double arc{arc_of(step)};
+        run += ring.shortest(previous, arc);
+        previous = arc;
+        distance += spacing(ring.attributes(arc)) / 2.;
+    }
+    distance /= double(way.stations.size());
+    const double bend{
+        bend_radius(ring, begin, run, distance, away, end == End::Finish, shape.link, shape.steepness)};
+
     double u_before{0.};
     bool after_corner{false}; // the last point is the mitre of a corner
     for (std::size_t i = 0; i < way.stations.size(); ++i) {
         const Station &step{way.stations[i]};
-        const Sides at{sides(way, step)};
-        const double arc{end == End::Start ? at.from_arc : at.to_arc};
+        const double arc{arc_of(step)};
         const double u{step.middle / shape.link};
         const double weight{sigmoid(u, shape.steepness)};
         const double across{sigmoid((u_before + u) / 2., shape.steepness)};
@@ -894,8 +921,9 @@ void ramp(
         const Keep keep{walked.at_sharp_vertex(step.walk) ? Keep::Corner :
             i == 0 || i + 1 == way.stations.size() ? Keep::LinkEnd : Keep::No};
         points.add({beside.point, centre + (u - 0.5) * span, share * bead.height * attributes.mm3_per_mm, bead.z,
-            loop, ring.segment(arc), bead.height}, {true, keep});
+            loop, ring.segment(arc), bead.height, bend}, {true, keep});
     }
+    return bend;
 }
 
 // The link of the plan that an end ramp shares its place with: a link between internals, off the first
@@ -1157,8 +1185,9 @@ std::optional<Built> build(
         const std::size_t on{end == End::Start ? link.from : link.to};
         const double span{on_external(shape.link, length, rings[link.from].length(), rings[link.to].length())};
         const Bead bead{bead_of(!halves ? Level::Full : end == End::Start ? Level::Lower : Level::Upper)};
-        ramp(points, ways[index], end, rings[on], on, rings[walks[index]], end == End::Start ? plan.start : plan.end,
-            span, shape, bead);
+        const double bend{ramp(points, ways[index], end, rings[on], on, rings[walks[index]],
+            end == End::Start ? plan.start : plan.end, span, shape, bead)};
+        built.tightest_bend = std::min(built.tightest_bend, bend);
         return span;
     };
 
