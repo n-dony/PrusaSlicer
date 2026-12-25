@@ -568,12 +568,14 @@ double ramp_start_angle(const Output &out, const int layer, const bool thin)
 
     double climbed{0.}, lapped{0.};
     std::size_t i{first};
+    // Width tags stand between the moves of a link; they carry the place of the move before them.
+    const auto comment = [&out](const std::size_t at) { return out.lines[at].text.rfind(';', 0) == 0; };
     for (; i <= run.last && out.lines[i - 1].z < top - 1e-4; ++i) {
         CHECK(out.lines[i].z >= out.lines[i - 1].z);
         climbed += (point(i) - point(i - 1)).norm();
     }
     CHECK(climbed == Approx(out.config.opt_float("continuous_route_ramp_length")).margin(0.15));
-    for (; i <= run.last && on_contour(out, out.lines[i], thin); ++i) {
+    for (; i <= run.last && (comment(i) || on_contour(out, out.lines[i], thin)); ++i) {
         CHECK(out.lines[i].z == Approx(top).margin(1e-3));
         lapped += (point(i) - point(i - 1)).norm();
     }

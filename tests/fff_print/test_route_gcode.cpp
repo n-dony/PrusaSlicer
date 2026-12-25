@@ -160,6 +160,47 @@ TEST_CASE("Routes G-code: a wall is one unbroken extrusion with one speed", "[Ro
     }
 }
 
+TEST_CASE("Routes G-code: the width shown inside a route is that of the bead", "[Routes][Gcode]")
+{
+    for (const std::string route : {"half_loops", "one_crossing", "half_height"}) {
+        INFO(route);
+        const auto sliced{slice(config_with({{"continuous_route", route}}))};
+        const std::vector<GcodeLine> lines{parse(sliced->gcode)};
+        const std::vector<Vec2d> centres{centres_of(sliced->print)};
+        const double filament{sliced->config.opt<ConfigOptionFloats>("filament_diameter")->get_at(0)};
+        const double filament_area{0.25 * PI * filament * filament};
+
+        std::size_t narrow{0}, checked{0}, wrong{0};
+        double width{0.}, height{0.};
+        int layer{-1};
+        std::vector<WallRange> ranges;
+        for (std::size_t i = 1; i < lines.size(); ++i) {
+            const GcodeLine &line{lines[i]};
+            if (line.text.rfind(";WIDTH:", 0) == 0)
+                width = std::stod(line.text.substr(7));
+            if (line.text.rfind(";HEIGHT:", 0) == 0)
+                height = std::stod(line.text.substr(8));
+            if (line.layer != layer) {
+                layer = line.layer;
+                ranges = layer > 0 ? wall_ranges(lines, layer, centres) : std::vector<WallRange>{};
+            }
+            const bool inside{std::any_of(ranges.begin(), ranges.end(),
+                [i](const WallRange &range) { return !range.empty && i >= range.first && i <= range.last; })};
+            const double length{std::hypot(line.x - lines[i - 1].x, line.y - lines[i - 1].y)};
+            // Short moves round their E too much; on the ramp the bead is lower than its tag says.
+            if (!inside || line.kind != MoveKind::Extrusion || length < 0.15 || std::abs(line.z - lines[i - 1].z) > 1e-6)
+                continue;
+            const double bead{line.e * filament_area / length / height + height * (1. - 0.25 * PI)};
+            ++checked;
+            narrow += bead < 0.2;
+            wrong += std::abs(width - bead) > 0.02;
+        }
+        CHECK(checked > 100);
+        CHECK(narrow > 0);
+        CHECK(wrong == 0);
+    }
+}
+
 TEST_CASE("Routes G-code: the cooling slowdown slows the whole wall evenly", "[Routes][Gcode]")
 {
     for (const std::string logic : {"uniform_cooling", "consistent_surface", "proportional"}) {

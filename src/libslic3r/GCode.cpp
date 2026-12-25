@@ -4379,7 +4379,22 @@ std::string GCodeGenerator::_extrude(
                 // Extrude line segment.
                 if (const double line_length = (p - prev).norm(); line_length > 0) {
                     double extrusion_amount{e_per_mm * line_length * it->e_fraction};
-                    if (it->height_fraction < 1.0 || std::prev(it)->height_fraction < 1.0) {
+                    // A continuous route narrows and widens its bead by the flow alone, and the preview draws
+                    // the width of the tag: inside a route the tag says the width that the flow gives.
+                    if (emit_modifiers.route) {
+                        // On the ramp of Half height the bead is as much lower as the nozzle is. The fraction
+                        // there runs from 0.5 to 1; the half beads of the lower level have 0.
+                        const double ramp{0.5 * (std::prev(it)->height_fraction + it->height_fraction)};
+                        const double height{m_last_height * (ramp > 0.25 ? std::min(ramp, 1.) : 1.)};
+                        const double section{path_attr.mm3_per_mm * it->e_fraction};
+                        const float width{float(std::round(1000. * (section / height + height * (1. - 0.25 * PI))) / 1000.)};
+                        if (width != m_last_width) {
+                            m_last_width = width;
+                            gcode += std::string(";") + GCodeProcessor::reserved_tag(GCodeProcessor::ETags::Width)
+                                   + float_to_string_decimal_point(m_last_width) + "\n";
+                        }
+                    }
+                    if(it->height_fraction < 1.0 || std::prev(it)->height_fraction < 1.0) {
                         const Vec3d destination{to_3d(p, this->m_last_layer_z + (it->height_fraction - 1) * m_last_height)};
                         gcode += m_writer.extrude_to_xyz(destination, extrusion_amount);
                     } else {
