@@ -96,11 +96,9 @@ std::string advice_text(const Reason reason, const WarningSettings &settings)
     case Reason::Corner:
         return _u8L("A shorter 'Continuous route: link length' or another seam position may help.");
     case Reason::StrictNotMet: {
+        // Never of Half height, which keeps the route.
         std::string text;
-        if (settings.route == ContinuousRoute::HalfHeight) {
-            text = _u8L("Half height cannot meet Strict on a wall with infill.") + " ";
-            text += _u8L("'Half height + half loops' meets it from 3 perimeters on.") + " ";
-        } else if (settings.route == ContinuousRoute::HalfLoops) {
+        if (settings.route == ContinuousRoute::HalfLoops) {
             text = _u8L("With Half loops, Strict needs an odd number of perimeters, 3 or more.") + " ";
             text += _u8L("One crossing meets Strict from 3 perimeters on.") + " ";
         }
@@ -152,6 +150,12 @@ std::string warning_text(const std::string &object_name, const Report &report, c
                 _u8L("Half height changes perimeter at the outer seam; 'Half height + half loops' separates the "
                      "joints from 3 perimeters on.") :
                 _u8L("Another 'Internal seam offset' may separate them, except on a wall of two perimeters."));
+    if (report.strict_unmet_layers > 0)
+        lines += "\n" + Slic3r::format(_u8L("The route is kept although 'Strict' joint protection is not met on "
+                                            "%1% layer(s)."),
+                            report.strict_unmet_layers) +
+            " " + _u8L("Half height cannot meet Strict on a wall with infill; 'Half height + half loops' meets it "
+                       "from 3 perimeters on.");
     if (report.slowed_layers > 0) {
         lines += "\n" + Slic3r::format(_u8L("The speed of the route is lowered for its bends or its ramp on %1% layer(s)."),
                             report.slowed_layers) +

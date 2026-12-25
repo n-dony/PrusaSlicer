@@ -320,7 +320,10 @@ void ConfigManipulation::toggle_print_fff_options(DynamicPrintConfig* config)
         const auto *offset = config->option<ConfigOptionFloatOrPercent>("internal_seam_offset");
         const bool offset_on = can_offset && Seams::Offset::is_enabled(offset->value, offset->percent);
         toggle_field("internal_seam_offset", can_offset);
-        toggle_field("internal_seam_offset_holes", offset_on);
+        // A Half height route reads the holes choice on a thin wall without an offset too.
+        toggle_field("internal_seam_offset_holes",
+                     offset_on || (can_offset && config->opt_enum<ContinuousRoute>("continuous_route") ==
+                                                     ContinuousRoute::HalfHeight));
         toggle_field("seam_rotation_define_by", rotating);
         toggle_field("seam_rotation_count", rotating && by_count);
         toggle_field("seam_rotation_order", rotating && by_count);

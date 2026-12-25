@@ -331,7 +331,7 @@ TEST_CASE("Routes planner: offset 0 prints the object normally", "[Routes][Plann
 {
     // 100 % is a whole turn of the loop: no offset either.
     for (const std::string offset : {"0", "0%", "100%"}) {
-        for (const std::string route : {"half_loops", "one_crossing", "half_height", "half_height_half_loops"}) {
+        for (const std::string route : {"half_loops", "one_crossing", "half_height_half_loops"}) {
             INFO(route << ", offset " << offset);
             const auto sliced{slice(cylinder(), {{"internal_seam_offset", offset}, {"continuous_route", route}})};
             const Planned planned{sliced->print};
@@ -340,7 +340,21 @@ TEST_CASE("Routes planner: offset 0 prints the object normally", "[Routes][Plann
     }
 }
 
-// D20: with an offset above 0, which a route needs, the seam offset holds the Nearest seam from layer to
+// Whole walls: the order does not use the offset, so none is asked for.
+TEST_CASE("Routes planner: Half height needs no internal seam offset", "[Routes][Planner]")
+{
+    for (const std::string offset : {"0", "0%", "100%"}) {
+        INFO("offset " << offset);
+        const auto sliced{slice(cylinder(), {{"internal_seam_offset", offset}, {"continuous_route", "half_height"}})};
+        const Planned planned{sliced->print};
+        const PrintObject *object{sliced->print.objects().front()};
+        CHECK(routes(*object, planned.planner).size() == object->layers().size() - 1);
+        REQUIRE(planned.planner.reports().count(object) == 1);
+        CHECK(planned.planner.reports().at(object).normal.empty());
+    }
+}
+
+// D20: with an offset above 0, which all routes but Half height need, the seam offset holds the Nearest seam from layer to
 // layer, wherever the nozzle comes from.
 TEST_CASE("Routes planner: the seam position Nearest routes and holds the external seam", "[Routes][Planner]")
 {
@@ -985,6 +999,35 @@ TEST_CASE("Routes planner: the two protections", "[Routes][Planner]")
         for (std::size_t i = 0; i < kept.size(); ++i)
             CHECK(same_path(*kept[i].second, *found[i].second));
         CHECK(other.planner.reports().at(strict->print.objects().front()).normal.empty());
+    }
+}
+
+// The rule that cannot be met is warned about, and no joint is moved.
+TEST_CASE("Routes planner: Strict does not turn Half height off", "[Routes][Planner]")
+{
+    for (const std::string loops : {"2", "4"}) {
+        INFO(loops << " loops");
+        const Items items{{"perimeters", loops}, {"continuous_route", "half_height"}};
+        const auto kept{slice(cylinder(), items)};
+        const Planned planned{kept->print};
+        Items strict_items{items};
+        strict_items.emplace_back("continuous_route_protection", "strict");
+        const auto strict{slice(cylinder(), strict_items)};
+        const Planned other{strict->print};
+        const PrintObject &object{*strict->print.objects().front()};
+        const std::size_t layers{object.layers().size()};
+
+        const auto before{routes(*kept->print.objects().front(), planned.planner)};
+        const auto after{routes(object, other.planner)};
+        REQUIRE(before.size() == layers - 1);
+        REQUIRE(after.size() == before.size());
+        for (std::size_t i = 0; i < after.size(); ++i)
+            CHECK(same_path(*after[i].second, *before[i].second));
+        const Report &report{other.planner.reports().at(&object)};
+        CHECK(report.normal.empty());
+        CHECK(report.strict_unmet_layers == layers - 1);
+        CHECK(report.lined_up_layers == 0);
+        CHECK(planned.planner.reports().at(kept->print.objects().front()).strict_unmet_layers == 0);
     }
 }
 

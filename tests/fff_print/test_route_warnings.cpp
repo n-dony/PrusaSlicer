@@ -249,11 +249,17 @@ TEST_CASE("Routes warnings: Half height says that its joints line up at the oute
     CHECK(has(lined, "'Half height + half loops' separates the joints from 3 perimeters on."));
     CHECK_FALSE(names_offset(lined));
 
-    const std::string strict{text_of(Reason::StrictNotMet, settings_of(ContinuousRoute::HalfHeight))};
+    // Half height keeps the route under Strict.
+    Report unmet;
+    unmet.routed_layers = 9;
+    unmet.strict_unmet_layers = 9;
+    const std::string strict{warning_text("part", unmet, settings_of(ContinuousRoute::HalfHeight))};
     INFO(strict);
+    CHECK(has(strict, "Continuous route: please note."));
+    CHECK(has(strict, "The route is kept although 'Strict' joint protection is not met on 9 layer(s)."));
     CHECK(has(strict, "Half height cannot meet Strict on a wall with infill"));
-    CHECK(has(strict, "'Half height + half loops'"));
-    CHECK(has(strict, "'No lined-up opening'"));
+    CHECK(has(strict, "'Half height + half loops' meets it from 3 perimeters on."));
+    CHECK_FALSE(has(strict, "printed normally"));
     CHECK_FALSE(names_offset(strict));
 
     const std::string no_room{text_of(Reason::NoRoom, settings_of(ContinuousRoute::HalfHeight))};

@@ -944,6 +944,8 @@ TEST_CASE("Routes interactions: dynamic fan speed leaves a vertical hole routed"
 TEST_CASE("Routes interactions: an offset of 0 changes nothing and is warned about", "[Routes][Interactions]")
 {
     for (const Case &c : cases()) {
+        if (std::string(c.route->name) == "half_height")
+            continue; // needs no offset, see "Routes planner: Half height needs no internal seam offset"
         INFO(c.name());
         const Items zero{{"internal_seam_offset", "0"}};
         const Output out{run_slicer(config_of(c, zero), *c.part)};
