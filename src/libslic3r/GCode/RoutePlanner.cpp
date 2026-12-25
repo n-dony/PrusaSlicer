@@ -253,9 +253,10 @@ void plan_wall(
         result.reasons.insert(Reason::StrictNotMet);
         return;
     }
-    const std::optional<Built> built{build(lines, *planned.plan, shape, seam_arc)};
+    Refusal refusal{Refusal::None};
+    const std::optional<Built> built{build(lines, *planned.plan, shape, seam_arc, &refusal)};
     if (!built) {
-        result.reasons.insert(Reason::Corner); // D18
+        result.reasons.insert(refusal == Refusal::NoRoom ? Reason::NoRoom : Reason::Corner); // D18
         return;
     }
     Route route{wall.loops, nullptr, to_smooth_path(built->samples, lines, layer.height), 0.,
