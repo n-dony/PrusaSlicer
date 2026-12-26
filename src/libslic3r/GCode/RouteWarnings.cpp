@@ -4,6 +4,7 @@
 #include <cmath>
 #include <utility>
 
+#include "libslic3r/GCode/RouteChoice.hpp"
 #include "libslic3r/GCode/RouteDefaults.hpp"
 #include "libslic3r/GCode/RoutePlanner.hpp"
 #include "libslic3r/I18N.hpp"
@@ -21,6 +22,19 @@ std::string half_loops_advice(const std::string &what_it_does)
 {
     return what_it_does + " " + _u8L("Half height needs no 'Internal seam offset'. Set it above 0 only if you "
                                      "switch to 'Half height + half loops'.");
+}
+
+// As in the menu.
+std::string route_name(const ContinuousRoute route)
+{
+    switch (route) {
+    case ContinuousRoute::Off: return _u8L("Off");
+    case ContinuousRoute::HalfLoops: return _u8L("Half loops");
+    case ContinuousRoute::OneCrossing: return _u8L("One crossing");
+    case ContinuousRoute::HalfHeight: return _u8L("Half height");
+    case ContinuousRoute::HalfHeightHalfLoops: return _u8L("Half height + half loops");
+    }
+    return {};
 }
 
 // Why walls are printed normally, with the number of layers (%1%) and the first height (%2%).
@@ -88,6 +102,20 @@ std::string materials_text(const Materials materials)
         if ((materials & materials_of(material)) != 0)
             result += (result.empty() ? "" : ", ") + name;
     return result;
+}
+
+// Why a small loop is not joined to a path.
+std::string loop_issue_text(const LoopIssue issue)
+{
+    switch (issue) {
+    case LoopIssue::NotBeside: return _u8L("no inner line of a path is beside them, or two paths are");
+    case LoopIssue::NoStraightPiece:
+        return _u8L("they have no straight piece of about 0.6 mm beside the line of the path");
+    case LoopIssue::StepInTheWay: return _u8L("a change of perimeter of the path or another small loop is in the way");
+    case LoopIssue::Overhang:
+        return _u8L("they are on a bridge or an overhang, or dynamic overhang speed or fan would act on them");
+    }
+    return {};
 }
 
 // Where Strict is met, by the route which did not meet it.
@@ -203,7 +231,9 @@ std::string advice_text(const Reason reason, const Report &report, const Warning
 
 std::string warning_text(const std::string &object_name, const Report &report, const WarningSettings &settings)
 {
-    const std::string name{Slic3r::format(_u8L("Object name: %1%"), object_name)};
+    std::string name{Slic3r::format(_u8L("Object name: %1%"), object_name)};
+    if (settings.name_route)
+        name += " (" + route_name(settings.route) + ")";
     // The planner leaves the whole print alone then and reports nothing.
     if (settings.spiral_vase)
         return name + "\n" + _u8L("Continuous route: 'Spiral vase' is on. All walls are printed normally.");
@@ -249,8 +279,9 @@ std::string warning_text(const std::string &object_name, const Report &report, c
                 _u8L("Some inner perimeters are not joined on %1% layer(s), first at height %2% mm. They are printed "
                      "as separate lines, once, after the path.") :
                 _u8L("Some inner perimeters are not joined on %1% layer(s), first at height %2% mm. Those beside a "
-                     "path are printed in two halves, before and after it; the others, and small loops with no room "
-                     "inside them, once, after all lowered moves of their part."),
+                     "path are printed in two halves, before and after it; the others once, after all lowered moves "
+                     "of their part. Small loops with no room inside them are printed as 'Continuous route: small "
+                     "loops' says."),
             report.separate_layers, report.separate_z);
     if (report.touching_layers > 0)
         lines += "\n" + Slic3r::format(_u8L("Two walls come so close on %1% layer(s), first at height %2% mm, that "
@@ -282,6 +313,27 @@ std::string warning_text(const std::string &object_name, const Report &report, c
         lines += "\n" + Slic3r::format(_u8L("On %1% layer(s), first at height %2% mm, the path cannot change "
                                             "perimeter at the painted seam, which stays where it was painted."),
                             report.painted_layers, report.painted_z);
+    if (report.covered_layers > 0)
+        lines += "\n" + Slic3r::format(_u8L("On %1% layer(s), first at height %2% mm, a modifier or a part with another "
+                                            "continuous route covers only the smaller part of a wall. The setting of "
+                                            "the larger part is used."),
+                            report.covered_layers, report.covered_z);
+    // STEP-55.
+    for (const auto &[issue, unjoined] : report.unjoined) {
+        lines += "\n" + Slic3r::format(prints_half_heights(settings.route) ?
+                _u8L("On %1% layer(s), first at height %2% mm, %3% small loop(s) could not be joined and are printed "
+                     "once, after the wall: %4%.") :
+                _u8L("On %1% layer(s), first at height %2% mm, %3% small loop(s) could not be joined and are printed "
+                     "as usual: %4%."),
+            unjoined.layers, unjoined.z, unjoined.loops, loop_issue_text(issue));
+        if (issue == LoopIssue::StepInTheWay)
+            lines += " " + _u8L("Another seam position or a shorter 'Continuous route: link length' can make room.");
+    }
+    if (report.other_extruder_layers > 0)
+        lines += "\n" + Slic3r::format(_u8L("On %1% layer(s), first at height %2% mm, an area which another extruder "
+                                            "prints comes too close to the lowered nozzle. The walls beside it are "
+                                            "printed normally there."),
+                            report.other_extruder_layers, report.other_extruder_z);
     if (report.lined_up_layers > 0)
         lines += "\n" + Slic3r::format(_u8L("The route is kept although all its joints line up on %1% layer(s)."),
                             report.lined_up_layers) +
@@ -318,7 +370,7 @@ std::string warning_text(const std::string &object_name, const Report &report, c
     if (close.empty() && lines.empty())
         return {};
 
-    const bool some_normal{std::any_of(report.normal.begin(), report.normal.end(),
+    const bool some_normal{report.other_extruder_layers > 0 || std::any_of(report.normal.begin(), report.normal.end(),
         [&settings](const auto &counted) { return !keeps_the_order(counted.first, settings.route); })};
     const std::string header{!some_normal              ? _u8L("Continuous route: please note.") :
                              report.routed_layers == 0 ? _u8L("Continuous route: all walls are printed normally.") :
@@ -336,19 +388,22 @@ std::vector<std::string> route_warnings(const Print &print, const Planner &plann
 
     std::vector<std::string> result;
     for (const PrintObject *object : print.objects()) {
-        const PrintObjectConfig &object_config{object->config()};
-        const ContinuousRoute route{object_config.continuous_route.value};
-        if (route == ContinuousRoute::Off)
+        if (!any_route(*object))
             continue;
-        const auto report{planner.reports().find(object)};
-        std::string text{warning_text(
-            object->model_object()->name,
-            report == planner.reports().end() ? Report{} : report->second,
-            {route, object_config.internal_seam_offset_holes.value, pressure_equalizer, config.spiral_vase.value,
-                Planner::unjoined_lines}
-        )};
-        if (!text.empty())
-            result.push_back(std::move(text));
+        const auto add = [&](const ContinuousRoute route, const Report &report, const bool name_route) {
+            std::string text{warning_text(object->model_object()->name, report,
+                {route, object->config().internal_seam_offset_holes.value, pressure_equalizer,
+                    config.spiral_vase.value, Planner::unjoined_lines, name_route})};
+            if (!text.empty())
+                result.push_back(std::move(text));
+        };
+        const auto reports{planner.reports().find(object)};
+        // Nothing is planned with 'Spiral vase', and it is said once.
+        if (config.spiral_vase.value)
+            add(ContinuousRoute::HalfLoops, Report{}, false);
+        else if (reports != planner.reports().end())
+            for (const auto &[route, report] : reports->second)
+                add(route, report, reports->second.size() > 1);
     }
     return result;
 }

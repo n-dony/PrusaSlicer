@@ -1506,6 +1506,7 @@ void TabPrint::build()
 
         optgroup = page->new_optgroup(L("Continuous route"));
         optgroup->append_single_option_line("continuous_route");
+        optgroup->append_single_option_line("continuous_route_small_loops");
         optgroup->append_single_option_line("continuous_route_protection");
         optgroup->append_single_option_line("continuous_route_link_length");
         optgroup->append_single_option_line("continuous_route_overlap");

@@ -21,6 +21,8 @@ class PrintRegion;
 // alone.
 namespace Slic3r::GCode::Routes {
 
+struct WallChoice;
+
 // Why a wall or an object is printed normally. RoutePlanner counts them and RouteWarnings names them.
 // OuterOnly is no refusal: the wall has a route, over its outer perimeters only.
 enum class Reason {
@@ -29,8 +31,9 @@ enum class Reason {
     OuterOnly
 };
 
-// Why the whole object is printed normally; empty: it is not.
-std::vector<Reason> object_refusals(const PrintObject &object);
+// Why an island of perimeters which takes `choice` is printed normally, whatever its walls are; empty: it is
+// not. `holder` is the region which holds its perimeters.
+std::vector<Reason> setting_refusals(const WallChoice &choice, const PrintRegion &holder, const PrintObject &object);
 
 // The reason counted for a wall that find_walls() or find_thin_walls() refused; nothing: not reported.
 // `externals` are those of the refused wall: fuzzy skin on one of them is named instead of NotNested,
@@ -40,11 +43,14 @@ std::optional<Reason> reason_of(
 );
 
 // Why this wall is printed normally, asked before it is planned. `region` is that of its island.
+// `path`: the wall whose path takes the lines of `wall` along, at its own speed; nullptr: `wall` itself.
 // Called from several threads, for different layers.
-std::optional<Reason> wall_refusal(const Wall &wall, const Layer &layer, const PrintRegion &region);
+std::optional<Reason> wall_refusal(
+    const Wall &wall, const Layer &layer, const PrintRegion &region, const Wall *path = nullptr
+);
 
-// Asked by Print::validate(), per object: the error of a route which is on and has a setting outside its
-// limits, or a Half height and a nozzle flat which is not above the nozzle diameter; empty: none.
+// Asked by Print::validate(), per object: the error of a region with a route on which has a setting outside its
+// limits, or of one with a Half height and a nozzle flat which is not above the nozzle diameter; empty: none.
 std::string route_error(const Print &print, const PrintObject &object);
 
 // A single-extruder multi-material printer has one nozzle: with it, the flat of every extruder becomes that

@@ -10,6 +10,7 @@
 #include <limits>
 #include <memory>
 #include <sstream>
+#include <stdexcept>
 #include <string>
 #include <utility>
 #include <vector>
@@ -341,6 +342,15 @@ inline std::size_t slowed_off_limits(const std::vector<std::pair<Vec2d, double>>
         next = at + 1;
     }
     return wrong;
+}
+
+// The one report of an object whose walls all take the same route.
+inline const Report &only_report(const Planner &planner, const PrintObject *object)
+{
+    const Reports &reports{planner.reports().at(object)};
+    if (reports.size() != 1)
+        throw std::logic_error("not one report");
+    return reports.begin()->second;
 }
 
 } // namespace RouteTest

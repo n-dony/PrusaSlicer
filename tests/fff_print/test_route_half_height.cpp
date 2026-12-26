@@ -18,6 +18,7 @@
 #include "libslic3r/GCode/RouteHalfHeight.hpp"
 #include "libslic3r/GCode/RouteSteps.hpp"
 #include "libslic3r/GCode/RouteOneCrossing.hpp"
+#include "libslic3r/GCode/RoutePickup.hpp"
 #include "libslic3r/GCode/RouteProtection.hpp"
 #include "libslic3r/libslic3r.h"
 #include "route_crossings.hpp"
@@ -501,6 +502,29 @@ TEST_CASE("A Half height path climbs on a ramp of the asked length", "[Routes][H
             CHECK(segments[climb.back() + 1].length >= MinRampBlock - 1e-3);
 
             check_ramp_sum(segments);
+        }
+}
+
+// Audit 029, finding 2: the corner took the place of the end of the ramp, a hair below the layer, and the level
+// piece behind it was printed at the speed of the ramp.
+TEST_CASE("A Half height path is level behind a ramp which ends at a corner", "[Routes][HalfHeight]")
+{
+    for (const Order &order : Orders)
+        for (const double past : {0.0002, 0.0008, 0.0014}) {
+            INFO(order.name << ", " << past << " mm past the corner");
+            const std::vector<LoopLine> loops{squares(3)};
+            const std::optional<Built> built{
+                build(loops, plan_of(request_of(loops), order.plan), shape_with(3.), 27. + past)};
+            REQUIRE(built.has_value());
+            check_heights_never_decrease(*built);
+            std::vector<Limit> limits;
+            const GCode::SmoothPath path{to_smooth_path(built->samples, loops, LayerHeight, &limits)};
+            double climbing{0.};
+            for (std::size_t i = 0; i < path.size(); ++i)
+                if (limits[i].climbs)
+                    for (std::size_t k = 1; k < path[i].path.size(); ++k)
+                        climbing += unscaled((path[i].path[k].point - path[i].path[k - 1].point).cast<double>().norm());
+            CHECK(climbing == Approx(3.).margin(0.01));
         }
 }
 
@@ -1590,6 +1614,58 @@ TEST_CASE("Half height: steps which slide share the plastic of the stretch passe
             }
         }
     }
+}
+
+// Review 032, finding 4: the pass which lays next to nothing has MinFlowFraction but for the rounding of the merged
+// pieces. A small loop is joined wherever it is when that pass lays nothing at all.
+TEST_CASE("Half height: a small loop is joined where the line beside it is passed twice", "[Routes][HalfHeight][Pickup]")
+{
+    const std::vector<LoopLine> loops{squares(3)};
+    const Request request{request_of(loops)};
+    const double side{15. - spacing()}; // of the middle line, the one between two moved steps
+    std::size_t above{0}, beside_empty{0};
+    for (const double slide : {12., 20., 28., 36., 40., 47., 55.}) {
+        const std::optional<Built> built{build(loops, slid(request, slide), request.shape, 15.)};
+        REQUIRE(built.has_value());
+        std::vector<Sample> nothing{built->samples};
+        std::vector<std::pair<Vec2d, Vec2d>> empty;
+        for (std::size_t i = 1; i < nothing.size(); ++i) {
+            Sample &sample{nothing[i]};
+            const double least{MinFlowFraction * bead_area() * sample.height};
+            if (sample.loop != 1 || std::abs(sample.section / least - 1.) > 1e-9)
+                continue;
+            above += sample.section > least;
+            sample.section = 0.;
+            empty.emplace_back(nothing[i - 1].point, sample.point);
+        }
+        for (double x = -13.; x <= 13.; x += 0.05)
+            for (const double turn : {0., 0.5 * PI, PI, 1.5 * PI}) {
+                const Eigen::Rotation2Dd rotated{turn};
+                const Vec2d there{rotated * Vec2d{x, -side}};
+                if (std::none_of(empty.begin(), empty.end(), [&there](const std::pair<Vec2d, Vec2d> &piece) {
+                        const Vec2d way{piece.second - piece.first};
+                        const double at{std::clamp((there - piece.first).dot(way) / way.squaredNorm(), 0., 1.)};
+                        return (piece.first + way * at - there).norm() < 1e-3;
+                    }))
+                    continue;
+                std::vector<Vec2d> corners;
+                const double near{-side + spacing()}, far{-side + 2. * spacing()};
+                for (const Vec2d &corner : {Vec2d{x - 1., near}, Vec2d{x + 1., near}, Vec2d{x + 1., far}, Vec2d{x - 1., far}})
+                    corners.push_back(rotated * corner);
+                const LoopLine small{loop_of(corners, ExtrusionRole::Perimeter)};
+                const auto joined = [&](std::vector<Sample> samples) {
+                    std::vector<LoopLine> lines{loops};
+                    return pick_up(samples, lines, small, {1}, PickupShape::UTurn).joined;
+                };
+                if (!joined(nothing))
+                    continue;
+                ++beside_empty;
+                INFO("slide " << slide << ", " << x << " on side " << turn);
+                CHECK(joined(built->samples));
+            }
+    }
+    CHECK(above > 0); // rounded up: what the test is about
+    CHECK(beside_empty > 50);
 }
 
 namespace {

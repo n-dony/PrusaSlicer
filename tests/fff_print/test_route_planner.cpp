@@ -39,6 +39,15 @@ using Catch::Approx;
 
 namespace {
 
+// The one report of an object whose walls all take the same route.
+const Report &only_report(const Planner &planner, const PrintObject *object)
+{
+    const Reports &reports{planner.reports().at(object)};
+    REQUIRE(reports.size() == 1);
+    return reports.begin()->second;
+}
+
+
 using Items = std::vector<std::pair<std::string, std::string>>;
 
 DynamicPrintConfig config_with(const Items &items)
@@ -219,7 +228,7 @@ void check_all_normal(const Print &print, const Planner &planner, const Reason r
     const PrintObject *object{print.objects().front()};
     CHECK(routed_loops(print, planner) == 0);
     REQUIRE(planner.reports().count(object) == 1);
-    const Report &report{planner.reports().at(object)};
+    const Report &report{only_report(planner, object)};
     CHECK(report.routed_layers == 0);
     REQUIRE(report.normal.size() == 1);
     REQUIRE(report.normal.count(reason) == 1);
@@ -304,7 +313,7 @@ TEST_CASE("Routes planner: a cylinder has one route per layer from the second", 
 
         const PrintObject *object{sliced->print.objects().front()};
         REQUIRE(planned.planner.reports().count(object) == 1);
-        const Report &report{planned.planner.reports().at(object)};
+        const Report &report{only_report(planned.planner, object)};
         CHECK(report.routed_layers == layers - 1);
         CHECK(report.normal.empty());
     }
@@ -350,7 +359,7 @@ TEST_CASE("Routes planner: Half height needs no internal seam offset", "[Routes]
         const PrintObject *object{sliced->print.objects().front()};
         CHECK(routes(*object, planned.planner).size() == object->layers().size() - 1);
         REQUIRE(planned.planner.reports().count(object) == 1);
-        CHECK(planned.planner.reports().at(object).normal.empty());
+        CHECK(only_report(planned.planner, object).normal.empty());
     }
 }
 
@@ -365,7 +374,7 @@ TEST_CASE("Routes planner: the seam position Nearest routes and holds the extern
         const PrintObject *object{sliced->print.objects().front()};
         const auto found{routes(*object, planned.planner)};
         REQUIRE(found.size() == object->layers().size() - 1);
-        CHECK(planned.planner.reports().at(object).normal.empty());
+        CHECK(only_report(planned.planner, object).normal.empty());
         // The path ends on the external, at its seam.
         for (const auto &[island, route] : found) {
             INFO("layer " << island.layer_index);
@@ -405,7 +414,7 @@ TEST_CASE("Routes planner: a ramp length of 0 refuses Half height only", "[Route
         } else {
             CHECK(routes(*object, planned.planner).size() == object->layers().size() - 1);
             REQUIRE(planned.planner.reports().count(object) == 1);
-            CHECK(planned.planner.reports().at(object).normal.empty());
+            CHECK(only_report(planned.planner, object).normal.empty());
         }
     }
 }
@@ -418,7 +427,7 @@ TEST_CASE("Routes planner: Half height routes a cylinder", "[Routes][Planner]")
         const Planned planned{sliced->print};
         const PrintObject *object{sliced->print.objects().front()};
         REQUIRE(routes(*object, planned.planner).size() == object->layers().size() - 1);
-        CHECK(planned.planner.reports().at(object).normal.empty());
+        CHECK(only_report(planned.planner, object).normal.empty());
         for (const auto &[island, route] : routes(*object, planned.planner))
             CHECK(route->steepest_rise > 0.);
     }
@@ -430,8 +439,9 @@ TEST_CASE("Routes planner: walls that cannot take a route", "[Routes][Planner]")
         const auto sliced{slice(cylinder(), {{"perimeters", "1"}})};
         const Planned planned{sliced->print};
         CHECK(routed_loops(sliced->print, planned.planner) == 0);
-        for (const auto &[object, report] : planned.planner.reports())
-            CHECK(report.normal.empty());
+        for (const auto &[object, reports] : planned.planner.reports())
+            for (const auto &[route, report] : reports)
+                CHECK(report.normal.empty());
     }
     SECTION("a link longer than the wall: no room") {
         const auto sliced{slice(cylinder(2.5), {{"continuous_route_link_length", "30"}})};
@@ -553,7 +563,7 @@ TEST_CASE("Routes planner: a second init leaves nothing of the first", "[Routes]
               std::set<const ExtrusionLoop *>(island.loops.begin(), island.loops.end()));
     }
     REQUIRE(planned.planner.reports().count(object) == 1);
-    CHECK(planned.planner.reports().at(object).routed_layers == layers - 1);
+    CHECK(only_report(planned.planner, object).routed_layers == layers - 1);
 }
 
 TEST_CASE("Routes planner: two objects with different settings", "[Routes][Planner]")
@@ -580,7 +590,7 @@ TEST_CASE("Routes planner: two objects with different settings", "[Routes][Plann
         const auto changed_routes{routes(*changed, planned.planner)};
         CHECK(plain_routes.size() == plain->layers().size() - 1);
         REQUIRE(planned.planner.reports().count(plain) == 1);
-        CHECK(planned.planner.reports().at(plain).normal.empty());
+        CHECK(only_report(planned.planner, plain).normal.empty());
 
         if (variant == 0) {
             CHECK(changed_routes.empty());
@@ -588,7 +598,7 @@ TEST_CASE("Routes planner: two objects with different settings", "[Routes][Plann
         } else if (variant == 1) {
             CHECK(changed_routes.empty());
             REQUIRE(planned.planner.reports().count(changed) == 1);
-            CHECK(planned.planner.reports().at(changed).normal.count(Reason::BadValue) == 1);
+            CHECK(only_report(planned.planner, changed).normal.count(Reason::BadValue) == 1);
         } else {
             REQUIRE(changed_routes.size() == plain_routes.size());
             // The shorter link bends more.
@@ -625,7 +635,7 @@ std::size_t check_thin_routes(const Print &print, const Planned &planned)
                 ++routed;
                 CHECK(route->members == wall.loops);
             } else {
-                CHECK_FALSE(planned.planner.reports().at(&object).normal.empty());
+                CHECK_FALSE(only_report(planned.planner, &object).normal.empty());
             }
         }
         // A refused chain is left alone, unless its two sides are walls of their own. Where those come too close
@@ -636,10 +646,10 @@ std::size_t check_thin_routes(const Print &print, const Planned &planned)
             if (contour != nullptr && hole != nullptr) {
                 CHECK(contour != hole);
             } else if (contour != nullptr || hole != nullptr) {
-                const std::vector<std::size_t> &touching{planned.planner.reports().at(&object).touching_at};
+                const std::vector<std::size_t> &touching{only_report(planned.planner, &object).touching_at};
                 CHECK(std::count(touching.begin(), touching.end(), i) == 1);
             } else
-                CHECK_FALSE(planned.planner.reports().at(&object).normal.empty());
+                CHECK_FALSE(only_report(planned.planner, &object).normal.empty());
         }
     }
     const auto externals = [](const Route &route) {
@@ -728,7 +738,7 @@ TEST_CASE("Routes planner: a thin wall is one path through both externals", "[Ro
                 CHECK_FALSE(route->path.front().path_attributes.role.is_external());
                 CHECK_FALSE(route->path.back().path_attributes.role.is_external());
             }
-            const Report &report{planned.planner.reports().at(&object)};
+            const Report &report{only_report(planned.planner, &object)};
             CHECK(report.routed_layers == layers - 1);
             CHECK(report.normal.empty());
         }
@@ -911,7 +921,7 @@ TEST_CASE("Routes planner: Half height counts what the Rotating seam asks for it
             {"internal_seam_offset", asked.offset}, {"internal_seam_offset_holes", "same"},
             {"seam_rotation_hole_offset", asked.option}})};
         const Planned planned{sliced->print};
-        const Report &report{planned.planner.reports().at(sliced->print.objects().front())};
+        const Report &report{only_report(planned.planner, sliced->print.objects().front())};
         const std::size_t layers{sliced->print.objects().front()->layers().size()};
         CHECK(report.routed_layers == layers - 1);
         CHECK(report.hole_join_layers == (asked.counted ? layers - 1 : 0));
@@ -1020,7 +1030,7 @@ TEST_CASE("Routes planner: inner perimeters that split are left out and counted"
             CHECK(one->members.size() == 2);
             CHECK(island.loops.size() > 2);
         }
-        const Report &report{planned.planner.reports().at(&object)};
+        const Report &report{only_report(planned.planner, &object)};
         REQUIRE(report.normal.size() == 1);
         REQUIRE(report.normal.count(Reason::OuterOnly) == 1);
         CHECK(report.normal.at(Reason::OuterOnly).first == layers - 1);
@@ -1030,7 +1040,7 @@ TEST_CASE("Routes planner: inner perimeters that split are left out and counted"
     for (const TriangleMesh &mesh : {cylinder(), ring(10., 4.)}) {
         const auto sliced{slice(mesh)};
         const Planned planned{sliced->print};
-        CHECK(planned.planner.reports().at(sliced->print.objects().front()).normal.empty());
+        CHECK(only_report(planned.planner, sliced->print.objects().front()).normal.empty());
     }
 }
 
@@ -1062,8 +1072,8 @@ TEST_CASE("Routes planner: the two protections", "[Routes][Planner]")
         // No lined-up opening: the route is kept, a line-up is counted.
         const auto found{routes(object, planned.planner)};
         CHECK(found.size() == layers - 1);
-        CHECK(planned.planner.reports().at(&object).normal.empty());
-        CHECK(planned.planner.reports().at(&object).lined_up_layers == (asked.lined_up ? layers - 1 : 0));
+        CHECK(only_report(planned.planner, &object).normal.empty());
+        CHECK(only_report(planned.planner, &object).lined_up_layers == (asked.lined_up ? layers - 1 : 0));
 
         Items items{asked.items};
         items.emplace_back("continuous_route_protection", "strict");
@@ -1074,7 +1084,7 @@ TEST_CASE("Routes planner: the two protections", "[Routes][Planner]")
         REQUIRE(kept.size() == found.size());
         for (std::size_t i = 0; i < kept.size(); ++i)
             CHECK(same_path(*kept[i].second, *found[i].second));
-        const Report &report{other.planner.reports().at(strict->print.objects().front())};
+        const Report &report{only_report(other.planner, strict->print.objects().front())};
         CHECK(report.normal.empty());
         CHECK(report.strict_unmet_layers == (asked.strict ? 0 : layers - 1));
         CHECK(report.lined_up_layers == 0);
@@ -1102,11 +1112,11 @@ TEST_CASE("Routes planner: Strict does not turn Half height off", "[Routes][Plan
         REQUIRE(after.size() == before.size());
         for (std::size_t i = 0; i < after.size(); ++i)
             CHECK(same_path(*after[i].second, *before[i].second));
-        const Report &report{other.planner.reports().at(&object)};
+        const Report &report{only_report(other.planner, &object)};
         CHECK(report.normal.empty());
         CHECK(report.strict_unmet_layers == layers - 1);
         CHECK(report.lined_up_layers == 0);
-        CHECK(planned.planner.reports().at(kept->print.objects().front()).strict_unmet_layers == 0);
+        CHECK(only_report(planned.planner, kept->print.objects().front()).strict_unmet_layers == 0);
     }
 }
 
@@ -1144,7 +1154,7 @@ TEST_CASE("Routes planner: a wall thin at the seam only", "[Routes][Planner]")
         CHECK(found.size() == 2 * (object.layers().size() - 1));
         for (const auto &[island, route] : found)
             CHECK(route->members.size() == asked.loops);
-        const Report &report{planned.planner.reports().at(&object)};
+        const Report &report{only_report(planned.planner, &object)};
         // With walls of two loops the third perimeter is a crescent on the thick side, in no route.
         std::size_t loops{0};
         for (const Island &island : islands(object))
@@ -1208,7 +1218,7 @@ TEST_CASE("Routes planner: the pot", "[.][Routes][PlannerPot]")
             what += std::to_string(others) + " other routes";
             cases[what].push_back(i);
         }
-        const Report &report{planned.planner.reports().at(&object)};
+        const Report &report{only_report(planned.planner, &object)};
         std::string summary{std::string(route_name) + ", " + protection + ": " + std::to_string(object.layers().size()) + " layers, " +
             std::to_string(report.routed_layers) + " with a route, " + std::to_string(report.lined_up_layers) +
             " lined up."};

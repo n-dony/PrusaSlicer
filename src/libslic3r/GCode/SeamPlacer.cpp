@@ -19,6 +19,7 @@
 #include "libslic3r/GCode/SeamNearestHold.hpp"
 #include "libslic3r/GCode/ModelVisibility.hpp"
 #include "libslic3r/GCode/SeamGeometry.hpp"
+#include "libslic3r/GCode/RouteChoice.hpp"
 
 namespace Slic3r::Seams {
 
@@ -192,8 +193,9 @@ void Placer::init(
         if (print_object->config().seam_position.value == spNearest &&
             !Offset::Settings::from_config(print_object->config()).enabled) {
             this->perimeters_per_layer[print_object] = std::move(layer_perimeters);
-            // A continuous route is planned before that: its seam is held from layer to layer.
-            if (print_object->config().continuous_route.value != ContinuousRoute::Off)
+            // A continuous route is planned before that: its seam is held from layer to layer. Layers of such
+            // an object without a route still take the point nearest to the nozzle.
+            if (GCode::Routes::any_route(*print_object))
                 held_for_routes.push_back(print_object);
         } else {
             perimeters_for_precalculation[print_object] = std::move(layer_perimeters);

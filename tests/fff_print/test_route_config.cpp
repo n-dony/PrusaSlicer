@@ -32,6 +32,7 @@ const std::vector<std::pair<std::string, std::string>> route_defaults = {
     {"continuous_route_ramp_length", "3"},
     {"continuous_route_crossing_taper", "0%"},
     {"continuous_route_steepness", "12"},
+    {"continuous_route_small_loops", "after"},
 };
 
 // Key and a value that is not the default.
@@ -43,6 +44,7 @@ const std::vector<std::pair<std::string, std::string>> route_changes = {
     {"continuous_route_ramp_length", "4"},
     {"continuous_route_crossing_taper", "100%"},
     {"continuous_route_steepness", "8"},
+    {"continuous_route_small_loops", "halves"},
 };
 
 std::vector<std::string> route_keys()
@@ -130,6 +132,21 @@ TEST_CASE("Route config ini round trip", "[Routes][Config]")
                 CHECK(loaded.opt_serialize(key) == cfg.opt_serialize(key));
             }
         }
+}
+
+TEST_CASE("Route small loop values", "[Routes][Config]")
+{
+    // In the order of the enum values.
+    const std::vector<std::string> values{"after", "u_turn", "crossing", "crossing_half", "halves"};
+    for (std::size_t i = 0; i < values.size(); ++i) {
+        INFO(values[i]);
+        DynamicPrintConfig cfg = DynamicPrintConfig::full_print_config();
+        cfg.set_deserialize_strict("continuous_route_small_loops", values[i]);
+        CHECK(cfg.option("continuous_route_small_loops")->getInt() == int(i));
+        DynamicPrintConfig back = DynamicPrintConfig::full_print_config();
+        REQUIRE_NOTHROW(back.load_from_ini_string(to_ini(cfg), ForwardCompatibilitySubstitutionRule::Disable));
+        CHECK(back.opt_serialize("continuous_route_small_loops") == values[i]);
+    }
 }
 
 TEST_CASE("Route keys are print options", "[Routes][Config]")
@@ -251,10 +268,13 @@ TEST_CASE("Route per-object override", "[Routes][Config]")
     for (const PrintObject *object : print.objects()) {
         const bool overridden = object->model_object()->config.has("continuous_route");
         overridden_count += overridden;
+        // A value of the object is that of its region, which takes the ones of height ranges and modifiers too.
+        REQUIRE(object->all_regions().size() == 1);
+        const PrintRegion &region = object->all_regions().front();
         for (std::size_t i = 0; i < route_changes.size(); ++i) {
             const std::string &key = route_changes[i].first;
             INFO(key);
-            const ConfigOption *option = object->config().option(key);
+            const ConfigOption *option = region.config().option(key);
             REQUIRE(option != nullptr);
             CHECK(option->serialize() == (overridden ? route_changes[i].second : route_defaults[i].second));
         }

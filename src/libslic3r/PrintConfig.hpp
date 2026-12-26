@@ -152,6 +152,13 @@ inline bool prints_half_heights(const ContinuousRoute route)
     return route == ContinuousRoute::HalfHeight || route == ContinuousRoute::HalfHeightHalfLoops;
 }
 enum class RouteProtection { NoOpening, Strict };
+// STEP-51: how a small loop beside a route is printed: a closed inner line with no room inside it.
+enum class RouteSmallLoops { After, UTurn, Crossing, CrossingHalf, Halves };
+// Whether the loop is to be joined to the path beside it.
+inline bool joins_small_loops(const RouteSmallLoops how)
+{
+    return how == RouteSmallLoops::UTurn || how == RouteSmallLoops::Crossing || how == RouteSmallLoops::CrossingHalf;
+}
 
 enum SeamPosition {
     spRandom, spNearest, spAligned, spRear, spRotating
@@ -359,6 +366,7 @@ CONFIG_OPTION_ENUM_DECLARE_STATIC_MAPS(StaggeredInnerSeamsMode)
 CONFIG_OPTION_ENUM_DECLARE_STATIC_MAPS(InternalSeamOffsetHoles)
 CONFIG_OPTION_ENUM_DECLARE_STATIC_MAPS(ContinuousRoute)
 CONFIG_OPTION_ENUM_DECLARE_STATIC_MAPS(RouteProtection)
+CONFIG_OPTION_ENUM_DECLARE_STATIC_MAPS(RouteSmallLoops)
 CONFIG_OPTION_ENUM_DECLARE_STATIC_MAPS(ScarfSeamPlacement)
 CONFIG_OPTION_ENUM_DECLARE_STATIC_MAPS(SLADisplayOrientation)
 CONFIG_OPTION_ENUM_DECLARE_STATIC_MAPS(SLAPillarConnectionMode)
@@ -771,13 +779,6 @@ PRINT_CONFIG_CLASS_DEFINE(
     ((ConfigOptionEnum<SeamRotationSublayers>, seam_rotation_sublayers))
     ((ConfigOptionFloatOrPercent,      internal_seam_offset))
     ((ConfigOptionEnum<InternalSeamOffsetHoles>, internal_seam_offset_holes))
-    ((ConfigOptionEnum<ContinuousRoute>, continuous_route))
-    ((ConfigOptionEnum<RouteProtection>, continuous_route_protection))
-    ((ConfigOptionFloat,               continuous_route_link_length))
-    ((ConfigOptionPercent,             continuous_route_overlap))
-    ((ConfigOptionFloat,               continuous_route_ramp_length))
-    ((ConfigOptionPercent,             continuous_route_crossing_taper))
-    ((ConfigOptionFloat,               continuous_route_steepness))
 //  ((ConfigOptionFloat,               seam_preferred_direction))
 //  ((ConfigOptionFloat,               seam_preferred_direction_jitter))
     ((ConfigOptionFloat,               slice_closing_radius))
@@ -874,6 +875,16 @@ PRINT_CONFIG_CLASS_DEFINE(
     ((ConfigOptionBool,                 first_internal_perimeter_last))
     ((ConfigOptionBool,                 reverse_internal_perimeters))
     ((ConfigOptionInt,                  reverse_internal_perimeters_at))
+    // Continuous routes, per region so that a height range, a part or a modifier can set them (STEP-49).
+    // Routes::choice_of() decides which region's values a wall takes.
+    ((ConfigOptionEnum<ContinuousRoute>, continuous_route))
+    ((ConfigOptionEnum<RouteProtection>, continuous_route_protection))
+    ((ConfigOptionFloat,                continuous_route_link_length))
+    ((ConfigOptionPercent,              continuous_route_overlap))
+    ((ConfigOptionFloat,                continuous_route_ramp_length))
+    ((ConfigOptionPercent,              continuous_route_crossing_taper))
+    ((ConfigOptionFloat,                continuous_route_steepness))
+    ((ConfigOptionEnum<RouteSmallLoops>, continuous_route_small_loops))
     ((ConfigOptionBool,                 extra_perimeters))
     ((ConfigOptionBool,                 extra_perimeters_on_overhangs))
     ((ConfigOptionFloat,                fill_angle))

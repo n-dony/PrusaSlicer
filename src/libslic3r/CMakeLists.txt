@@ -230,6 +230,8 @@ set(SLIC3R_SOURCES
     GCode/RouteGeometry.hpp
     GCode/RoutePlanner.cpp
     GCode/RoutePlanner.hpp
+    GCode/RouteChoice.cpp
+    GCode/RouteChoice.hpp
     GCode/RouteFallback.cpp
     GCode/RouteFallback.hpp
     GCode/RouteClearance.cpp
@@ -244,6 +246,8 @@ set(SLIC3R_SOURCES
     GCode/RouteOneCrossing.hpp
     GCode/RouteHalfHeight.cpp
     GCode/RouteHalfHeight.hpp
+    GCode/RoutePickup.cpp
+    GCode/RoutePickup.hpp
     GCode/ModelVisibility.cpp
     GCode/ModelVisibility.hpp
     GCode/SmoothPath.cpp

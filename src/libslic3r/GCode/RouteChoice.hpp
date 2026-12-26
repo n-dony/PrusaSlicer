@@ -1,0 +1,70 @@
+#ifndef libslic3r_RouteChoice_hpp_
+#define libslic3r_RouteChoice_hpp_
+
+#include <optional>
+#include <vector>
+
+#include "libslic3r/GCode/RouteDefaults.hpp"
+#include "libslic3r/PrintConfig.hpp"
+
+namespace Slic3r {
+class ExtrusionEntity;
+class ExtrusionEntityCollection;
+class Layer;
+class LayerRegion;
+class PrintObject;
+class PrintRegion;
+} // namespace Slic3r
+
+// Continuous routes: which settings a wall and a small loop take. The route settings are read here and nowhere
+// else. They are those of a region, so that a height range, a part and a modifier can set them. No geometry of
+// routes here.
+namespace Slic3r::GCode::Routes {
+
+// The route settings of one wall.
+struct WallChoice
+{
+    ContinuousRoute route{ContinuousRoute::Off};
+    RouteProtection protection{RouteProtection::NoOpening};
+    double link{DefaultLinkLength}, overlap_percent{DefaultOverlapPercent}, ramp{DefaultRampLength},
+        taper_percent{DefaultCrossingTaperPercent}, steepness{DefaultSigmoidSteepness};
+
+    bool operator==(const WallChoice &other) const
+    {
+        return route == other.route && protection == other.protection && link == other.link &&
+            overlap_percent == other.overlap_percent && ramp == other.ramp && taper_percent == other.taper_percent &&
+            steepness == other.steepness;
+    }
+    bool operator!=(const WallChoice &other) const { return !(*this == other); }
+};
+
+WallChoice choice_from(const PrintRegionConfig &config);
+
+// Whether any region of the object has a route on, and one of them a Half height.
+bool any_route(const PrintObject &object);
+bool any_half_height(const PrintObject &object);
+
+// Perimeters of several regions can be made together and are then stored in one of them, the holder. This is
+// the region whose slices hold the greatest length of `lines`; under RegionLengthTie of difference the later
+// region, which is the modifier. `holder` if the layer has one region with slices, if all have equal values,
+// or without lines.
+const PrintRegion &deciding_region(
+    const Layer &layer, const LayerRegion &holder, const std::vector<const ExtrusionEntity *> &lines
+);
+
+// The settings of the walls of one island of perimeters: those of the region which decides for its external
+// lines, closed or open.
+WallChoice choice_of(const Layer &layer, const LayerRegion &holder, const ExtrusionEntityCollection &island);
+
+// STEP-50: the settings, other than `chosen`, of a region in whose slices a part of the external lines of the
+// island lies too; nothing if there is none. Two settings which are both off do not differ.
+std::optional<WallChoice> smaller_part_choice(
+    const Layer &layer, const ExtrusionEntityCollection &island, const WallChoice &chosen
+);
+
+// STEP-51: how this small loop is printed: by the region which decides for this one line.
+RouteSmallLoops small_loops_of(const Layer &layer, const LayerRegion &holder, const ExtrusionEntity &line);
+
+} // namespace Slic3r::GCode::Routes
+
+#endif // libslic3r_RouteChoice_hpp_

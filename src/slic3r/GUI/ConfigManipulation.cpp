@@ -320,10 +320,9 @@ void ConfigManipulation::toggle_print_fff_options(DynamicPrintConfig* config)
         const auto *offset = config->option<ConfigOptionFloatOrPercent>("internal_seam_offset");
         const bool offset_on = can_offset && Seams::Offset::is_enabled(offset->value, offset->percent);
         toggle_field("internal_seam_offset", can_offset);
-        // A Half height route warns about the holes choice on a thin wall, without an offset too.
-        toggle_field("internal_seam_offset_holes",
-                     offset_on || (can_offset && config->opt_enum<ContinuousRoute>("continuous_route") ==
-                                                     ContinuousRoute::HalfHeight));
+        // A Half height route reads the holes choice on a thin wall, without an offset too. An object, a part, a modifier
+        // or a height range can have one while the print has none.
+        toggle_field("internal_seam_offset_holes", !config->opt_bool("spiral_vase"));
         toggle_field("seam_rotation_define_by", rotating);
         toggle_field("seam_rotation_count", rotating && by_count);
         toggle_field("seam_rotation_order", rotating && by_count);
@@ -336,20 +335,13 @@ void ConfigManipulation::toggle_print_fff_options(DynamicPrintConfig* config)
         toggle_field("staggered_inner_seams_mode", have_perimeters && !offset_on && config->opt_bool("staggered_inner_seams"));
     }
     {
-        const bool          can_route = have_perimeters && !config->opt_bool("spiral_vase");
-        const ContinuousRoute route   = config->opt_enum<ContinuousRoute>("continuous_route");
-        const bool          route_on  = can_route && route != ContinuousRoute::Off;
-        toggle_field("continuous_route", can_route);
-        for (auto el : { "continuous_route_protection", "continuous_route_link_length", "continuous_route_steepness" })
-            toggle_field(el, route_on);
-        toggle_field("continuous_route_ramp_length", route_on && prints_half_heights(route));
-        // Neither Half height reads the overlap.
-        toggle_field("continuous_route_overlap", route_on && !prints_half_heights(route));
-        // Half height has no crossing, One crossing none when its joints overlap: the taper has no effect then.
-        toggle_field("continuous_route_crossing_taper",
-                     route_on && route != ContinuousRoute::HalfHeight &&
-                         !(route == ContinuousRoute::OneCrossing &&
-                           config->option<ConfigOptionPercent>("continuous_route_overlap")->value > 0));
+        // Not after the choice of the print: an object, a part, a modifier or a height range can turn a route on, or
+        // choose another one, and then takes these values. Only spiral vase rules out a route everywhere.
+        const bool can_route = !config->opt_bool("spiral_vase");
+        for (auto el : { "continuous_route", "continuous_route_small_loops", "continuous_route_protection",
+                         "continuous_route_link_length", "continuous_route_overlap", "continuous_route_ramp_length",
+                         "continuous_route_crossing_taper", "continuous_route_steepness" })
+            toggle_field(el, can_route);
     }
     toggle_field("reverse_internal_perimeters_at", have_perimeters && config->opt_bool("reverse_internal_perimeters"));
 

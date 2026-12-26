@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstddef>
+#include <functional>
 #include <initializer_list>
 #include <iterator>
 #include <map>
@@ -17,6 +18,7 @@
 #include "libslic3r/GCode.hpp"
 #include "libslic3r/GCode/RouteOrder.hpp"
 #include "libslic3r/GCode/RoutePlanner.hpp"
+#include "libslic3r/GCode/RouteWarnings.hpp"
 #include "libslic3r/Tesselate.hpp"
 #include "libslic3r/TriangleSelector.hpp"
 #include "route_fixtures.hpp"
@@ -326,8 +328,9 @@ std::size_t halved_lines(const Planned &planned, const Print &print, const std::
 
 // The lowered extrusions of a print which pass something of their layer that already stands higher than they do,
 // closer than the radius of the flat of the nozzle (1 mm across) and half the width of that bead. Only what
-// earlier unbroken extrusions laid counts: a path climbs its own ramp.
-std::size_t rubbing_moves(const std::string &gcode)
+// earlier unbroken extrusions laid counts: a path climbs its own ramp. `counts`: whether what starts there counts.
+std::size_t rubbing_moves(
+    const std::string &gcode, const std::function<bool(const Vec2d &)> &counts = [](const Vec2d &) { return true; })
 {
     struct Bead
     {
@@ -366,7 +369,8 @@ std::size_t rubbing_moves(const std::string &gcode)
                 }
                 result += rubs;
             }
-            laid.push_back({{from, to}, std::max(before.z, line.z), width / 2., run});
+            if (counts(from))
+                laid.push_back({{from, to}, std::max(before.z, line.z), width / 2., run});
         } else if (line.kind == MoveKind::Travel || line.kind == MoveKind::Retraction) {
             open = false;
         }
@@ -474,7 +478,7 @@ TEST_CASE("Routes halves: of two walls which touch one is printed as separate li
             // The inner perimeters of the other wall are in two halves.
             CHECK(halved_lines(planned, sliced->print, layer) >= asked.loops - 1);
         }
-        const Report &report{planned.planner.reports().begin()->second};
+        const Report &report{planned.planner.reports().begin()->second.begin()->second};
         CHECK(report.touching_layers == layers - 1);
         // Gap fill, which is printed afterwards, is warned about as before.
         CHECK((report.too_close.materials & materials_of(Material::Wall)) == 0);
@@ -510,7 +514,7 @@ TEST_CASE("Routes halves: walls of two parts of a layer which nearly touch are p
             INFO("layer " << layer);
             CHECK(paths_on(sliced->print, planned.planner, layer).size() == 1);
         }
-        const Report &report{planned.planner.reports().begin()->second};
+        const Report &report{planned.planner.reports().begin()->second.begin()->second};
         CHECK(report.touching_layers == (asked.given_up ? layers - 1 : 0));
         CHECK(report.too_close_layers == 0);
     }
@@ -608,7 +612,7 @@ TEST_CASE("Routes halves: the two sides of a wall which is thin at the seam are 
             check_nothing_high_before_low(runs);
             CHECK(route_of(sliced->print, planned.planner, layer) != nullptr);
         }
-        CHECK((planned.planner.reports().begin()->second.moved_seam.layers > 0) == asked.moved);
+        CHECK((only_report(planned.planner, planned.planner.reports().begin()->first).moved_seam.layers > 0) == asked.moved);
         check_no_low_travel(sliced->gcode);
     }
 }
@@ -734,7 +738,7 @@ TEST_CASE("Routes halves: with every unjoined line once, it is printed after the
         CHECK(lines == 1);
         for (const ExtrusionEntity *entity : island_of(sliced->print, layer).entities)
             CHECK_FALSE(planned.planner.in_halves(entity));
-        CHECK(planned.planner.reports().at(sliced->print.objects().front()).separate_layers == 4);
+        CHECK(only_report(planned.planner, sliced->print.objects().front()).separate_layers == 4);
     }
     check_no_low_travel(sliced->gcode);
 
@@ -981,7 +985,7 @@ TEST_CASE("Routes halves: a wall whose link does not fit at a painted seam is pr
     const auto sliced{painted(half_height(), cut, {3., -1.25}, {0.1, 0.2})};
     const Planned planned{sliced->print};
     CHECK(route_of(sliced->print, planned.planner, 1) == nullptr);
-    const Report &report{planned.planner.reports().begin()->second};
+    const Report &report{only_report(planned.planner, planned.planner.reports().begin()->first)};
     CHECK(report.painted_layers == sliced->print.objects().front()->layers().size() - 1);
     CHECK(report.moved_seam.layers == 0);
     for (const auto &[layer, runs] : by_layer(runs_of(sliced->gcode))) {
@@ -1002,7 +1006,7 @@ TEST_CASE("Routes halves: a seam at a corner where no link fits moves off it", "
 {
     const auto sliced{slice_mesh(half_height(), neck())};
     const Planned planned{sliced->print};
-    const Report &report{planned.planner.reports().begin()->second};
+    const Report &report{only_report(planned.planner, planned.planner.reports().begin()->first)};
     CHECK(report.moved_seam.layers == sliced->print.objects().front()->layers().size() - 1);
     CHECK(report.moved_seam.z == Approx(0.4));
     CHECK(report.moved_seam.mm > 0.);
@@ -1157,7 +1161,7 @@ TEST_CASE("Routes halves: the outer line of a wall which gave up its path takes 
     const auto without_scarf{slice_mesh(half_height(plain), eccentric(10., 7., 1.3))};
     const auto off{slice_mesh(half_height(scarf_off), eccentric(10., 7., 1.3))};
     const Planned planned{sliced->print};
-    REQUIRE(planned.planner.reports().begin()->second.touching_layers > 0);
+    REQUIRE(planned.planner.reports().begin()->second.begin()->second.touching_layers > 0);
 
     // The outer lines printed on their own at the height of the layer.
     const auto outer = [](const std::vector<Run> &runs) {
@@ -1346,7 +1350,7 @@ TEST_CASE("Routes halves: steps between inner lines move out of a neck", "[Route
         {23., 10.}, {8., 10.}, {8., half}, {0.2, half}, {-0.2, half}, {-8., half}, {-8., 10.}, {-23., 10.}})};
     const auto sliced{painted(half_height(), shape, {0., half}, {0.15, 0.1})};
     const Planned planned{sliced->print};
-    const Report &report{planned.planner.reports().begin()->second};
+    const Report &report{only_report(planned.planner, planned.planner.reports().begin()->first)};
     const std::size_t layers{sliced->print.objects().front()->layers().size() - 1};
     CHECK(report.moved_inner.layers == layers);
     CHECK(report.moved_seam.layers == 0);
@@ -1363,4 +1367,333 @@ TEST_CASE("Routes halves: steps between inner lines move out of a neck", "[Route
     for (const auto &[layer, runs] : by_layer(runs_of(sliced->gcode)))
         if (layer > 0)
             check_nothing_high_before_low(runs);
+}
+
+// ---- Review 031, finding 1: areas of one object with different perimeter settings ----
+
+namespace {
+
+// `mesh` with a modifier over everything beyond x = `from`, measured from its middle.
+std::unique_ptr<Sliced> with_modifier(const DynamicPrintConfig &config, TriangleMesh mesh, const double from,
+    const Items &items)
+{
+    auto sliced{std::make_unique<Sliced>()};
+    sliced->config = config;
+    Test::init_print({std::move(mesh)}, sliced->print, sliced->model, sliced->config);
+    ModelObject &object{*sliced->model.objects.front()};
+    const BoundingBoxf3 box{object.raw_mesh_bounding_box()};
+    const double start{box.center().x() + from};
+    TriangleMesh modifier{make_cube(box.max.x() - start + 1., box.size().y() + 2., box.size().z() + 2.)};
+    modifier.translate(float(start), float(box.min.y() - 1.), float(box.min.z() - 1.));
+    ModelVolume *volume{object.add_volume(std::move(modifier), ModelVolumeType::PARAMETER_MODIFIER)};
+    for (const auto &[key, value] : items)
+        volume->config.set_deserialize_strict(key, value);
+    sliced->print.apply(sliced->model, sliced->config);
+    sliced->gcode = Test::gcode(sliced->print);
+    return sliced;
+}
+
+// Its rear peak is in the middle: a border there goes through the seams of both sides.
+TriangleMesh house() { return prism({{-10., -10.}, {10., -10.}, {10., 6.}, {0., 10.}, {-10., 6.}}); }
+
+// The layers with a path which is lowered.
+std::size_t lowered_layers(const Sliced &sliced)
+{
+    std::set<int> result;
+    for (const Run &run : runs_of(sliced.gcode))
+        if (run.layer > 0 && run.low < -0.001 && run.high > -0.001)
+            result.insert(run.layer);
+    return result.size();
+}
+
+} // namespace
+
+TEST_CASE("Routes halves: areas with other perimeter settings which touch are not rubbed", "[Routes][Halves][Areas]")
+{
+    // Each has walls of its own, which touch all along the border.
+    const std::vector<Items> areas{
+        {{"perimeters", "2"}}, {{"perimeters", "5"}}, {{"perimeter_speed", "20"}},
+        {{"perimeters", "2"}, {"continuous_route", "off"}},
+        {{"perimeters", "2"}, {"continuous_route", "half_loops"}},
+        {{"perimeters", "2"}, {"continuous_route", "half_height_half_loops"}},
+        {{"perimeters", "0"}}};
+    for (const std::string generator : {"classic", "arachne"})
+        for (const std::string seam : {"rear", "aligned", "nearest"})
+            for (const Items &area : areas) {
+                INFO(generator << ", seam " << seam << ", " << area.front().first << " " << area.front().second << ", "
+                               << area.back().second);
+                const Items items{{"perimeter_generator", generator}, {"seam_position", seam}, {"fill_density", "30%"}};
+                Items items_off{items}, area_off{area};
+                items_off.emplace_back("continuous_route", "off");
+                // The openings of Half loops take a little plastic on their own.
+                if (area.back().second != "half_loops")
+                    area_off.emplace_back("continuous_route", "off");
+                const auto sliced{with_modifier(half_height(items), house(), 0., area)};
+                const auto off{with_modifier(half_height(items_off), house(), 0., area_off)};
+                CHECK(rubbing_moves(sliced->gcode) == 0);
+                check_all_printed(*sliced, *off);
+                CHECK(lowered_layers(*sliced) == sliced->print.objects().front()->layers().size() - 1);
+            }
+}
+
+// The speed of a line is that of its own area, also where two areas share one order.
+TEST_CASE("Routes halves: lines in a shared order keep the settings of their area", "[Routes][Halves][Areas]")
+{
+    const auto sliced{with_modifier(half_height({{"seam_position", "rear"}}), house(), 0.,
+        {{"continuous_route", "off"}, {"external_perimeter_speed", "17"}, {"first_internal_perimeter_speed", "18"},
+            {"second_internal_perimeter_speed", "19"}})};
+    const Planned planned{sliced->print};
+    for (std::size_t layer = 1; layer < sliced->print.objects().front()->layers().size(); ++layer) {
+        INFO("layer " << layer);
+        const std::vector<PrintedLine> *shared{nullptr};
+        for (const LayerRegion *region : sliced->print.objects().front()->layers()[layer]->regions())
+            for (const ExtrusionEntity *entity : region->perimeters().entities) {
+                const auto *order{planned.planner.order_of(dynamic_cast<const ExtrusionEntityCollection *>(entity))};
+                REQUIRE(order != nullptr);
+                CHECK((shared == nullptr || shared == order));
+                shared = order;
+            }
+    }
+    std::set<int> speeds;
+    for (const auto &[layer, runs] : by_layer(runs_of(sliced->gcode)))
+        for (const Run &run : runs)
+            if (layer > 0)
+                speeds.insert(int(std::lround(run.fastest / 60.)));
+    CHECK(speeds == std::set<int>{17, 18, 19, 30});
+}
+
+TEST_CASE("Routes halves: beside an area of another extruder nothing is lowered", "[Routes][Halves][Areas]")
+{
+    DynamicPrintConfig config{half_height({{"seam_position", "rear"}})};
+    config.set_num_extruders(2);
+    for (const char *key : {"nozzle_diameter", "filament_diameter", "temperature", "first_layer_temperature",
+             "nozzle_flat_diameter"}) {
+        const std::string one{config.opt_serialize(key)};
+        config.set_deserialize_strict(key, one.substr(0, one.find(',')) + "," + one.substr(0, one.find(',')));
+    }
+    // The border is at the seam, in the middle of the rear: the ramp of a path is beside it.
+    const Items second{{"perimeter_extruder", "2"}, {"infill_extruder", "2"}, {"solid_infill_extruder", "2"}};
+    const auto sliced{with_modifier(config, house(), 0., second)};
+    CHECK(rubbing_moves(sliced->gcode) == 0);
+    const Planned planned{sliced->print};
+    const Report &report{only_report(planned.planner, planned.planner.reports().begin()->first)};
+    CHECK(report.too_close_layers == 0);
+    CHECK(report.other_extruder_layers == sliced->print.objects().front()->layers().size() - 1);
+    CHECK(Test::contains(warning_text("A", report, {ContinuousRoute::HalfHeight}),
+        "an area which another extruder prints comes too close to the lowered nozzle"));
+}
+
+// The outer line of a wall which never had a path starts no scarf beside the finished path of another wall.
+TEST_CASE("Routes halves: no scarf starts low beside the finished path of another wall", "[Routes][Halves][Areas]")
+{
+    const Items scarf{{"seam_position", "rear"}, {"scarf_seam_placement", "everywhere"},
+        {"scarf_seam_only_on_smooth", "0"}, {"scarf_seam_on_inner_perimeters", "0"}, {"scarf_seam_length", "5"}};
+    Items scarf_off{scarf};
+    scarf_off.emplace_back("continuous_route", "off");
+    const auto climbs = [](const std::vector<Run> &runs) {
+        return std::count_if(runs.begin(), runs.end(), [](const Run &run) {
+            return run.type == "External perimeter" && run.high - run.low > 0.05;
+        });
+    };
+    // A wall of two outer lines inside a wall with a path: the parts nearly touch.
+    const TriangleMesh rings{two_rings(11.7, 10., 9.85, 8.99)};
+    const auto sliced{slice_mesh(half_height(scarf), rings)};
+    const auto off{slice_mesh(half_height(scarf_off), rings)};
+    const Planned planned{sliced->print};
+    const auto normal{by_layer(runs_of(off->gcode))};
+    for (int layer = 1; layer < 5; ++layer) {
+        INFO("layer " << layer);
+        CHECK(climbs(normal.at(layer)) > 0);
+        std::size_t beside{0};
+        for (const LayerRegion *region : sliced->print.objects().front()->layers()[layer]->regions())
+            for (const ExtrusionEntity *entity : region->perimeters().entities)
+                for (const ExtrusionEntity *line : dynamic_cast<const ExtrusionEntityCollection &>(*entity).entities)
+                    if (std::abs(unscaled(line->length()) - 2. * PI * 9.625) < 0.5) {
+                        ++beside;
+                        CHECK(planned.planner.find(line) == nullptr);
+                        CHECK(planned.planner.takes_no_scarf(line));
+                    }
+        CHECK(beside == 1);
+    }
+    CHECK(rubbing_moves(sliced->gcode) == 0);
+
+    // An area of one outer line, without a route, beside the walls of the other.
+    const auto areas{with_modifier(half_height(scarf), house(), 0.,
+        {{"perimeters", "1"}, {"continuous_route", "off"}})};
+    CHECK(lowered_layers(*areas) == 4);
+    CHECK(rubbing_moves(areas->gcode) == 0);
+}
+
+// ---- Review 032 ----
+
+namespace {
+
+const Items scarf_everywhere{{"scarf_seam_placement", "everywhere"}, {"scarf_seam_only_on_smooth", "0"},
+    {"scarf_seam_on_inner_perimeters", "0"}, {"scarf_seam_length", "5"}};
+
+Items with(Items items, const Items &more)
+{
+    items.insert(items.end(), more.begin(), more.end());
+    return items;
+}
+
+// A closed inner line of 2 mm along y and the spacing of the lines across, its middle at `x` on the x axis.
+ExtrusionLoop small_loop_at(const double x, const double across, const ExtrusionPath &like)
+{
+    ExtrusionPath path{like};
+    path.polyline.points.clear();
+    for (const Vec2d &corner : {Vec2d{-1., -1.}, Vec2d{1., -1.}, Vec2d{1., 1.}, Vec2d{-1., 1.}, Vec2d{-1., -1.}})
+        path.polyline.points.emplace_back(Point::new_scale(x + corner.x() * across / 2., corner.y()));
+    return ExtrusionLoop{path};
+}
+
+} // namespace
+
+// Finding 1: with the Nearest seam a line in no path starts where the nozzle comes from, which the plan cannot know.
+TEST_CASE("Routes halves: no scarf of the nearest seam starts low beside a finished path", "[Routes][Halves][Areas]")
+{
+    const auto config{
+        half_height(with(scarf_everywhere, {{"seam_position", "nearest"}, {"internal_seam_offset", "0"}}))};
+    std::size_t scarfs{0};
+    for (int angle = 0; angle < 360; angle += 30) {
+        INFO("contact at " << angle << " degrees");
+        // A wall of two outer lines, which comes close to the wall with the path at one side only.
+        const auto parts = [angle](const double radius, const double shift) {
+            TriangleMesh small{ring_of(radius, radius - 0.86)};
+            small.translate(float(shift * std::cos(angle * PI / 180.)), float(shift * std::sin(angle * PI / 180.)), 0.f);
+            TriangleMesh result{ring_of(11.7, 10.)};
+            result.merge(small);
+            return result;
+        };
+        const auto close{slice_mesh(config, parts(9., 0.85))};
+        CHECK(lowered_layers(*close) == 4);
+        // Beside its own second line a scarf starts low in any print: only the wall with the path counts.
+        CHECK(rubbing_moves(close->gcode, [](const Vec2d &from) { return (from - Vec2d{100., 100.}).norm() > 9.95; }) == 0);
+        // Far from the path it keeps its scarf.
+        for (const Run &run : runs_of(slice_mesh(config, parts(6., 2.))->gcode))
+            scarfs += run.layer > 0 && run.type == "External perimeter" && run.high - run.low > 0.15;
+    }
+    CHECK(scarfs > 0);
+}
+
+namespace {
+
+// A print which is sliced, but not exported: the lines of its layers can be changed before that.
+std::unique_ptr<Sliced> only_processed(const DynamicPrintConfig &config, TriangleMesh mesh)
+{
+    auto sliced{std::make_unique<Sliced>()};
+    sliced->config = config;
+    Test::init_print({std::move(mesh)}, sliced->print, sliced->model, sliced->config);
+    sliced->print.set_status_silent();
+    sliced->print.process();
+    return sliced;
+}
+
+} // namespace
+
+// Finding 2: each of the loops is beside one path only, but they are beside each other.
+TEST_CASE("Routes halves: two small loops beside each other are not joined to two paths", "[Routes][Halves][Join]")
+{
+    for (const std::string how : {"u_turn", "crossing", "crossing_half"})
+        for (const bool apart : {false, true}) {
+            INFO(how << (apart ? ", apart" : ", beside each other"));
+            const auto sliced{only_processed(
+                half_height({{"continuous_route_small_loops", how}, {"gap_fill_enabled", "0"}, {"seam_position", "rear"}}),
+                ring_of(20., 15.867))};
+            // The slicer makes no such lines: they are put between the third line of each wall.
+            std::vector<std::pair<const ExtrusionEntity *, const ExtrusionEntity *>> loops;
+            const auto layers{sliced->print.objects().front()->layers()};
+            for (std::size_t i = 1; i < layers.size(); ++i) {
+                auto &island{const_cast<ExtrusionEntityCollection &>(island_of(sliced->print, i))};
+                double outer{0.}, inner{100.};
+                const ExtrusionPath *like{nullptr};
+                for (const ExtrusionEntity *line : island.entities)
+                    if (const double radius{unscaled(line->length()) / 2. / PI}; index_of(*line) == 2) {
+                        like = &dynamic_cast<const ExtrusionLoop &>(*line).paths.front();
+                        (radius > 18. ? outer : inner) = radius;
+                    }
+                REQUIRE(like != nullptr);
+                REQUIRE(outer - inner == Approx(2.05).margin(0.1));
+                const double step{(outer - inner) / 5.};
+                island.append(small_loop_at(outer - 1.5 * step, step, *like));
+                const ExtrusionEntity *first{island.entities.back()};
+                island.append(small_loop_at((apart ? -1. : 1.) * (inner + 1.5 * step), step, *like));
+                loops.emplace_back(first, island.entities.back());
+            }
+            const Planned planned{sliced->print};
+            for (std::size_t i = 1; i < layers.size(); ++i) {
+                INFO("layer " << i);
+                CHECK(paths_on(sliced->print, planned.planner, i).size() == 2);
+                const auto &[first, second]{loops[i - 1]};
+                CHECK((planned.planner.find(first) != nullptr) + (planned.planner.find(second) != nullptr) ==
+                    (apart ? 2 : 1));
+            }
+            const Report &report{only_report(planned.planner, sliced->print.objects().front())};
+            CHECK(report.joined_loops == (layers.size() - 1) * (apart ? 2 : 1));
+            CHECK(report.unjoined.count(LoopIssue::NotBeside) == (apart ? 0 : 1));
+            CHECK(rubbing_moves(Test::gcode(sliced->print)) == 0);
+        }
+}
+
+// Finding 3: a joined loop runs at the speed of the path, not at its own slow one.
+TEST_CASE("Routes halves: dynamic overhang speed is asked at the speed of the path", "[Routes][Halves][Join]")
+{
+    for (const bool overhangs : {false, true}) {
+        INFO((overhangs ? "overhang" : "supported"));
+        // The overhang speed is above that of a small perimeter and below that of the path.
+        const auto sliced{only_processed(half_height({{"continuous_route_small_loops", "u_turn"}, {"gap_fill_enabled", "0"},
+            {"seam_position", "rear"}, {"small_perimeter_speed", "10"}, {"enable_dynamic_overhang_speeds", "1"},
+            {"overhang_speed_0", "20"}, {"overhang_speed_1", "20"}, {"overhang_speed_2", "20"},
+            {"overhang_speed_3", "20"}}), ring_of(20., 15.867))};
+        auto &island{const_cast<ExtrusionEntityCollection &>(island_of(sliced->print, 2))};
+        double outer{0.};
+        const ExtrusionPath *like{nullptr};
+        for (const ExtrusionEntity *line : island.entities)
+            if (const double radius{unscaled(line->length()) / 2. / PI}; index_of(*line) == 2 && radius > outer) {
+                outer = radius;
+                like = &dynamic_cast<const ExtrusionLoop &>(*line).paths.front();
+            }
+        REQUIRE(like != nullptr);
+        ExtrusionLoop loop{small_loop_at(outer - 0.615, 0.41, *like)};
+        const float distance{overhangs ? 0.3f : 0.f};
+        ExtrusionAttributes attributes{like->attributes()};
+        attributes.overhang_attributes = OverhangAttributes{distance, distance, 0.f};
+        const Polyline line{loop.paths.front().polyline};
+        loop.paths = {ExtrusionPath{line, attributes}};
+        island.append(loop);
+        const Planned planned{sliced->print};
+        CHECK((planned.planner.find(island.entities.back()) == nullptr) == overhangs);
+        const Report &report{only_report(planned.planner, sliced->print.objects().front())};
+        CHECK(report.unjoined.count(LoopIssue::Overhang) == (overhangs ? 1 : 0));
+    }
+}
+
+// Finding 5: the outer line of a wall which gave up its path is finished before the lines of other walls.
+TEST_CASE("Routes halves: no scarf starts low beside a wall which gave up its path", "[Routes][Halves][Areas]")
+{
+    // The wall of the hole gives up, as it touches the other one. In the hole is a wall of two outer lines, near the
+    // outer line of the first, but not near its lines in halves.
+    TriangleMesh mesh{eccentric(15., 11.4, 1.)};
+    TriangleMesh ring{ring_of(11.25, 10.39)};
+    ring.translate(0.f, 1.f, 0.f);
+    mesh.merge(ring);
+    const auto sliced{slice_mesh(
+        half_height(with(scarf_everywhere, {{"seam_position", "rear"}, {"perimeter_generator", "arachne"}})), mesh)};
+    const Planned planned{sliced->print};
+    const auto layers{sliced->print.objects().front()->layers()};
+    CHECK(only_report(planned.planner, sliced->print.objects().front()).touching_layers == layers.size() - 1);
+    for (std::size_t layer = 1; layer < layers.size(); ++layer) {
+        INFO("layer " << layer);
+        std::size_t beside{0};
+        for (const LayerRegion *region : layers[layer]->regions())
+            for (const ExtrusionEntity *entity : region->perimeters().entities)
+                for (const ExtrusionEntity *line : dynamic_cast<const ExtrusionEntityCollection &>(*entity).entities)
+                    if (std::abs(unscaled(line->length()) - 2. * PI * 11.025) < 0.5) {
+                        ++beside;
+                        CHECK(planned.planner.find(line) == nullptr);
+                        CHECK(planned.planner.takes_no_scarf(line));
+                    }
+        CHECK(beside == 1);
+    }
+    CHECK(rubbing_moves(sliced->gcode, [](const Vec2d &from) { return (from - Vec2d{100., 101.}).norm() > 11.4; }) == 0);
 }

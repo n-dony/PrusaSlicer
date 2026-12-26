@@ -119,6 +119,35 @@ std::vector<Perimeter> extract_perimeter_extrusions(
     const LayerRegion &layerm = *layer.get_region(island.perimeters.region());
     const PrintRegion &region = print.get_print_region(layerm.region().print_region_id());
 
+    const auto add = [&](const ExtrusionEntity *ee, const Routes::Part part, const PrintRegion &of_line) {
+        if (auto *ep = dynamic_cast<const ExtrusionPath *>(ee); ep && ep->polyline.empty()) return; // skip voided combine_perimeters paths
+        std::optional<InstancePoint> last_position{get_instance_point(previous_position, offset)};
+        bool reverse_loop{false};
+        if (auto loop = dynamic_cast<const ExtrusionLoop *>(ee)) {
+            const bool is_hole = loop->is_clockwise();
+            reverse_loop = print.config().prefer_clockwise_movements ? !is_hole : is_hole;
+        }
+        auto [path, wipe_offset]{smooth_path(&layer, &of_line, ExtrusionEntityReference{*ee, reverse_loop}, extruder_id, last_position, std::nullopt)};
+        previous_position = get_gcode_point(last_position, offset);
+        if (part != Routes::Part::Whole) {
+            Routes::to_half(path, part);
+        }
+        if (!path.empty()) {
+            result.push_back(Perimeter{std::move(path), reverse_loop, ee, wipe_offset, part, &of_line});
+        }
+    };
+    // Half height prints the lines of an island in an order of its own, some of them in two halves. Parts which
+    // nearly touch share one order, also those of other regions: it is printed with the first of them.
+    const auto add_order = [&](const std::vector<Routes::PrintedLine> &order) {
+        if (!printed.insert(&order).second) {
+            return;
+        }
+        for (const Routes::PrintedLine &line : order) {
+            add(line.entity, line.part,
+                line.region == nullptr ? region : print.get_print_region(line.region->print_region_id()));
+        }
+    };
+
     for (uint32_t perimeter_id : island.perimeters) {
         // Extrusions inside islands are expected to be ordered already.
         // Don't reorder them.
@@ -128,36 +157,30 @@ std::vector<Perimeter> extract_perimeter_extrusions(
             continue;
         }
 
-        const auto add = [&](const ExtrusionEntity *ee, const Routes::Part part) {
-            if (auto *ep = dynamic_cast<const ExtrusionPath *>(ee); ep && ep->polyline.empty()) return; // skip voided combine_perimeters paths
-            std::optional<InstancePoint> last_position{get_instance_point(previous_position, offset)};
-            bool reverse_loop{false};
-            if (auto loop = dynamic_cast<const ExtrusionLoop *>(ee)) {
-                const bool is_hole = loop->is_clockwise();
-                reverse_loop = print.config().prefer_clockwise_movements ? !is_hole : is_hole;
-            }
-            auto [path, wipe_offset]{smooth_path(&layer, &region, ExtrusionEntityReference{*ee, reverse_loop}, extruder_id, last_position, std::nullopt)};
-            previous_position = get_gcode_point(last_position, offset);
-            if (part != Routes::Part::Whole) {
-                Routes::to_half(path, part);
-            }
-            if (!path.empty()) {
-                result.push_back(Perimeter{std::move(path), reverse_loop, ee, wipe_offset, part});
-            }
-        };
-
-        // Half height prints the lines of an island in an order of its own, some of them in two halves.
         if (const std::vector<Routes::PrintedLine> *order{routes != nullptr ? routes->order_of(eec) : nullptr}) {
-            // Islands which nearly touch share one order: it is printed with the first of them.
-            if (printed.insert(order).second) {
-                for (const Routes::PrintedLine &line : *order) {
-                    add(line.entity, line.part);
-                }
-            }
+            add_order(*order);
         } else {
             for (const ExtrusionEntity *ee : *eec) {
                 if (ee != nullptr) {
-                    add(ee, Routes::Part::Whole);
+                    add(ee, Routes::Part::Whole, region);
+                }
+            }
+        }
+    }
+
+    // An area without perimeters whose infill comes close to lowered moves: they are printed before it.
+    if (routes != nullptr && island.perimeters.empty()) {
+        for (const LayerExtrusionRange &range : island.fills) {
+            const LayerRegion &of_fill{*layer.get_region(range.region())};
+            for (const uint32_t fill_id : range) {
+                const auto *fill{dynamic_cast<const ExtrusionEntityCollection *>(of_fill.fills().entities[fill_id])};
+                if (fill == nullptr) {
+                    continue;
+                }
+                if (const std::vector<Routes::PrintedLine> *order{routes->order_of(fill)};
+                    order != nullptr &&
+                    should_pick_extrusion(*fill, print.get_print_region(of_fill.region().print_region_id()))) {
+                    add_order(*order);
                 }
             }
         }

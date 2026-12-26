@@ -2,10 +2,15 @@
 
 #include <algorithm>
 #include <iterator>
+#include <limits>
+#include <map>
 #include <numeric>
 #include <optional>
 #include <set>
+#include <tuple>
+#include <unordered_map>
 #include <unordered_set>
+#include <utility>
 
 #include <boost/variant.hpp>
 #include <tbb/blocked_range.h>
@@ -13,6 +18,7 @@
 
 #include "libslic3r/AABBTreeLines.hpp"
 #include "libslic3r/BoundingBox.hpp"
+#include "libslic3r/GCode/RouteChoice.hpp"
 #include "libslic3r/GCode/RouteClearance.hpp"
 #include "libslic3r/GCode/RouteDefaults.hpp"
 #include "libslic3r/GCode/RouteFallback.hpp"
@@ -20,6 +26,7 @@
 #include "libslic3r/GCode/RouteHalfHeight.hpp"
 #include "libslic3r/GCode/RouteMaterial.hpp"
 #include "libslic3r/GCode/RouteOneCrossing.hpp"
+#include "libslic3r/GCode/RoutePickup.hpp"
 #include "libslic3r/GCode/RouteProtection.hpp"
 #include "libslic3r/GCode/RouteSteps.hpp"
 #include "libslic3r/GCode/RouteTopology.hpp"
@@ -41,12 +48,11 @@ struct RouteNotes
     bool lined_up{}, strict_unmet{}, hole_join{}, outer_only{};
 };
 
-// What one layer adds to the table and to the report of its object.
-struct LayerResult
+// What one layer adds to the report of its object, of the islands which take one route.
+struct Findings
 {
-    std::vector<Route> routes;
-    std::vector<RouteNotes> notes; // of each of them
     std::set<Reason> reasons;
+    bool routed{};   // a wall has a route
     bool lined_up{}; // a route is kept although all its joints line up (STEP-17)
     bool strict_unmet{}; // a route is kept although Strict is not met
     bool hole_join{};    // a route of Half height joins the hole at the seam, another place being asked for
@@ -54,24 +60,59 @@ struct LayerResult
     std::optional<NoRoomWall> no_room; // as in Report
     bool no_room_thin{};
     bool no_room_ramp{};
-    // Of both Half heights: the orders in which lines are printed (STEP-41), each with the islands which share
-    // it, the lines in halves, and whether any inner perimeter is in no path.
-    std::vector<std::pair<std::vector<const ExtrusionEntityCollection *>, std::vector<PrintedLine>>> orders;
-    std::vector<const ExtrusionEntity *> halved;
-    std::vector<const ExtrusionEntity *> unscarfed; // the outer lines of walls which gave up their path
+    // Of both Half heights: whether any inner perimeter is in no path (STEP-41).
     bool separate{};
     bool other_side{}; // as Report::other_side_layers
     bool touching{};   // as Report::touching_layers
     // STEP-46: what was moved on the layer, and whether a painted seam stopped a path.
     Moved moved;
     bool painted{};
+    bool covered{};  // as Report::covered_layers
+    bool other_extruder{}; // as Report::other_extruder_layers
+    // Of STEP-55: small loops which were to be joined and were not, and those which were.
+    std::map<LoopIssue, std::size_t> unjoined;
+    std::size_t joined_loops{};
 };
 
-Shape shape_of(const PrintObjectConfig &config)
+// The path of a route before it is put into elements: small loops can still be cut into it (STEP-54).
+struct Draft
 {
-    const double link{config.continuous_route_link_length.value};
-    return {link, link * config.continuous_route_overlap.value / 100., config.continuous_route_ramp_length.value,
-        config.continuous_route_crossing_taper.value / 100., config.continuous_route_steepness.value};
+    std::vector<Sample> samples;
+    std::vector<LoopLine> lines; // those of build(), the members of the route
+};
+
+// What one layer adds to the table and to the reports of its object.
+struct LayerResult
+{
+    std::vector<Route> routes;
+    std::vector<Draft> drafts;     // of each of them
+    std::vector<RouteNotes> notes; // of each of them
+    // Of both Half heights: the orders in which lines are printed (STEP-41), each with the islands which share
+    // it, and the lines in halves.
+    std::vector<std::pair<std::vector<const ExtrusionEntityCollection *>, std::vector<PrintedLine>>> orders;
+    std::vector<const ExtrusionEntity *> halved;
+    std::vector<const ExtrusionEntity *> once;      // of these orders: printed once, after the paths
+    std::vector<const ExtrusionEntity *> unscarfed; // as Planner::takes_no_scarf(), besides those in halves
+    std::map<ContinuousRoute, Findings> findings; // by the route of the islands
+};
+
+// Puts the path of a route into elements.
+void finish(Route &route, const Draft &draft, const double layer_height)
+{
+    route.path = to_smooth_path(draft.samples, draft.lines, layer_height, &route.limits);
+    route.max_mm3_per_mm = 0.;
+    for (const GCode::SmoothPathElement &element : route.path) {
+        float flow{0.f};
+        for (std::size_t i = 1; i < element.path.size(); ++i)
+            flow = std::max(flow, element.path[i].e_fraction);
+        route.max_mm3_per_mm = std::max(route.max_mm3_per_mm, element.path_attributes.mm3_per_mm * flow);
+    }
+}
+
+Shape shape_of(const WallChoice &choice)
+{
+    return {choice.link, choice.link * choice.overlap_percent / 100., choice.ramp, choice.taper_percent / 100.,
+        choice.steepness};
 }
 
 // The loop as one closed line in mm, going round clockwise or not as asked.
@@ -156,7 +197,7 @@ std::optional<double> length_with_room(
 
 // What the warning says of a wall whose plan has no room.
 void add_no_room(
-    Request request, const ContinuousRoute menu, const Seams::Offset::Settings &offset, LayerResult &result
+    Request request, const ContinuousRoute menu, const Seams::Offset::Settings &offset, Findings &result
 )
 {
     result.no_room_thin = result.no_room_thin || request.thin.has_value();
@@ -310,6 +351,14 @@ std::optional<Reason> island_refusal(
     return std::nullopt;
 }
 
+// An island of perimeters which takes a route (STEP-49).
+struct Island
+{
+    const ExtrusionEntityCollection *lines;
+    const LayerRegion *holder; // the region which holds them
+    WallChoice choice;
+};
+
 // What the walls of one island ask of its order (STEP-41).
 struct IslandWalls
 {
@@ -326,19 +375,25 @@ void add_lower_half(std::vector<LoweredSegment> &lowered, const ExtrusionEntity 
                 print_z - path->height() / 2.});
 }
 
-// An island of both Half heights on its way into an order.
+// An island on its way into an order: one of both Half heights, or anything else of the layer which has to wait for
+// the lowered moves of such a one.
 struct OrderedIsland
 {
-    const ExtrusionEntityCollection *lines;
-    const PrintRegion *region;
-    const IslandWalls *walls;
-    const std::vector<std::size_t> *routes; // indices in LayerResult::routes
-    IslandFills fills{};
+    const ExtrusionEntityCollection *lines; // nullptr: an area without perimeters
+    const LayerRegion *holder;
+    ContinuousRoute route;
+    IslandFills fills;
+    // Of an island which is printed in halves around its paths. nullptr: nothing of it is lowered, and its lines
+    // are printed as they are.
+    const IslandWalls *walls{nullptr};
+    const std::vector<std::size_t> *routes{nullptr}; // indices in LayerResult::routes
     // The inner perimeters in no path which may be printed on their own.
     std::vector<const ExtrusionEntity *> separate{};
     std::vector<LoweredSegment> lowered{}; // what may be printed below the layer
-    std::vector<FinishedLine> finished{};  // all its lines, as they stand in the end
+    std::vector<FinishedLine> finished{};  // all its lines and fills, as they stand in the end
     Eigen::AlignedBox2d lowered_box{}, finished_box{};
+
+    bool is_lowered() const { return walls != nullptr; }
 };
 
 // A line as it stands when it is finished.
@@ -350,16 +405,32 @@ void add_finished(std::vector<FinishedLine> &finished, const ExtrusionEntity &li
                 path->width(), print_z});
 }
 
+// As add_finished(), of a fill, which can be a collection.
+void add_finished_fill(std::vector<FinishedLine> &finished, const ExtrusionEntity &fill, const double print_z)
+{
+    if (const auto *collection{dynamic_cast<const ExtrusionEntityCollection *>(&fill)}) {
+        for (const ExtrusionEntity *entity : collection->entities)
+            if (entity != nullptr)
+                add_finished_fill(finished, *entity, print_z);
+    } else {
+        add_finished(finished, fill, print_z);
+    }
+}
+
 // What may be lowered in this island and where its lines are, to see which islands come close to each other.
 void measure(OrderedIsland &island, const double print_z, const std::vector<Route> &routes)
 {
-    for (const std::size_t index : *island.routes)
-        for (const LoweredSegment &segment : lowered_segments(routes[index].path, print_z))
-            island.lowered.push_back(segment);
+    if (island.is_lowered())
+        for (const std::size_t index : *island.routes)
+            for (const LoweredSegment &segment : lowered_segments(routes[index].path, print_z))
+                island.lowered.push_back(segment);
     for (const ExtrusionEntity *line : island.separate)
         add_lower_half(island.lowered, *line, print_z);
-    for (const ExtrusionEntity *line : island.lines->entities)
-        add_finished(island.finished, *line, print_z);
+    if (island.lines != nullptr)
+        for (const ExtrusionEntity *line : island.lines->entities)
+            add_finished(island.finished, *line, print_z);
+    for (const ExtrusionEntity *fill : island.fills.entities)
+        add_finished_fill(island.finished, *fill, print_z);
     for (const LoweredSegment &segment : island.lowered) {
         island.lowered_box.extend(segment.from);
         island.lowered_box.extend(segment.to);
@@ -382,9 +453,57 @@ bool runs_beside(const OrderedIsland &lowered, const OrderedIsland &finished, co
     return near.intersects(finished.finished_box) && too_close(lowered.lowered, finished.finished, flat).materials != 0;
 }
 
+// The one extruder which prints everything of an island, 1-based; 0: several do, or it is not certain.
+int extruder_of(const OrderedIsland &island, const PrintConfig &config)
+{
+    if (config.nozzle_diameter.size() < 2)
+        return 1;
+    std::optional<int> result;
+    const auto add = [&result](const int extruder) { result = !result || *result == extruder ? extruder : 0; };
+    if (island.lines != nullptr)
+        add(island.holder->region().config().perimeter_extruder.value);
+    for (const PrintRegionConfig *of_fill : island.fills.regions) {
+        add(of_fill->infill_extruder.value);
+        add(of_fill->solid_infill_extruder.value);
+    }
+    return result.value_or(0);
+}
+
+// The nozzle does not run low beside the finished lines of another area of the layer. Two areas of one extruder
+// share an order for that (grouped()). Of two extruders it cannot be told which area is finished first: the one
+// whose nozzle would come too close is printed as usual then. Its routes are marked in `given_up`.
+void leave_other_extruders(
+    std::vector<OrderedIsland> &islands, const LoweredChecks &checks, std::vector<bool> &given_up, LayerResult &result
+)
+{
+    std::vector<int> extruders;
+    for (const OrderedIsland &island : islands)
+        extruders.push_back(extruder_of(island, checks.config));
+    for (std::size_t a = 0; a < islands.size(); ++a) {
+        OrderedIsland &island{islands[a]};
+        if (!island.is_lowered())
+            continue;
+        const double flat{flat_of(island.holder->region(), checks)};
+        for (std::size_t b = 0; b < islands.size(); ++b) {
+            if (a == b || (extruders[a] != 0 && extruders[a] == extruders[b]) ||
+                !runs_beside(island, islands[b], flat))
+                continue;
+            for (const std::size_t route : *island.routes)
+                given_up[route] = true;
+            Findings &findings{result.findings[island.route]};
+            findings.other_extruder = true;
+            island.walls = nullptr;
+            island.routes = nullptr;
+            island.separate.clear();
+            island.lowered.clear();
+            break;
+        }
+    }
+}
+
 // The islands of a layer in groups: two which come close to each other where one of them is lowered are printed
-// in one order, as whichever of them came second would run beside the finished first. Only islands of one region,
-// which are printed with the same settings.
+// in one order, as whichever of them came second would run beside the finished first. After
+// leave_other_extruders() such two have the same extruder.
 std::vector<std::vector<std::size_t>> grouped(
     const std::vector<OrderedIsland> &islands, const LoweredChecks &checks
 )
@@ -396,14 +515,13 @@ std::vector<std::vector<std::size_t>> grouped(
             i = first[i] = first[first[i]];
         return i;
     };
+    const auto beside = [&](const OrderedIsland &lowered, const OrderedIsland &other) {
+        return lowered.is_lowered() && runs_beside(lowered, other, flat_of(lowered.holder->region(), checks));
+    };
     for (std::size_t a = 0; a < islands.size(); ++a)
-        for (std::size_t b = a + 1; b < islands.size(); ++b) {
-            if (islands[a].region != islands[b].region || root(a) == root(b))
-                continue;
-            const double flat{flat_of(*islands[a].region, checks)};
-            if (runs_beside(islands[a], islands[b], flat) || runs_beside(islands[b], islands[a], flat))
+        for (std::size_t b = a + 1; b < islands.size(); ++b)
+            if (root(a) != root(b) && (beside(islands[a], islands[b]) || beside(islands[b], islands[a])))
                 first[std::max(root(a), root(b))] = std::min(root(a), root(b));
-        }
     std::vector<std::vector<std::size_t>> result(islands.size());
     for (std::size_t i = 0; i < islands.size(); ++i)
         result[root(i)].push_back(i);
@@ -457,8 +575,219 @@ PathChoice choose_among(
     return choose_paths(lengths, beside, rank);
 }
 
+// ---- STEP-54: small loops which a path takes along ----
+
+// A small loop which its setting wants joined to a path.
+struct SmallLoop
+{
+    const ExtrusionLoop *loop;
+    PickupShape shape;
+    ContinuousRoute route;     // of its island
+    const PrintRegion *region; // of its island
+};
+
+// The small loops of an island which are to be joined. Those which cannot be, whatever the path is, are counted.
+// `kept`: the lines of the walls which are printed as they are, with which their small loops go.
+std::vector<SmallLoop> small_loops_to_join(
+    const Layer &layer,
+    const ExtrusionEntityCollection &island,
+    const LayerRegion &holder,
+    const ContinuousRoute route,
+    const std::vector<const ExtrusionEntity *> &kept,
+    LayerResult &result
+)
+{
+    // Nothing is looked at where no region asks for it.
+    const auto regions{layer.regions()};
+    if (std::none_of(regions.begin(), regions.end(), [](const LayerRegion *region) {
+            return joins_small_loops(region->region().config().continuous_route_small_loops.value);
+        }))
+        return {};
+    std::vector<const ExtrusionEntity *> routed;
+    for (const Route &of_layer : result.routes)
+        routed.insert(routed.end(), of_layer.members.begin(), of_layer.members.end());
+    const auto holds = [](const std::vector<const ExtrusionEntity *> &lines, const ExtrusionEntity *line) {
+        return std::find(lines.begin(), lines.end(), line) != lines.end();
+    };
+    const std::vector<const ExtrusionEntity *> free{lines_to_halve(island, layer.height, routed, kept)};
+
+    std::vector<SmallLoop> loops;
+    for (const ExtrusionEntity *line : island.entities) {
+        const auto *loop{dynamic_cast<const ExtrusionLoop *>(line)};
+        if (loop == nullptr || holds(routed, line) || holds(kept, line) || is_outer_line(*line) || !is_filler(*line) ||
+            std::any_of(loop->paths.begin(), loop->paths.end(), [](const ExtrusionPath &path) {
+                return !path.role().is_perimeter() || path.role().is_external_perimeter() || path.size() < 2;
+            }))
+            continue;
+        PickupShape shape{PickupShape::UTurn};
+        switch (small_loops_of(layer, holder, *line)) {
+        case RouteSmallLoops::UTurn: break;
+        case RouteSmallLoops::Crossing: shape = PickupShape::Crossing; break;
+        case RouteSmallLoops::CrossingHalf: shape = PickupShape::CrossingHalf; break;
+        case RouteSmallLoops::After:
+        case RouteSmallLoops::Halves: continue;
+        }
+        std::map<LoopIssue, std::size_t> &unjoined{result.findings[route].unjoined};
+        const bool plain{std::all_of(loop->paths.begin(), loop->paths.end(), [&layer](const ExtrusionPath &path) {
+            return !path.role().is_bridge() && !path.attributes().pass_index.has_value() &&
+                std::abs(path.height() - layer.height) <= EPSILON;
+        })};
+        if (!plain)
+            ++unjoined[LoopIssue::Overhang];
+        else if (!holds(free, line))
+            ++unjoined[LoopIssue::NotBeside]; // only beside a wall which is printed as it is
+        else
+            loops.push_back({loop, shape, route, &holder.region()});
+    }
+    return loops;
+}
+
+// Joins these small loops to one of the paths of `routes`, by their index in `result`. One which is near two paths is
+// not joined: the second path would run low beside the finished loop, or in the first one beside the other path.
+// `flat`: that of the nozzle where the paths are lowered.
+void join_small_loops(
+    const std::vector<SmallLoop> &loops,
+    const std::vector<std::size_t> &routes,
+    const std::vector<bool> &given_up,
+    const Layer &layer,
+    const std::optional<double> flat,
+    LayerResult &result
+)
+{
+    if (loops.empty())
+        return;
+    std::vector<std::vector<const ExtrusionEntity *>> members(result.routes.size()), inner(result.routes.size());
+    for (std::size_t i = 0; i < result.routes.size(); ++i)
+        if (!given_up[i])
+            for (const ExtrusionLoop *member : result.routes[i].members) {
+                members[i].push_back(member);
+                if (!is_outer_line(*member))
+                    inner[i].push_back(member);
+            }
+    // Whether the small loop and a path would come too close to each other, whichever of the two is finished first.
+    const auto rub = [&](const ExtrusionLoop &loop, const std::size_t other) {
+        std::vector<LoweredSegment> lowered;
+        add_lower_half(lowered, loop, layer.print_z);
+        std::vector<FinishedLine> of_loop, of_other;
+        add_finished(of_loop, loop, layer.print_z);
+        for (const ExtrusionEntity *member : members[other])
+            add_finished(of_other, *member, layer.print_z);
+        return too_close(lowered, of_other, *flat).materials != 0 ||
+            too_close(lowered_segments(result.routes[other].path, layer.print_z), of_loop, *flat).materials != 0;
+    };
+    // The same for two small loops, of which each is taken along by a lowered path.
+    const auto loops_rub = [&](const ExtrusionLoop &a, const ExtrusionLoop &b) {
+        std::vector<LoweredSegment> lowered_a, lowered_b;
+        add_lower_half(lowered_a, a, layer.print_z);
+        add_lower_half(lowered_b, b, layer.print_z);
+        std::vector<FinishedLine> finished_a, finished_b;
+        add_finished(finished_a, a, layer.print_z);
+        add_finished(finished_b, b, layer.print_z);
+        return too_close(lowered_a, finished_b, *flat).materials != 0 ||
+            too_close(lowered_b, finished_a, *flat).materials != 0;
+    };
+    // Whether a loop which another lowered path has taken along already is too close to this one: each of them is
+    // beside its own path only, but one path would run low beside the loop which the other one finished.
+    const auto rubs_joined = [&](const ExtrusionLoop &loop, const std::size_t path) {
+        if (!flat || !prints_half_heights(result.routes[path].mode))
+            return false;
+        for (std::size_t i = 0; i < result.routes.size(); ++i)
+            if (i != path && !given_up[i] && prints_half_heights(result.routes[i].mode))
+                for (const ExtrusionLoop *joined : result.routes[i].joined)
+                    if (loops_rub(loop, *joined))
+                        return true;
+        return false;
+    };
+
+    // By their path and their place on it, so that the result does not depend on the order in the island.
+    struct Placed
+    {
+        const SmallLoop *loop;
+        std::size_t route, host;
+        double arc;
+    };
+    std::vector<Placed> placed;
+    for (const SmallLoop &small : loops) {
+        std::optional<std::size_t> path;
+        std::size_t paths{0};
+        for (std::size_t i = 0; i < result.routes.size(); ++i) {
+            if (given_up[i] || lines_beside({small.loop}, members[i], layer.height).empty())
+                if (given_up[i] || !flat || !prints_half_heights(result.routes[i].mode) || !rub(*small.loop, i))
+                    continue;
+            ++paths;
+            if (std::find(routes.begin(), routes.end(), i) != routes.end() &&
+                !lines_beside({small.loop}, inner[i], layer.height).empty())
+                path = i;
+        }
+        if (paths != 1 || !path) {
+            ++result.findings[small.route].unjoined[LoopIssue::NotBeside];
+            continue;
+        }
+        // It is printed at the speed of the path, which takes no notice of the speed and fan of overhangs.
+        Wall alone, taking;
+        alone.loops = {small.loop};
+        alone.all_round = 1;
+        taking.loops = result.routes[*path].members;
+        taking.all_round = result.routes[*path].all_round;
+        if (wall_refusal(alone, layer, *small.region, &taking)) {
+            ++result.findings[small.route].unjoined[LoopIssue::Overhang];
+            continue;
+        }
+        const Vec2d middle{unscaled(get_extents(small.loop->polygon()).center())};
+        const std::vector<LoopLine> &lines{result.drafts[*path].lines};
+        Placed place{&small, *path, 0, 0.};
+        double nearest{std::numeric_limits<double>::max()};
+        for (std::size_t i = 0; i < result.routes[*path].members.size(); ++i) {
+            if (is_outer_line(*result.routes[*path].members[i]))
+                continue;
+            const auto [point, arc]{nearest_on(lines[i], middle)};
+            if (const double distance{(point - middle).norm()}; distance < nearest) {
+                nearest = distance;
+                place.host = i;
+                place.arc = arc;
+            }
+        }
+        placed.push_back(place);
+    }
+    std::stable_sort(placed.begin(), placed.end(), [](const Placed &a, const Placed &b) {
+        return std::tie(a.route, a.host, a.arc) < std::tie(b.route, b.host, b.arc);
+    });
+
+    std::set<std::size_t> changed;
+    for (const Placed &place : placed) {
+        Route &route{result.routes[place.route]};
+        Draft &draft{result.drafts[place.route]};
+        std::vector<std::size_t> hosts;
+        for (std::size_t i = 0; i < route.members.size(); ++i)
+            if (!is_outer_line(*route.members[i]))
+                hosts.push_back(i);
+        const ExtrusionLoop &loop{*place.loop->loop};
+        if (rubs_joined(loop, place.route)) {
+            ++result.findings[place.loop->route].unjoined[LoopIssue::NotBeside];
+            continue;
+        }
+        const PickupResult picked{pick_up(
+            draft.samples, draft.lines, loop_line(loop, loop.is_clockwise()), hosts, place.loop->shape)};
+        Findings &findings{result.findings[place.loop->route]};
+        switch (picked.failure) {
+        case PickupFailure::None:
+            route.joined.push_back(&loop);
+            ++findings.joined_loops;
+            changed.insert(place.route);
+            break;
+        case PickupFailure::NoLineBeside:
+        case PickupFailure::ExternalLoop: ++findings.unjoined[LoopIssue::NotBeside]; break;
+        case PickupFailure::NoStraightPiece: ++findings.unjoined[LoopIssue::NoStraightPiece]; break;
+        case PickupFailure::StepInTheWay: ++findings.unjoined[LoopIssue::StepInTheWay]; break;
+        }
+    }
+    for (const std::size_t i : changed)
+        finish(result.routes[i], result.drafts[i], layer.height);
+}
+
 // STEP-41: the order of an island of both Half heights, or of several printed as one, and the check of what is
-// lowered in it (D24). A path which gives up is marked in `given_up`.
+// lowered in it (D24). A path which gives up is marked in `given_up`. The lines of an island of which nothing is
+// lowered are printed as they are, after everything lowered.
 void order_group(
     const std::vector<const OrderedIsland *> &islands,
     const Layer &layer,
@@ -467,19 +796,35 @@ void order_group(
     LayerResult &result
 )
 {
+    const auto lowered_one{std::find_if(islands.begin(), islands.end(),
+        [](const OrderedIsland *island) { return island->is_lowered(); })};
+    if (lowered_one == islands.end())
+        return;
     std::vector<std::size_t> of_group;
     ExtrusionEntitiesPtr lines;
     std::vector<const ExtrusionEntityCollection *> collections;
-    std::vector<const ExtrusionEntity *> fills, separate, kept, hole_last, halved;
+    std::vector<const ExtrusionEntity *> fills, kept, hole_last, halved;
+    std::unordered_map<const ExtrusionEntity *, const PrintRegion *> region_of_line;
     const auto append = [](auto &to, const auto &from) { to.insert(to.end(), from.begin(), from.end()); };
     for (const OrderedIsland *island : islands) {
-        append(of_group, *island->routes);
-        append(lines, island->lines->entities);
         append(fills, island->fills.entities);
-        append(separate, island->separate);
-        append(kept, island->walls->kept);
-        append(hole_last, island->walls->hole_last);
+        if (island->lines == nullptr) {
+            for (const ExtrusionEntity *fill : island->fills.entities)
+                if (const auto *collection{dynamic_cast<const ExtrusionEntityCollection *>(fill)})
+                    collections.push_back(collection);
+            continue;
+        }
+        append(lines, island->lines->entities);
         collections.push_back(island->lines);
+        for (const ExtrusionEntity *line : island->lines->entities)
+            region_of_line.emplace(line, &island->holder->region());
+        if (island->is_lowered()) {
+            append(of_group, *island->routes);
+            append(kept, island->walls->kept);
+            append(hole_last, island->walls->hole_last);
+        } else {
+            append(kept, island->lines->entities);
+        }
     }
     // The paths in the order of the part's own lines, not in that in which they were planned.
     const auto place = [&lines, &result](const std::size_t index) {
@@ -487,57 +832,93 @@ void order_group(
     };
     std::sort(of_group.begin(), of_group.end(),
         [&place](const std::size_t a, const std::size_t b) { return place(a) < place(b); });
-    const double flat{flat_of(*islands.front()->region, checks)};
+    const double flat{flat_of((*lowered_one)->holder->region(), checks)};
     const PathChoice choice{choose_among(of_group, result.routes, layer.print_z, flat)};
+    for (const std::size_t i : choice.given_up)
+        given_up[of_group[i]] = true;
+
+    // STEP-54.
+    for (const OrderedIsland *island : islands)
+        if (island->is_lowered())
+            join_small_loops(small_loops_to_join(layer, *island->lines, *island->holder, island->route,
+                island->walls->kept, result), *island->routes, given_up, layer, flat, result);
 
     std::vector<const ExtrusionEntity *> carriers, routed;
     for (const std::size_t i : choice.order) {
         const Route &route{result.routes[of_group[i]]};
         carriers.push_back(route.carrier);
         append(routed, route.members);
+        append(routed, route.joined);
     }
+    // What is printed with a path. Those of the other modes in the group stay where they are among the kept lines.
+    std::vector<const ExtrusionEntity *> with_path{routed};
+    for (const Route &route : result.routes)
+        if (!prints_half_heights(route.mode)) {
+            for (const ExtrusionLoop *member : route.members)
+                if (member != route.carrier)
+                    with_path.push_back(member);
+            append(with_path, route.joined);
+        }
     // A wall which gives up its path is printed as separate lines: its inner perimeters in halves, its outer one
     // whole after the paths, and that of the other side of a thin wall after everything.
     for (const std::size_t i : choice.given_up) {
-        given_up[of_group[i]] = true;
-        result.touching = true;
-        const std::vector<const ExtrusionLoop *> &members{result.routes[of_group[i]].members};
-        for (const ExtrusionLoop *member : members)
+        const Route &route{result.routes[of_group[i]]};
+        Findings &findings{result.findings[route.mode]};
+        findings.touching = true;
+        for (const ExtrusionLoop *member : route.members)
             if (is_outer_line(*member))
                 result.unscarfed.push_back(member);
             else
                 halved.push_back(member);
-        if (members.size() > 1 && is_outer_line(*members.front())) {
-            hole_last.push_back(members.front());
-            result.other_side = true;
+        if (route.members.size() > 1 && is_outer_line(*route.members.front())) {
+            hole_last.push_back(route.members.front());
+            findings.other_side = true;
         }
     }
 
-    result.separate = result.separate || !separate.empty();
-    // STEP-47, the one place which decides how a line in no path is printed: a filler once at the end; else one
-    // with a path beside it in halves; any other once after the paths.
+    // STEP-47, the one place which decides how a line in no path is printed: a filler, which is a small loop, as
+    // its setting says (STEP-51), in halves or once at the end; else one with a path beside it in halves; any other
+    // once after the paths. A filler which was to be joined and could not be is printed once at the end.
     std::vector<const ExtrusionEntity *> once, fillers;
-    for (const ExtrusionEntity *line : separate)
-        if (checks.unjoined == UnjoinedLines::IfNeeded && is_filler(*line))
-            fillers.push_back(line);
-        else if (checks.unjoined == UnjoinedLines::AllInHalves ||
-            (checks.unjoined == UnjoinedLines::IfNeeded && !lines_beside({line}, routed, layer.height).empty()))
-            halved.push_back(line);
-        else
-            once.push_back(line);
+    for (const OrderedIsland *island : islands) {
+        bool separate{false};
+        for (const ExtrusionEntity *line : island->separate) {
+            if (std::find(routed.begin(), routed.end(), line) != routed.end())
+                continue;
+            separate = true;
+            if (checks.unjoined == UnjoinedLines::IfNeeded && is_filler(*line))
+                (small_loops_of(layer, *island->holder, *line) == RouteSmallLoops::Halves ? halved : fillers)
+                    .push_back(line);
+            else if (checks.unjoined == UnjoinedLines::AllInHalves ||
+                (checks.unjoined == UnjoinedLines::IfNeeded && !lines_beside({line}, routed, layer.height).empty()))
+                halved.push_back(line);
+            else
+                once.push_back(line);
+        }
+        if (separate)
+            result.findings[island->route].separate = true;
+    }
     std::vector<PrintedLine> order{
-        order_of_lines(lines, carriers, routed, halved, once, kept, hole_last, fillers)};
+        order_of_lines(lines, carriers, with_path, halved, once, kept, hole_last, fillers)};
     if (order.empty())
         return;
+    for (PrintedLine &printed : order)
+        printed.region = region_of_line.at(printed.entity);
 
     // D24, STEP-44. What stands too close at any instance is warned about; nothing is changed (STEP-38). What is
     // finished for a lowered move of these islands: everything but their lines, except the paths printed before
     // it. Every other line of them is printed later, or half a layer lower.
     const std::vector<const ExtrusionEntity *> all{lines.begin(), lines.end()};
-    std::vector<LoweredSegment> halves;
-    for (const ExtrusionEntity *line : halved)
-        add_lower_half(halves, *line, layer.print_z);
-    result.too_close.add(checks.material.too_close(halves, {layer.object(), &layer, all, fills}, flat));
+    for (const OrderedIsland *island : islands) {
+        if (!island->is_lowered())
+            continue;
+        std::vector<LoweredSegment> halves;
+        for (const ExtrusionEntity *line : island->lines->entities)
+            if (std::find(halved.begin(), halved.end(), line) != halved.end())
+                add_lower_half(halves, *line, layer.print_z);
+        result.findings[island->route].too_close.add(
+            checks.material.too_close(halves, {layer.object(), &layer, all, fills}, flat));
+    }
     std::vector<const ExtrusionEntity *> finished;
     for (const std::size_t i : choice.order) {
         const Route &route{result.routes[of_group[i]]};
@@ -545,40 +926,184 @@ void order_group(
         std::copy_if(all.begin(), all.end(), std::back_inserter(own.loops), [&finished](const ExtrusionEntity *line) {
             return std::find(finished.begin(), finished.end(), line) == finished.end();
         });
-        result.too_close.add(checks.material.too_close(lowered_segments(route.path, layer.print_z), own, flat));
+        result.findings[route.mode].too_close.add(
+            checks.material.too_close(lowered_segments(route.path, layer.print_z), own, flat));
         append(finished, route.members);
+        append(finished, route.joined);
     }
 
     result.halved.insert(result.halved.end(), halved.begin(), halved.end());
+    append(result.once, once);
     result.orders.emplace_back(std::move(collections), std::move(order));
 }
 
-// The orders of the islands of a layer. Those with a refusal of the whole island have none.
+// Adds what else is printed on the layer, so that it can wait for the lowered moves of `islands`.
+void add_other_areas(std::vector<OrderedIsland> &islands, const Layer &layer)
+{
+    std::unordered_set<const ExtrusionEntityCollection *> lowered;
+    for (const OrderedIsland &island : islands)
+        lowered.insert(island.lines);
+    for (const LayerSlice &slice : layer.lslices_ex)
+        for (const LayerIsland &of_slice : slice.islands) {
+            const auto fills = [&]() {
+                IslandFills result;
+                for (const LayerExtrusionRange &range : of_slice.fills)
+                    for (const std::uint32_t fill : range) {
+                        const LayerRegion &of_fill{*layer.regions()[range.region()]};
+                        result.entities.push_back(of_fill.fills().entities[fill]);
+                        result.regions.push_back(&of_fill.region().config());
+                    }
+                return result;
+            };
+            const LayerRegion &holder{*layer.regions()[of_slice.perimeters.region()]};
+            if (of_slice.perimeters.empty() && !of_slice.fills.empty())
+                islands.push_back({nullptr, &holder, ContinuousRoute::Off, fills()});
+            for (const std::uint32_t index : of_slice.perimeters) {
+                const auto *lines{
+                    dynamic_cast<const ExtrusionEntityCollection *>(holder.perimeters().entities[index])};
+                if (lines != nullptr && !lines->empty() && lowered.count(lines) == 0)
+                    islands.push_back({lines, &holder, ContinuousRoute::Off, fills()});
+            }
+        }
+}
+
+// The orders of the islands of a layer, of both Half heights. Those with a refusal of the whole island have none.
 void order_layer(
-    std::vector<OrderedIsland> &islands,
+    std::vector<OrderedIsland> islands,
     const Layer &layer,
     const LoweredChecks &checks,
     std::vector<bool> &given_up,
     LayerResult &result
 )
 {
-    islands.erase(std::remove_if(islands.begin(), islands.end(), [&](OrderedIsland &island) {
-        island.fills = fills_of(layer, *island.lines);
-        return island_refusal(layer, *island.region, island.fills, checks).has_value();
+    islands.erase(std::remove_if(islands.begin(), islands.end(), [&](const OrderedIsland &island) {
+        return island_refusal(layer, island.holder->region(), island.fills, checks).has_value();
     }), islands.end());
+    if (islands.empty())
+        return;
     std::vector<const ExtrusionEntity *> routed;
     for (const Route &route : result.routes)
         routed.insert(routed.end(), route.members.begin(), route.members.end());
-    for (OrderedIsland &island : islands) {
+    for (OrderedIsland &island : islands)
         island.separate = lines_to_halve(*island.lines, layer.height, routed, island.walls->kept);
-        if (islands.size() > 1)
+    add_other_areas(islands, layer);
+    if (islands.size() > 1) {
+        for (OrderedIsland &island : islands)
             measure(island, layer.print_z, result.routes);
+        leave_other_extruders(islands, checks, given_up, result);
     }
     for (const std::vector<std::size_t> &group : grouped(islands, checks)) {
         std::vector<const OrderedIsland *> of_group;
         for (const std::size_t i : group)
             of_group.push_back(&islands[i]);
         order_group(of_group, layer, checks, given_up, result);
+    }
+}
+
+// A scarf seam starts below the height of the layer. A line which has one is no part of a path, and nothing says
+// that it comes before the paths: where its scarf would run beside a finished path, beside a line in halves, or
+// beside a line printed after the paths and before it, it takes a plain seam. To be called when the routes and the
+// orders of the layer are known.
+void leave_out_scarfs(
+    const Layer &layer,
+    const LoweredChecks &checks,
+    const Seams::Placer &seam_placer,
+    const bool prefer_clockwise_movements,
+    LayerResult &result
+)
+{
+    std::vector<FinishedLine> finished;
+    std::unordered_set<const ExtrusionEntity *> taken{result.halved.begin(), result.halved.end()};
+    for (const Route &route : result.routes)
+        for (const std::vector<const ExtrusionLoop *> *loops : {&route.members, &route.joined})
+            for (const ExtrusionLoop *loop : *loops) {
+                taken.insert(loop);
+                if (prints_half_heights(route.mode))
+                    add_finished(finished, *loop, layer.print_z);
+            }
+    for (const ExtrusionEntity *line : result.halved)
+        add_finished(finished, *line, layer.print_z);
+    if (finished.empty())
+        return;
+    taken.insert(result.unscarfed.begin(), result.unscarfed.end());
+
+    // The lines printed whole after the paths, with their place in their order.
+    using Turn = std::pair<std::size_t, std::size_t>; // the order, the place in it
+    std::unordered_map<const ExtrusionEntity *, Turn> turns;
+    for (std::size_t i = 0; i < result.orders.size(); ++i)
+        for (std::size_t j = 0; j < result.orders[i].second.size(); ++j)
+            turns.emplace(result.orders[i].second[j].entity, Turn{i, j});
+    std::vector<const ExtrusionEntity *> after_paths{result.once};
+    after_paths.insert(after_paths.end(), result.unscarfed.begin(), result.unscarfed.end());
+    // Those which are finished, or can be, when `line` is printed.
+    const auto finished_before = [&](const ExtrusionEntity *line) {
+        std::vector<FinishedLine> before;
+        const auto own{turns.find(line)};
+        for (const ExtrusionEntity *other : after_paths) {
+            const auto turn{turns.find(other)};
+            const bool later{own != turns.end() && turn != turns.end() && own->second.first == turn->second.first &&
+                turn->second.second > own->second.second};
+            if (other != line && !later)
+                add_finished(before, *other, layer.print_z);
+        }
+        return before;
+    };
+    // With the Nearest seam a line in no path starts where the nozzle comes from: any place of it can have the scarf.
+    const PrintObjectConfig &object_config{layer.object()->config()};
+    const bool anywhere{object_config.seam_position.value == spNearest &&
+        !Seams::Offset::Settings::from_config(object_config).enabled};
+
+    for (const LayerRegion *layer_region : layer.regions()) {
+        const PrintRegion &region{layer_region->region()};
+        if (region.config().scarf_seam_placement.value == ScarfSeamPlacement::nowhere)
+            continue;
+        for (const ExtrusionEntity *entity : layer_region->perimeters().entities) {
+            const auto *island{dynamic_cast<const ExtrusionEntityCollection *>(entity)};
+            if (island == nullptr)
+                continue;
+            for (const ExtrusionEntity *line : island->entities) {
+                const auto *loop{dynamic_cast<const ExtrusionLoop *>(line)};
+                if (loop == nullptr || taken.count(line) != 0 || !loop->role().is_perimeter())
+                    continue;
+                const bool flipped{Seams::Offset::prints_reversed(*loop, prefer_clockwise_movements)};
+                // The way from the start of the scarf to its end, at the lowest height it has.
+                const LoopLine way{loop_line(*loop, loop->is_clockwise() != flipped)};
+                const double length{way.arc.back()};
+                double from{0.}, to{length};
+                double start_height{std::min(region.config().scarf_seam_start_height.get_abs_value(1.), 1.)};
+                if (!anywhere) {
+                    const boost::variant<Point, Seams::Scarf::Scarf> seam{
+                        seam_placer.route_seam(&layer, &region, *loop, flipped)};
+                    const Seams::Scarf::Scarf *scarf{boost::get<Seams::Scarf::Scarf>(&seam)};
+                    if (scarf == nullptr)
+                        continue;
+                    start_height = scarf->start_height;
+                    from = nearest_on(way, unscaled(scarf->start_point)).second;
+                    to = nearest_on(way, unscaled(scarf->end_point)).second;
+                    if (to <= from + EPSILON)
+                        to += length;
+                    if (scarf->entire_loop)
+                        to = from + length;
+                }
+                std::vector<LoweredSegment> lowered;
+                const double nozzle_z{layer.print_z - (1. - start_height) * loop->paths.front().height()};
+                for (std::size_t lap = 0; lap < 2; ++lap)
+                    for (std::size_t i = 0; i + 1 < way.points.size(); ++i) {
+                        const double begin{way.arc[i] + lap * length}, end{way.arc[i + 1] + lap * length};
+                        if (end <= from || begin >= to)
+                            continue;
+                        const auto at = [&](const double arc) {
+                            const double share{std::clamp((arc - begin) / (end - begin), 0., 1.)};
+                            return Vec2d{way.points[i] + (way.points[i + 1] - way.points[i]) * share};
+                        };
+                        lowered.push_back({at(from), at(to), nozzle_z});
+                    }
+                const double flat{flat_of(region, checks)};
+                if (too_close(lowered, finished, flat).materials != 0 ||
+                    too_close(lowered, finished_before(line), flat).materials != 0)
+                    result.unscarfed.push_back(line);
+            }
+        }
     }
 }
 
@@ -590,15 +1115,17 @@ void count_routes(const std::vector<bool> &given_up, LayerResult &result)
         if (given_up[i])
             continue;
         const RouteNotes &notes{result.notes[i]};
-        result.lined_up = result.lined_up || notes.lined_up;
-        result.strict_unmet = result.strict_unmet || notes.strict_unmet;
-        result.hole_join = result.hole_join || notes.hole_join;
-        if (notes.outer_only)
-            result.reasons.insert(Reason::OuterOnly); // D16
         const Moved &moved{result.routes[i].moved};
-        result.moved.inner = std::max(result.moved.inner, moved.inner);
-        result.moved.seam = std::max(result.moved.seam, moved.seam);
-        result.moved.hole = std::max(result.moved.hole, moved.hole);
+        Findings &findings{result.findings[result.routes[i].mode]};
+        findings.routed = true;
+        findings.lined_up = findings.lined_up || notes.lined_up;
+        findings.strict_unmet = findings.strict_unmet || notes.strict_unmet;
+        findings.hole_join = findings.hole_join || notes.hole_join;
+        if (notes.outer_only)
+            findings.reasons.insert(Reason::OuterOnly); // D16
+        findings.moved.inner = std::max(findings.moved.inner, moved.inner);
+        findings.moved.seam = std::max(findings.moved.seam, moved.seam);
+        findings.moved.hole = std::max(findings.moved.hole, moved.hole);
         kept.push_back(std::move(result.routes[i]));
     }
     result.routes = std::move(kept);
@@ -748,9 +1275,8 @@ Path offset_path(
 
 Outcome plan_wall(
     Wall wall, // lines may be left out of it, from the inside (STEP-44)
-    const ExtrusionEntityCollection &island,
+    const Island &of,
     const Layer &layer,
-    const PrintRegion &region,
     const Seams::Placer &seam_placer,
     const bool prefer_clockwise_movements,
     const LoweredChecks *lowered, // of both Half heights, else nullptr
@@ -758,22 +1284,27 @@ Outcome plan_wall(
     LayerResult &result
 )
 {
+    const ExtrusionEntityCollection &island{*of.lines};
+    const PrintRegion &region{of.holder->region()};
+    const WallChoice &choice{of.choice};
+    Findings &findings{result.findings[choice.route]};
+
     // Stream B (STEP-16): what refuses a wall is in RouteFallback. Asked of the loops which follow each other all
     // the way round first.
     Wall all_round{wall};
     all_round.loops.erase(all_round.loops.begin(), all_round.loops.end() - wall.all_round);
     if (const std::optional<Reason> reason{wall_refusal(all_round, layer, region)}) {
-        result.reasons.insert(*reason);
+        findings.reasons.insert(*reason);
         return Outcome::Refused;
     }
 
     const PrintObjectConfig &config{layer.object()->config()};
-    const ContinuousRoute menu{config.continuous_route.value};
+    const ContinuousRoute menu{choice.route};
     const bool halves{prints_half_heights(menu)};
     if (halves)
         if (const std::optional<Reason> reason{
                 island_refusal(layer, region, fills_of(layer, island), *lowered)}) {
-            result.reasons.insert(*reason);
+            findings.reasons.insert(*reason);
             return Outcome::Refused;
         }
     drop_refused(wall, layer, region);
@@ -785,7 +1316,7 @@ Outcome plan_wall(
         lines.push_back(loop_line(*loop, seam.clockwise));
     // The wall coordinate is 0 at the seam of the external.
     double seam_arc{nearest_on(lines.back(), seam.point).second};
-    const Shape shape{shape_of(config)};
+    const Shape shape{shape_of(choice)};
     // STEP-43: of the lines which are beside their neighbour where the path steps only.
     run_as_outer(lines, wall.all_round, seam_arc);
     const LinkLengths at_seam{link_lengths(lines, wall.all_round, seam_arc, shape.link, shape.ramp)};
@@ -811,7 +1342,7 @@ Outcome plan_wall(
     // STEP-38: an offset of 0 refuses a wall only where the plan would put something at it. Half height reads
     // no offset.
     if (menu != ContinuousRoute::HalfHeight && !(request.offset > 0.) && uses_offset(request)) {
-        result.reasons.insert(Reason::NoOffset);
+        findings.reasons.insert(Reason::NoOffset);
         return Outcome::Refused;
     }
     Moves moves;
@@ -827,44 +1358,43 @@ Outcome plan_wall(
         if (!report_no_path)
             return no_room ? Outcome::NoPath : Outcome::NoFit;
         if (moves.painted) {
-            result.painted = true;
+            findings.painted = true;
         }
         if (path_of.not_nested) {
-            result.reasons.insert(Reason::NotNested);
+            findings.reasons.insert(Reason::NotNested);
             return Outcome::NoFit;
         }
         if (!planned.plan) {
-            result.reasons.insert(Reason::NoRoom); // the walls of two loops or more are taken
-            add_no_room(request, menu, offset, result);
+            findings.reasons.insert(Reason::NoRoom); // the walls of two loops or more are taken
+            add_no_room(request, menu, offset, findings);
             return Outcome::NoPath;
         }
-        result.reasons.insert(no_room ? Reason::NoRoom : Reason::Corner); // D18
+        findings.reasons.insert(no_room ? Reason::NoRoom : Reason::Corner); // D18
         if (no_room) {
-            result.no_room_thin = result.no_room_thin || wall.two_externals;
-            result.no_room_ramp = result.no_room_ramp || (halves && shape.ramp > MinRampLength);
+            findings.no_room_thin = findings.no_room_thin || wall.two_externals;
+            findings.no_room_ramp = findings.no_room_ramp || (halves && shape.ramp > MinRampLength);
         }
         return outcome;
     }
     // STEP-17: the default counts a line-up. Strict that is not met is counted too and the route is kept
     // (STEP-38: a selected feature does not switch itself off).
-    const bool strict{config.continuous_route_protection.value == RouteProtection::Strict};
+    const bool strict{choice.protection == RouteProtection::Strict};
     const bool strict_unmet{strict && most_joined_loops(*planned.plan, request) >= lines.size()};
-    std::vector<Limit> limits;
-    GCode::SmoothPath path{to_smooth_path(built->samples, lines, layer.height, &limits)};
-    Route route{wall.loops, nullptr, std::move(path), 0., built->tightest_bend};
+    Route route{wall.loops, nullptr, {}, 0., built->tightest_bend};
     route.steepest_rise = built->steepest_rise * layer.height;
-    route.limits = std::move(limits);
     route.all_round = std::min(wall.all_round, wall.loops.size());
     route.moved = moves.moved;
+    route.mode = menu;
     const auto first{std::find_if(island.entities.begin(), island.entities.end(), [&wall](const ExtrusionEntity *entity) {
         return std::find(wall.loops.begin(), wall.loops.end(), entity) != wall.loops.end();
     })};
     route.carrier = static_cast<const ExtrusionLoop *>(*first);
-    for (const GCode::SmoothPathElement &element : route.path)
-        route.max_mm3_per_mm = std::max(route.max_mm3_per_mm, double(element.path_attributes.mm3_per_mm));
+    Draft draft{built->samples, std::move(lines)};
+    finish(route, draft, layer.height);
+    result.drafts.push_back(std::move(draft));
     result.routes.push_back(std::move(route));
     result.notes.push_back({
-        !strict && most_joined_pairs(*planned.plan, request) + 1 >= lines.size(),
+        !strict && most_joined_pairs(*planned.plan, request) + 1 >= wall.loops.size(),
         strict_unmet,
         // Warned only (STEP-37): no setting is changed.
         menu == ContinuousRoute::HalfHeight &&
@@ -874,29 +1404,21 @@ Outcome plan_wall(
     return Outcome::Routed;
 }
 
-// The island which holds all loops of the wall, and its region; nothing if they are in several.
-std::optional<std::pair<const ExtrusionEntityCollection *, const PrintRegion *>> island_of(
-    const Wall &wall, const Layer &layer
-)
+// Whether one island holds all loops of the wall.
+bool in_one_island(const Wall &wall, const std::vector<Island> &islands)
 {
-    for (const LayerRegion *layer_region : layer.regions())
-        for (const ExtrusionEntity *entity : layer_region->perimeters().entities)
-            if (const auto *island{dynamic_cast<const ExtrusionEntityCollection *>(entity)}) {
-                const auto in_island = [island](const ExtrusionLoop *loop) {
-                    return std::find(island->entities.begin(), island->entities.end(), loop) != island->entities.end();
-                };
-                if (std::all_of(wall.loops.begin(), wall.loops.end(), in_island))
-                    return std::make_pair(island, &layer_region->region());
-            }
-    return std::nullopt;
+    return std::any_of(islands.begin(), islands.end(), [&wall](const Island &island) {
+        const ExtrusionEntitiesPtr &lines{island.lines->entities};
+        return std::all_of(wall.loops.begin(), wall.loops.end(), [&lines](const ExtrusionLoop *loop) {
+            return std::find(lines.begin(), lines.end(), loop) != lines.end();
+        });
+    });
 }
 
-// `layer_index` is the position in PrintObject::layers(). `refusals`: those of the object. With any of
-// them, nothing is planned and they are counted.
+// `layer_index` is the position in PrintObject::layers().
 LayerResult plan_layer(
     const PrintObject &object,
     const std::size_t layer_index,
-    const std::vector<Reason> &refusals,
     const Seams::Placer &seam_placer,
     const bool prefer_clockwise_movements,
     const LoweredChecks *lowered
@@ -905,38 +1427,47 @@ LayerResult plan_layer(
     const Layer &layer{*object.layers()[layer_index]};
     LayerResult result;
 
-    std::vector<std::pair<const ExtrusionEntityCollection *, const LayerRegion *>> islands;
+    // STEP-49: each island takes the settings of its region. One whose route is off takes no part: no walls,
+    // no reasons, no order, no halves. One which its settings refuse is counted and takes no part either.
+    std::vector<Island> islands;
     for (const LayerRegion *layer_region : layer.regions())
-        for (const ExtrusionEntity *entity : layer_region->perimeters().entities)
-            if (const auto *island{dynamic_cast<const ExtrusionEntityCollection *>(entity)};
-                island != nullptr && !island->empty())
-                islands.emplace_back(island, layer_region);
-    if (!refusals.empty()) {
-        if (!islands.empty())
-            result.reasons.insert(refusals.begin(), refusals.end());
+        for (const ExtrusionEntity *entity : layer_region->perimeters().entities) {
+            const auto *lines{dynamic_cast<const ExtrusionEntityCollection *>(entity)};
+            if (lines == nullptr || lines->empty())
+                continue;
+            const WallChoice choice{choice_of(layer, *layer_region, *lines)};
+            // STEP-50: of the route which is used, or of the one which is not, if the used one is off.
+            if (const std::optional<WallChoice> other{smaller_part_choice(layer, *lines, choice)})
+                result.findings[choice.route != ContinuousRoute::Off ? choice.route : other->route].covered = true;
+            if (choice.route == ContinuousRoute::Off)
+                continue;
+            const std::vector<Reason> refusals{setting_refusals(choice, layer_region->region(), object)};
+            if (refusals.empty())
+                islands.push_back({lines, layer_region, choice});
+            else
+                result.findings[choice.route].reasons.insert(refusals.begin(), refusals.end());
+        }
+    if (islands.empty())
         return result;
-    }
 
     std::vector<WallSearch> searches;
     // The externals which head a wall with one visible side.
     std::unordered_set<const ExtrusionLoop *> heads;
-    for (const auto &[island, layer_region] : islands) {
-        searches.push_back(find_walls(*island, layer.height));
+    for (const Island &island : islands) {
+        result.findings[island.choice.route]; // every route has its report
+        searches.push_back(find_walls(*island.lines, layer.height));
         for (const Wall &wall : searches.back().walls)
             if (!wall.two_externals)
                 heads.insert(wall.loops.back());
     }
 
-    // What the walls of each island ask of its order. In Half height the lines of a wall without a path are
-    // printed in halves around its external; in the other modes such a wall is printed as it is.
-    const ContinuousRoute menu{object.config().continuous_route.value};
-    const bool halves_without_path{menu == ContinuousRoute::HalfHeight};
+    // What the walls of each island ask of its order.
     std::vector<IslandWalls> walls_of(islands.size());
     // The routes of each island, by their index in result.routes.
     std::vector<std::vector<std::size_t>> routes_of(islands.size());
     const auto island_holding = [&islands](const ExtrusionLoop *loop) {
-        const auto found{std::find_if(islands.begin(), islands.end(), [loop](const auto &island) {
-            const ExtrusionEntitiesPtr &lines{island.first->entities};
+        const auto found{std::find_if(islands.begin(), islands.end(), [loop](const Island &island) {
+            const ExtrusionEntitiesPtr &lines{island.lines->entities};
             return std::find(lines.begin(), lines.end(), loop) != lines.end();
         })};
         return std::size_t(found - islands.begin());
@@ -946,25 +1477,34 @@ LayerResult plan_layer(
             if (const std::size_t island{island_holding(loop)}; island < islands.size())
                 walls_of[island].kept.push_back(loop);
     };
+    const auto findings_of = [&](const std::size_t island) -> Findings & {
+        return result.findings[islands[island].choice.route];
+    };
+    // In Half height the lines of a wall without a path are printed in halves around its external; in the other
+    // modes such a wall is printed as it is.
+    const auto halves_without_path = [&islands](const std::size_t island) {
+        return islands[island].choice.route == ContinuousRoute::HalfHeight;
+    };
     // A wall that is not taken: counted, and kept as it is where the mode or the reason asks it.
-    const auto refuse = [&](const WallIssue issue, const std::vector<const ExtrusionLoop *> &externals,
+    const auto refuse = [&](const std::size_t island, const WallIssue issue,
+                            const std::vector<const ExtrusionLoop *> &externals,
                             const std::vector<const ExtrusionLoop *> &chain) {
         const std::optional<Reason> reason{reason_of(issue, externals, layer)};
         if (reason)
-            result.reasons.insert(*reason);
-        if (!halves_without_path || reason == Reason::Overhang || reason == Reason::FuzzySkin)
+            findings_of(island).reasons.insert(*reason);
+        if (!halves_without_path(island) || reason == Reason::Overhang || reason == Reason::FuzzySkin)
             keep(chain);
     };
     const auto plan = [&](const Wall &wall, const std::size_t island, const bool report_no_path) {
-        const auto &[collection, layer_region]{islands[island]};
         const std::size_t routes{result.routes.size()};
-        const Outcome outcome{plan_wall(wall, *collection, layer, layer_region->region(), seam_placer,
-            prefer_clockwise_movements, lowered, report_no_path, result)};
+        const Outcome outcome{plan_wall(wall, islands[island], layer, seam_placer, prefer_clockwise_movements,
+            lowered, report_no_path, result)};
         if (outcome == Outcome::Routed)
             routes_of[island].push_back(routes);
         // STEP-46: in Half height + half loops a wall whose link fits nowhere is printed in halves too.
         else if (outcome == Outcome::Refused ||
-            !(halves_without_path || (outcome == Outcome::NoFit && menu == ContinuousRoute::HalfHeightHalfLoops)))
+            !(halves_without_path(island) ||
+                (outcome == Outcome::NoFit && islands[island].choice.route == ContinuousRoute::HalfHeightHalfLoops)))
             keep(wall.loops);
         return outcome;
     };
@@ -972,41 +1512,47 @@ LayerResult plan_layer(
         return reason_of(WallIssue::NotNested, externals, layer) == Reason::FuzzySkin;
     };
 
-    // Thin walls first: their loops are not looked at again below.
+    // Thin walls first: their loops are not looked at again below. Such a wall belongs to the island of its
+    // contour; without a route there it is not looked at.
     const WallSearch thin{find_thin_walls(object, layer_index, seam_placer)};
     std::unordered_set<const ExtrusionLoop *> thin_loops;
     for (std::size_t i = 0; i < thin.refused.size(); ++i) {
         const std::vector<const ExtrusionLoop *> &chain{thin.refused_chains[i]};
+        const std::size_t island{island_holding(chain.back())};
+        if (island == islands.size())
+            continue;
         // Thin only here: both sides are walls of their own all the way round, and are taken as such.
         if (thin.refused[i].second == WallIssue::NotNested && heads.count(chain.front()) != 0 &&
             heads.count(chain.back()) != 0)
             continue;
         // STEP-44: in Half height such a wall is taken from its two sides, if it has an internal loop to take.
-        if (halves_without_path && thin.refused[i].second == WallIssue::NotNested &&
+        if (halves_without_path(island) && thin.refused[i].second == WallIssue::NotNested &&
             !is_fuzzy({chain.front(), chain.back()}) &&
             std::any_of(chain.begin(), chain.end(),
                 [](const ExtrusionLoop *loop) { return !loop->paths.front().role().is_external(); }))
             continue;
         thin_loops.insert(chain.begin(), chain.end());
-        refuse(thin.refused[i].second, {chain.front(), chain.back()}, chain);
+        refuse(island, thin.refused[i].second, {chain.front(), chain.back()}, chain);
     }
     for (const Wall &wall : thin.walls) {
+        const std::size_t island{island_holding(wall.loops.back())};
+        if (island == islands.size())
+            continue;
         // STEP-44: Half height takes a thin wall without a path from one side, below.
         bool taken{true};
         // One path cannot be in two islands.
-        if (island_of(wall, layer)) {
-            const std::size_t island{island_holding(wall.loops.back())};
-            const Outcome outcome{plan(wall, island, !halves_without_path)};
-            taken = !halves_without_path || outcome == Outcome::Routed || outcome == Outcome::Refused;
+        if (in_one_island(wall, islands)) {
+            const Outcome outcome{plan(wall, island, !halves_without_path(island))};
+            taken = !halves_without_path(island) || outcome == Outcome::Routed || outcome == Outcome::Refused;
             // STEP-46: its second outer perimeter waits for the lowered moves of the halves.
-            if (outcome == Outcome::NoFit && menu == ContinuousRoute::HalfHeightHalfLoops) {
+            if (outcome == Outcome::NoFit && islands[island].choice.route == ContinuousRoute::HalfHeightHalfLoops) {
                 walls_of[island].hole_last.push_back(wall.loops.front());
-                result.other_side = true;
+                findings_of(island).other_side = true;
             }
-        } else if (halves_without_path) {
+        } else if (halves_without_path(island)) {
             taken = false;
         } else {
-            result.reasons.insert(Reason::NotNested);
+            findings_of(island).reasons.insert(Reason::NotNested);
             keep(wall.loops);
         }
         if (taken)
@@ -1015,27 +1561,27 @@ LayerResult plan_layer(
     const auto is_thin = [&thin_loops](const ExtrusionLoop *loop) { return thin_loops.count(loop) != 0; };
 
     for (std::size_t i = 0; i < islands.size(); ++i) {
-        const auto &[island, layer_region]{islands[i]};
-        if (halves_without_path) {
+        const Island &island{islands[i]};
+        const PrintRegion &region{island.holder->region()};
+        if (halves_without_path(i)) {
             // STEP-44: a wall with two externals which is not one path is taken from its contour's side. The
             // other external waits until all lowered moves of the island are done.
             for (Wall &wall : searches[i].walls) {
                 if (!wall.two_externals || std::any_of(wall.loops.begin(), wall.loops.end(), is_thin) ||
-                    is_fuzzy({wall.loops.front(), wall.loops.back()}) ||
-                    wall_refusal(wall, layer, layer_region->region()))
+                    is_fuzzy({wall.loops.front(), wall.loops.back()}) || wall_refusal(wall, layer, region))
                     continue;
                 walls_of[i].hole_last.push_back(wall.loops.front());
-                result.other_side = true;
+                findings_of(i).other_side = true;
                 wall.loops.erase(wall.loops.begin());
                 wall.two_externals = false;
                 wall.all_round = wall.loops.size();
             }
             // STEP-42.
-            const Shape shape{shape_of(object.config())};
+            const Shape shape{shape_of(island.choice)};
             extend_at_seam(
-                searches[i], *island, layer.height,
-                [&, region{&layer_region->region()}](const ExtrusionLoop &external) {
-                    return seam_start(layer, *region, external, seam_placer, prefer_clockwise_movements);
+                searches[i], *island.lines, layer.height,
+                [&](const ExtrusionLoop &external) {
+                    return seam_start(layer, region, external, seam_placer, prefer_clockwise_movements);
                 },
                 shape.link, shape.ramp, thin_loops);
         }
@@ -1043,14 +1589,14 @@ LayerResult plan_layer(
         for (std::size_t k = 0; k < searches[i].refused.size(); ++k) {
             const auto &[loop, issue]{searches[i].refused[k]};
             if (!is_thin(loop)) {
-                refuse(issue, {loop}, searches[i].refused_chains[k]);
+                refuse(i, issue, {loop}, searches[i].refused_chains[k]);
                 if (issue == WallIssue::SingleLoop)
                     alone.push_back(loop);
             }
         }
         // The warning only: single externals which are in fact a wall of two with gap fill between them.
-        if (gap_fill_between(alone, fills_of(layer, *island).entities))
-            result.reasons.insert(Reason::TwoExternalsOnly);
+        if (gap_fill_between(alone, fills_of(layer, *island.lines).entities))
+            findings_of(i).reasons.insert(Reason::TwoExternalsOnly);
         for (const Wall &wall : searches[i].walls) {
             if (std::any_of(wall.loops.begin(), wall.loops.end(), is_thin))
                 continue;
@@ -1062,27 +1608,97 @@ LayerResult plan_layer(
             }
             // Half height: what refuses the wall by itself, an overhang above all, is what is said, and the wall
             // is kept as it is.
-            if (const std::optional<Reason> reason{halves_without_path ?
-                    wall_refusal(wall, layer, layer_region->region()) : std::nullopt}) {
-                result.reasons.insert(*reason);
+            if (const std::optional<Reason> reason{halves_without_path(i) ?
+                    wall_refusal(wall, layer, region) : std::nullopt}) {
+                findings_of(i).reasons.insert(*reason);
                 keep(wall.loops);
             } else {
-                refuse(WallIssue::NotNested, {wall.loops.front(), wall.loops.back()}, wall.loops);
+                refuse(i, WallIssue::NotNested, {wall.loops.front(), wall.loops.back()}, wall.loops);
             }
         }
     }
     std::vector<bool> given_up(result.routes.size(), false);
-    if (lowered != nullptr && prints_half_heights(menu)) {
+    // STEP-54, in the modes without lowered moves; those of both Half heights are joined when their paths are chosen.
+    for (std::size_t i = 0; i < islands.size(); ++i)
+        if (!prints_half_heights(islands[i].choice.route))
+            join_small_loops(small_loops_to_join(layer, *islands[i].lines, *islands[i].holder, islands[i].choice.route,
+                walls_of[i].kept, result), routes_of[i], given_up, layer, std::nullopt, result);
+    if (lowered != nullptr) {
         std::vector<OrderedIsland> ordered;
         for (std::size_t i = 0; i < islands.size(); ++i)
-            ordered.push_back({islands[i].first, &islands[i].second->region(), &walls_of[i], &routes_of[i]});
-        order_layer(ordered, layer, *lowered, given_up, result);
+            if (prints_half_heights(islands[i].choice.route))
+                ordered.push_back({islands[i].lines, islands[i].holder, islands[i].choice.route,
+                    fills_of(layer, *islands[i].lines), &walls_of[i], &routes_of[i]});
+        order_layer(std::move(ordered), layer, *lowered, given_up, result);
     }
     count_routes(given_up, result);
+    if (lowered != nullptr)
+        leave_out_scarfs(layer, *lowered, seam_placer, prefer_clockwise_movements, result);
     // The inner perimeters left out of a route are then those of the separate lines, which have their warning.
-    if (result.separate)
-        result.reasons.erase(Reason::OuterOnly);
+    for (auto &[route, findings] : result.findings)
+        if (findings.separate)
+            findings.reasons.erase(Reason::OuterOnly);
     return result;
+}
+
+// Adds what one layer, the one at `index` in PrintObject::layers(), found to the report of its object and route.
+void add_layer(Report &report, const Findings &found, const Layer &layer, const std::size_t index)
+{
+    const double z{layer.print_z};
+    // The lengths of the warning are those of the first layer without room.
+    if (found.reasons.count(Reason::NoRoom) > 0 && report.normal.count(Reason::NoRoom) == 0)
+        report.no_room = found.no_room;
+    report.no_room_thin = report.no_room_thin || found.no_room_thin;
+    report.no_room_ramp = report.no_room_ramp || found.no_room_ramp;
+    if (found.too_close.materials != 0) {
+        if (report.too_close_layers++ == 0)
+            report.too_close_z = z;
+        report.too_close.add(found.too_close);
+        report.too_close_above_half =
+            report.too_close_above_half || found.too_close.above > layer.height / 2. + EPSILON;
+    }
+    for (const Reason reason : found.reasons)
+        ++report.normal.try_emplace(reason, 0, z).first->second.first;
+    if (found.lined_up)
+        ++report.lined_up_layers;
+    if (found.strict_unmet)
+        ++report.strict_unmet_layers;
+    if (found.hole_join)
+        ++report.hole_join_layers;
+    if (found.routed)
+        ++report.routed_layers;
+    if (found.separate && report.separate_layers++ == 0)
+        report.separate_z = z;
+    if (found.other_side && report.other_side_layers++ == 0)
+        report.other_side_z = z;
+    if (found.touching) {
+        if (report.touching_layers++ == 0)
+            report.touching_z = z;
+        report.touching_at.push_back(index);
+    }
+    const auto count_moved = [z](Report::MovedSteps &steps, const double mm) {
+        if (mm > 0.) {
+            if (steps.layers++ == 0)
+                steps.z = z;
+            steps.mm = std::max(steps.mm, mm);
+        }
+    };
+    count_moved(report.moved_inner, found.moved.inner);
+    count_moved(report.moved_seam, found.moved.seam);
+    count_moved(report.moved_hole, found.moved.hole);
+    if (found.painted && report.painted_layers++ == 0)
+        report.painted_z = z;
+    if (found.covered && report.covered_layers++ == 0)
+        report.covered_z = z;
+    if (found.other_extruder && report.other_extruder_layers++ == 0)
+        report.other_extruder_z = z;
+    for (const auto &[issue, loops] : found.unjoined) {
+        Report::UnjoinedLoops &unjoined{report.unjoined[issue]};
+        if (unjoined.layers++ == 0)
+            unjoined.z = z;
+        unjoined.loops += loops;
+    }
+    report.joined_loops += found.joined_loops;
 }
 
 } // namespace
@@ -1107,9 +1723,8 @@ void Planner::init(
 
     // The finished material is collected once for all objects, and only if a route lowers the nozzle.
     std::optional<LoweredChecks> lowered;
-    if (std::any_of(print.objects().begin(), print.objects().end(), [](const PrintObject *object) {
-            return prints_half_heights(object->config().continuous_route.value);
-        })) {
+    if (std::any_of(print.objects().begin(), print.objects().end(),
+            [](const PrintObject *object) { return any_half_height(*object); })) {
         const auto &gcodes{print.model().custom_gcode_per_print_z().gcodes};
         const bool switches{std::any_of(gcodes.begin(), gcodes.end(),
             [](const CustomGCode::Item &item) { return item.type == CustomGCode::ToolChange; })};
@@ -1117,10 +1732,8 @@ void Planner::init(
     }
 
     for (const PrintObject *object : print.objects()) {
-        const PrintObjectConfig &object_config{object->config()};
-        if (object_config.continuous_route.value == ContinuousRoute::Off)
+        if (!any_route(*object))
             continue;
-        const std::vector<Reason> refusals{object_refusals(*object)};
 
         // D14: the first layer, which on a raft is the first one above it, is left alone.
         const auto layers{object->layers()};
@@ -1131,56 +1744,14 @@ void Planner::init(
             [&](const tbb::blocked_range<std::size_t> &range) {
                 for (std::size_t i = range.begin(); i < range.end(); ++i) {
                     throw_if_canceled();
-                    results[i] = plan_layer(*object, i, refusals, seam_placer,
-                        config.prefer_clockwise_movements.value, lowered ? &*lowered : nullptr);
+                    results[i] = plan_layer(*object, i, seam_placer, config.prefer_clockwise_movements.value,
+                        lowered ? &*lowered : nullptr);
                 }
             });
 
-        Report &report{m_reports[object]};
         for (std::size_t i = 1; i < results.size(); ++i) {
-            // The lengths of the warning are those of the first layer without room.
-            if (results[i].reasons.count(Reason::NoRoom) > 0 && report.normal.count(Reason::NoRoom) == 0)
-                report.no_room = results[i].no_room;
-            report.no_room_thin = report.no_room_thin || results[i].no_room_thin;
-            report.no_room_ramp = report.no_room_ramp || results[i].no_room_ramp;
-            if (results[i].too_close.materials != 0) {
-                if (report.too_close_layers++ == 0)
-                    report.too_close_z = layers[i]->print_z;
-                report.too_close.add(results[i].too_close);
-                report.too_close_above_half = report.too_close_above_half ||
-                    results[i].too_close.above > layers[i]->height / 2. + EPSILON;
-            }
-            for (const Reason reason : results[i].reasons)
-                ++report.normal.try_emplace(reason, 0, layers[i]->print_z).first->second.first;
-            if (results[i].lined_up)
-                ++report.lined_up_layers;
-            if (results[i].strict_unmet)
-                ++report.strict_unmet_layers;
-            if (results[i].hole_join)
-                ++report.hole_join_layers;
-            if (!results[i].routes.empty())
-                ++report.routed_layers;
-            if (results[i].separate && report.separate_layers++ == 0)
-                report.separate_z = layers[i]->print_z;
-            if (results[i].other_side && report.other_side_layers++ == 0)
-                report.other_side_z = layers[i]->print_z;
-            if (results[i].touching) {
-                if (report.touching_layers++ == 0)
-                    report.touching_z = layers[i]->print_z;
-                report.touching_at.push_back(i);
-            }
-            const auto count_moved = [&](Report::MovedSteps &steps, const double mm) {
-                if (mm > 0.) {
-                    if (steps.layers++ == 0)
-                        steps.z = layers[i]->print_z;
-                    steps.mm = std::max(steps.mm, mm);
-                }
-            };
-            count_moved(report.moved_inner, results[i].moved.inner);
-            count_moved(report.moved_seam, results[i].moved.seam);
-            count_moved(report.moved_hole, results[i].moved.hole);
-            if (results[i].painted && report.painted_layers++ == 0)
-                report.painted_z = layers[i]->print_z;
+            for (const auto &[route, findings] : results[i].findings)
+                add_layer(m_reports[object][route], findings, *layers[i], i);
             m_halves.insert(results[i].halved.begin(), results[i].halved.end());
             m_unscarfed.insert(results[i].unscarfed.begin(), results[i].unscarfed.end());
             for (auto &[islands, order] : results[i].orders) {
@@ -1198,8 +1769,9 @@ void Planner::init(
             change_route_for_test(route);
 
     for (std::size_t i = 0; i < m_routes.size(); ++i)
-        for (const ExtrusionLoop *member : m_routes[i].members)
-            m_table.emplace(member, i);
+        for (const std::vector<const ExtrusionLoop *> *loops : {&m_routes[i].members, &m_routes[i].joined})
+            for (const ExtrusionLoop *loop : *loops)
+                m_table.emplace(loop, i);
 }
 
 const Route *Planner::find(const ExtrusionEntity *entity) const
@@ -1220,9 +1792,10 @@ void Planner::count_slowed(const ExtrusionEntity *entity) const
     if (found == m_table.end())
         return;
     const std::pair<const PrintObject *, std::size_t> &layer{m_route_layers[found->second]};
+    const ContinuousRoute route{m_routes[found->second].mode};
     const std::lock_guard<std::mutex> lock{m_mutex};
-    if (m_slowed.insert(layer).second)
-        ++m_reports.at(layer.first).slowed_layers;
+    if (m_slowed.insert({layer.first, layer.second, route}).second)
+        ++m_reports.at(layer.first).at(route).slowed_layers;
 }
 
 } // namespace Slic3r::GCode::Routes
