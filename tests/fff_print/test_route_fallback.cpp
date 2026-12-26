@@ -13,6 +13,7 @@
 #include <vector>
 
 #include "libslic3r/ClipperUtils.hpp"
+#include "libslic3r/GCode/RouteChoice.hpp"
 #include "libslic3r/GCode/RouteFallback.hpp"
 #include "libslic3r/Model.hpp"
 #include "libslic3r/Tesselate.hpp"
@@ -84,8 +85,11 @@ std::size_t layers_with(const Sliced &sliced, const Planner &planner, const Reas
     const auto report{planner.reports().find(&object_of(sliced))};
     if (report == planner.reports().end())
         return 0;
-    const auto found{report->second.normal.find(reason)};
-    return found == report->second.normal.end() ? 0 : found->second.first;
+    std::size_t result{0};
+    for (const auto &[route, of] : report->second)
+        if (const auto found{of.normal.find(reason)}; found != of.normal.end())
+            result += found->second.first;
+    return result;
 }
 
 void check_all_routed(const Sliced &sliced)
@@ -93,7 +97,7 @@ void check_all_routed(const Sliced &sliced)
     const Planned planned{sliced.print};
     const std::size_t layers{object_of(sliced).layers().size()};
     CHECK(routed_layers(sliced, planned.planner).size() == layers - 1);
-    const Report &report{planned.planner.reports().at(&object_of(sliced))};
+    const Report &report{only_report(planned.planner, &object_of(sliced))};
     CHECK(report.routed_layers == layers - 1);
     CHECK(report.normal.empty());
 }
@@ -104,7 +108,7 @@ void check_all_refused(const Sliced &sliced, const Reason reason)
     const Planned planned{sliced.print};
     const std::size_t layers{object_of(sliced).layers().size()};
     CHECK(routed_layers(sliced, planned.planner).empty());
-    const Report &report{planned.planner.reports().at(&object_of(sliced))};
+    const Report &report{only_report(planned.planner, &object_of(sliced))};
     CHECK(report.routed_layers == 0);
     CHECK(report.normal.size() == 1);
     CHECK(layers_with(sliced, planned.planner, reason) == layers - 1);
@@ -259,7 +263,8 @@ TEST_CASE("Routes fallback: what the whole object is refused for", "[Routes][Fal
 {
     const auto reasons = [](const Items &items) {
         const auto sliced{process(items, make_cylinder(10., 2.))};
-        return object_refusals(object_of(*sliced));
+        const PrintRegion &region{object_of(*sliced).printing_region(0)};
+        return setting_refusals(choice_from(region.config()), region, object_of(*sliced));
     };
     CHECK(reasons({}).empty());
     CHECK(reasons({{"seam_position", "nearest"}}).empty());

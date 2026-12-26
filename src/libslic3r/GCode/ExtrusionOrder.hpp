@@ -90,6 +90,8 @@ struct Perimeter {
     std::size_t wipe_offset;
     // Half height: a line may be printed as two halves, each a perimeter of its own here.
     Routes::Part part{Routes::Part::Whole};
+    // Its region, where that is not certain to be the one of the IslandExtrusions which hold it; else nullptr.
+    const PrintRegion *region{nullptr};
 };
 
 struct IslandExtrusions {

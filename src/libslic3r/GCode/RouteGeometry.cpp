@@ -927,6 +927,9 @@ void follow_scarf(Points &points, const Scarf &scarf, const std::size_t loop, co
                        scarf.flow(middle) * ring.attributes(scarf.from + middle).mm3_per_mm, scarf.z(x), loop,
                        ring.segment(scarf.from + middle), 1.},
             {x <= flat_from || x >= over_from, keep});
+        // A corner within the shortest segment before this place has taken it, with its height too: the piece
+        // behind the ramp would else climb the last micron and be as slow as the ramp.
+        points.samples.back().z = scarf.z(x);
     }
 }
 
@@ -1743,7 +1746,7 @@ SmoothPath to_smooth_path(
             return float(1. - (1. - z) * layer_height / attributes.height);
         };
         const Sample &previous{samples[i - 1]};
-        const Limit limit{sample.bend, sample.z > previous.z + ClimbTolerance};
+        const Limit limit{sample.bend, sample.z > previous.z + ClimbTolerance, sample.pickup};
         if (path.empty() || sample.loop != loop || attributes.width != path.back().path_attributes.width ||
             attributes.height != path.back().path_attributes.height ||
             (limits != nullptr && !(limit == limits->back()))) {

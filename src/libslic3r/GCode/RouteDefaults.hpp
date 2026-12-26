@@ -40,6 +40,25 @@ constexpr double NozzleFlatDiameter = 1.;
 constexpr double ClearanceMargin = 0.1;
 // D25, fraction of a full bead: every move inside a route stays an extrusion.
 constexpr double MinFlowFraction = 0.01;
+// STEP-52, the pick-up of a small loop (RoutePickup). mm: the loop is walked in steps of this length to find
+// where it runs beside a line.
+constexpr double PickupWalkStep = 0.05;
+// Times the mean spacing of the two: the nearest and farthest they are apart there.
+constexpr double PickupMinDistance = 0.8;
+constexpr double PickupMaxDistance = 1.25;
+// Radians: they run parallel to within this.
+constexpr double PickupAngle = PI / 9.;
+// mm: the stretch beside the line reaches this far past each end of the pick-up, and a pass is clean this far.
+constexpr double PickupMargin = 0.1;
+// mm: the step with which the pick-up slides along a stretch.
+constexpr double PickupSlide = 0.1;
+// mm of the line between two pick-ups.
+constexpr double PickupGap = 0.5;
+// Share of its own section by which that of a clean pass may differ.
+constexpr double PickupSectionTolerance = 0.001;
+// In spacings along the lines: how far the bead of a crossed step reaches from its position. The step slants at
+// about 45 degrees, so this is 1 / sqrt(2), with a little to spare.
+constexpr double PickupReach = 0.75;
 // Half height, mm on the external: space between two neighbouring crossings, so that they never touch
 // (CROSSING_GAP of the prototype).
 constexpr double CrossingGap = 0.1;
@@ -104,6 +123,10 @@ constexpr double LateStepLinks = 1.;
 // STEP-46, open question 3b, mm: the farthest the seam of an outer perimeter is moved for a path; a wall which would
 // need more has none. The plan sets no limit.
 constexpr double MaxSeamMove = std::numeric_limits<double>::infinity();
+
+// STEP-49, mm: regions of a layer hold equal lengths of a line within this; the later one, a modifier, wins
+// then. A region which holds less than this of the outer lines of a wall does not cover a part of it.
+constexpr double RegionLengthTie = 0.1;
 
 // Half height, STEP-47: how a line that is in no path is printed, a short wall and a left-over line alike.
 // IfNeeded: a line with a line of a path beside it, which is laid against it, in two halves of half the layer's

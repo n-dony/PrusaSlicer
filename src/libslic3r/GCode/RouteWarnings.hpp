@@ -27,12 +27,14 @@ struct WarningSettings
     bool spiral_vase{false};
     // STEP-47: how a line in no path is printed (Half height).
     UnjoinedLines unjoined{UnjoinedLinesPrinted};
+    // STEP-50: the object has walls of several routes, so the warning names its own.
+    bool name_route{false};
 };
 
 // The warning of one object; empty: there is nothing to say.
 std::string warning_text(const std::string &object_name, const Report &report, const WarningSettings &settings);
 
-// The warnings of all objects of `print` that have a route on, one per object at most. To be called
+// The warnings of all objects of `print` that have a route on, one per object and route at most. To be called
 // when the export has planned the last layer: it counts the layers it slows.
 std::vector<std::string> route_warnings(const Print &print, const Planner &planner);
 

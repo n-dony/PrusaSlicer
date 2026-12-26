@@ -11,6 +11,7 @@
 #include "libslic3r/CustomGCode.hpp"
 #include "libslic3r/Feature/FullSpectrum/VirtualExtruder.hpp"
 #include "libslic3r/GCode/ExtrusionProcessor.hpp"
+#include "libslic3r/GCode/RouteChoice.hpp"
 #include "libslic3r/GCode/RouteDefaults.hpp"
 #include "libslic3r/I18N.hpp"
 #include "libslic3r/Layer.hpp"
@@ -139,7 +140,9 @@ double speed_before_bends(const Wall &wall, const FullPrintConfig &config, const
 // D12: dynamic overhang speed would slow a loop by OverhangSlowdownTolerance of the route's speed or
 // more, or dynamic fan would raise its fan, for more than MaxOverhangLength in one stretch. A route does
 // neither.
-bool overhang_speed_or_fan_acts(const Wall &wall, const Layer &layer, const PrintRegion &region)
+bool overhang_speed_or_fan_acts(
+    const Wall &wall, const Layer &layer, const PrintRegion &region, const Wall &path
+)
 {
     const PrintConfig &print_config{layer.object()->print()->config()};
     const int extruder{region.config().perimeter_extruder.value - 1};
@@ -152,7 +155,7 @@ bool overhang_speed_or_fan_acts(const Wall &wall, const Layer &layer, const Prin
     config.apply(layer.object()->config(), true);
     config.apply(region.config(), true);
 
-    const double speed{speed_before_bends(wall, config, extruder)};
+    const double speed{speed_before_bends(path, config, extruder)};
     if (!(speed > 0.))
         return true; // nothing to compare with
     // What percentages of the overhang speeds are of. An automatic one is not known before the export:
@@ -191,16 +194,19 @@ bool overhang_speed_or_fan_acts(const Wall &wall, const Layer &layer, const Prin
     return false;
 }
 
-// The extruders which may print the perimeters of the object, 0-based.
-std::vector<unsigned int> perimeter_extruders(const Print &print, const PrintObject &object)
+// The extruders which may print the perimeters of the regions with a Half height, 0-based.
+std::vector<unsigned int> half_height_extruders(const Print &print, const PrintObject &object)
 {
     // A tool change of the custom G-code gives a layer another one.
     const std::vector<CustomGCode::Item> &custom{print.model().custom_gcode_per_print_z().gcodes};
-    if (std::any_of(custom.begin(), custom.end(),
-            [](const CustomGCode::Item &item) { return item.type == CustomGCode::ToolChange; }))
-        return print.extruders();
+    const bool switches{std::any_of(custom.begin(), custom.end(),
+        [](const CustomGCode::Item &item) { return item.type == CustomGCode::ToolChange; })};
     std::vector<unsigned int> extruders;
     for (const PrintRegion &region : object.all_regions()) {
+        if (!prints_half_heights(choice_from(region.config()).route))
+            continue;
+        if (switches)
+            return print.extruders();
         PrintRegionConfig of_perimeters{region.config()};
         of_perimeters.fill_density.value = 0.;
         of_perimeters.top_solid_layers.value = 0;
@@ -211,47 +217,52 @@ std::vector<unsigned int> perimeter_extruders(const Print &print, const PrintObj
     return extruders;
 }
 
-// The limits of the values, which validate() in PrintConfig.cpp holds too but does not see on an object.
-bool ramp_is_bad(const PrintObjectConfig &config)
+// The limits of the values, which validate() in PrintConfig.cpp holds too but does not see on an object, a
+// height range, a part or a modifier.
+bool ramp_is_bad(const WallChoice &choice)
 {
-    return prints_half_heights(config.continuous_route.value) && // only they have a ramp
-        !(config.continuous_route_ramp_length.value >= MinRampLength);
+    return prints_half_heights(choice.route) && !(choice.ramp >= MinRampLength); // only they have a ramp
 }
-bool link_is_bad(const PrintObjectConfig &config) { return !(config.continuous_route_link_length.value >= 1.); }
+bool link_is_bad(const WallChoice &choice) { return !(choice.link >= 1.); }
 bool percent_is_bad(const double value) { return !(value >= 0. && value <= 100.); }
-bool steepness_is_bad(const PrintObjectConfig &config)
+bool steepness_is_bad(const WallChoice &choice)
 {
-    const double steepness{config.continuous_route_steepness.value};
-    return !(steepness >= MinSigmoidSteepness && steepness <= MaxSigmoidSteepness);
+    return !(choice.steepness >= MinSigmoidSteepness && choice.steepness <= MaxSigmoidSteepness);
 }
 
 } // namespace
 
 std::string route_error(const Print &print, const PrintObject &object)
 {
-    const PrintObjectConfig &config{object.config()};
     // Spiral vase has no route.
-    if (config.continuous_route.value == ContinuousRoute::Off || print.config().spiral_vase.value)
+    if (print.config().spiral_vase.value)
         return {};
     const auto invalid = [](const std::string &label, const std::string &limits) {
         return Slic3r::format(_u8L("Invalid value for '%1%': %2%."), label, limits);
     };
-    if (link_is_bad(config))
-        return invalid(_u8L("Continuous route: link length"), _u8L("at least 1 mm"));
-    if (percent_is_bad(config.continuous_route_overlap.value))
-        return invalid(_u8L("Continuous route: overlap"), _u8L("0% to 100%"));
-    if (percent_is_bad(config.continuous_route_crossing_taper.value))
-        return invalid(_u8L("Continuous route: crossing taper"), _u8L("0% to 100%"));
-    if (steepness_is_bad(config))
-        return invalid(_u8L("Continuous route: curve steepness"), _u8L("6 to 20"));
-    if (ramp_is_bad(config))
-        return invalid(_u8L("Continuous route: ramp length"), _u8L("at least 1 mm"));
-    if (!(config.internal_seam_offset.value >= 0.))
-        return invalid(_u8L("Internal seam offset"), _u8L("0 or more"));
-    if (!prints_half_heights(config.continuous_route.value))
+    bool routed{false};
+    for (const PrintRegion &region : object.all_regions()) {
+        const WallChoice choice{choice_from(region.config())};
+        if (choice.route == ContinuousRoute::Off)
+            continue;
+        routed = true;
+        if (link_is_bad(choice))
+            return invalid(_u8L("Continuous route: link length"), _u8L("at least 1 mm"));
+        if (percent_is_bad(choice.overlap_percent))
+            return invalid(_u8L("Continuous route: overlap"), _u8L("0% to 100%"));
+        if (percent_is_bad(choice.taper_percent))
+            return invalid(_u8L("Continuous route: crossing taper"), _u8L("0% to 100%"));
+        if (steepness_is_bad(choice))
+            return invalid(_u8L("Continuous route: curve steepness"), _u8L("6 to 20"));
+        if (ramp_is_bad(choice))
+            return invalid(_u8L("Continuous route: ramp length"), _u8L("at least 1 mm"));
+    }
+    if (!routed)
         return {};
+    if (!(object.config().internal_seam_offset.value >= 0.))
+        return invalid(_u8L("Internal seam offset"), _u8L("0 or more"));
     // The flat is what keeps the lowered nozzle clear; it surrounds the opening.
-    for (const unsigned int extruder : perimeter_extruders(print, object)) {
+    for (const unsigned int extruder : half_height_extruders(print, object)) {
         const double flat{print.config().nozzle_flat_diameter.get_at(extruder)};
         const double nozzle{print.config().nozzle_diameter.get_at(extruder)};
         if (!(flat > nozzle + EPSILON))
@@ -272,25 +283,20 @@ void follow_single_nozzle(DynamicPrintConfig &config, const std::size_t extruder
         std::fill(flats->values.begin(), flats->values.end(), double(flats->values[extruder]));
 }
 
-std::vector<Reason> object_refusals(const PrintObject &object)
+std::vector<Reason> setting_refusals(const WallChoice &choice, const PrintRegion &holder, const PrintObject &object)
 {
-    const PrintObjectConfig &config{object.config()};
     std::vector<Reason> reasons;
-    if (link_is_bad(config) || percent_is_bad(config.continuous_route_overlap.value) || ramp_is_bad(config) ||
-        percent_is_bad(config.continuous_route_crossing_taper.value) || steepness_is_bad(config))
+    if (link_is_bad(choice) || percent_is_bad(choice.overlap_percent) || ramp_is_bad(choice) ||
+        percent_is_bad(choice.taper_percent) || steepness_is_bad(choice))
         reasons.push_back(Reason::BadValue);
-    // Both settings are those of a region, but the whole object is refused: combined loops are missing
-    // on some layers and doubled on others.
-    const auto combines = [](const PrintRegion &region) {
-        const PrintRegionConfig &of_region{region.config()};
-        return of_region.first_internal_perimeter_every_layers.value > 1 ||
-            of_region.second_internal_perimeter_every_layers.value > 1 ||
-            of_region.automatic_internal_perimeters_combination.value;
-    };
-    const auto regions{object.all_regions()};
-    if (std::any_of(regions.begin(), regions.end(), combines))
+    // Combined loops are missing on some layers and doubled on others. A group never crosses from one region
+    // into another.
+    const PrintRegionConfig &of_holder{holder.config()};
+    if (of_holder.first_internal_perimeter_every_layers.value > 1 ||
+        of_holder.second_internal_perimeter_every_layers.value > 1 ||
+        of_holder.automatic_internal_perimeters_combination.value)
         reasons.push_back(Reason::Combined);
-    if (config.external_perimeter_sublayers.value > 1)
+    if (object.config().external_perimeter_sublayers.value > 1)
         reasons.push_back(Reason::SubLayers);
     return reasons;
 }
@@ -309,7 +315,9 @@ std::optional<Reason> reason_of(
     return std::nullopt;
 }
 
-std::optional<Reason> wall_refusal(const Wall &wall, const Layer &layer, const PrintRegion &region)
+std::optional<Reason> wall_refusal(
+    const Wall &wall, const Layer &layer, const PrintRegion &region, const Wall *path
+)
 {
     // Those with a visible face: the reference external and, in a thin wall, the hole's.
     std::vector<const ExtrusionLoop *> externals{wall.loops.back()};
@@ -328,7 +336,7 @@ std::optional<Reason> wall_refusal(const Wall &wall, const Layer &layer, const P
         return Reason::Overhang;
 
     // D12.
-    if (overhang_speed_or_fan_acts(wall, layer, region))
+    if (overhang_speed_or_fan_acts(wall, layer, region, path != nullptr ? *path : wall))
         return Reason::Overhang;
     return std::nullopt;
 }

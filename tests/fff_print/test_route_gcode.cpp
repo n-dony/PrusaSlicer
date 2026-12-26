@@ -524,7 +524,7 @@ TEST_CASE("Routes G-code: the export counts the layers it slows", "[Routes][Gcod
 
         const PrintObject *object{sliced->print.objects().front()};
         const std::size_t layers{object->layers().size()};
-        const Report &report{generator.routes().reports().at(object)};
+        const Report &report{only_report(generator.routes(), object)};
         CHECK(report.routed_layers == layers - 1);
         CHECK(report.slowed_layers == (fast ? layers - 1 : 0));
     }
@@ -619,7 +619,7 @@ TEST_CASE("Routes planner: each slowed layer is counted once", "[Routes][Gcode]"
     const Planned planned{sliced->print};
     const PrintObject *object{sliced->print.objects().front()};
     const std::size_t layers{object->layers().size()};
-    const auto slowed = [&]() { return planned.planner.reports().at(object).slowed_layers; };
+    const auto slowed = [&]() { return only_report(planned.planner, object).slowed_layers; };
     const auto loop_of = [&](const std::size_t layer) {
         return route_of(sliced->print, planned.planner, layer)->members.front();
     };
@@ -1202,7 +1202,7 @@ std::unique_ptr<Sliced> slice_placed(
 
 const Report &report_of(const Planned &planned, const Sliced &sliced, const std::size_t object = 0)
 {
-    return planned.planner.reports().at(sliced.print.objects()[object]);
+    return only_report(planned.planner, sliced.print.objects()[object]);
 }
 
 std::size_t layers_of(const Sliced &sliced, const std::size_t object = 0)

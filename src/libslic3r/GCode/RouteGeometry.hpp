@@ -44,6 +44,8 @@ struct Sample
     // Set on the link onto the hole's external of Half height alone: the width (mm) to be written. The height of
     // the segment then follows from it and its section.
     std::optional<double> across;
+    // The segment ending here belongs to a pick-up (RoutePickup): a step of it or the small loop it takes along.
+    bool pickup{false};
 };
 
 // What limits the speed of one element of the path of a route besides the speed of the route (STEP-35).
@@ -52,7 +54,11 @@ struct Limit
     // mm, of its link or end bead; infinity: it is on neither.
     double bend{std::numeric_limits<double>::infinity()};
     bool climbs{false}; // on the ramp: Z rises
-    bool operator==(const Limit &other) const { return bend == other.bend && climbs == other.climbs; }
+    bool pickup{false}; // of a small loop which is taken along (RoutePickup), or a step to or from it
+    bool operator==(const Limit &other) const
+    {
+        return bend == other.bend && climbs == other.climbs && pickup == other.pickup;
+    }
 };
 
 struct Built

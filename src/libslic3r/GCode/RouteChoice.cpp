@@ -1,0 +1,147 @@
+#include "RouteChoice.hpp"
+
+#include <algorithm>
+
+#include "libslic3r/ClipperUtils.hpp"
+#include "libslic3r/ExtrusionEntityCollection.hpp"
+#include "libslic3r/GCode/RouteOrder.hpp"
+#include "libslic3r/Layer.hpp"
+#include "libslic3r/LayerRegion.hpp"
+#include "libslic3r/Print.hpp"
+
+namespace Slic3r::GCode::Routes {
+
+namespace {
+
+std::vector<const LayerRegion *> regions_with_slices(const Layer &layer)
+{
+    std::vector<const LayerRegion *> result;
+    for (const LayerRegion *region : layer.regions())
+        if (!region->slices().empty())
+            result.push_back(region);
+    return result;
+}
+
+// The external lines of an island, closed or open. An overhang has no external role, but its index.
+std::vector<const ExtrusionEntity *> external_lines(const ExtrusionEntityCollection &island)
+{
+    std::vector<const ExtrusionEntity *> result;
+    for (const ExtrusionEntity *line : island.entities) {
+        const std::vector<const ExtrusionPath *> paths{paths_of(*line)};
+        if (std::any_of(paths.begin(), paths.end(), [](const ExtrusionPath *path) {
+                return path->role().is_external() || path->attributes().perimeter_index == std::uint16_t{0};
+            }))
+            result.push_back(line);
+    }
+    return result;
+}
+
+// The length of the lines inside the slices of the region, mm.
+double length_in(const LayerRegion &region, const std::vector<const ExtrusionEntity *> &lines)
+{
+    const Polygons slices{to_polygons(region.slices().surfaces)};
+    double length{0.};
+    for (const ExtrusionEntity *line : lines)
+        for (const ExtrusionPath *path : paths_of(*line))
+            for (const Polyline &piece : intersection_pl(path->polyline, slices))
+                length += unscaled(piece.length());
+    return length;
+}
+
+} // namespace
+
+WallChoice choice_from(const PrintRegionConfig &config)
+{
+    return {
+        config.continuous_route.value,
+        config.continuous_route_protection.value,
+        config.continuous_route_link_length.value,
+        config.continuous_route_overlap.value,
+        config.continuous_route_ramp_length.value,
+        config.continuous_route_crossing_taper.value,
+        config.continuous_route_steepness.value,
+    };
+}
+
+bool any_route(const PrintObject &object)
+{
+    const auto regions{object.all_regions()};
+    return std::any_of(regions.begin(), regions.end(), [](const PrintRegion &region) {
+        return region.config().continuous_route.value != ContinuousRoute::Off;
+    });
+}
+
+bool any_half_height(const PrintObject &object)
+{
+    const auto regions{object.all_regions()};
+    return std::any_of(regions.begin(), regions.end(),
+        [](const PrintRegion &region) { return prints_half_heights(region.config().continuous_route.value); });
+}
+
+const PrintRegion &deciding_region(
+    const Layer &layer, const LayerRegion &holder, const std::vector<const ExtrusionEntity *> &lines
+)
+{
+    const std::vector<const LayerRegion *> regions{regions_with_slices(layer)};
+    if (regions.size() < 2 || lines.empty())
+        return holder.region();
+    // Nearly always all regions have equal values: nothing is measured then.
+    const PrintRegionConfig &first{regions.front()->region().config()};
+    if (std::all_of(std::next(regions.begin()), regions.end(), [&first](const LayerRegion *region) {
+            const PrintRegionConfig &config{region->region().config()};
+            return choice_from(config) == choice_from(first) &&
+                config.continuous_route_small_loops.value == first.continuous_route_small_loops.value;
+        }))
+        return holder.region();
+
+    std::vector<double> lengths;
+    for (const LayerRegion *region : regions)
+        lengths.push_back(length_in(*region, lines));
+    const double longest{*std::max_element(lengths.begin(), lengths.end())};
+    if (longest > 0.)
+        for (std::size_t i = regions.size(); i-- > 0;)
+            if (lengths[i] > longest - RegionLengthTie)
+                return regions[i]->region();
+    return holder.region();
+}
+
+WallChoice choice_of(const Layer &layer, const LayerRegion &holder, const ExtrusionEntityCollection &island)
+{
+    return choice_from(deciding_region(layer, holder, external_lines(island)).config());
+}
+
+std::optional<WallChoice> smaller_part_choice(
+    const Layer &layer, const ExtrusionEntityCollection &island, const WallChoice &chosen
+)
+{
+    const std::vector<const LayerRegion *> regions{regions_with_slices(layer)};
+    const auto differs = [&chosen](const WallChoice &other) {
+        return other != chosen && (other.route != ContinuousRoute::Off || chosen.route != ContinuousRoute::Off);
+    };
+    // Nothing is measured where no region differs, which is nearly always.
+    if (std::none_of(regions.begin(), regions.end(), [&differs](const LayerRegion *region) {
+            return differs(choice_from(region->region().config()));
+        }))
+        return std::nullopt;
+
+    const std::vector<const ExtrusionEntity *> lines{external_lines(island)};
+    std::optional<WallChoice> result;
+    double most{RegionLengthTie};
+    for (const LayerRegion *region : regions) {
+        const WallChoice other{choice_from(region->region().config())};
+        if (!differs(other))
+            continue;
+        if (const double length{length_in(*region, lines)}; length > most) {
+            most = length;
+            result = other;
+        }
+    }
+    return result;
+}
+
+RouteSmallLoops small_loops_of(const Layer &layer, const LayerRegion &holder, const ExtrusionEntity &line)
+{
+    return deciding_region(layer, holder, {&line}).config().continuous_route_small_loops.value;
+}
+
+} // namespace Slic3r::GCode::Routes

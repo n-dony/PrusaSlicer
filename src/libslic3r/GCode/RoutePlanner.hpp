@@ -8,6 +8,7 @@
 #include <mutex>
 #include <optional>
 #include <set>
+#include <tuple>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
@@ -45,6 +46,18 @@ struct Route
     // As Wall::all_round: the members in front of these are beside their neighbour where the path steps only.
     std::size_t all_round{};
     Moved moved{}; // STEP-46: what of its steps is not at its place
+    ContinuousRoute mode{ContinuousRoute::Off}; // of the island it is in (STEP-49)
+    // STEP-54: the small loops the path takes along. They are no members of the wall: they decide neither its speed
+    // nor what is beside it, and like the members they print nothing of their own.
+    std::vector<const ExtrusionLoop *> joined{};
+};
+
+// Why a small loop which was to be joined to a path is not (STEP-55).
+enum class LoopIssue {
+    NotBeside,       // no inner line of a path is beside it, or lines of two paths are, or it has no path at all
+    NoStraightPiece, // nowhere is it beside the line for long enough
+    StepInTheWay,    // a step of the path, its start or end, or another small loop is there
+    Overhang,        // a bridge, an overhang, another height, or dynamic overhang speed or fan
 };
 
 // A wall without room for its links and joints (Reason::NoRoom): the length of its outer perimeter and the
@@ -54,8 +67,8 @@ struct NoRoomWall
     double length, needed;
 };
 
-// What the planner and the export counted in one object. The warnings of STEP-18 (RouteWarnings) read
-// it; Planner fills it.
+// What the planner and the export counted in one object, of the islands which take one route (STEP-50). The
+// warnings of STEP-18 (RouteWarnings) read it; Planner fills it.
 struct Report
 {
     // Layers and first z of each reason.
@@ -108,7 +121,28 @@ struct Report
     std::optional<NoRoomWall> no_room;
     bool no_room_thin{};
     bool no_room_ramp{};
+    // STEP-50: layers with a wall of which a modifier or a part with another continuous route covers only the
+    // smaller part, and the first z of them.
+    std::size_t covered_layers{};
+    double covered_z{};
+    // STEP-55: the small loops which were to be joined to a path and were not, by the reason: layers, the first z
+    // of them and loops; and how many were joined.
+    struct UnjoinedLoops
+    {
+        std::size_t layers{};
+        double z{};
+        std::size_t loops{};
+    };
+    std::map<LoopIssue, UnjoinedLoops> unjoined;
+    std::size_t joined_loops{};
+    // Both Half heights: layers on which walls are printed as usual because an area printed with another extruder
+    // comes too close to their lowered moves: which of the two is finished first cannot be told. And the first z.
+    std::size_t other_extruder_layers{};
+    double other_extruder_z{};
 };
+
+// The reports of one object, by route: an object with height ranges or modifiers can have several.
+using Reports = std::map<ContinuousRoute, Report>;
 
 class Planner
 {
@@ -125,16 +159,16 @@ public:
     const Route *find(const ExtrusionEntity *entity) const; // nullptr: not part of a route
     // The order in which the lines of this island are printed (STEP-41); nullptr: that of the island. Islands
     // which come close to each other where the nozzle is lowered share one order, the same vector: it is to be
-    // printed once, at the first of them.
+    // printed once, at the first of them. Also asked of a fill of an area without perimeters.
     const std::vector<PrintedLine> *order_of(const ExtrusionEntityCollection *island) const;
     // Whether this line is printed as two halves, one before and one after the paths of its island.
     bool in_halves(const ExtrusionEntity *entity) const { return m_halves.count(entity) > 0; }
-    // Whether this line must not start with a scarf, which begins below the layer: a line in halves, and an outer
-    // one of a wall which gave up its path, printed beside the finished path of another.
+    // Whether this line must not start with a scarf, which begins below the layer: a line in halves, an outer one of
+    // a wall which gave up its path, and any line whose scarf would run beside a finished path or line in halves.
     bool takes_no_scarf(const ExtrusionEntity *entity) const { return in_halves(entity) || m_unscarfed.count(entity) > 0; }
-    const std::map<const PrintObject *, Report> &reports() const { return m_reports; }
-    // Counts the layer of the route of `entity` in slowed_layers of its object (D27): each layer once,
-    // however often it is called. Thread-safe against other calls of itself; reports() is to be read
+    const std::map<const PrintObject *, Reports> &reports() const { return m_reports; }
+    // Counts the layer of the route of `entity` in slowed_layers of its object and route (D27): each layer
+    // once, however often it is called. Thread-safe against other calls of itself; reports() is to be read
     // when the export is done.
     void count_slowed(const ExtrusionEntity *entity) const;
     // For tests only: when set, init() calls it for each route it planned, so that a test can export a
@@ -146,16 +180,16 @@ public:
 private:
     std::vector<Route> m_routes;
     std::unordered_map<const ExtrusionEntity *, std::size_t> m_table; // loop -> its route in m_routes
-    // Of both Half heights: the islands whose lines are printed in another order, the lines in halves, and the
-    // outer lines of walls which gave up their path.
+    // Of both Half heights: the islands whose lines are printed in another order, or the fills of an area without
+    // perimeters which wait for one, the lines in halves, and those which take no scarf.
     std::unordered_map<const ExtrusionEntityCollection *, std::shared_ptr<const std::vector<PrintedLine>>> m_orders;
     std::unordered_set<const ExtrusionEntity *> m_halves;
     std::unordered_set<const ExtrusionEntity *> m_unscarfed;
     // Object and layer index of each route of m_routes.
     std::vector<std::pair<const PrintObject *, std::size_t>> m_route_layers;
     // What count_slowed() writes: the layers counted so far, and m_reports.
-    mutable std::set<std::pair<const PrintObject *, std::size_t>> m_slowed;
-    mutable std::map<const PrintObject *, Report> m_reports;
+    mutable std::set<std::tuple<const PrintObject *, std::size_t, ContinuousRoute>> m_slowed;
+    mutable std::map<const PrintObject *, Reports> m_reports;
     mutable std::mutex m_mutex;
 };
 

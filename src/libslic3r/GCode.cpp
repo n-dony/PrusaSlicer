@@ -3812,8 +3812,14 @@ std::string GCodeGenerator::extrude_perimeters(
             a.smooth_path.back().path_attributes.role == b.smooth_path.front().path_attributes.role;
     };
 
+    const PrintRegion *applied{&region};
     for (std::size_t index = 0; index < perimeters.size(); ++index) {
         const GCode::ExtrusionOrder::Perimeter &perimeter{perimeters[index]};
+        // Lines of several regions can share one order (Half height).
+        if (perimeter.region != nullptr && perimeter.region != applied) {
+            applied = perimeter.region;
+            m_config.apply(applied->config());
+        }
         // Skip pass_index==0 perimeters — already printed in the bridge foundation pre-pass.
         if (!perimeter.smooth_path.empty()
                 && perimeter.smooth_path.front().path_attributes.pass_index.has_value()
@@ -3830,10 +3836,11 @@ std::string GCodeGenerator::extrude_perimeters(
             // A route ends at the height of its layer. Should one not, the head must not wipe or travel
             // from below it.
             gcode += m_writer.travel_to_z(m_last_layer_z, "back to the height of the layer");
-            for (const ExtrusionLoop *member : route->members)
-                this->m_travel_obstacle_tracker.mark_extruded(
-                    member, print_instance.object_layer_to_print_id, print_instance.instance_id
-                );
+            for (const std::vector<const ExtrusionLoop *> *loops : {&route->members, &route->joined})
+                for (const ExtrusionLoop *loop : *loops)
+                    this->m_travel_obstacle_tracker.mark_extruded(
+                        loop, print_instance.object_layer_to_print_id, print_instance.instance_id
+                    );
             continue;
         }
         double speed{-1};
@@ -4146,7 +4153,20 @@ GCodeGenerator::RouteMotion GCodeGenerator::route_motion(const GCode::Routes::Ro
             speeds[i] = std::min(speeds[i], std::sqrt(bend_acceleration * limit.bend)); // no link: infinite
         if (limit.climbs && jerk > 0)
             speeds[i] = std::min(speeds[i], jerk / route.steepest_rise);
-        slowed = slowed || speeds[i] < speed;
+        // A pick-up of a small loop is slowed at its steps: no longer link and no lower steepness would help there.
+        slowed = slowed || (!limit.pickup && speeds[i] < speed);
+    }
+    // The section of a move is that of its element times its flow, which is above 1 on the steps of a small loop
+    // which is narrower than the line beside it. A small loop limits the speed of the route by nothing else.
+    for (std::size_t i = 0; i < route.path.size(); ++i) {
+        const GCode::SmoothPathElement &element{route.path[i]};
+        float flow{0.f};
+        for (std::size_t k = 1; k < element.path.size(); ++k)
+            flow = std::max(flow, element.path[k].e_fraction);
+        ExtrusionAttributes largest{element.path_attributes};
+        largest.mm3_per_mm *= flow;
+        if (largest.mm3_per_mm > 0.)
+            speeds[i] = cap_speed(speeds[i], m_config, m_writer.extruder()->id(), largest);
     }
 
     return {std::move(speeds), sent};

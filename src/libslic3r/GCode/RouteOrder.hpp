@@ -7,6 +7,10 @@
 #include "libslic3r/ExtrusionEntity.hpp"
 #include "libslic3r/GCode/SmoothPath.hpp"
 
+namespace Slic3r {
+class PrintRegion;
+} // namespace Slic3r
+
 // Continuous routes, both Half heights (STEP-39): the order in which the lines of an island are printed, so
 // that nothing of a wall stands at the full height of the layer before a lowered move of that wall, and no path
 // runs low beside a finished one.
@@ -19,6 +23,9 @@ struct PrintedLine
 {
     const ExtrusionEntity *entity;
     Part part;
+    // The region whose settings the line is printed with: an order can hold the lines of several. nullptr: that of
+    // the island which is being printed.
+    const PrintRegion *region{nullptr};
 };
 
 // The paths of a line of an island, closed or open; none of what is no line.

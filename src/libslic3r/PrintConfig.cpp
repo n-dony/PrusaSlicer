@@ -256,6 +256,15 @@ static const t_config_enum_values s_keys_map_RouteProtection {
 };
 CONFIG_OPTION_ENUM_DEFINE_STATIC_MAPS(RouteProtection)
 
+static const t_config_enum_values s_keys_map_RouteSmallLoops {
+    { "after",          int(RouteSmallLoops::After)        },
+    { "u_turn",         int(RouteSmallLoops::UTurn)        },
+    { "crossing",       int(RouteSmallLoops::Crossing)     },
+    { "crossing_half",  int(RouteSmallLoops::CrossingHalf) },
+    { "halves",         int(RouteSmallLoops::Halves)       }
+};
+CONFIG_OPTION_ENUM_DEFINE_STATIC_MAPS(RouteSmallLoops)
+
 static const t_config_enum_values s_keys_map_ScarfSeamPlacement {
     { "nowhere",        static_cast<int>(ScarfSeamPlacement::nowhere) },
     { "contours",       static_cast<int>(ScarfSeamPlacement::countours) },
@@ -3495,7 +3504,8 @@ void PrintConfigDef::init_fff_params()
                      "half just behind the ramp. Perimeters have to run side by side only where the path changes from "
                      "one to the other. A perimeter which is not in the path is printed on its own: one with a perimeter "
                      "of a path beside it in two halves, before and after the path, any other once, at the full height, "
-                     "after the lowered moves; so is a small loop with no room inside it, like infill. On a thin wall with two visible sides, the hole's external perimeter "
+                     "after the lowered moves; so is a small loop with no room inside it, like infill, unless 'Continuous "
+                     "route: small loops' says otherwise. On a thin wall with two visible sides, the hole's external perimeter "
                      "comes last, in one pass of full height, and the path ends on it; it goes onto it beside the other "
                      "joins at the outer seam, whatever 'Internal seam offset: holes' says, and no two of its joins "
                      "cross. The 'Internal seam offset' places no join of Half height.\n"
@@ -3539,7 +3549,10 @@ void PrintConfigDef::init_fff_params()
                      "links, where it changes perimeter, and of the narrowed beads at its start and end, where it "
                      "has them, and, in both Half heights, on the ramp, which stays within the Z jerk of the "
                      "printer; acceleration and temperature offset are those of the external perimeter. Scarf "
-                     "seams are not used. A route is written without arcs, even with arc fitting on.");
+                     "seams are not used. A route is written without arcs, even with arc fitting on.\n"
+                     "Can be set for a height range, a part or a modifier: Off prints the walls there normally. A wall "
+                     "has one method: where a modifier or a part covers only a piece of it, the setting of the larger "
+                     "piece of its outer line is used. The internal seam offset is one for the whole object.");
     def->set_enum<ContinuousRoute>({
         { "off",            L("Off") },
         { "half_loops",     L("Half loops") },
@@ -3549,6 +3562,30 @@ void PrintConfigDef::init_fff_params()
     });
     def->mode = comAdvanced;
     def->set_default_value(new ConfigOptionEnum<ContinuousRoute>(ContinuousRoute::Off));
+
+    def = this->add("continuous_route_small_loops", coEnum);
+    def->label = L("Continuous route: small loops");
+    def->category = L("Layers and Perimeters");
+    def->tooltip = L("A small loop is a closed inner line with no room inside it, for example in the head of a fin.\n"
+                     "After the wall: one pass at full height, after the wall.\n"
+                     "U-turn: joined; the path of the inner line beside it takes it along by two steps side by side.\n"
+                     "Crossing: joined with two crossed steps; the second one pauses its flow where they cross.\n"
+                     "Crossing 50%: joined with the same two crossed steps; where they cross, each gives half of its "
+                     "flow.\n"
+                     "Two halves: the loop's own line, the lower half before the path, the upper half after it. Only "
+                     "with a Half height; else the loop is printed as usual.\n"
+                     "A loop which cannot be joined is printed once, after the wall, and a warning says so. Open lines "
+                     "cannot be joined.\n"
+                     "Without a Half height nothing is lowered: a loop which is not joined is printed as usual.");
+    def->set_enum<RouteSmallLoops>({
+        { "after",          L("After the wall") },
+        { "u_turn",         L("U-turn") },
+        { "crossing",       L("Crossing") },
+        { "crossing_half",  L("Crossing 50%") },
+        { "halves",         L("Two halves") }
+    });
+    def->mode = comAdvanced;
+    def->set_default_value(new ConfigOptionEnum<RouteSmallLoops>(RouteSmallLoops::After));
 
     def = this->add("continuous_route_protection", coEnum);
     def->label = L("Continuous route: joint protection");
@@ -3576,7 +3613,7 @@ void PrintConfigDef::init_fff_params()
     def->category = L("Layers and Perimeters");
     def->tooltip = L("Length over which the path moves from one perimeter to the next. Short links make tighter bends, "
                      "which are printed slower; the rest of the route keeps its speed. At least 1 mm. A wall without "
-                     "room for its links is printed normally.");
+                     "room for its links is printed normally. In a height range, add it there to change it.");
     def->sidetext = L("mm");
     def->min = 1;
     def->mode = comAdvanced;
@@ -3603,7 +3640,7 @@ void PrintConfigDef::init_fff_params()
     def->tooltip = L("Both Half heights only: length of the straight ramp on which the nozzle rises to the full "
                      "layer height while extruding. At least 1 mm. A short ramp is printed slower, so that the "
                      "nozzle rises no faster than the Z jerk of the printer allows; the rest of the route keeps its "
-                     "speed.");
+                     "speed. In a height range, add it there to change it.");
     def->sidetext = L("mm");
     def->min = GCode::Routes::MinRampLength;
     def->mode = comAdvanced;
@@ -3627,7 +3664,7 @@ void PrintConfigDef::init_fff_params()
     def->tooltip = L("How sharply the S-shaped curve takes the path from one perimeter to the next. A lower value is a "
                      "gentler bend: the links are printed faster and leave slightly more of a dent at the outer seam. "
                      "A higher value is a sharper bend: slower links and slightly less dent. From 6 to 20; the default "
-                     "is 12.");
+                     "is 12. In a height range, add it there to change it.");
     def->min = GCode::Routes::MinSigmoidSteepness;
     def->max = GCode::Routes::MaxSigmoidSteepness;
     def->mode = comAdvanced;
