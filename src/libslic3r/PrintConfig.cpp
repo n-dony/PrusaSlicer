@@ -3522,9 +3522,10 @@ void PrintConfigDef::init_fff_params()
                      "Both Half heights check the space around the wall. Where support, skirt, brim, the wipe tower, "
                      "gap fill, infill, other walls or other objects come closer to the lowered nozzle than half the "
                      "nozzle flat diameter, half their line width and 0.1 mm, the route is kept and a warning says what, "
-                     "on how many layers and the smallest gap to the nozzle flat; the nozzle may brush it by at most "
-                     "half a layer. What custom G-code "
-                     "extrudes is not checked.\n"
+                     "on how many layers and the smallest gap to the nozzle flat. The nozzle may brush it by at most "
+                     "half a layer; with 'Complete individual objects' another object can stand higher than that, and "
+                     "the warning then says how much higher than the nozzle it stands. What custom G-code extrudes is "
+                     "not checked.\n"
                      "Gap fill and open perimeters are printed as usual, outside the route. A warning gives the reason "
                      "when a wall is printed normally; the first layer and single perimeters are not reported.\n"
                      "A route runs at the lowest of its perimeter speeds. It is slowed only for the bends of its "
@@ -6758,8 +6759,9 @@ std::string validate(const FullPrintConfig &cfg)
             // Do not check nil values
             continue;
         }
-        // The minimum of its field holds for the Half heights only, which is checked above.
-        if (opt_key == "continuous_route_ramp_length")
+        // The minimum of these two fields holds for the Half heights only: the ramp length is checked above, and
+        // the nozzle flat, which must be above 0 for all, against the nozzle by Print::validate().
+        if (opt_key == "continuous_route_ramp_length" || opt_key == "nozzle_flat_diameter")
             continue;
 
         bool out_of_range = false;

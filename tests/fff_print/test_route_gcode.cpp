@@ -1027,6 +1027,50 @@ void check_clear_of_material(const Sliced &sliced)
     CHECK(lowered > 0);
 }
 
+// How far the highest bead beside a lowered move stands above its nozzle, mm, read from the G-code: of the beads
+// of other extrusions within the clearance of D24, those printed before it or at its height or below (the order in
+// a layer does not count). 0: there is none.
+double height_beside_lowered(const Sliced &sliced)
+{
+    const std::vector<Move> moves{extrusions_of(sliced.gcode)};
+    double height{0.};
+    for (std::size_t i = 0; i < moves.size(); ++i) {
+        const Move &low{moves[i]};
+        const double nozzle{std::min(low.z_from, low.z_to)};
+        if (low.layer < 1 || nozzle > low.layer_z - ZTolerance)
+            continue;
+        const int steps{std::max(1, int(std::ceil((low.to - low.from).norm() / 0.1)))};
+        for (std::size_t j = 0; j < moves.size(); ++j) {
+            const Move &other{moves[j]};
+            const double above{std::max(other.z_from, other.z_to) - nozzle};
+            if (above <= height + ZTolerance || other.run == low.run ||
+                (j > i && other.layer_z > low.layer_z + ZTolerance))
+                continue;
+            const double needed{flat_of(sliced) / 2. + other.width / 2. + ClearanceMargin - 0.005};
+            for (int step = 0; step <= steps; ++step)
+                if (distance_to_segment(low.from + (low.to - low.from) * (double(step) / steps), other.from,
+                        other.to) < needed) {
+                    height = above;
+                    break;
+                }
+        }
+    }
+    return height;
+}
+
+// The promise of the warning, read from the G-code: no route goes further down than half a layer, and nothing
+// printed before a lowered move stands higher above it than that.
+void check_half_a_layer(const Sliced &sliced)
+{
+    const double half{sliced.config.opt_float("layer_height") / 2.};
+    for (const Move &move : extrusions_of(sliced.gcode))
+        if (move.layer >= 1)
+            REQUIRE(std::min(move.z_from, move.z_to) >= move.layer_z - half - ZTolerance);
+    const double height{height_beside_lowered(sliced)};
+    CHECK(height > 0.);
+    CHECK(height <= half + ZTolerance);
+}
+
 // Each route of the G-code: half beads at z - h/2 first, a ramp of full height elements up to z, the
 // external at z, half beads at z last. The ";HEIGHT:" tags are right all along.
 // `thin`: a thin wall, whose hole's external is printed at full height, in half_height_half_loops on the way
@@ -1253,6 +1297,7 @@ void check_warned(const Sliced &sliced, const std::vector<std::string> &what, co
     CHECK(report.normal.empty());
     CHECK(report.routed_layers == layers_of(sliced, object) - 1);
     CHECK_FALSE(never_low(sliced));
+    check_half_a_layer(sliced);
     const std::string warning{warnings_of(sliced)};
     INFO(warning);
     CHECK(mentions(warning, "The route is kept although finished material is too close for the lowered nozzle on "));
@@ -1484,6 +1529,23 @@ TEST_CASE("Routes G-code: Half height beside finished material", "[Routes][Gcode
         // The gap told is that of the G-code.
         CHECK(told_gap(warnings_of(*sliced)) == Approx(gap_between_halves(*sliced, 90.175)).margin(0.012));
     }
+    SECTION("one object after the other: the finished neighbour stands higher than half a layer") {
+        // The second one is in front: its ramp, at the back, passes beside the first, which is 2 mm high.
+        const auto sliced{slice_placed(configured(with(rear, {{"complete_objects", "1"}})),
+            {cylinder(), cylinder()}, {{{100., 100.35}}, {{100., 80.}}})};
+        const std::string warning{warnings_of(*sliced)};
+        INFO(warning);
+        CHECK(mentions(warning, "another object or copy"));
+        CHECK_FALSE(mentions(warning, "half a layer"));
+        // The height told is that of the G-code: the first route is at 0.4 mm.
+        const double height{height_beside_lowered(*sliced)};
+        CHECK(height > 1.6 - ZTolerance);
+        const std::string words{" It stands up to "};
+        const std::size_t at{warning.find(words)};
+        REQUIRE(at != std::string::npos);
+        CHECK(std::stod(warning.substr(at + words.size())) == Approx(height).margin(0.012));
+        CHECK(mentions(warning, " mm higher than the nozzle. The gap is reckoned from 'Nozzle flat diameter'."));
+    }
     SECTION("two objects, the other one normal and with thinner layers") {
         const auto sliced{slice_placed(configured(rear), {cylinder(), cylinder()},
             {{{100., 80.}}, {{100., 100.35}}}, [](Model &model) {
@@ -1529,6 +1591,7 @@ TEST_CASE("Routes G-code: Half height beside finished material", "[Routes][Gcode
             " layer(s), first at height 0.8 mm: support. The nozzle flat overlaps it by "));
         CHECK(mentions(warning, " The nozzle may brush it by at most half a layer."));
         check_head_heights(*sliced);
+        check_half_a_layer(*sliced);
 
         const auto away{slice_mesh(configured(with(rear, with(support,
             {{"support_material_xy_spacing", "2"}}))), mushroom())};

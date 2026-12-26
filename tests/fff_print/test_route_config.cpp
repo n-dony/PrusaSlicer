@@ -326,7 +326,8 @@ TEST_CASE("Nozzle flat diameter is validated", "[Routes][Config]")
         INFO(value << ": " << message);
         CHECK(Test::contains(message, "--nozzle-flat-diameter"));
     }
-    for (const std::string value : {"0.4", "1", "1.5,1"}) {
+    // Below the minimum of the field too: with routes off nothing reads the flat.
+    for (const std::string value : {"0.05", "0.4", "1", "1.5,1"}) {
         const std::string message = validation_message("nozzle_flat_diameter", value);
         INFO(value << ": " << message);
         CHECK(message.empty());

@@ -67,6 +67,9 @@ struct Report
     std::size_t too_close_layers{};
     double too_close_z{};
     TooClose too_close;
+    // On some layer it stands more than half that layer above the nozzle: only what is finished when one object
+    // is printed after the other does.
+    bool too_close_above_half{};
     // Of the walls without room: one on the first such layer, nothing where its plan had room and its geometry
     // had not; whether a thin wall was among them, and whether a shorter ramp would make room.
     std::optional<NoRoomWall> no_room;

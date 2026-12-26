@@ -113,7 +113,8 @@ TooClose too_close(
                 continue;
             const double distance{segment_distance(segment.from, segment.to, line.from, line.to)};
             if (distance < clearance(nozzle_flat_diameter, line.width))
-                result.add({materials_of(line.material), distance - nozzle_flat_diameter / 2. - line.width / 2.});
+                result.add({materials_of(line.material), distance - nozzle_flat_diameter / 2. - line.width / 2.,
+                    line.top_z - segment.nozzle_z});
         }
     }
     return result;

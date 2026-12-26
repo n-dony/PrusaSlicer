@@ -49,11 +49,14 @@ struct TooClose
     // mm, the smallest gap between the flat of the nozzle and a bead of these: the distance of the centre lines
     // less half the flat and half the width; negative: they overlap. Infinity: not known.
     double gap{std::numeric_limits<double>::infinity()};
+    // mm, how far the highest of these stands above a nozzle it is too close to; 0: not known.
+    double above{0.};
 
     void add(const TooClose &other)
     {
         materials |= other.materials;
         gap = std::min(gap, other.gap);
+        above = std::max(above, other.above);
     }
 };
 
