@@ -333,7 +333,9 @@ private:
         const std::string_view description,
         const double speed,
         const std::size_t wipe_offset = 0,
-        const std::optional<RouteMotion> &route = std::nullopt
+        const std::optional<RouteMotion> &route = std::nullopt,
+        const bool lower_half_start = false, // the head is taken down at its start
+        const bool half = false              // one of the two halves of a line
     );
     std::string extrude_skirt(
         GCode::SmoothPath smooth_path, const ExtrusionFlow &extrusion_flow_override
@@ -585,6 +587,12 @@ private:
         std::optional<RouteMotion> route{};
         // The first element of a route: the head goes to the start height of its path before it extrudes.
         bool route_start{false};
+        // The lower half of a line, or of the first of those which join end to end (STEP-41): the same, and the
+        // travel to it stays at the height of the layer. The line keeps its own speed, acceleration,
+        // temperature and cooling tag.
+        bool lower_half_start{false};
+        // The extrusion lays half the section of its line, as one of two halves of it.
+        bool half_line{false};
     };
 
     // The speed of an extrusion of this role for which the caller gives none, mm/s; 0: automatic.

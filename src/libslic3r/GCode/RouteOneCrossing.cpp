@@ -55,7 +55,7 @@ PlanResult one_crossing(const Request &request)
         return std::min(way, length - way) >= overlap / 2. + half(joint) + half(plain) - tolerance;
     };
     const double overlap{joint_overlap(external, beside)};
-    const double hole{thin ? hole_joint_place(request) : 0.};
+    const double hole{thin ? wrap(hole_joint_place(request) + request.move(0)) : 0.};
     const double hole_overlap{thin ? joint_overlap(0, 1) : 0.};
     if (!has_room(0., overlap, beside, beside - 1) || (thin && !has_room(hole, hole_overlap, 0, 1)))
         return {std::nullopt, Refusal::NoRoom};

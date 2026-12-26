@@ -18,6 +18,10 @@ struct Link
     std::size_t from, to;
     LinkKind kind;
     Level level_after{Level::Full};
+    // STEP-46, Half height: mm along the outer one of its two loops, from the place of the neighbouring step nearer
+    // the external; 0 or below in the lower half, 0 or above in the upper one. Of the step off the external: how
+    // much later than the ramp behind the step onto it.
+    double slide{0.};
 };
 
 struct Plan
@@ -55,6 +59,10 @@ struct Request
     double offset; // mm on the external
     Shape shape;
     std::optional<ThinWall> thin{}; // set: lengths[0] is the hole's external
+    // STEP-46: mm of the wall coordinate added to the place of the crossing or parallel link between loops i and
+    // i + 1, and at i = 0 of a thin wall to that of the hole's joint. Empty: nothing is moved.
+    std::vector<double> moves{};
+    double move(const std::size_t inner) const { return inner < moves.size() ? moves[inner] : 0.; }
 };
 
 // Whether half_loops(), one_crossing() or half_height_half_loops() put something at request.offset: a

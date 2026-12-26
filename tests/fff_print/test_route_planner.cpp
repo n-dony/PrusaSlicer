@@ -628,14 +628,17 @@ std::size_t check_thin_routes(const Print &print, const Planned &planned)
                 CHECK_FALSE(planned.planner.reports().at(&object).normal.empty());
             }
         }
-        // A refused chain is left alone, unless its two sides are walls of their own.
+        // A refused chain is left alone, unless its two sides are walls of their own. Where those come too close
+        // in a Half height, one of the two gives up its path, and that is counted.
         for (const std::vector<const ExtrusionLoop *> &chain : thin.refused_chains) {
             const Route *contour{planned.planner.find(chain.back())};
             const Route *hole{planned.planner.find(chain.front())};
-            CHECK((contour == nullptr) == (hole == nullptr));
-            if (contour != nullptr)
+            if (contour != nullptr && hole != nullptr) {
                 CHECK(contour != hole);
-            else
+            } else if (contour != nullptr || hole != nullptr) {
+                const std::vector<std::size_t> &touching{planned.planner.reports().at(&object).touching_at};
+                CHECK(std::count(touching.begin(), touching.end(), i) == 1);
+            } else
                 CHECK_FALSE(planned.planner.reports().at(&object).normal.empty());
         }
     }

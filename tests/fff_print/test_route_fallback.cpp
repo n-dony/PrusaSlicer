@@ -327,14 +327,37 @@ TEST_CASE("Routes fallback: a 4 mm tube has no room", "[Routes][Fallback]")
           layers_with(*sliced, planned.planner, Reason::Corner) == layers - 1);
 }
 
-TEST_CASE("Routes fallback: an innermost perimeter too short for the links has no room", "[Routes][Fallback]")
+TEST_CASE("Routes fallback: an innermost perimeter too short for the links is left out of the path",
+          "[Routes][Fallback]")
 {
     // Twelve perimeters fill the cube to its centre, and the innermost loop is about 3.3 mm long: with the
     // seam at some places of it, the two halves of a 5 mm link take more than a lap.
     const auto sliced{process({{"continuous_route", "half_height"}, {"perimeters", "12"}, {"layer_height", "0.15"},
         {"first_layer_height", "0.15"}, {"seam_position", "random"}}, make_cube(10.47, 10.47, 6.))};
     const Planned planned{sliced->print};
-    CHECK(layers_with(*sliced, planned.planner, Reason::NoRoom) > 0);
+    // STEP-44: no layer loses its path for it. The line which is left out has no room inside it: it is a filler,
+    // printed once, after the lowered moves (STEP-47).
+    CHECK(layers_with(*sliced, planned.planner, Reason::NoRoom) == 0);
+    std::size_t shortened{0};
+    for (std::size_t i = 1; i < object_of(*sliced).layers().size(); ++i) {
+        for (const LayerRegion *region : object_of(*sliced).layers()[i]->regions())
+            for (const ExtrusionEntity *entity : region->perimeters().entities)
+                if (const auto *island{dynamic_cast<const ExtrusionEntityCollection *>(entity)}) {
+                    std::size_t members{0}, left_out{0};
+                    for (const ExtrusionEntity *loop : island->entities) {
+                        if (planned.planner.find(loop) != nullptr) {
+                            ++members;
+                            continue;
+                        }
+                        ++left_out;
+                        CHECK_FALSE(planned.planner.in_halves(loop));
+                    }
+                    CHECK(members >= 2);
+                    if (left_out > 0)
+                        ++shortened;
+                }
+    }
+    CHECK(shortened > 0);
 }
 
 TEST_CASE("Routes fallback: refused walls are left to today's code", "[Routes][Fallback][Gcode]")

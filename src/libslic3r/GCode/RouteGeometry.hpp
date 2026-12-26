@@ -3,6 +3,7 @@
 
 #include <cstddef>
 #include <limits>
+#include <memory>
 #include <optional>
 #include <utility>
 #include <vector>
@@ -75,6 +76,24 @@ std::pair<double, double> joint_flows(double x, double half, double shift, doubl
 // full taper the two add up to one bead in the middle.
 double crossing_flow(double u, const Shape &shape);
 
+// STEP-43. The loops of a wall, innermost first, of which the last `all_round` follow each other all the way round
+// and the others only where the path steps. Turns each of the others so that at the place of the seam,
+// `reference_t0` on the external as in build(), it runs the way of the loop outside it.
+void run_as_outer(std::vector<LoopLine> &loops, std::size_t all_round, double reference_t0);
+
+struct LinkLengths
+{
+    // By which a distance on a link converts to the wall coordinate (on_external()): the length of a loop which
+    // follows all the way round, and of another that of the external times the way it has beside the external,
+    // over the way there, from a link before the seam to a link behind the ramp.
+    std::vector<double> lengths;
+    // How many loops, counted from the external, can be joined: that share of the way is within 0.5 to 1.5.
+    std::size_t fitting;
+};
+LinkLengths link_lengths(
+    const std::vector<LoopLine> &loops, std::size_t all_round, double reference_t0, double link, double ramp
+);
+
 // The points of a route. `loops` are those of the wall, innermost first; the last one is the reference
 // external, and `reference_t0` is the arc length on it where the wall coordinate is 0. Nothing is
 // returned if a link cannot be followed (neither of its loops has the other beside it all along; the two
@@ -103,10 +122,54 @@ double crossing_flow(double u, const Shape &shape);
 // the full one along the S-curve, its written width from that of the one wall to that of the other, with the
 // height which gives both (STEP-38), and the path ends on the external with its narrowed bead there, on the side
 // of the hole's face (STEP-37). Half height reads neither shape.overlap nor, at this joint, shape.taper.
+// `lengths`: those of link_lengths(), the ones the plan was made from; empty: those of the loops.
+// STEP-46, Half height: a step with a slide is that far from the step beside it which is nearer the external. A
+// loop between two steps with different slides is passed twice over the difference; the two passes share the
+// plastic of one bead along the S-curve. A late step off (the slide of the step off the external) goes on over the
+// finished external with MinFlowFraction. `failed_link`: set to the link that could not be followed.
 std::optional<Built> build(
     const std::vector<LoopLine> &loops, const Plan &plan, const Shape &shape, double reference_t0,
-    Refusal *refusal = nullptr
+    Refusal *refusal = nullptr, const std::vector<double> &lengths = {}, std::size_t *failed_link = nullptr
 );
+
+// STEP-46: whether the steps of a Half height wall, or of any wall, can be made at a place, with the trace() and
+// the anchoring of build(), which stays the judge. `loops` are those of build(), the last one the external. Of
+// those in front of the last `all_round` the direction is that of the loop outside them at the place of a step
+// (turn()). Arcs are those of the loops as they are turned at the moment.
+class StepFinder
+{
+public:
+    StepFinder(std::vector<LoopLine> loops, std::size_t all_round, const Shape &shape);
+    ~StepFinder();
+
+    const std::vector<LoopLine> &loops() const;
+    double length(std::size_t loop) const;
+    // The arc of loop `to` beside arc `s` of loop `from`, nearest point by nearest point inwards, as build() goes.
+    double place(std::size_t to, std::size_t from, double s) const;
+    // The place on a loop of an arc of the external.
+    double place(std::size_t to, double s) const { return this->place(to, this->loops().size() - 1, s); }
+    // Turns loop i, if it is in front of all_round, to run as loop i + 1 does at its arc `centre`.
+    void turn(std::size_t i, double centre);
+    // The step between loops i and i + 1 with its centre at arc `centre` of loop i + 1: the two are beside each
+    // other there and a link can be followed.
+    bool fits(std::size_t i, double centre) const;
+    // The way on loop i from the place beside a link before `centre` to that a link behind it, over the way on
+    // loop i + 1 there.
+    double share(std::size_t i, double centre) const;
+    // Half height: the length in the wall coordinate of the links onto and off the external at this seam.
+    double external_span(double seam) const;
+    // Half height: the step onto the external which ends at arc `seam` of it, and the one off it which starts
+    // `late` mm behind the ramp. `off` says nothing without `onto`.
+    struct External
+    {
+        bool onto, off;
+    };
+    External external_fits(double seam, double late) const;
+
+private:
+    struct Data;
+    std::unique_ptr<Data> m_data;
+};
 
 // One element per stretch of one loop, width and height, with the attributes of that loop and without
 // its overhang attributes. The first point of an element repeats the last point of the previous one.

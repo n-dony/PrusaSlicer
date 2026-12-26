@@ -522,6 +522,134 @@ TEST_CASE("Routes walls: an inner loop that splits in two ends the wall before i
     CHECK(search.refused.empty());
 }
 
+// As make_loop(), of the given perimeter (0 the external).
+ExtrusionLoop indexed_loop(MmPoints points, const ExtrusionRole role, const uint16_t index)
+{
+    points.push_back(points.front());
+    Polyline polyline;
+    for (const Vec2d &point : points)
+        polyline.points.emplace_back(Point::new_scale(point.x(), point.y()));
+    return ExtrusionLoop{ExtrusionPath{std::move(polyline),
+        ExtrusionAttributes{role, ExtrusionFlow{0.08, Width, float(LayerHeight)}, index}}};
+}
+
+// Part of a circle, from one angle to the other in degrees; a loop through it closes with the chord.
+MmPoints arc(const double radius, const double from, const double to)
+{
+    MmPoints points;
+    const int segments{std::max(2, int(std::ceil((to - from) / 2.)))};
+    for (int i = 0; i <= segments; ++i) {
+        const double angle{(from + (to - from) * i / segments) * PI / 180.};
+        points.emplace_back(radius * Vec2d{std::cos(angle), std::sin(angle)});
+    }
+    return points;
+}
+
+// The walls of `island` after the second pass, with the seam of every external at `seam`, printed
+// counterclockwise, links of 5 mm and a ramp of 3 mm.
+WallSearch walls_at_seam(const ExtrusionEntityCollection &island, const Vec2d &seam, const bool painted = false)
+{
+    WallSearch search{find_walls(island, LayerHeight)};
+    extend_at_seam(search, island, LayerHeight,
+        [&](const ExtrusionLoop &) { return SeamStart{seam, false, painted}; }, 5., 3.);
+    return search;
+}
+
+TEST_CASE("Routes walls at the seam: a split second internal beside the seam is joined", "[Routes][Walls]")
+{
+    ExtrusionEntityCollection island;
+    island.append(indexed_loop(circle(10.), ExtrusionRole::ExternalPerimeter, 0));
+    island.append(indexed_loop(circle(9.6), ExtrusionRole::FirstInternalPerimeter, 1));
+    island.append(indexed_loop(arc(9.2, -60., 60.), ExtrusionRole::SecondInternalPerimeter, 2));
+    island.append(indexed_loop(arc(9.2, 120., 240.), ExtrusionRole::SecondInternalPerimeter, 2));
+
+    const WallSearch beside{walls_at_seam(island, {10., 0.})};
+    REQUIRE(beside.walls.size() == 1);
+    CHECK(beside.walls[0].loops == Loops{loop_at(island, 2), loop_at(island, 1), loop_at(island, 0)});
+    CHECK(beside.walls[0].all_round == 2);
+    CHECK(beside.walls[0].inner_left_out == false);
+
+    // The other one, where the seam is beside it.
+    const WallSearch other{walls_at_seam(island, {-10., 0.})};
+    REQUIRE(other.walls.size() == 1);
+    CHECK(other.walls[0].loops == Loops{loop_at(island, 3), loop_at(island, 1), loop_at(island, 0)});
+
+    // The seam where there is no second internal: its steps move to where one of the two is (STEP-46).
+    const WallSearch neck{walls_at_seam(island, {0., 10.})};
+    REQUIRE(neck.walls.size() == 1);
+    REQUIRE(neck.walls[0].loops.size() == 3);
+    CHECK((neck.walls[0].loops.front() == loop_at(island, 2) || neck.walls[0].loops.front() == loop_at(island, 3)));
+    CHECK(neck.walls[0].all_round == 2);
+}
+
+TEST_CASE("Routes walls at the seam: a first internal across the base of a fin", "[Routes][Walls]")
+{
+    ExtrusionEntityCollection island;
+    island.append(indexed_loop({{-10., -10.}, {10., -10.}, {10., 10.}, {0.25, 10.}, {0.25, 15.}, {-0.25, 15.},
+        {-0.25, 10.}, {-10., 10.}}, ExtrusionRole::ExternalPerimeter, 0));
+    island.append(indexed_loop(square(9.6), ExtrusionRole::FirstInternalPerimeter, 1));
+    REQUIRE(find_walls(island, LayerHeight).walls.empty());
+
+    const WallSearch away{walls_at_seam(island, {0., -10.})};
+    REQUIRE(away.walls.size() == 1);
+    CHECK(away.walls[0].loops == Loops{loop_at(island, 1), loop_at(island, 0)});
+    CHECK(away.walls[0].all_round == 1);
+    CHECK(away.refused.empty());
+    CHECK(away.refused_chains.empty());
+
+    // With the seam on the fin the seam has to move (STEP-46), which a painted one does not.
+    const WallSearch on_fin{walls_at_seam(island, {0., 15.})};
+    REQUIRE(on_fin.walls.size() == 1);
+    CHECK(on_fin.walls[0].loops == Loops{loop_at(island, 1), loop_at(island, 0)});
+
+    const WallSearch painted{walls_at_seam(island, {0., 15.}, true)};
+    CHECK(painted.walls.empty());
+    CHECK(count_issue(painted, WallIssue::NotNested) == 1);
+}
+
+TEST_CASE("Routes walls at the seam: only the next perimeter, beside both links", "[Routes][Walls]")
+{
+    const Vec2d seam{10., 0.};
+    SECTION("a line of the other side of the wall, of the same index, is not taken") {
+        ExtrusionEntityCollection island;
+        island.append(indexed_loop(circle(10.), ExtrusionRole::ExternalPerimeter, 0));
+        island.append(indexed_loop(circle(9.6), ExtrusionRole::FirstInternalPerimeter, 1));
+        island.append(indexed_loop(arc(9.2, -60., 60.), ExtrusionRole::FirstInternalPerimeter, 1));
+        const WallSearch search{walls_at_seam(island, seam)};
+        REQUIRE(search.walls.size() == 1);
+        CHECK(search.walls[0].loops == Loops{loop_at(island, 1), loop_at(island, 0)});
+    }
+    SECTION("beside the external at the first link and not at the second") {
+        ExtrusionEntityCollection island;
+        island.append(indexed_loop(circle(10.), ExtrusionRole::ExternalPerimeter, 0));
+        island.append(indexed_loop(arc(9.6, -45., 7.), ExtrusionRole::FirstInternalPerimeter, 1));
+        CHECK(walls_at_seam(island, seam).walls.empty());
+    }
+    SECTION("beside it at both") {
+        ExtrusionEntityCollection island;
+        island.append(indexed_loop(circle(10.), ExtrusionRole::ExternalPerimeter, 0));
+        island.append(indexed_loop(arc(9.6, -45., 60.), ExtrusionRole::FirstInternalPerimeter, 1));
+        const WallSearch search{walls_at_seam(island, seam)};
+        REQUIRE(search.walls.size() == 1);
+        CHECK(search.walls[0].loops == Loops{loop_at(island, 1), loop_at(island, 0)});
+    }
+    SECTION("a line with a bridge is not taken") {
+        ExtrusionEntityCollection island;
+        island.append(indexed_loop(circle(10.), ExtrusionRole::ExternalPerimeter, 0));
+        island.append(indexed_loop(arc(9.6, -45., 60.), ExtrusionRole::OverhangPerimeter, 1));
+        CHECK(walls_at_seam(island, seam).walls.empty());
+    }
+    SECTION("a first internal beside two externals goes to the contour") {
+        ExtrusionEntityCollection island;
+        island.append(indexed_loop(circle(9.2, true), ExtrusionRole::ExternalPerimeter, 0));
+        island.append(indexed_loop(circle(10.), ExtrusionRole::ExternalPerimeter, 0));
+        island.append(indexed_loop(arc(9.6, -60., 60.), ExtrusionRole::FirstInternalPerimeter, 1));
+        const WallSearch search{walls_at_seam(island, seam)};
+        REQUIRE(search.walls.size() == 1);
+        CHECK(search.walls[0].loops == Loops{loop_at(island, 2), loop_at(island, 1)});
+    }
+}
+
 TEST_CASE("Routes walls: a hole wall, from the hole outwards", "[Routes][Walls]")
 {
     ExtrusionEntityCollection island;

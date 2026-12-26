@@ -3,7 +3,9 @@
 #include <algorithm>
 #include <cassert>
 #include <cinttypes>
+#include <unordered_set>
 
+#include "libslic3r/GCode/RoutePlanner.hpp"
 #include "libslic3r/GCode/SmoothPath.hpp"
 #include "libslic3r/ShortestPath.hpp"
 #include "libslic3r/Config.hpp"
@@ -97,6 +99,9 @@ ExtrusionEntitiesPtr extract_infill_extrusions(
     return result;
 }
 
+// The orders of islands (Routes::Planner::order_of) which were printed already, for one instance of one layer.
+using PrintedOrders = std::unordered_set<const std::vector<Routes::PrintedLine> *>;
+
 std::vector<Perimeter> extract_perimeter_extrusions(
     const Print &print,
     const Layer &layer,
@@ -105,7 +110,9 @@ std::vector<Perimeter> extract_perimeter_extrusions(
     const unsigned extruder_id,
     const Point &offset,
     std::optional<Point> &previous_position,
-    const PathSmoothingFunction &smooth_path
+    const PathSmoothingFunction &smooth_path,
+    const Routes::Planner *routes,
+    PrintedOrders &printed
 ) {
     std::vector<Perimeter> result;
 
@@ -121,19 +128,36 @@ std::vector<Perimeter> extract_perimeter_extrusions(
             continue;
         }
 
-        for (ExtrusionEntity *ee : *eec) {
-            if (ee != nullptr) {
-                if (auto *ep = dynamic_cast<ExtrusionPath *>(ee); ep && ep->polyline.empty()) continue; // skip voided combine_perimeters paths
-                std::optional<InstancePoint> last_position{get_instance_point(previous_position, offset)};
-                bool reverse_loop{false};
-                if (auto loop = dynamic_cast<const ExtrusionLoop *>(ee)) {
-                    const bool is_hole = loop->is_clockwise();
-                    reverse_loop = print.config().prefer_clockwise_movements ? !is_hole : is_hole;
+        const auto add = [&](const ExtrusionEntity *ee, const Routes::Part part) {
+            if (auto *ep = dynamic_cast<const ExtrusionPath *>(ee); ep && ep->polyline.empty()) return; // skip voided combine_perimeters paths
+            std::optional<InstancePoint> last_position{get_instance_point(previous_position, offset)};
+            bool reverse_loop{false};
+            if (auto loop = dynamic_cast<const ExtrusionLoop *>(ee)) {
+                const bool is_hole = loop->is_clockwise();
+                reverse_loop = print.config().prefer_clockwise_movements ? !is_hole : is_hole;
+            }
+            auto [path, wipe_offset]{smooth_path(&layer, &region, ExtrusionEntityReference{*ee, reverse_loop}, extruder_id, last_position, std::nullopt)};
+            previous_position = get_gcode_point(last_position, offset);
+            if (part != Routes::Part::Whole) {
+                Routes::to_half(path, part);
+            }
+            if (!path.empty()) {
+                result.push_back(Perimeter{std::move(path), reverse_loop, ee, wipe_offset, part});
+            }
+        };
+
+        // Half height prints the lines of an island in an order of its own, some of them in two halves.
+        if (const std::vector<Routes::PrintedLine> *order{routes != nullptr ? routes->order_of(eec) : nullptr}) {
+            // Islands which nearly touch share one order: it is printed with the first of them.
+            if (printed.insert(order).second) {
+                for (const Routes::PrintedLine &line : *order) {
+                    add(line.entity, line.part);
                 }
-                auto [path, wipe_offset]{smooth_path(&layer, &region, ExtrusionEntityReference{*ee, reverse_loop}, extruder_id, last_position, std::nullopt)};
-                previous_position = get_gcode_point(last_position, offset);
-                if (!path.empty()) {
-                    result.push_back(Perimeter{std::move(path), reverse_loop, ee, wipe_offset});
+            }
+        } else {
+            for (const ExtrusionEntity *ee : *eec) {
+                if (ee != nullptr) {
+                    add(ee, Routes::Part::Whole);
                 }
             }
         }
@@ -231,7 +255,9 @@ std::vector<IslandExtrusions> extract_island_extrusions(
     const PathSmoothingFunction &smooth_path,
     const Point &offset,
     const unsigned extruder_id,
-    std::optional<Point> &previous_position
+    std::optional<Point> &previous_position,
+    const Routes::Planner *routes,
+    PrintedOrders &printed
 ) {
     const auto should_pick_infill = [&should_pick_extrusion](const ExtrusionEntityCollection &eec, const PrintRegion &region) {
         return should_pick_extrusion(eec, region) && eec.role() != ExtrusionRole::Ironing;
@@ -256,9 +282,9 @@ std::vector<IslandExtrusions> extract_island_extrusions(
                 print, layer, island, offset, previous_position, should_pick_infill, smooth_path, extruder_id
             );
 
-            island_extrusions.perimeters = extract_perimeter_extrusions(print, layer, island, should_pick_extrusion, extruder_id, offset, previous_position, smooth_path);
+            island_extrusions.perimeters = extract_perimeter_extrusions(print, layer, island, should_pick_extrusion, extruder_id, offset, previous_position, smooth_path, routes, printed);
         } else {
-            island_extrusions.perimeters = extract_perimeter_extrusions(print, layer, island, should_pick_extrusion, extruder_id, offset, previous_position, smooth_path);
+            island_extrusions.perimeters = extract_perimeter_extrusions(print, layer, island, should_pick_extrusion, extruder_id, offset, previous_position, smooth_path, routes, printed);
 
             island_extrusions.infill_ranges = extract_infill_ranges(
                 print, layer, island, offset, previous_position, should_pick_infill, smooth_path, extruder_id
@@ -303,7 +329,8 @@ std::vector<SliceExtrusions> get_slices_extrusions(
     const PathSmoothingFunction &smooth_path,
     const Point &offset,
     const unsigned extruder_id,
-    std::optional<Point> &previous_position
+    std::optional<Point> &previous_position,
+    const Routes::Planner *routes
 ) {
     // Note: ironing.
     // FIXME move ironing into the loop above over LayerIslands?
@@ -312,11 +339,13 @@ std::vector<SliceExtrusions> get_slices_extrusions(
     // efficient.
 
     std::vector<SliceExtrusions> result;
+    PrintedOrders printed;
 
     for (size_t idx : layer.lslice_indices_sorted_by_print_order) {
         const LayerSlice &lslice = layer.lslices_ex[idx];
         std::vector<IslandExtrusions> island_extrusions{extract_island_extrusions(
-            lslice, print, layer, should_pick_extrusion, smooth_path, offset, extruder_id, previous_position
+            lslice, print, layer, should_pick_extrusion, smooth_path, offset, extruder_id, previous_position, routes,
+            printed
         )};
         std::vector<InfillRange> ironing_extrusions{extract_ironing_extrusions(
             lslice, print, layer, should_pick_extrusion, smooth_path, offset, extruder_id, previous_position
@@ -413,7 +442,8 @@ std::vector<OverridenExtrusions> get_overriden_extrusions(
     const std::vector<InstanceToPrint> &instances_to_print,
     const unsigned int extruder_id,
     const PathSmoothingFunction &smooth_path,
-    std::optional<Point> &previous_position
+    std::optional<Point> &previous_position,
+    const Routes::Planner *routes
 ) {
     std::vector<OverridenExtrusions> result;
 
@@ -437,7 +467,7 @@ std::vector<OverridenExtrusions> get_overriden_extrusions(
             const Point &offset{print_object.instances()[instance.instance_id].shift};
 
             std::vector<SliceExtrusions> slices_extrusions{get_slices_extrusions(
-                print, *layer, should_pick_extrusion, smooth_path, offset, extruder_id, previous_position
+                print, *layer, should_pick_extrusion, smooth_path, offset, extruder_id, previous_position, routes
             )};
             result.push_back({offset, std::move(slices_extrusions)});
         }
@@ -452,7 +482,8 @@ std::vector<NormalExtrusions> get_normal_extrusions(
     const std::vector<InstanceToPrint> &instances_to_print,
     const unsigned int extruder_id,
     const PathSmoothingFunction &smooth_path,
-    std::optional<Point> &previous_position
+    std::optional<Point> &previous_position,
+    const Routes::Planner *routes
 ) {
     std::vector<NormalExtrusions> result;
 
@@ -494,7 +525,8 @@ std::vector<NormalExtrusions> get_normal_extrusions(
                 smooth_path,
                 offset,
                 extruder_id,
-                previous_position
+                previous_position,
+                routes
             );
         }
     }
@@ -597,7 +629,8 @@ std::vector<ExtruderExtrusions> get_extrusions(
     unsigned current_extruder_id,
     const PathSmoothingFunction &smooth_path,
     bool get_brim,
-    std::optional<Point> previous_position
+    std::optional<Point> previous_position,
+    const Routes::Planner *routes
 ) {
     unsigned toolchange_number{0};
 
@@ -661,14 +694,14 @@ std::vector<ExtruderExtrusions> get_extrusions(
         if (is_anything_overridden) {
             extruder_extrusions.overriden_extrusions = get_overriden_extrusions(
                 print, layers, layer_tools, instances_to_print, extruder_id, smooth_path,
-                previous_position
+                previous_position, routes
             );
         }
 
         using GCode::ExtrusionOrder::get_normal_extrusions;
         extruder_extrusions.normal_extrusions = get_normal_extrusions(
             print, layers, layer_tools, instances_to_print, extruder_id, smooth_path,
-            previous_position
+            previous_position, routes
         );
 
         extrusions.push_back(std::move(extruder_extrusions));
@@ -707,6 +740,7 @@ std::optional<FirstPoint> get_first_point(const std::vector<Perimeter> &perimete
     for (const Perimeter &perimeter : perimeters) {
         if (auto result = get_first_point(perimeter.smooth_path)) {
             result->perimeter = perimeter.extrusion_entity;
+            result->part = perimeter.part;
             return result;
         }
     }

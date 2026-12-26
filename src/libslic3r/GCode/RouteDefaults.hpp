@@ -5,6 +5,8 @@
 // docs/superpowers/plans/2026-12-24-continuous-routes-plan.md. A print result changes one line here.
 // Saved presets keep the value they were saved with.
 
+#include <limits>
+
 #include "libslic3r/libslic3r.h"
 
 namespace Slic3r::GCode::Routes {
@@ -85,6 +87,30 @@ constexpr double NeighbourMinDistance = 0.5;
 constexpr double NeighbourMaxDistance = 1.35;
 // STEP-04, times the mean width: largest distance at corners (limit set by the plan).
 constexpr double NeighbourMaxCornerDistance = 1.5;
+
+// Half height, STEP-42, mm: how far past the ends of a link two lines have to be beside each other, and the step
+// of the points which are looked at there.
+constexpr double StepZoneMargin = 1.;
+constexpr double StepZoneSample = 0.5;
+
+// STEP-46, mm: a step which does not fit is searched for in steps of this length, and the edge of the place then
+// to StepRefine.
+constexpr double StepSearch = 0.5;
+constexpr double StepRefine = 0.05;
+// STEP-46, open question 3a of the plan: where only the step off the external fails, the path stays on the finished
+// external, with next to no plastic, for up to this many link lengths (5 mm at the default link) and steps off
+// there, before the seam is moved. 0: the seam moves at once.
+constexpr double LateStepLinks = 1.;
+// STEP-46, open question 3b, mm: the farthest the seam of an outer perimeter is moved for a path; a wall which would
+// need more has none. The plan sets no limit.
+constexpr double MaxSeamMove = std::numeric_limits<double>::infinity();
+
+// Half height, STEP-47: how a line that is in no path is printed, a short wall and a left-over line alike.
+// IfNeeded: a line with a line of a path beside it, which is laid against it, in two halves of half the layer's
+// height, one before and one after the paths of its island; any other once, at the full height, after all lowered
+// moves of its island. AllInHalves and AllOnce: every such line the one way or the other, for measurements.
+enum class UnjoinedLines { IfNeeded, AllInHalves, AllOnce };
+constexpr UnjoinedLines UnjoinedLinesPrinted{UnjoinedLines::IfNeeded};
 
 } // namespace Slic3r::GCode::Routes
 

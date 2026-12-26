@@ -56,7 +56,7 @@ Refusal take(const Request &request, Halves &halves)
         !(2. * request.shape.link + ramp < length / 2.))
         return Refusal::NoRoom;
     halves = {length, ramp, Tolerance * length, loops - 1, loops - 2, thin ? std::size_t{1} : std::size_t{0},
-        span(request, loops - 2), thin, thin ? hole_joint_place(request) : 0.};
+        span(request, loops - 2), thin, thin ? wrapped(hole_joint_place(request) + request.move(0), length) : 0.};
     return Refusal::None;
 }
 
@@ -103,6 +103,9 @@ PlanResult half_height_half_loops(const Request &request)
         if (inner + 1 < beside)
             places[inner] = wrapped(
                 places[inner + 1] + (span(request, inner + 1) + span(request, inner)) / 2. + CrossingGap, length);
+        // STEP-46: before the next one further in is derived.
+        if (request.move(inner) != 0.)
+            places[inner] = wrapped(places[inner] + request.move(inner), length);
         // It has to stay clear of the link onto the external, which ends at 0, and of the ramp and the
         // link off the external behind it.
         const double from{wrapped(places[inner] - span(request, inner) / 2., length)};

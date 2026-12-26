@@ -74,7 +74,8 @@ PlanResult half_loops(const Request &request)
     const auto place = [&](const std::size_t inner) {
         if (inner + 2 == loops)
             return 0.;
-        return thin && inner == 0 ? hole : crossing(inner);
+        const double at{thin && inner == 0 ? hole : crossing(inner)};
+        return request.move(inner) == 0. ? at : wrapped(at + request.move(inner), request.lengths.back());
     };
 
     // The middle of the longest stretch without a link, of two equal ones the first after 0.

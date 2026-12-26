@@ -8,6 +8,7 @@
 #include <optional>
 #include <utility>
 
+#include "libslic3r/GCode/RouteOrder.hpp"
 #include "libslic3r/GCode/SmoothPath.hpp"
 #include "libslic3r/GCode/WipeTowerIntegration.hpp"
 #include "libslic3r/ExtrusionEntity.hpp"
@@ -28,6 +29,9 @@ class PrintRegion;
 
 namespace GCode {
 class WipeTowerIntegration;
+namespace Routes {
+class Planner;
+}  // namespace Routes
 }  // namespace GCode
 struct PrintInstance;
 }  // namespace Slic3r
@@ -84,6 +88,8 @@ struct Perimeter {
     bool reversed;
     const ExtrusionEntity *extrusion_entity;
     std::size_t wipe_offset;
+    // Half height: a line may be printed as two halves, each a perimeter of its own here.
+    Routes::Part part{Routes::Part::Whole};
 };
 
 struct IslandExtrusions {
@@ -180,7 +186,8 @@ std::vector<ExtruderExtrusions> get_extrusions(
     unsigned current_extruder_id,
     const PathSmoothingFunction &smooth_path,
     bool get_brim,
-    std::optional<Point> previous_position
+    std::optional<Point> previous_position,
+    const Routes::Planner *routes = nullptr // the order of its islands
 );
 
 // The first point of the extrusions.
@@ -188,6 +195,7 @@ struct FirstPoint
 {
     Geometry::ArcWelder::Segment segment;
     const ExtrusionEntity *perimeter{nullptr}; // where the point is that of a perimeter
+    Routes::Part part{Routes::Part::Whole};    // of that perimeter
 };
 
 std::optional<FirstPoint> get_first_point(const std::vector<ExtruderExtrusions> &extrusions);
