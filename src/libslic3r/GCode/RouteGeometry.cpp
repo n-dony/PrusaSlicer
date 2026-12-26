@@ -1,6 +1,8 @@
 #include "RouteGeometry.hpp"
 
 #include <algorithm>
+#include <array>
+#include <cassert>
 #include <cmath>
 #include <limits>
 #include <utility>
@@ -634,6 +636,9 @@ struct Piece
     bool faded;
 };
 
+struct Doubled;
+std::vector<Piece> pieces_of(const Doubled &doubled, const double from_x, const double done, const double step);
+
 // The step from `done` to `done + step` of a follow() that starts at arc `from`, cut at the two ends of
 // the fade and, inside it, into pieces of at most LinkStep. A long straight side would else hold one
 // flow value over the whole of it.
@@ -662,8 +667,29 @@ std::vector<Piece> pieces_of(
     return pieces;
 }
 
+// STEP-46: a loop of which a stretch is passed twice in one half, between two steps with different slides. A
+// place x is mm along the loop from the centre of the step onto it, as far as the path has come.
+struct Doubled
+{
+    double length; // of the loop
+    double twice;  // mm passed twice: what the step off it lies behind a lap
+    double over;   // mm, the length over which the plastic goes from one pass to the other
+    double steepness;
+
+    // Where the pass which arrives begins to take over, and the lap later where the one which leaves has done so.
+    double from() const { return (twice - over) / 2.; }
+
+    // Share of the half bead at x: the two passes over one place add up to one.
+    double share(const double x) const
+    {
+        const auto taken = [this](const double at) { return sigmoid((at - from()) / over, steepness); };
+        return taken(x) - taken(x - length);
+    }
+};
+
 // The loop from `from` over `distance` mm, with all its vertices. The wall coordinate goes from t0 to t1.
 // `joint`: the loop is its external, between its two links. `bead`: that of the level of the path.
+// `doubled`: a stretch of the loop is passed twice, and `from` is at `from_x` of it.
 void follow(
     Points &points,
     const Ring &ring,
@@ -673,13 +699,16 @@ void follow(
     const double t0,
     const double t1,
     const Joint *joint,
-    const Bead bead
+    const Bead bead,
+    const Doubled *doubled = nullptr,
+    const double from_x = 0.
 )
 {
     const auto add = [&](const double done, const double inside, const bool faded) {
         const std::size_t segment{ring.segment(from + inside)};
         const auto at = [&](const double way) { return distance > 0. ? t0 + (t1 - t0) * way / distance : t1; };
-        const double share{joint == nullptr ? 1. : joint->flow(from + inside, at(inside) < joint->between)};
+        const double share{doubled != nullptr ? std::max(MinFlowFraction, doubled->share(from_x + inside)) :
+            joint == nullptr ? 1. : joint->flow(from + inside, at(inside) < joint->between)};
         points.add({ring.point(from + done), at(done), share * bead.height * ring.attributes(from + inside).mm3_per_mm,
                        bead.z, loop, segment, bead.height},
             {faded, ring.at_sharp_vertex(from + done) ? Keep::Corner : Keep::No});
@@ -692,12 +721,41 @@ void follow(
     while (done < distance - ArcTolerance) {
         const double step{std::min(ring.to_vertex(from + done, 1), distance - done)};
         double previous{done};
-        for (const Piece &piece : pieces_of(ring, joint, from, done, step)) {
+        for (const Piece &piece : doubled != nullptr ? pieces_of(*doubled, from_x, done, step) :
+                 pieces_of(ring, joint, from, done, step)) {
             add(piece.end, (previous + piece.end) / 2., piece.faded);
             previous = piece.end;
         }
         done += step;
     }
+}
+
+// The step from `done` to `done + step` of a follow() on a doubled loop: where the plastic goes over, pieces of
+// at most LinkStep, at the same places of the loop on both passes.
+std::vector<Piece> pieces_of(const Doubled &doubled, const double from_x, const double done, const double step)
+{
+    const double begin{from_x + done}, end{from_x + done + step};
+    std::vector<double> cuts{end};
+    for (const double lap : {0., doubled.length}) {
+        const int count{std::max(1, int(std::ceil(doubled.over / LinkStep - ArcTolerance)))};
+        for (int i = 0; i <= count; ++i) {
+            const double cut{lap + doubled.from() + std::min(doubled.over, i * LinkStep)};
+            if (cut > begin + ArcTolerance && cut < end - ArcTolerance)
+                cuts.push_back(cut);
+        }
+    }
+    std::sort(cuts.begin(), cuts.end());
+
+    std::vector<Piece> pieces;
+    double at{begin};
+    for (const double cut : cuts) {
+        const double middle{(at + cut) / 2.};
+        const bool faded{std::abs(middle - doubled.twice / 2.) < doubled.over / 2. ||
+            std::abs(middle - doubled.length - doubled.twice / 2.) < doubled.over / 2.};
+        pieces.push_back({cut - from_x, faded});
+        at = cut;
+    }
+    return pieces;
 }
 
 // Where the points of a ramp or of its fade lie, from its start (vertices() of the prototype): even segments
@@ -743,6 +801,7 @@ struct Scarf
     // the length of the loop.
     std::vector<std::pair<double, double>> over;
     double steepness;
+    bool late{false}; // STEP-46: the pass goes on behind its fade, over the finished external
 
     double z(const double x) const { return std::min(1., 0.5 + 0.5 * x / ramp); }
 
@@ -752,6 +811,8 @@ struct Scarf
         const double lap{external->length()};
         if (x < ramp)
             return (1. + x / ramp) / 2.;
+        if (late && x >= lap + ramp)
+            return MinFlowFraction;
         // What the ramp left open; the two are cut at the same places, so they add up to one bead.
         if (x >= lap)
             return std::max(0., 1. - (x - lap) / ramp) / 2.;
@@ -846,6 +907,10 @@ void follow_scarf(Points &points, const Scarf &scarf, const std::size_t loop, co
             all.push_back(lap + x);
     // The pass ends where the link off the external starts, which the near miss of anchored() can put a
     // sliver after the end of the fade. That sliver is left to the link to merge: its E would round to 0.
+    if (scarf.late) {
+        const std::vector<double> between{vertices_between(scarf, all.back(), scarf.length)};
+        all.insert(all.end(), between.begin(), between.end());
+    }
     if (all.back() < lap + scarf.ramp - ArcTolerance || scarf.length - all.back() >= MinLinkStep)
         all.push_back(scarf.length);
 
@@ -968,6 +1033,32 @@ bool is_hole_joint(const Link &link, const std::size_t loops)
     return link.kind == LinkKind::Joint && loops >= 3 && std::max(link.from, link.to) == 1;
 }
 
+// STEP-46. The centre of each link of a plan of Half height on its outer loop: that of the external joint is
+// where the plan has it, the step off it `slide` mm later; every other one is that of the step beside it nearer
+// the external, taken to its own outer loop by the nearest point and moved on by its slide.
+std::vector<double> step_centres(const std::vector<Ring> &rings, const Plan &plan, const double reference_t0)
+{
+    const Ring &external{rings.back()};
+    const auto outer = [&plan](const std::size_t i) { return std::max(plan.links[i].from, plan.links[i].to); };
+    std::vector<double> centres(plan.links.size(), 0.);
+    std::size_t onto{plan.links.size()}, off{plan.links.size()};
+    for (std::size_t i = 0; i < plan.links.size(); ++i)
+        if (plan.links[i].kind == LinkKind::Joint && !is_hole_joint(plan.links[i], rings.size())) {
+            (plan.links[i].level_after == Level::Full ? onto : off) = i;
+            centres[i] = external.wrap(reference_t0 + plan.links[i].at + plan.links[i].slide);
+        }
+    assert(onto < off && off < plan.links.size());
+    const auto from_step = [&](const std::size_t i, const std::size_t of) {
+        const Ring &ring{rings[outer(i)]};
+        return ring.wrap(ring.nearest(rings[outer(of)].point(centres[of])) + plan.links[i].slide);
+    };
+    for (std::size_t i = onto; i-- > 0;)
+        centres[i] = from_step(i, i + 1);
+    for (std::size_t i = off + 1; i < plan.links.size(); ++i)
+        centres[i] = from_step(i, i - 1);
+    return centres;
+}
+
 // All at full height, or Half height: links between internals (crossings or parallel ones) on the lower
 // level, one joint onto the external, at full height, one off it, links on the upper level, and narrowed
 // beads at both ends. In a thin wall the upper level also goes onto the hole's external, at full height,
@@ -1049,9 +1140,207 @@ double crossing_flow(const double u, const Shape &shape)
     return 1. - shape.taper * (1. - std::abs(2. * across - 1.)) / 2.;
 }
 
+// A loop the other way round.
+void turn_round(LoopLine &line)
+{
+    std::reverse(line.points.begin(), line.points.end());
+    std::reverse(line.attributes.begin(), line.attributes.end());
+    line = make_loop_line(line.points, line.attributes);
+}
+
+void run_as_outer(std::vector<LoopLine> &loops, const std::size_t all_round, const double reference_t0)
+{
+    if (loops.size() <= all_round || !is_usable(loops))
+        return;
+    // The direction over this far on each side of a place, mm: at a vertex one segment tells little.
+    constexpr double Half{0.5};
+    const auto way = [](const Ring &ring, const double s) { return Vec2d{ring.point(s + Half) - ring.point(s - Half)}; };
+    double s{reference_t0};
+    for (std::size_t i = loops.size() - 1; i-- > 0;) {
+        const Ring outer{loops[i + 1]};
+        const Vec2d place{outer.point(s)};
+        const Vec2d direction{way(outer, s)};
+        const Ring ring{loops[i]};
+        s = ring.nearest(place);
+        if (i + all_round < loops.size() && way(ring, s).dot(direction) < 0.) {
+            turn_round(loops[i]);
+            s = Ring{loops[i]}.nearest(place);
+        }
+    }
+}
+
+LinkLengths link_lengths(
+    const std::vector<LoopLine> &loops, const std::size_t all_round, const double reference_t0, const double link,
+    const double ramp
+)
+{
+    LinkLengths result{{}, loops.size()};
+    for (const LoopLine &loop : loops)
+        result.lengths.push_back(loop.arc.back());
+    if (loops.size() <= all_round || !is_usable(loops))
+        return result;
+    const double external{result.lengths.back()};
+    double from{reference_t0 - link}, to{reference_t0 + ramp + link};
+    for (std::size_t i = loops.size() - 1; i-- > 0;) {
+        const Ring outer{loops[i + 1]}, ring{loops[i]};
+        from = ring.nearest(outer.point(from));
+        to = ring.nearest(outer.point(to));
+        if (i + all_round >= loops.size())
+            continue;
+        const double share{ring.wrap(to - from) / (ramp + 2. * link)};
+        result.lengths[i] = share * external;
+        if (!(share >= 0.5 && share <= 1.5))
+            result.fitting = std::min(result.fitting, loops.size() - 1 - i);
+    }
+    return result;
+}
+
+struct StepFinder::Data
+{
+    std::vector<LoopLine> lines; // the rings point into them
+    std::vector<Ring> rings;
+    std::size_t all_round;
+    Shape shape;
+
+    bool own_direction(const std::size_t i) const { return i + all_round < lines.size(); }
+
+    // The way on loop i beside the external over [seam - link, seam + ramp + link], over that way.
+    double share_at_seam(const double seam) const
+    {
+        const Ring &external{rings.back()};
+        const Ring &beside{rings[rings.size() - 2]};
+        const double way{shape.ramp + 2. * shape.link};
+        const double from{beside.nearest(external.point(seam - shape.link))};
+        const double to{beside.nearest(external.point(seam + shape.ramp + shape.link))};
+        return beside.wrap(to - from) / way;
+    }
+};
+
+StepFinder::StepFinder(std::vector<LoopLine> loops, const std::size_t all_round, const Shape &shape)
+    : m_data{new Data{std::move(loops), {}, all_round, shape}}
+{
+    std::vector<Ring> &rings{m_data->rings};
+    const std::vector<LoopLine> &lines{m_data->lines};
+    const Ring external{lines.back()};
+    rings.reserve(lines.size());
+    for (std::size_t i = 0; i + 1 < lines.size(); ++i)
+        rings.emplace_back(lines[i], &external);
+    rings.push_back(external);
+}
+
+StepFinder::~StepFinder() = default;
+
+const std::vector<LoopLine> &StepFinder::loops() const { return m_data->lines; }
+
+double StepFinder::length(const std::size_t loop) const { return m_data->rings[loop].length(); }
+
+double StepFinder::place(const std::size_t to, const std::size_t from, double s) const
+{
+    for (std::size_t outer = from; outer > to; --outer)
+        s = m_data->rings[outer - 1].nearest(m_data->rings[outer].point(s));
+    return m_data->rings[to].wrap(s);
+}
+
+void StepFinder::turn(const std::size_t i, const double centre)
+{
+    if (!m_data->own_direction(i))
+        return;
+    const Ring &outer{m_data->rings[i + 1]};
+    Ring &ring{m_data->rings[i]};
+    constexpr double Half{0.5}; // as run_as_outer()
+    const Vec2d direction{outer.point(centre + Half) - outer.point(centre - Half)};
+    const double s{ring.nearest(outer.point(centre))};
+    if (Vec2d{ring.point(s + Half) - ring.point(s - Half)}.dot(direction) < 0.) {
+        turn_round(m_data->lines[i]);
+        const Ring external{m_data->lines.back()};
+        ring = Ring{m_data->lines[i], &external};
+    }
+}
+
+double StepFinder::share(const std::size_t i, const double centre) const
+{
+    const Ring &outer{m_data->rings[i + 1]};
+    const Ring &ring{m_data->rings[i]};
+    const double link{m_data->shape.link};
+    const double from{ring.nearest(outer.point(centre - link))};
+    const double to{ring.nearest(outer.point(centre + link))};
+    return ring.wrap(to - from) / (2. * link);
+}
+
+bool StepFinder::fits(const std::size_t i, const double centre) const
+{
+    const Ring &outer{m_data->rings[i + 1]};
+    const Ring &ring{m_data->rings[i]};
+    const Vec2d point{outer.point(centre)};
+    const double inner{ring.nearest(point)};
+    // The distance first: it is cheap.
+    const double apart{(ring.point(inner) - point).norm()};
+    const double wanted{(spacing(outer.attributes(centre)) + spacing(ring.attributes(inner))) / 2.};
+    if (apart < MinLinkSpacing * wanted || apart > MaxLinkSpacing * wanted)
+        return false;
+    if (m_data->own_direction(i)) {
+        const double share{this->share(i, centre)};
+        if (!(share >= 0.5 && share <= 1.5))
+            return false;
+    }
+    return trace(outer, ring, centre, m_data->shape.link, true).has_value() ||
+        trace(ring, outer, inner, m_data->shape.link, false).has_value();
+}
+
+double StepFinder::external_span(const double seam) const
+{
+    const std::size_t beside{m_data->rings.size() - 2};
+    const double external{m_data->rings.back().length()};
+    const double length{m_data->own_direction(beside) ? m_data->share_at_seam(seam) * external :
+                                                        m_data->rings[beside].length()};
+    return on_external(m_data->shape.link, external, length, external);
+}
+
+StepFinder::External StepFinder::external_fits(const double seam, const double late) const
+{
+    const std::size_t top{m_data->rings.size() - 1}, beside{top - 1};
+    const Ring &external{m_data->rings[top]};
+    const double link{m_data->shape.link}, ramp{m_data->shape.ramp};
+    if (m_data->own_direction(beside)) {
+        const double share{m_data->share_at_seam(seam)};
+        if (!(share >= 0.5 && share <= 1.5))
+            return {false, false};
+    }
+    const double onto{this->external_span(seam)};
+    // Both links of the joint follow the same loop, the external first.
+    std::optional<std::size_t> walked, onto_only;
+    for (const std::size_t walk : {top, beside}) {
+        const std::size_t other{walk == top ? beside : top};
+        if (!trace(m_data->rings[walk], m_data->rings[other], this->place(walk, seam - onto / 2.), link,
+                walk == beside))
+            continue;
+        if (!onto_only)
+            onto_only = walk;
+        if (trace(m_data->rings[walk], m_data->rings[other], this->place(walk, seam + ramp + onto / 2. + late),
+                link, walk == top)) {
+            walked = walk;
+            break;
+        }
+    }
+    if (!walked && !onto_only)
+        return {false, false};
+    const std::size_t walk{walked ? *walked : *onto_only};
+    const Ring &partner{m_data->rings[walk == top ? beside : top]};
+    const std::optional<Trace> on{
+        anchored(m_data->rings[walk], partner, external, external.wrap(seam), link, walk == beside, true)};
+    if (!on)
+        return {false, false};
+    if (!walked)
+        return {true, false};
+    const double from{sides(*on, on->stations.back()).to_arc};
+    return {true, anchored(m_data->rings[walk], partner, external, external.wrap(from + ramp + late), link,
+                      walk == top, false)
+                      .has_value()};
+}
+
 std::optional<Built> build(
     const std::vector<LoopLine> &loops, const Plan &plan, const Shape &shape, const double reference_t0,
-    Refusal *refusal
+    Refusal *refusal, const std::vector<double> &lengths, std::size_t *failed_link
 )
 {
     if (!is_usable(loops) || !is_buildable(plan, loops.size()) || !(shape.link > 0.))
@@ -1064,6 +1353,13 @@ std::optional<Built> build(
     rings.push_back(external);
     const double length{rings.back().length()};
     const bool halves{plan.first_level != Level::Full};
+    // The length of a link of this distance, in the wall coordinate.
+    const auto span_between = [&](const double distance, const Link &link) {
+        const auto of_loop = [&](const std::size_t loop) {
+            return lengths.empty() ? rings[loop].length() : lengths[loop];
+        };
+        return on_external(distance, length, of_loop(link.from), of_loop(link.to));
+    };
 
     // The place on a loop of a wall coordinate: from the reference external inwards, loop by loop.
     const auto place = [&rings, reference_t0](const std::size_t loop, const double t) {
@@ -1073,11 +1369,50 @@ std::optional<Built> build(
         return s;
     };
 
+    // STEP-46: where a step has slid, its centre follows from that of the step beside it nearer the external.
+    const bool slid{std::any_of(plan.links.begin(), plan.links.end(),
+        [](const Link &link) { return link.slide != 0.; })};
+    const std::vector<double> centres{slid ? step_centres(rings, plan, reference_t0) : std::vector<double>{}};
+    // The centre of link `index` on one of its loops, or the place of `at` where nothing has slid.
+    const auto centre_of = [&](const std::size_t loop, const std::size_t index, const double at) {
+        if (!slid)
+            return place(loop, at);
+        const std::size_t outer{std::max(plan.links[index].from, plan.links[index].to)};
+        return loop == outer ? centres[index] : rings[loop].nearest(rings[outer].point(centres[index]));
+    };
+    // [half][loop]: what is passed twice on it, and the centre of the step onto it there.
+    std::array<std::vector<std::optional<Doubled>>, 2> doubled;
+    std::array<std::vector<double>, 2> onto_at;
+    for (std::size_t half = 0; half < 2; ++half) {
+        doubled[half].resize(rings.size());
+        onto_at[half].resize(rings.size(), 0.);
+    }
+    if (slid)
+        for (std::size_t i = 0; i < plan.links.size(); ++i) {
+            const Link &link{plan.links[i]};
+            const bool plain{link.kind == LinkKind::Plain};
+            if (plain || (link.kind == LinkKind::Joint && !is_hole_joint(link, loops.size()) &&
+                             link.level_after == Level::Upper)) {
+                const std::size_t half{link.level_after == Level::Upper ? 1u : 0u};
+                onto_at[half][link.to] = centre_of(link.to, i, link.at);
+            }
+            if (link.slide == 0. || !(plain || is_hole_joint(link, loops.size())))
+                continue;
+            // A lower half passes twice the loop its step leads onto, an upper one the loop it leaves.
+            const bool lower{link.level_after == Level::Lower};
+            const std::size_t loop{lower ? link.to : link.from};
+            const double twice{std::abs(link.slide)};
+            doubled[lower ? 0 : 1][loop] = Doubled{
+                rings[loop].length(), twice, std::max(shape.link, twice - shape.link), shape.steepness};
+        }
+    const auto half_of = [](const Level level) { return level == Level::Upper ? std::size_t{1} : std::size_t{0}; };
+
     // Each link followed along one of its two loops, the outer one first. The two links of a joint follow
     // the same one: only then do they have the same shape and complete each other.
-    const auto along = [&](const Link &link, const std::size_t walked) {
+    const auto along = [&](const std::size_t index, const std::size_t walked) {
+        const Link &link{plan.links[index]};
         const std::size_t other{walked == link.from ? link.to : link.from};
-        return trace(rings[walked], rings[other], place(walked, link.at), shape.link, walked == link.from);
+        return trace(rings[walked], rings[other], centre_of(walked, index, link.at), shape.link, walked == link.from);
     };
     std::vector<Trace> ways;
     std::vector<std::size_t> walks;
@@ -1089,10 +1424,16 @@ std::optional<Built> build(
                 std::minmax(link.from, link.to) == std::minmax(other.from, other.to);
         };
         const std::size_t before{ways.size()};
+        const std::size_t index{std::size_t(&link - plan.links.data())};
+        const auto failed = [failed_link, index]() {
+            if (failed_link != nullptr)
+                *failed_link = index;
+            return std::nullopt;
+        };
         for (const std::size_t walked : {std::max(link.from, link.to), std::min(link.from, link.to)}) {
-            std::optional<Trace> way{along(link, walked)};
+            std::optional<Trace> way{along(index, walked)};
             if (way && std::all_of(plan.links.begin(), plan.links.end(), [&](const Link &other) {
-                    return !same_joint(other) || along(other, walked).has_value();
+                    return !same_joint(other) || along(std::size_t(&other - plan.links.data()), walked).has_value();
                 })) {
                 ways.push_back(std::move(*way));
                 walks.push_back(walked);
@@ -1100,22 +1441,21 @@ std::optional<Built> build(
             }
         }
         if (ways.size() == before)
-            return std::nullopt;
+            return failed();
         // Half height: the link onto the external ends at its place in the plan, which is the seam, and
         // the link off it starts a lap and the ramp later. The ramp, its fade and the end ramps of the
         // path only complete each other if they do; if that cannot be, the wall is not routed.
         if (halves && link.kind == LinkKind::Joint && !is_hole_joint(link, loops.size())) {
             const bool onto{link.level_after == Level::Full};
-            const double half{
-                on_external(shape.link, length, rings[link.from].length(), rings[link.to].length()) / 2.};
+            const double half{span_between(shape.link, link) / 2.};
             // The link off it starts a lap and the ramp after the one onto it did end.
-            const double wanted{rings.back().wrap(
-                !onto && ramp_from ? *ramp_from + shape.ramp : reference_t0 + link.at + (onto ? half : -half))};
+            const double wanted{rings.back().wrap(!onto && ramp_from ? *ramp_from + shape.ramp + link.slide :
+                                                                       reference_t0 + link.at + (onto ? half : -half))};
             const std::size_t walked{walks.back()};
             std::optional<Trace> way{anchored(rings[walked], rings[walked == link.from ? link.to : link.from],
                 rings.back(), wanted, shape.link, walked == link.from, onto)};
             if (!way)
-                return std::nullopt;
+                return failed();
             ways.back() = std::move(*way);
             if (onto)
                 ramp_from = sides(ways.back(), ways.back().stations.back()).to_arc;
@@ -1159,7 +1499,7 @@ std::optional<Built> build(
     // whose place on the loop is `centre`. `t` is the wall coordinate at `from`.
     std::size_t loop{plan.first_loop};
     double at{plan.start};
-    double centre{place(loop, at)};
+    double centre{plan.links.empty() ? place(loop, at) : centre_of(loop, 0, at)};
     double from{centre};
     double ahead{0.}; // the way on the loop from `centre` to `from`
     double t{plan.start};
@@ -1171,10 +1511,13 @@ std::optional<Built> build(
     const auto follow_to = [&](const double next_at, const double next_centre, const double to, const double behind,
                                const double next_t) {
         const Ring &ring{rings[loop]};
+        // STEP-46: what this half passes twice of the loop.
+        const std::optional<Doubled> &twice{doubled[half_of(level)][loop]};
         // Between the two centres lies the way round the loop that is closest to the share of the lap the
-        // plan asks for.
+        // plan asks for, and what the step off it has slid from the one onto it.
         const double way{ring.wrap(next_centre - centre)};
-        const double laps{std::round(((next_at - at) * ring.length() / length - way) / ring.length())};
+        const double laps{std::round(
+            ((next_at - at) * ring.length() / length + (twice ? twice->twice : 0.) - way) / ring.length())};
         const double between{way + laps * ring.length()};
         const double distance{between - ahead - behind};
         // What the events at both ends take of the loop lies over each other: the loop is too short.
@@ -1185,7 +1528,8 @@ std::optional<Built> build(
         }
         // The path is on an external only between the two links of its joint.
         follow(points, ring, loop, from, std::max(0., distance), t, next_t, joints[loop] ? &*joints[loop] : nullptr,
-            bead_of(level));
+            bead_of(level), twice ? &*twice : nullptr,
+            twice ? ring.shortest(onto_at[half_of(level)][loop], from) : 0.);
         return true;
     };
 
@@ -1193,7 +1537,7 @@ std::optional<Built> build(
     const auto add_ramp = [&](const std::size_t index, const End end) {
         const Link &link{plan.links[index]};
         const std::size_t on{end == End::Start ? link.from : link.to};
-        const double span{on_external(shape.link, length, rings[link.from].length(), rings[link.to].length())};
+        const double span{span_between(shape.link, link)};
         // Half height ends on the upper level, or on a thin wall's hole at full height (half_height()).
         const Bead bead{bead_of(!halves ? Level::Full :
             end == End::Start ? Level::Lower : plan.links.back().level_after)};
@@ -1222,16 +1566,17 @@ std::optional<Built> build(
         const auto on_target = [&way](const Station &at) { return sides(way, at).to_arc; };
 
         // Length of the link in the wall coordinate.
-        const double span{on_external(shape.link, length, source.length(), target.length())};
+        const double span{span_between(shape.link, link)};
         const double exit{source.wrap(on_source(way.stations.front()))};
         if (halves && level == Level::Full && loop + 1 == loops.size()) {
             // The external of Half height: one lap and the ramp from where the link onto it ended.
-            const Scarf scarf{&source, from, shape.ramp, length + source.shortest(from, exit), over, shape.steepness};
+            const Scarf scarf{&source, from, shape.ramp, length + source.shortest(from, exit), over, shape.steepness,
+                link.slide > 0.};
             if (over.empty() || scarf.length < length)
                 return std::nullopt;
             follow_scarf(points, scarf, loop, t, link.at - span / 2.);
         } else {
-            const double next{place(link.from, link.at)};
+            const double next{centre_of(link.from, index, link.at)};
             if (!follow_to(link.at, next, exit, half_way(source, way, true, next, false), link.at - span / 2.))
                 return std::nullopt;
         }
@@ -1260,9 +1605,20 @@ std::optional<Built> build(
         const bool walks_external{walked == (early ? link.to : link.from)};
         const double bend{tightest_bend(way, rings[walked], shape.link, shape.steepness)};
 
+        // STEP-46: where the link leaves a loop, or comes onto one, of which its half passes a stretch twice.
+        const std::optional<Doubled> &leaves{doubled[half_of(on)][link.from]};
+        const std::optional<Doubled> &arrives{doubled[half_of(on)][link.to]};
+        const double off_centre{leaves ? centre_of(link.from, index, link.at) : 0.};
+        const double on_centre{arrives ? onto_at[half_of(on)][link.to] : 0.};
+        const auto x_left = [&](const Station &of) {
+            return leaves->length + leaves->twice + source.shortest(off_centre, on_source(of));
+        };
+        const auto x_reached = [&](const Station &of) { return target.shortest(on_centre, on_target(of)); };
+
         double u_before{0.};
         for (std::size_t i = 0; i < way.stations.size(); ++i) {
             const Station &step{way.stations[i]};
+            const Station &previous{way.stations[i == 0 ? 0 : i - 1]};
             const double u{step.middle / shape.link};
             const double weight{sigmoid(u, shape.steepness)};
             const auto [start, end, from_arc, to_arc]{sides(way, step)};
@@ -1270,9 +1626,12 @@ std::optional<Built> build(
             const double middle{(u_before + u) / 2.};
             const double share{sigmoid(middle, shape.steepness)};
             const bool left{middle >= 0.5};
+            // What the pass lays of the bead of the loop it leaves, and of that of the loop it goes to.
+            const double of_source{leaves ? leaves->share((x_left(previous) + x_left(step)) / 2.) : 1. - share};
+            const double of_target{arrives ? arrives->share((x_reached(previous) + x_reached(step)) / 2.) : share};
             double section{
-                (1. - share) * source.attributes(on_source(step)).mm3_per_mm +
-                share * target.attributes(on_target(step)).mm3_per_mm};
+                of_source * source.attributes(on_source(step)).mm3_per_mm +
+                of_target * target.attributes(on_target(step)).mm3_per_mm};
             double height{bead.height};
             std::optional<double> across;
             if (hole) {
@@ -1289,7 +1648,7 @@ std::optional<Built> build(
                     const ExtrusionAttributes &from_wall{source.attributes(on_source(step))};
                     const ExtrusionAttributes &to_wall{target.attributes(on_target(step))};
                     const double half{bead_of(Level::Upper).height};
-                    section = ((1. - share) * half * from_wall.mm3_per_mm + share * to_wall.mm3_per_mm) / height;
+                    section = (of_source * half * from_wall.mm3_per_mm + of_target * to_wall.mm3_per_mm) / height;
                     across = (1. - share) * width_of_bead(half * from_wall.mm3_per_mm, half * from_wall.height) +
                         share * width_of_bead(to_wall.mm3_per_mm, to_wall.height);
                 }
@@ -1301,8 +1660,10 @@ std::optional<Built> build(
                 section *= crossing_flow(middle, shape);
             } else if (leaves_external) {
                 // The external is printed in full where the link leaves it: the bead grows on its way in.
-                section = share * target.attributes(on_target(step)).mm3_per_mm;
+                section = of_target * target.attributes(on_target(step)).mm3_per_mm;
             }
+            if (leaves || arrives)
+                section = std::max(section, MinFlowFraction * target.attributes(on_target(step)).mm3_per_mm);
             const Keep keep{rings[walked].at_sharp_vertex(step.walk) ? Keep::Corner :
                 i == 0 || i + 1 == way.stations.size() ? Keep::LinkEnd : Keep::No};
             points.add({start + (end - start) * weight, link.at + (u - 0.5) * span, section * height, bead.z,
@@ -1314,7 +1675,7 @@ std::optional<Built> build(
 
         loop = link.to;
         at = link.at;
-        centre = place(loop, at);
+        centre = centre_of(loop, index, at);
         from = target.wrap(on_target(way.stations.back()));
         ahead = half_way(target, way, false, centre, true);
         t = link.at + span / 2.;
@@ -1330,7 +1691,8 @@ std::optional<Built> build(
         }
     }
 
-    const double last{place(loop, plan.end)};
+    const double last{plan.links.empty() ? place(loop, plan.end) :
+                                           centre_of(loop, plan.links.size() - 1, plan.end)};
     // The path ends on the loop at the place of the end, or where its end ramp starts there.
     double to{last}, behind{0.}, to_t{plan.end};
     if (ends_beside) {
@@ -1338,7 +1700,7 @@ std::optional<Built> build(
         const Trace &way{ways[*ends_beside]};
         to = rings[loop].wrap(sides(way, way.stations.front()).to_arc);
         behind = half_way(rings[loop], way, false, last, false);
-        to_t -= on_external(shape.link, length, rings[link.from].length(), rings[link.to].length()) / 2.;
+        to_t -= span_between(shape.link, link) / 2.;
     }
     if (!follow_to(plan.end, last, to, behind, to_t))
         return std::nullopt;

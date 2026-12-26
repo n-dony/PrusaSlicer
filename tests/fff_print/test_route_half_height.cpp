@@ -16,6 +16,7 @@
 #include "libslic3r/GCode/RouteDefaults.hpp"
 #include "libslic3r/GCode/RouteGeometry.hpp"
 #include "libslic3r/GCode/RouteHalfHeight.hpp"
+#include "libslic3r/GCode/RouteSteps.hpp"
 #include "libslic3r/GCode/RouteOneCrossing.hpp"
 #include "libslic3r/GCode/RouteProtection.hpp"
 #include "libslic3r/libslic3r.h"
@@ -1356,5 +1357,435 @@ TEST_CASE("A link which takes half a short loop or more adds no lap on it", "[Ro
         }
         CHECK((refused > 0) == wall.too_short);
         CHECK(refused < 16);
+    }
+}
+
+namespace {
+
+// STEP-43: an external of 290 mm and internals of 150 and 34 mm, which lie beside it over its lower side only
+// near the seam at x = 0, the arc 10 of the external.
+std::vector<LoopLine> diverging()
+{
+    const double s{spacing()};
+    const double width{20. - 2. * s}, height{75. - width};
+    return {
+        loop_of({{-6.5, 2. * s}, {9.5, 2. * s}, {9.5, 4. * s}, {-6.5, 4. * s}}, ExtrusionRole::Perimeter),
+        loop_of({{-10. + s, s}, {10. - s, s}, {10. - s, s + height}, {-10. + s, s + height}},
+            ExtrusionRole::Perimeter),
+        loop_of({{-10., 0.}, {10., 0.}, {10., 125.}, {-10., 125.}}, ExtrusionRole::ExternalPerimeter),
+    };
+}
+
+// The plastic of the two inner lines of diverging(), y = spacing and 2 spacings, in each half, in stretches of
+// 1 mm from x = -5 to 8 where the links lie: as shares of a half bead, the smallest and the largest.
+std::pair<double, double> half_beads_beside_the_seam(const std::vector<Segment> &segments)
+{
+    const double s{spacing()};
+    constexpr double from{-5.}, to{8.};
+    std::vector<double> plastic(4 * std::size_t(to - from), 0.); // bin, line, half
+    for (const Segment &segment : segments) {
+        const double y{segment.middle.y()};
+        if (y < 1e-9 || y > 3. * s)
+            continue;
+        const bool upper{segment.z_to > 0.5};
+        // What the first line (y = s) gets of it, and the second: by the side way. The link which leaves the
+        // external in the upper half grows on its way in: all of it is the internal's.
+        double first{0.}, second{0.};
+        if (y >= 2. * s)
+            second = 1.;
+        else if (y > s)
+            second = (y - s) / s, first = 1. - second;
+        else
+            first = upper ? 1. : y / s;
+        const double low{std::min(segment.from.x(), segment.to.x())};
+        const double high{std::max(segment.from.x(), segment.to.x())};
+        for (std::size_t bin = 0; bin < std::size_t(to - from); ++bin) {
+            const double overlap{std::min(high, from + bin + 1.) - std::max(low, from + bin)};
+            if (overlap <= 0.)
+                continue;
+            plastic[4 * bin + (upper ? 1 : 0)] += first * segment.flow * overlap;
+            plastic[4 * bin + 2 + (upper ? 1 : 0)] += second * segment.flow * overlap;
+        }
+    }
+    const auto [least, most]{std::minmax_element(plastic.begin(), plastic.end())};
+    return {*least / 0.5, *most / 0.5};
+}
+
+} // namespace
+
+TEST_CASE("A Half height path keeps the plastic per mm where loops are beside each other at the seam only",
+          "[Routes][HalfHeight]")
+{
+    const std::vector<LoopLine> loops{diverging()};
+    constexpr double seam{10.};
+    const LinkLengths at_seam{link_lengths(loops, 1, seam, 5., 3.)};
+    CHECK(at_seam.fitting == 3);
+    REQUIRE(at_seam.lengths.size() == 3);
+    for (const double length : at_seam.lengths)
+        CHECK(length == Approx(290.).epsilon(0.01));
+
+    Request request{request_of(loops)};
+    request.lengths = at_seam.lengths;
+    const Plan plan{plan_of(request, half_height)};
+    const std::optional<Built> built{build(loops, plan, request.shape, seam, nullptr, at_seam.lengths)};
+    REQUIRE(built.has_value());
+
+    const std::vector<Segment> segments{segments_of(*built)};
+    double volume{0.};
+    for (const Segment &segment : segments) {
+        volume += segment.flow * segment.length;
+        // Unbroken: what is long runs along a side of one of the loops.
+        if (segment.length > 0.5)
+            CHECK(std::any_of(loops.begin(), loops.end(), [&segment](const LoopLine &loop) {
+                return std::any_of(loop.points.begin(), loop.points.end() - 1, [&](const Vec2d &point) {
+                    const Vec2d &next{*(&point + 1)};
+                    return std::abs(cross2(Vec2d{next - point}.normalized(), Vec2d{segment.middle - point})) < 0.01;
+                });
+            }));
+    }
+    CHECK(volume == Approx(loops[0].arc.back() + loops[1].arc.back() + loops[2].arc.back()).epsilon(0.003));
+    const auto [least, most]{half_beads_beside_the_seam(segments)};
+    CHECK(least > 0.98);
+    CHECK(most < 1.02);
+
+    // With the lengths of the whole loops the links of one half are not centred on each other.
+    const Request whole{request_of(loops)};
+    const std::optional<Built> skewed{build(loops, plan_of(whole, half_height), whole.shape, seam)};
+    REQUIRE(skewed.has_value());
+    const auto [skewed_least, skewed_most]{half_beads_beside_the_seam(segments_of(*skewed))};
+    CHECK((skewed_least < 0.98 || skewed_most > 1.02));
+}
+
+TEST_CASE("A loop which passes the seam against the winding of the external is turned", "[Routes][HalfHeight]")
+{
+    const double s{spacing()};
+    // The wall of a hole, whose external goes clockwise; the loop below it does not go round the hole, and so
+    // runs against it when it goes clockwise too.
+    std::vector<LoopLine> loops{
+        loop_of({{-10., -s - 20.}, {-10., -s}, {10., -s}, {10., -s - 20.}}, ExtrusionRole::Perimeter),
+        loop_of({{-10., 0.}, {-10., 10.}, {10., 10.}, {10., 0.}}, ExtrusionRole::ExternalPerimeter),
+    };
+    constexpr double seam{50.}; // at x = 0 of the lower side
+    const std::vector<LoopLine> as_wound{loops};
+    run_as_outer(loops, 1, seam);
+    CHECK(loops[1].points == as_wound[1].points);
+    CHECK(loops[0].points != as_wound[0].points);
+    CHECK(loops[0].arc.back() == Approx(as_wound[0].arc.back()));
+
+    const Request request{request_of(loops)};
+    const Plan plan{plan_of(request, half_height)};
+    CHECK_FALSE(build(as_wound, plan, request.shape, seam).has_value());
+    const std::optional<Built> built{build(loops, plan, request.shape, seam)};
+    REQUIRE(built.has_value());
+    std::size_t along{0};
+    for (const Segment &segment : segments_of(*built))
+        if (std::abs(segment.middle.x()) < 9. && segment.middle.y() > -2. * s && segment.middle.y() < 0.5) {
+            ++along;
+            CHECK(segment.to.x() <= segment.from.x() + 1e-9); // on, never back
+        }
+    CHECK(along > 20);
+}
+
+TEST_CASE("Loops which follow all the way round are built as before", "[Routes][HalfHeight]")
+{
+    const std::vector<LoopLine> loops{circles(3)};
+    std::vector<LoopLine> turned{loops};
+    run_as_outer(turned, loops.size(), 7.);
+    const LinkLengths lengths{link_lengths(loops, loops.size(), 7., 5., 3.)};
+    const Request request{request_of(loops)};
+    CHECK(lengths.lengths == request.lengths);
+    CHECK(lengths.fitting == 3);
+    for (std::size_t i = 0; i < loops.size(); ++i)
+        CHECK(turned[i].points == loops[i].points);
+
+    const Plan plan{plan_of(request, half_height)};
+    const std::optional<Built> before{build(loops, plan, request.shape, 7.)};
+    const std::optional<Built> after{build(turned, plan, request.shape, 7., nullptr, lengths.lengths)};
+    REQUIRE(before.has_value());
+    REQUIRE(after.has_value());
+    REQUIRE(before->samples.size() == after->samples.size());
+    for (std::size_t i = 0; i < before->samples.size(); ++i) {
+        CHECK(before->samples[i].point == after->samples[i].point);
+        CHECK(before->samples[i].section == after->samples[i].section);
+        CHECK(before->samples[i].t == after->samples[i].t);
+    }
+}
+
+namespace {
+
+// STEP-46. The plastic of the internal lines of a wall of circles, in stretches of 1 mm of angle and in each half,
+// as shares of what all of them together should have there: the smallest and the largest. The external is left
+// out of the links onto and off it by the side way of each of their pieces.
+std::pair<double, double> half_beads_all_round(const std::vector<Segment> &segments, const std::size_t loops)
+{
+    const double s{spacing()};
+    const double external{Radius}, beside{Radius - s};
+    double radii{0.};
+    for (std::size_t i = 0; i + 1 < loops; ++i)
+        radii += Radius - double(loops - 1 - i) * s;
+    const int bins{int(std::floor(2. * PI * external))};
+    std::vector<double> plastic(2 * std::size_t(bins), 0.);
+    for (const Segment &segment : segments) {
+        const double r{segment.middle.norm()};
+        if (segment.height > 0.75 || r > external + 1e-6) // the external's ramp, lap and fade
+            continue;
+        const bool upper{segment.z_to > 0.5};
+        double flow{segment.flow};
+        if (r > beside + 1e-6 && !upper) // the link onto the external lays its lower half too
+            flow -= 0.5 * (r - beside) / s;
+        if (r >= external - 1e-6)
+            continue;
+        const double from{std::atan2(segment.from.y(), segment.from.x())};
+        double way{std::atan2(segment.to.y(), segment.to.x()) - from};
+        way += way < -PI ? 2. * PI : way > PI ? -2. * PI : 0.;
+        const double radius{std::max(r, Radius - double(loops - 1) * s)};
+        const int parts{std::max(1, int(std::ceil(std::abs(way) * radius / 0.002)))};
+        for (int i = 0; i < parts; ++i) {
+            double angle{from + way * (i + 0.5) / parts};
+            angle += angle < 0. ? 2. * PI : 0.;
+            const std::size_t bin{std::min(std::size_t(angle / (2. * PI) * bins), std::size_t(bins - 1))};
+            plastic[2 * bin + (upper ? 1 : 0)] += flow * std::abs(way) * radius / parts;
+        }
+    }
+    const double expected{0.5 * radii * 2. * PI / bins};
+    const auto [least, most]{std::minmax_element(plastic.begin(), plastic.end())};
+    return {*least / expected, *most / expected};
+}
+
+// The plan of half_height() with every inner step slid by `slide` mm from that outside it: backwards in the lower
+// half, forwards in the upper one.
+Plan slid(const Request &request, const double slide)
+{
+    Plan plan{plan_of(request, half_height)};
+    for (Link &link : plan.links)
+        if (link.kind == LinkKind::Plain)
+            link.slide = link.level_after == Level::Lower ? -slide : slide;
+    return plan;
+}
+
+} // namespace
+
+TEST_CASE("Half height: steps which slide share the plastic of the stretch passed twice", "[Routes][HalfHeight]")
+{
+    for (const std::size_t count : {3u, 4u}) {
+        const std::vector<LoopLine> loops{circles(count)};
+        const Request request{request_of(loops)};
+        const double lap{loops.front().arc.back()};
+        for (const double slide : {0., 1., 4., 6., 12., 0.7 * lap}) {
+            INFO(count << " loops, slide " << slide);
+            const Plan plan{slid(request, slide)};
+            const std::optional<Built> built{build(loops, plan, request.shape, 0.)};
+            REQUIRE(built.has_value());
+            const std::vector<Segment> segments{segments_of(*built)};
+            const auto [least, most]{half_beads_all_round(segments, count)};
+            CHECK(least > 0.98);
+            CHECK(most < 1.02);
+            for (const Segment &segment : segments) {
+                const double from{std::atan2(segment.from.y(), segment.from.x())};
+                double way{std::atan2(segment.to.y(), segment.to.x()) - from};
+                way += way < -PI ? 2. * PI : way > PI ? -2. * PI : 0.;
+                CHECK(way > -1e-9); // on, never back
+                CHECK(segment.z_to >= segment.z_from - 1e-12);
+                CHECK(segment.flow > 0.);
+            }
+        }
+    }
+}
+
+namespace {
+
+// A square of 20 mm, counter-clockwise from its lower left corner, with a fin of 0.5 mm standing `height` mm out of
+// its upper side at x = 0, and the line 0.4 mm inside it which does not follow the fin.
+std::vector<LoopLine> fin_loops(const double height)
+{
+    return {
+        loop_of({{-9.6, -9.6}, {9.6, -9.6}, {9.6, 9.6}, {-9.6, 9.6}}, ExtrusionRole::Perimeter),
+        loop_of({{-10., -10.}, {10., -10.}, {10., 10.}, {0.25, 10.}, {0.25, 10. + height}, {-0.25, 10. + height},
+                    {-0.25, 10.}, {-10., 10.}}, ExtrusionRole::ExternalPerimeter),
+    };
+}
+
+// The nearest way either side from `seam`, in steps of 0.05 mm, at which both steps of the external fit.
+double nearest_fitting_seam(const std::vector<LoopLine> &loops, const Shape &shape, const double seam)
+{
+    StepFinder finder{loops, 1, shape};
+    for (int i = 0; i < 2000; ++i)
+        for (const double way : {0.05 * i, -0.05 * i}) {
+            finder.turn(0, seam + way);
+            const StepFinder::External fits{finder.external_fits(seam + way, 0.)};
+            if (fits.onto && fits.off)
+                return way;
+        }
+    return 1e9;
+}
+
+} // namespace
+
+TEST_CASE("Half height: a seam on a fin moves to the nearest place which fits, a painted one stays",
+          "[Routes][HalfHeight]")
+{
+    const std::vector<LoopLine> loops{fin_loops(5.)};
+    const Shape shape{shape_with(3.)};
+    // The seam at the top of the fin.
+    const double seam{20. + 20. + 9.75 + 5. + 0.25};
+    bool painted{false};
+    const std::optional<HalfHeightSteps> steps{
+        half_height_steps(loops, 1, shape, seam, false, false, std::nullopt, {}, painted)};
+    REQUIRE(steps.has_value());
+    CHECK_FALSE(painted);
+    CHECK(steps->lines.size() == 2);
+    CHECK(steps->moved.seam > 0.);
+    CHECK(steps->moved.seam == Approx(std::abs(nearest_fitting_seam(loops, shape, seam))).margin(0.1));
+    CHECK(std::abs(std::abs(steps->seam - seam) - steps->moved.seam) < 1e-9);
+
+    CHECK_FALSE(half_height_steps(loops, 1, shape, seam, true, false, std::nullopt, {}, painted).has_value());
+    CHECK(painted);
+}
+
+TEST_CASE("Half height: where only the step off the external fails, the path steps off later", "[Routes][HalfHeight]")
+{
+    const std::vector<LoopLine> loops{fin_loops(1.)};
+    const Shape shape{shape_with(3.)};
+    // On the upper side, 3 mm before the fin: the step off would start on it.
+    const double seam{20. + 20. + 10. - 3.};
+    bool painted{false};
+    for (const bool fixed : {false, true}) {
+        const std::optional<HalfHeightSteps> steps{
+            half_height_steps(loops, 1, shape, seam, fixed, false, std::nullopt, {}, painted)};
+        REQUIRE(steps.has_value());
+        CHECK_FALSE(painted);
+        CHECK(steps->seam == seam);
+        CHECK(steps->moved.seam == 0.);
+        CHECK(steps->upper[0] > 0.);
+        CHECK(steps->upper[0] <= shape.link);
+        CHECK(steps->moved.inner == steps->upper[0]);
+
+        Request request{request_of(steps->lines)};
+        request.lengths = steps->lengths;
+        Plan plan{plan_of(request, half_height)};
+        steps->put_on(plan, false);
+        const std::optional<Built> built{build(steps->lines, plan, shape, steps->seam, nullptr, steps->lengths)};
+        REQUIRE(built.has_value());
+        // Behind the fade it goes on over the finished external with next to no plastic.
+        double thin{0.}, volume{0.};
+        for (const Segment &segment : segments_of(*built)) {
+            volume += segment.flow * segment.length;
+            if (segment.height > 0.75 && segment.flow == Approx(MinFlowFraction))
+                thin += segment.length;
+        }
+        CHECK(thin == Approx(steps->upper[0]).margin(0.1));
+        CHECK(volume == Approx(loops[0].arc.back() + loops[1].arc.back()).epsilon(0.005));
+    }
+}
+
+namespace {
+
+// A wall of perimeters around an equilateral triangle of 40 mm, its corners of 60 degrees.
+std::vector<LoopLine> triangle_loops(const int count = 3)
+{
+    const double s{spacing()}, side{40.}, high{std::sqrt(3.) / 2. * side};
+    std::vector<LoopLine> loops;
+    for (int i = count - 1; i >= 0; --i) {
+        const double d{i * s};
+        loops.push_back(loop_of({{std::sqrt(3.) * d, d}, {side - std::sqrt(3.) * d, d}, {side / 2., high - 2. * d}},
+            i == 0 ? ExtrusionRole::ExternalPerimeter : ExtrusionRole::Perimeter));
+    }
+    return loops;
+}
+
+} // namespace
+
+TEST_CASE("A crossing which does not fit at the offset moves to where it does", "[Routes][HalfHeight]")
+{
+    const std::vector<LoopLine> loops{triangle_loops()};
+    const Shape shape{shape_with(3.)};
+    // The seam in the middle of the lower side, and the offset on the corner behind it.
+    constexpr double seam{20.}, corner{20.};
+    using PlanOf = PlanResult (*)(const Request &);
+    for (const auto &[name, plan_of_mode] : {std::pair<const char *, PlanOf>{"half loops", half_loops},
+             {"one crossing", one_crossing}, {"half height + half loops", half_height_half_loops}}) {
+        INFO(name);
+        const bool together{plan_of_mode == one_crossing};
+        const auto volume = [&](const Built &built) {
+            double sum{0.};
+            for (const Segment &segment : segments_of(built))
+                sum += segment.flow * segment.length;
+            return sum;
+        };
+        Request fits{request_of(loops)};
+        fits.shape = shape;
+        fits.offset = 40.;
+        const std::optional<Built> as_planned{build(loops, *plan_of_mode(fits).plan, shape, seam)};
+        REQUIRE(as_planned.has_value());
+
+        Request request{fits};
+        request.offset = corner;
+        Refusal refusal{Refusal::None};
+        REQUIRE_FALSE(build(loops, *plan_of_mode(request).plan, shape, seam, &refusal).has_value());
+        REQUIRE(refusal != Refusal::NoRoom);
+
+        double at{seam};
+        Plan plan;
+        Moved moved;
+        bool painted{false};
+        const std::optional<Built> built{
+            move_steps(loops, plan_of_mode, together, request, at, false, plan, moved, painted, refusal)};
+        REQUIRE(built.has_value());
+        CHECK(at == seam);
+        CHECK(moved.seam == 0.);
+        CHECK(moved.inner > 0.);
+        CHECK(moved.inner < 6.);
+        if (together) {
+            // All parallel links at once, by the value in the request.
+            CHECK(std::abs(request.offset - corner) == Approx(moved.inner));
+            CHECK(std::all_of(request.moves.begin(), request.moves.end(), [](const double way) { return way == 0.; }));
+        } else {
+            CHECK(request.offset == corner);
+            CHECK(std::count_if(request.moves.begin(), request.moves.end(), [](const double way) { return way != 0.; }) == 1);
+        }
+        CHECK(volume(*built) == Approx(volume(*as_planned)).epsilon(0.005));
+    }
+}
+
+// Each crossing is reckoned from the one outside it, so only the outermost is to take the move of the seam back.
+TEST_CASE("Half height + half loops: a moved seam leaves every crossing at its place", "[Routes][HalfHeight]")
+{
+    const std::vector<LoopLine> loops{triangle_loops(4)};
+    const Shape shape{shape_with(3.)};
+    // A corner in the middle of the link onto the external, and the crossings on the side behind it.
+    constexpr double seam{42.5};
+    Request request{request_of(loops)};
+    request.shape = shape;
+    request.offset = 20.;
+    const Plan planned{*half_height_half_loops(request).plan};
+    Refusal refusal{Refusal::None};
+    REQUIRE_FALSE(build(loops, planned, shape, seam, &refusal).has_value());
+    REQUIRE(refusal != Refusal::NoRoom);
+
+    double at{seam};
+    Plan plan;
+    Moved moved;
+    bool painted{false};
+    REQUIRE(move_steps(loops, half_height_half_loops, false, request, at, false, plan, moved, painted, refusal)
+        .has_value());
+    CHECK(at != seam);
+    CHECK(moved.seam > 0.);
+
+    // Where the crossings are on the wall, one by one in print order.
+    const auto places = [&loops](const Plan &of, const double its_seam) {
+        const double length{loops.back().arc.back()};
+        std::vector<std::pair<std::size_t, double>> result;
+        for (const Link &link : of.links)
+            if (link.kind == LinkKind::Crossing)
+                result.emplace_back(std::min(link.from, link.to), std::fmod(its_seam + link.at + 4. * length, length));
+        return result;
+    };
+    const auto before{places(planned, seam)}, after{places(plan, at)};
+    REQUIRE(before.size() == 8);
+    REQUIRE(after.size() == before.size());
+    for (std::size_t i = 0; i < before.size(); ++i) {
+        INFO("crossing " << i << " between loops " << before[i].first << " and " << before[i].first + 1);
+        CHECK(after[i].first == before[i].first);
+        CHECK(after[i].second == Approx(before[i].second).margin(1e-6));
     }
 }

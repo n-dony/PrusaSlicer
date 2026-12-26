@@ -2669,6 +2669,7 @@ struct SmoothPathGenerator
 
         // A continuous route is one path for a whole wall, printed with its first loop; the other
         // loops give nothing. It starts and ends where planned: no seam and no clipping here.
+        // A line printed in halves (STEP-41) takes no scarf seam: it has a height of its own.
         if (const GCode::Routes::Route *route{routes.find(extrusion_entity)}) {
             if (extrusion_entity == route->carrier)
                 result = route->path;
@@ -2686,6 +2687,12 @@ struct SmoothPathGenerator
                 boost::variant<Point, Seams::Scarf::Scarf> seam{
                     this->seam_placer
                         .place_seam(layer, region, *loop, extrusion_reference.flipped(), previous_point, sub_pass)};
+                // As a route does: the point where the scarf reaches the full height is a plain seam.
+                if (const Seams::Scarf::Scarf *scarf{boost::get<Seams::Scarf::Scarf>(&seam)};
+                    scarf != nullptr && routes.takes_no_scarf(loop)) {
+                    const Point end{scarf->end_point};
+                    seam = end;
+                }
                 std::tie(result, wipe_offset) = split_with_seam(
                     *loop, seam, extrusion_reference.flipped(), smooth_path_cache,
                     scaled_resolution, seam_point_merge_distance_threshold
@@ -2781,7 +2788,8 @@ std::vector<GCode::ExtrusionOrder::ExtruderExtrusions> GCodeGenerator::get_sorte
             this->m_writer.extruder()->id(),
             smooth_path,
             !this->m_brim_done,
-            previous_position
+            previous_position,
+            &m_routes
         )
     };
     this->m_brim_done = true;
@@ -3160,10 +3168,11 @@ LayerResult GCodeGenerator::process_layer(
     if (!first) {
         return result;
     }
-    // A route is travelled to at the height of its layer: _extrude() takes the nozzle down, after what
-    // may wait or run custom G-code before its first move.
-    const double first_depth{first->perimeter != nullptr && m_routes.find(first->perimeter) != nullptr ?
-        0. : (first->segment.height_fraction - 1.0) * height};
+    // A route or the lower half of a line is travelled to at the height of its layer: _extrude() takes the
+    // nozzle down, after what may wait or run custom G-code before its first move.
+    const bool lowered_first{first->perimeter != nullptr &&
+        (m_routes.find(first->perimeter) != nullptr || first->part == GCode::Routes::Part::Lower)};
+    const double first_depth{lowered_first ? 0. : (first->segment.height_fraction - 1.0) * height};
     const Vec3crd first_point{to_3d(first->segment.point, scaled(print_z + first_depth))};
     const PrintInstance* first_instance{get_first_instance(extrusions, instances_to_print)};
     m_label_objects.update(first_instance);
@@ -3684,7 +3693,9 @@ std::string GCodeGenerator::extrude_smooth_path(
     const std::string_view description,
     const double speed,
     const std::size_t wipe_offset,
-    const std::optional<RouteMotion> &route
+    const std::optional<RouteMotion> &route,
+    const bool lower_half_start,
+    const bool half
 ) {
     std::string gcode;
 
@@ -3692,6 +3703,7 @@ std::string GCodeGenerator::extrude_smooth_path(
     bool          is_bridge_extruded = false;
     EmitModifiers emit_modifiers     = EmitModifiers::create_with_disabled_emits();
     emit_modifiers.route             = route;
+    emit_modifiers.half_line         = half;
     for (auto el_it = smooth_path.begin(); el_it != smooth_path.end(); ++el_it) {
         const auto next_el_it = next(el_it);
 
@@ -3717,6 +3729,7 @@ std::string GCodeGenerator::extrude_smooth_path(
         }
 
         emit_modifiers.route_start = route.has_value() && el_it == smooth_path.begin();
+        emit_modifiers.lower_half_start = lower_half_start && el_it == smooth_path.begin();
         // A continuous route has a speed of its own for each element.
         const double element_speed{route ? route->speeds[std::size_t(el_it - smooth_path.begin())] : speed};
 
@@ -3788,7 +3801,19 @@ std::string GCodeGenerator::extrude_perimeters(
 
     std::string gcode{};
 
-    for (const GCode::ExtrusionOrder::Perimeter &perimeter : perimeters) {
+    // STEP-41: lower halves which join end to end, as the pieces of one split line, are printed in one go: the
+    // nozzle stays down between them. Of one role, so that nothing is set or waited for in between.
+    const auto joins = [&perimeters](const std::size_t first) {
+        if (first + 1 >= perimeters.size())
+            return false;
+        const GCode::ExtrusionOrder::Perimeter &a{perimeters[first]}, &b{perimeters[first + 1]};
+        return a.part == GCode::Routes::Part::Lower && b.part == GCode::Routes::Part::Lower &&
+            a.smooth_path.back().path.back().point == b.smooth_path.front().path.front().point &&
+            a.smooth_path.back().path_attributes.role == b.smooth_path.front().path_attributes.role;
+    };
+
+    for (std::size_t index = 0; index < perimeters.size(); ++index) {
+        const GCode::ExtrusionOrder::Perimeter &perimeter{perimeters[index]};
         // Skip pass_index==0 perimeters — already printed in the bridge foundation pre-pass.
         if (!perimeter.smooth_path.empty()
                 && perimeter.smooth_path.front().path_attributes.pass_index.has_value()
@@ -3815,7 +3840,14 @@ std::string GCodeGenerator::extrude_perimeters(
         // Apply the small perimeter speed.
         if (perimeter.extrusion_entity->length() <= SMALL_PERIMETER_LENGTH)
             speed = m_config.small_perimeter_speed.get_abs_value(m_config.perimeter_speed);
-        gcode += this->extrude_smooth_path(perimeter.smooth_path, perimeter.extrusion_entity->is_loop(), comment_perimeter, speed, perimeter.wipe_offset);
+        const bool lower_half{perimeter.part == GCode::Routes::Part::Lower};
+        const bool goes_down{lower_half && !(index > 0 && joins(index - 1))};
+        gcode += this->extrude_smooth_path(perimeter.smooth_path, perimeter.extrusion_entity->is_loop(),
+            comment_perimeter, speed, perimeter.wipe_offset, std::nullopt, goes_down,
+            perimeter.part != GCode::Routes::Part::Whole);
+        // Straight up again, before any wipe or travel.
+        if (lower_half && !joins(index))
+            gcode += m_writer.travel_to_z(m_last_layer_z, "back to the height of the layer");
         this->m_travel_obstacle_tracker.mark_extruded(
             perimeter.extrusion_entity, print_instance.object_layer_to_print_id, print_instance.instance_id
         );
@@ -4070,8 +4102,13 @@ GCodeGenerator::RouteMotion GCodeGenerator::route_motion(const GCode::Routes::Ro
 {
     // D8: the lowest of the speeds the loops of the wall would have on their own.
     double speed{std::numeric_limits<double>::max()};
-    for (const ExtrusionLoop *loop : route.members) {
-        const bool small_perimeter{loop->length() <= SMALL_PERIMETER_LENGTH};
+    for (std::size_t i = 0; i < route.members.size(); ++i) {
+        const ExtrusionLoop *loop{route.members[i]};
+        // STEP-43: a line which is beside its neighbour where the path steps only counts as a small perimeter
+        // only if the external is one.
+        const bool at_steps_only{i + route.all_round < route.members.size()};
+        const bool small_perimeter{
+            (at_steps_only ? route.members.back() : loop)->length() <= SMALL_PERIMETER_LENGTH};
         for (const ExtrusionPath &path : loop->paths) {
             double own{small_perimeter ? m_config.small_perimeter_speed.get_abs_value(m_config.perimeter_speed) :
                                          this->speed_of_role(path.role())};
@@ -4156,9 +4193,10 @@ std::string GCodeGenerator::_extrude(
         comment += description_bridge;
         comment += " point";
         const Vec3crd from{to_3d(*this->last_position, scaled(this->m_last_layer_z + m_bridge_pass_z_offset))};
-        // A route is travelled to at the height of its layer and goes down only when it is there (below):
-        // a travel that ends lower may get there on a slant.
-        const double height_fraction{emit_modifiers.route ? 1. : path.front().height_fraction};
+        // A route or the lower half of a line is travelled to at the height of its layer and goes down only
+        // when it is there (below): a travel that ends lower may get there on a slant.
+        const double height_fraction{
+            emit_modifiers.route || emit_modifiers.lower_half_start ? 1. : path.front().height_fraction};
         const Vec3crd to{to_3d(path.front().point, scaled(this->m_last_layer_z + m_bridge_pass_z_offset + (height_fraction - 1.0) * path_attr.height))};
         const std::string travel_gcode{this->travel_to(from, to, path_attr.role, comment, [this](){
             return m_writer.multiple_extruders ? "" : m_label_objects.maybe_change_instance(m_writer);
@@ -4166,13 +4204,16 @@ std::string GCodeGenerator::_extrude(
         gcode += travel_gcode;
     }
 
-    // A route may start below the height of its layer. Whichever way the head got here (travel, ramped
-    // layer change, unknown position after a tool change or custom G-code), it goes to that height,
-    // straight down, and not while extruding. A lowered start goes down only after the custom G-code and
-    // the temperature wait below, which run at the height of the layer.
-    const bool lowered_start{emit_modifiers.route_start && path.front().height_fraction < 1.f};
-    if (emit_modifiers.route_start)
-        gcode += m_writer.travel_to_z(m_last_layer_z, "move to the start height of the route");
+    // A route may start below the height of its layer, and the lower half of a line runs below it. Whichever
+    // way the head got here (travel, ramped layer change, unknown position after a tool change or custom
+    // G-code), it goes to that height, straight down, and not while extruding. A lowered start goes down only
+    // after the custom G-code and the temperature wait below, which run at the height of the layer.
+    const bool may_start_low{emit_modifiers.route_start || emit_modifiers.lower_half_start};
+    const bool lowered_start{may_start_low && path.front().height_fraction < 1.f};
+    const std::string start_comment{emit_modifiers.lower_half_start ?
+        "move to the height of the lower half" : "move to the start height of the route"};
+    if (may_start_low)
+        gcode += m_writer.travel_to_z(m_last_layer_z, start_comment);
 
     // compensate retraction
     if (!lowered_start)
@@ -4206,8 +4247,10 @@ std::string GCodeGenerator::_extrude(
     // set speed
     if (speed == -1)
         speed = this->speed_of_role(path_attr.role);
+    // The automatic speed is reckoned from the section of the line: a half of it runs as fast as the whole.
+    const double line_mm3_per_mm{(emit_modifiers.half_line ? 2. : 1.) * path_attr.mm3_per_mm};
     if (m_volumetric_speed != 0. && speed == 0)
-        speed = m_volumetric_speed / path_attr.mm3_per_mm;
+        speed = m_volumetric_speed / line_mm3_per_mm;
 
     if (m_config.enable_temperature_offsets && m_config.autoemit_temperature_commands && m_writer.extruder() && m_layer != nullptr && m_layer->id() != 0) {
         // D10: a continuous route has the offset of the external perimeter all along.
@@ -4234,11 +4277,11 @@ std::string GCodeGenerator::_extrude(
 
     if (lowered_start) {
         // Custom G-code may have moved the head without the writer knowing: back to the start of the
-        // route first, then down.
-        const std::string comment{"move to the start height of the route"};
-        gcode += m_writer.travel_to_xy_force(this->point_to_gcode(path.front().point), comment);
-        gcode += m_writer.travel_to_z_force(m_last_layer_z, comment);
-        gcode += m_writer.travel_to_z(m_last_layer_z + (path.front().height_fraction - 1.0) * path_attr.height, comment);
+        // path first, then down.
+        gcode += m_writer.travel_to_xy_force(this->point_to_gcode(path.front().point), start_comment);
+        gcode += m_writer.travel_to_z_force(m_last_layer_z, start_comment);
+        gcode += m_writer.travel_to_z(
+            m_last_layer_z + (path.front().height_fraction - 1.0) * path_attr.height, start_comment);
         gcode += this->unretract();
     }
 
@@ -4257,7 +4300,7 @@ std::string GCodeGenerator::_extrude(
     if (path_attr.overhang_attributes.has_value()) {
         double external_perimeter_reference_speed = m_config.get_abs_value("external_perimeter_speed");
         if (external_perimeter_reference_speed == 0) {
-            external_perimeter_reference_speed = m_volumetric_speed / path_attr.mm3_per_mm;
+            external_perimeter_reference_speed = m_volumetric_speed / line_mm3_per_mm;
         }
 
         external_perimeter_reference_speed = cap_speed(external_perimeter_reference_speed, m_config, m_writer.extruder()->id(), path_attr);

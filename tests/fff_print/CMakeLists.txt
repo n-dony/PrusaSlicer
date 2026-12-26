@@ -52,6 +52,7 @@ add_executable(${_TEST_NAME}_tests
     test_route_protection.cpp
     test_route_one_crossing.cpp
     test_route_half_height.cpp
+    test_route_halves.cpp
 	test_gcodefindreplace.cpp
 	test_gcodewriter.cpp
 	test_cancel_object.cpp

@@ -4,6 +4,7 @@
 #include <string>
 #include <vector>
 
+#include "libslic3r/GCode/RouteDefaults.hpp"
 #include "libslic3r/PrintConfig.hpp"
 
 namespace Slic3r {
@@ -24,6 +25,8 @@ struct WarningSettings
     InternalSeamOffsetHoles holes{isohAlternate};
     bool pressure_equalizer{false};
     bool spiral_vase{false};
+    // STEP-47: how a line in no path is printed (Half height).
+    UnjoinedLines unjoined{UnjoinedLinesPrinted};
 };
 
 // The warning of one object; empty: there is nothing to say.

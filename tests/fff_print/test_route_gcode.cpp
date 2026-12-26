@@ -997,8 +997,8 @@ constexpr double ZTolerance{0.0011};
 
 // An independent reader of D24: no lowered extrusion passes closer to another extrusion which stands
 // higher than its nozzle than the flat, half that bead and the margin allow. The other one may be printed
-// later at the same height (the order in a layer does not count), but not on a higher layer.
-void check_clear_of_material(const Sliced &sliced)
+// later at the same height (the order in a layer does not count unless asked for), but not on a higher layer.
+void check_clear_of_material(const Sliced &sliced, const bool printed_before_only = false)
 {
     const std::vector<Move> moves{extrusions_of(sliced.gcode)};
     std::size_t lowered{0};
@@ -1008,6 +1008,9 @@ void check_clear_of_material(const Sliced &sliced)
             continue;
         ++lowered;
         for (const Move &other : moves) {
+            // `printed_before_only`: only what stands there when the nozzle comes by.
+            if (printed_before_only && &other >= &low)
+                break;
             if (other.run == low.run || std::max(other.z_from, other.z_to) <= nozzle + ZTolerance ||
                 other.layer_z > low.layer_z + ZTolerance)
                 continue;
@@ -1631,10 +1634,21 @@ TEST_CASE("Routes G-code: Half height beside finished material", "[Routes][Gcode
         CHECK(report.routed_layers == layers_of(*sliced) - 1);
         CHECK(mentions(warning, ": the wipe tower"));
     }
+    // With a path each, the second would run low beside the finished first: one wall gives up its path, and
+    // nothing is left to warn of but that.
     SECTION("the walls of a ring which touch each other") {
         const auto sliced{slice_mesh(configured({{"perimeters", "2"}, {"perimeter_generator", "classic"}}),
             wall_of_two_contours())};
-        check_warned(*sliced, {"another perimeter of the same part"});
+        const Planned planned{sliced->print};
+        const Report &report{report_of(planned, *sliced)};
+        CHECK(report.touching_layers == layers_of(*sliced) - 1);
+        CHECK(report.too_close_layers == 0);
+        CHECK_FALSE(never_low(*sliced));
+        check_clear_of_material(*sliced, true);
+        const std::string warning{warnings_of(*sliced)};
+        INFO(warning);
+        CHECK(mentions(warning, "Two walls come so close on "));
+        CHECK_FALSE(mentions(warning, "too close for the lowered nozzle"));
     }
 }
 

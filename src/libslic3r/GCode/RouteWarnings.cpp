@@ -110,6 +110,36 @@ std::string strict_advice(const WarningSettings &settings)
     return text;
 }
 
+// STEP-45, STEP-46: a wall without a path for this reason is not printed as usual. Its perimeters are printed as
+// separate lines. In Half height + half loops only one whose link fits nowhere.
+bool keeps_the_order(const Reason reason, const ContinuousRoute route)
+{
+    if (route == ContinuousRoute::HalfHeightHalfLoops)
+        return reason == Reason::Corner;
+    return route == ContinuousRoute::HalfHeight &&
+        (reason == Reason::NoRoom || reason == Reason::Corner || reason == Reason::NotNested);
+}
+
+// Such walls, with the number of layers (%1%) and the first height (%2%), and why.
+std::string without_path_text(const Reason reason, const UnjoinedLines unjoined)
+{
+    const std::string what{
+        unjoined == UnjoinedLines::AllInHalves ?
+            _u8L("A wall has no unbroken path on %1% layer(s), first at height %2% mm: its outer perimeter is "
+                 "printed on its own, the inner ones in two halves before and after it.") :
+        unjoined == UnjoinedLines::AllOnce ?
+            _u8L("A wall has no unbroken path on %1% layer(s), first at height %2% mm: its outer perimeter is "
+                 "printed on its own, the inner ones once after it.") :
+            _u8L("A wall has no unbroken path on %1% layer(s), first at height %2% mm: its perimeters are printed "
+                 "on their own, once, after all lowered moves of their part. An inner one with a path beside it is "
+                 "printed in two halves, before and after the path.")};
+    if (reason == Reason::NoRoom)
+        return what + " " + _u8L("There is no room for the links and joints.");
+    if (reason == Reason::Corner)
+        return what + " " + _u8L("A link does not fit at a corner or a tight place.");
+    return what + " " + _u8L("The perimeters are not side by side at the seam.");
+}
+
 // What to change; empty where no setting is to be named.
 std::string advice_text(const Reason reason, const Report &report, const WarningSettings &settings)
 {
@@ -161,6 +191,8 @@ std::string advice_text(const Reason reason, const Report &report, const Warning
     case Reason::OuterOnly:
         return _u8L("Those further in do not follow them all the way round and are printed as usual.");
     case Reason::NotNested:
+        return settings.route == ContinuousRoute::HalfHeight ? _u8L("Another seam position may help.") :
+                                                               std::string{};
     case Reason::Overhang:
     case Reason::FuzzySkin: return {};
     }
@@ -197,7 +229,9 @@ std::string warning_text(const std::string &object_name, const Report &report, c
 
     std::string lines;
     for (const auto &[reason, counted] : report.normal) {
-        lines += "\n" + Slic3r::format(reason_text(reason), counted.first, counted.second);
+        lines += "\n" + Slic3r::format(keeps_the_order(reason, settings.route) ?
+                                            without_path_text(reason, settings.unjoined) : reason_text(reason),
+                            counted.first, counted.second);
         if (reason == Reason::NoRoom && report.no_room && report.no_room->needed > 0.)
             // What is needed is rounded up.
             lines += " " + Slic3r::format(_u8L("The outer perimeter there is %1% mm long and needs about %2% mm."),
@@ -206,6 +240,48 @@ std::string warning_text(const std::string &object_name, const Report &report, c
         if (const std::string advice{advice_text(reason, report, settings)}; !advice.empty())
             lines += " " + advice;
     }
+    if (report.separate_layers > 0)
+        lines += "\n" + Slic3r::format(
+            settings.unjoined == UnjoinedLines::AllInHalves ?
+                _u8L("Some inner perimeters are not joined on %1% layer(s), first at height %2% mm. They are printed "
+                     "as separate lines in two halves, before and after the path.") :
+            settings.unjoined == UnjoinedLines::AllOnce ?
+                _u8L("Some inner perimeters are not joined on %1% layer(s), first at height %2% mm. They are printed "
+                     "as separate lines, once, after the path.") :
+                _u8L("Some inner perimeters are not joined on %1% layer(s), first at height %2% mm. Those beside a "
+                     "path are printed in two halves, before and after it; the others, and small loops with no room "
+                     "inside them, once, after all lowered moves of their part."),
+            report.separate_layers, report.separate_z);
+    if (report.touching_layers > 0)
+        lines += "\n" + Slic3r::format(_u8L("Two walls come so close on %1% layer(s), first at height %2% mm, that "
+                                            "the second path would run with the lowered nozzle beside the first "
+                                            "wall, already finished. One of the two has no path there: its inner "
+                                            "perimeters are printed as separate lines in two halves, before and "
+                                            "after the other path."),
+                            report.touching_layers, report.touching_z);
+    if (report.other_side_layers > 0)
+        lines += "\n" + Slic3r::format(_u8L("A thin wall is not one path on %1% layer(s), first at height %2% mm. "
+                                            "Its second outer perimeter is printed on its own, after all lowered "
+                                            "moves of its part."),
+                            report.other_side_layers, report.other_side_z);
+    // STEP-46: every move is reported.
+    const auto moved = [&lines](const Report::MovedSteps &steps, const std::string &text) {
+        if (steps.layers > 0)
+            lines += "\n" + Slic3r::format(text, steps.layers, steps.z, Slic3r::format("%.1f", steps.mm));
+    };
+    moved(report.moved_inner,
+        _u8L("On %1% layer(s), first at height %2% mm, a change between inner perimeters did not fit at its place "
+             "and was moved, by up to %3% mm."));
+    moved(report.moved_seam,
+        _u8L("On %1% layer(s), first at height %2% mm, the seam of the outer perimeter was moved, by up to %3% mm, "
+             "because the path cannot change perimeter there. A painted seam is never moved."));
+    moved(report.moved_hole,
+        _u8L("On %1% layer(s), first at height %2% mm, the change onto the second outer perimeter of a thin wall "
+             "did not fit at its place and was moved, by up to %3% mm."));
+    if (report.painted_layers > 0)
+        lines += "\n" + Slic3r::format(_u8L("On %1% layer(s), first at height %2% mm, the path cannot change "
+                                            "perimeter at the painted seam, which stays where it was painted."),
+                            report.painted_layers, report.painted_z);
     if (report.lined_up_layers > 0)
         lines += "\n" + Slic3r::format(_u8L("The route is kept although all its joints line up on %1% layer(s)."),
                             report.lined_up_layers) +
@@ -242,7 +318,9 @@ std::string warning_text(const std::string &object_name, const Report &report, c
     if (close.empty() && lines.empty())
         return {};
 
-    const std::string header{report.normal.empty()     ? _u8L("Continuous route: please note.") :
+    const bool some_normal{std::any_of(report.normal.begin(), report.normal.end(),
+        [&settings](const auto &counted) { return !keeps_the_order(counted.first, settings.route); })};
+    const std::string header{!some_normal              ? _u8L("Continuous route: please note.") :
                              report.routed_layers == 0 ? _u8L("Continuous route: all walls are printed normally.") :
                                                          _u8L("Continuous route: some walls are printed normally.")};
     if (report.routed_layers > 0)
@@ -266,7 +344,8 @@ std::vector<std::string> route_warnings(const Print &print, const Planner &plann
         std::string text{warning_text(
             object->model_object()->name,
             report == planner.reports().end() ? Report{} : report->second,
-            {route, object_config.internal_seam_offset_holes.value, pressure_equalizer, config.spiral_vase.value}
+            {route, object_config.internal_seam_offset_holes.value, pressure_equalizer, config.spiral_vase.value,
+                Planner::unjoined_lines}
         )};
         if (!text.empty())
             result.push_back(std::move(text));

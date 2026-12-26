@@ -4,17 +4,22 @@
 #include <cstddef>
 #include <functional>
 #include <map>
+#include <memory>
 #include <mutex>
 #include <optional>
 #include <set>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
 #include "libslic3r/ExtrusionEntity.hpp"
 #include "libslic3r/GCode/RouteClearance.hpp"
+#include "libslic3r/GCode/RouteDefaults.hpp"
 #include "libslic3r/GCode/RouteFallback.hpp"
 #include "libslic3r/GCode/RouteGeometry.hpp"
+#include "libslic3r/GCode/RouteOrder.hpp"
+#include "libslic3r/GCode/RouteSteps.hpp"
 #include "libslic3r/GCode/SmoothPath.hpp"
 #include "libslic3r/Print.hpp"
 
@@ -37,6 +42,9 @@ struct Route
     // [i]: what limits the speed of path[i], a link, an end bead or the ramp (STEP-35). Empty: nothing
     // limits any.
     std::vector<Limit> limits{};
+    // As Wall::all_round: the members in front of these are beside their neighbour where the path steps only.
+    std::size_t all_round{};
+    Moved moved{}; // STEP-46: what of its steps is not at its place
 };
 
 // A wall without room for its links and joints (Reason::NoRoom): the length of its outer perimeter and the
@@ -53,6 +61,31 @@ struct Report
     // Layers and first z of each reason.
     std::map<Reason, std::pair<std::size_t, double>> normal;
     std::size_t routed_layers{};
+    // Half height: layers with inner perimeters which are in no path, printed as lines of their own (STEP-41,
+    // STEP-47), and the first z of them.
+    std::size_t separate_layers{};
+    double separate_z{};
+    // Half height: layers with a thin wall whose outer perimeter on the other side is in no path (STEP-44), and
+    // the first z of them.
+    std::size_t other_side_layers{};
+    double other_side_z{};
+    // Both Half heights: layers on which a wall which comes too close to the path of another one gave up its own
+    // path, as the second one would run with the lowered nozzle beside the finished first one, and the first z of
+    // them. Its perimeters are separate lines.
+    std::size_t touching_layers{};
+    double touching_z{};
+    std::vector<std::size_t> touching_at; // those layers, as indices in PrintObject::layers()
+    // STEP-46: layers on which a step was moved because it did not fit at its place, the first z of them and the
+    // farthest way, mm: between inner perimeters, at the seam of the outer one, onto a hole's external.
+    struct MovedSteps
+    {
+        std::size_t layers{};
+        double z{}, mm{};
+    };
+    MovedSteps moved_inner, moved_seam, moved_hole;
+    // Layers on which a painted seam stopped a path: the step onto the external does not fit there.
+    std::size_t painted_layers{};
+    double painted_z{};
     std::size_t slowed_layers{}; // D27 and the Z jerk, counted by count_slowed() during the export
     // Layers with a route that is kept although all its joints line up (STEP-17, default protection).
     std::size_t lined_up_layers{};
@@ -90,6 +123,15 @@ public:
         const std::function<void()> &throw_if_canceled
     );
     const Route *find(const ExtrusionEntity *entity) const; // nullptr: not part of a route
+    // The order in which the lines of this island are printed (STEP-41); nullptr: that of the island. Islands
+    // which come close to each other where the nozzle is lowered share one order, the same vector: it is to be
+    // printed once, at the first of them.
+    const std::vector<PrintedLine> *order_of(const ExtrusionEntityCollection *island) const;
+    // Whether this line is printed as two halves, one before and one after the paths of its island.
+    bool in_halves(const ExtrusionEntity *entity) const { return m_halves.count(entity) > 0; }
+    // Whether this line must not start with a scarf, which begins below the layer: a line in halves, and an outer
+    // one of a wall which gave up its path, printed beside the finished path of another.
+    bool takes_no_scarf(const ExtrusionEntity *entity) const { return in_halves(entity) || m_unscarfed.count(entity) > 0; }
     const std::map<const PrintObject *, Report> &reports() const { return m_reports; }
     // Counts the layer of the route of `entity` in slowed_layers of its object (D27): each layer once,
     // however often it is called. Thread-safe against other calls of itself; reports() is to be read
@@ -98,10 +140,17 @@ public:
     // For tests only: when set, init() calls it for each route it planned, so that a test can export a
     // path that no topology builds yet. Empty otherwise.
     inline static std::function<void(Route &)> change_route_for_test{};
+    // How init() has lines in no path printed (STEP-47). Changed by tests and measurements only.
+    inline static UnjoinedLines unjoined_lines{UnjoinedLinesPrinted};
 
 private:
     std::vector<Route> m_routes;
     std::unordered_map<const ExtrusionEntity *, std::size_t> m_table; // loop -> its route in m_routes
+    // Of both Half heights: the islands whose lines are printed in another order, the lines in halves, and the
+    // outer lines of walls which gave up their path.
+    std::unordered_map<const ExtrusionEntityCollection *, std::shared_ptr<const std::vector<PrintedLine>>> m_orders;
+    std::unordered_set<const ExtrusionEntity *> m_halves;
+    std::unordered_set<const ExtrusionEntity *> m_unscarfed;
     // Object and layer index of each route of m_routes.
     std::vector<std::pair<const PrintObject *, std::size_t>> m_route_layers;
     // What count_slowed() writes: the layers counted so far, and m_reports.

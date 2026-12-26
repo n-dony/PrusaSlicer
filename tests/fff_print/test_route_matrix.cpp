@@ -361,7 +361,8 @@ struct Move
 {
     std::size_t line;
     Vec2d from, to;
-    std::string key;
+    std::string place; // the two ends in the G-code and the type
+    double e;          // mm of filament
 };
 
 std::vector<std::vector<Move>> wall_moves_of(
@@ -374,10 +375,11 @@ std::vector<std::vector<Move>> wall_moves_of(
         if (line.layer < 0 || !RT::is_wall(line))
             continue;
         REQUIRE(std::size_t(line.layer) < layers);
-        char key[160];
-        std::snprintf(key, sizeof(key), "%.3f %.3f %.3f %.3f %.5f %s", before.x, before.y, line.x, line.y,
-            line.e, line.type.c_str());
-        result[line.layer].push_back({i, Vec2d{before.x, before.y} - centre, Vec2d{line.x, line.y} - centre, key});
+        char place[160];
+        std::snprintf(place, sizeof(place), "%.3f %.3f %.3f %.3f %s", before.x, before.y, line.x, line.y,
+            line.type.c_str());
+        result[line.layer].push_back(
+            {i, Vec2d{before.x, before.y} - centre, Vec2d{line.x, line.y} - centre, place, line.e});
     }
     return result;
 }
@@ -554,7 +556,17 @@ bool check_route(
         if (along.norm() < 0.05)
             continue;
         const Vec2d middle{(move.from + move.to) / 2.};
-        const double cosine{along.normalized().dot(loops[nearest_loop(middle)].near(middle).direction)};
+        double cosine{along.normalized().dot(loops[nearest_loop(middle)].near(middle).direction)};
+        // A thin sliver loop (STEP-46 joins them) has its two sides closer than a bead: the nearest one says
+        // nothing. A move which goes with some line this close goes forwards.
+        for (const Line2 &loop : loops)
+            for (std::size_t i = 1; i < loop.points.size() && cosine < 0.; ++i) {
+                const Vec2d side{loop.points[i] - loop.points[i - 1]};
+                const double u{std::clamp((middle - loop.points[i - 1]).dot(side) / side.squaredNorm(), 0., 1.)};
+                const double with_it{along.normalized().dot(side.normalized())};
+                if (with_it > 0.9 && (loop.points[i - 1] + u * side - middle).norm() < 0.6)
+                    cosine = with_it;
+            }
         (cosine > 0. ? forwards : backwards) += along.norm();
         if (cosine < with) {
             with = cosine;
@@ -704,7 +716,9 @@ bool check_route(
         {
             INFO("link between loops " << crossing.inner << " and " << crossing.inner + 1 << " at " << crossing.at
                  << " mm of " << lap << ", offset " << offset << ", " << error << " mm from its place " << place);
-            CHECK(error <= 0.5);
+            // STEP-46: a step which was moved is where it fits.
+            if (route.moved.inner == 0. && route.moved.seam == 0. && route.moved.hole == 0.)
+                CHECK(error <= 0.5);
         }
         const bool joint{crossing.inner + 1 == external || (thin && crossing.inner == 0)};
         if (joint)
@@ -838,8 +852,9 @@ Seen check_case(const Case &c)
                 CHECK_FALSE((thin && route->members.size() == 3 && c.holes == Alternate));
             }
 
-        // Every loop outside a route is printed move for move as with Off.
-        std::map<std::string, int> outside;
+        // Every loop outside a route is printed move for move as with Off, or (Half height, STEP-41) each of its
+        // moves twice with half the plastic.
+        std::multimap<std::string, double> outside; // place -> mm of filament
         for (const Move &move : off_moves[layer]) {
             const Vec2d middle{(move.from + move.to) / 2.};
             std::size_t owner{0};
@@ -850,26 +865,29 @@ Seen check_case(const Case &c)
                     owner = i;
                 }
             REQUIRE(distance < 0.05);
-            if (planned.planner.find(entities[owner]) == nullptr)
-                ++outside[move.key];
+            if (planned.planner.find(entities[owner]) == nullptr) {
+                if (planned.planner.in_halves(entities[owner])) {
+                    outside.emplace(move.place, move.e / 2.);
+                    outside.emplace(move.place, move.e / 2.);
+                } else {
+                    outside.emplace(move.place, move.e);
+                }
+            }
         }
         std::vector<Move> others;
-        for (const Move &move : moves[layer])
-            if (const auto found{outside.find(move.key)}; found != outside.end() && found->second > 0)
-                --found->second;
+        for (const Move &move : moves[layer]) {
+            auto [found, end]{outside.equal_range(move.place)};
+            // Half of a move, rounded on its own, may differ in the last digit.
+            while (found != end && std::abs(found->second - move.e) > 2e-5)
+                ++found;
+            if (found != end)
+                outside.erase(found);
             else
                 others.push_back(move);
-        int missing{0};
-        std::string first_missing;
-        for (const auto &[key, count] : outside)
-            if (count > 0) {
-                missing += count;
-                if (first_missing.empty())
-                    first_missing = key;
-            }
+        }
         {
-            INFO("first missing move: " << first_missing);
-            CHECK(missing == 0);
+            INFO("first missing move: " << (outside.empty() ? std::string{} : outside.begin()->first));
+            CHECK(outside.empty());
         }
 
         // What is left is one stretch per route.
@@ -929,6 +947,10 @@ Seen check_case(const Case &c)
                         wall_left = shapes[k].near(shapes[i].at_arc(arc)).distance <= NeighbourMaxDistance * width;
                     }
         }
+        // STEP-41: in Half height every inner line in no path is printed on its own, and warned about.
+        for (std::size_t i = 0; i < entities.size() && layer > 0 && c.route == HalfHeight; ++i)
+            wall_left = wall_left || (planned.planner.find(entities[i]) == nullptr &&
+                !entities[i]->role().is_external());
         // Two loops with gap fill between them are one wall as well, though they are further apart than that.
         for (const LayerRegion *region : object.layers()[layer]->regions()) {
             const ExtrusionEntityCollection fills{region->fills().flatten()};

@@ -220,6 +220,10 @@ set(SLIC3R_SOURCES
     GCode/RouteDefaults.hpp
     GCode/RouteWalls.cpp
     GCode/RouteWalls.hpp
+    GCode/RouteOrder.cpp
+    GCode/RouteOrder.hpp
+    GCode/RouteSteps.cpp
+    GCode/RouteSteps.hpp
     GCode/RouteTopology.cpp
     GCode/RouteTopology.hpp
     GCode/RouteGeometry.cpp

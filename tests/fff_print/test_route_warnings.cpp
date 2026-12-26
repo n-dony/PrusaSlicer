@@ -188,6 +188,34 @@ TEST_CASE("Routes warnings: all lines together", "[Routes][Warnings]")
     CHECK(has(close, some_walls + "\nThe route is kept although finished material is too close for the lowered nozzle"));
 }
 
+// STEP-46: in Half height + half loops the lines of a wall whose link fits nowhere are printed as separate ones,
+// those of a wall without room as usual.
+TEST_CASE("Routes warnings: with half loops in Half height a corner does not mean printed normally",
+          "[Routes][Warnings]")
+{
+    const WarningSettings settings{settings_of(ContinuousRoute::HalfHeightHalfLoops)};
+    const std::string corner{text_of(Reason::Corner, settings)};
+    INFO(corner);
+    CHECK_FALSE(has(corner, "printed normally"));
+    CHECK(has(corner, "has no unbroken path"));
+    CHECK(has(text_of(Reason::NoRoom, settings), some_walls));
+}
+
+TEST_CASE("Routes warnings: a path given up beside another one is told", "[Routes][Warnings]")
+{
+    Report report;
+    report.routed_layers = 9;
+    report.touching_layers = 3;
+    report.touching_z = 0.4;
+    const std::string text{warning_text("part", report, settings_of(ContinuousRoute::HalfHeight))};
+    INFO(text);
+    CHECK(has(text, "Two walls come so close on 3 layer(s), first at height 0.4 mm"));
+    CHECK(has(text, "One of the two has no path there"));
+    CHECK(has(text, "two halves"));
+    CHECK_FALSE(has(text, "printed normally"));
+    CHECK(lines_of(text) == 4);
+}
+
 // STEP-38: the facts for the user to judge, and no advice on what was not printed normally.
 TEST_CASE("Routes warnings: what is too close is told with its smallest gap", "[Routes][Warnings]")
 {

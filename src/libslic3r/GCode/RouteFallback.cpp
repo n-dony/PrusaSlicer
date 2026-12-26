@@ -119,8 +119,12 @@ double speed_of(const FullPrintConfig &config, const ExtrusionRole role)
 double speed_before_bends(const Wall &wall, const FullPrintConfig &config, const int extruder)
 {
     double speed{std::numeric_limits<double>::max()};
-    for (const ExtrusionLoop *loop : wall.loops) {
-        const bool small_perimeter{loop->length() <= SMALL_PERIMETER_LENGTH};
+    for (std::size_t i = 0; i < wall.loops.size(); ++i) {
+        const ExtrusionLoop *loop{wall.loops[i]};
+        // STEP-43: a line which is beside its neighbour where the path steps only is short where it is on its
+        // own shape. It counts as a small perimeter only if the external is one.
+        const bool at_steps_only{i + wall.all_round < wall.loops.size()};
+        const bool small_perimeter{(at_steps_only ? wall.loops.back() : loop)->length() <= SMALL_PERIMETER_LENGTH};
         for (const ExtrusionPath &path : loop->paths) {
             double own{small_perimeter ? config.small_perimeter_speed.get_abs_value(config.perimeter_speed) :
                                          speed_of(config, path.role())};
