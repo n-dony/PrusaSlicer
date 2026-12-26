@@ -192,7 +192,7 @@ std::vector<Reason> object_refusals(const PrintObject &object)
     const PrintObjectConfig &config{object.config()};
     std::vector<Reason> reasons;
     // D6. On a loop of 1 mm: also 0 for a percentage that is a number of whole turns. Not asked of Half
-    // height: its whole walls change perimeter at the seam, only a thin wall's hole joint reads the offset.
+    // height: its whole walls change perimeter at the seam, a thin wall's hole included (STEP-37).
     if (config.continuous_route.value != ContinuousRoute::HalfHeight &&
         !(Seams::Offset::Settings::from_config(config).length_on(1.) > 0.))
         reasons.push_back(Reason::NoOffset);

@@ -963,7 +963,7 @@ bool is_hole_joint(const Link &link, const std::size_t loops)
 // All at full height, or Half height: links between internals (crossings or parallel ones) on the lower
 // level, one joint onto the external, at full height, one off it, links on the upper level, and narrowed
 // beads at both ends. In a thin wall the upper level also goes onto the hole's external, at full height,
-// and off it.
+// and off it again or ends there.
 bool is_buildable(const Plan &plan, const std::size_t loops)
 {
     const bool halves{plan.first_level != Level::Full};
@@ -990,7 +990,8 @@ bool is_buildable(const Plan &plan, const std::size_t loops)
         at = link.at;
         level = link.level_after;
     }
-    return plan.end >= at && (!halves || level == Level::Upper);
+    const bool on_hole{loops >= 3 && loop == 0 && level == Level::Full};
+    return plan.end >= at && (!halves || level == Level::Upper || on_hole);
 }
 
 } // namespace
@@ -1114,7 +1115,8 @@ std::optional<Built> build(
     }
 
     // [i]: the joint onto loop i and off it, if it has an overlap to fade. Half height has none: on the
-    // reference external the ramp takes the place of the overlap, and the links of the hole's joint cross.
+    // reference external the ramp takes the place of the overlap, and the hole's external has one link or
+    // two which cross.
     std::vector<std::optional<Joint>> joints(rings.size());
     for (auto entry{plan.links.begin()}; !halves && shape.overlap > 0. && entry != plan.links.end(); ++entry) {
         // The first link of a joint leads onto the external.
@@ -1184,7 +1186,9 @@ std::optional<Built> build(
         const Link &link{plan.links[index]};
         const std::size_t on{end == End::Start ? link.from : link.to};
         const double span{on_external(shape.link, length, rings[link.from].length(), rings[link.to].length())};
-        const Bead bead{bead_of(!halves ? Level::Full : end == End::Start ? Level::Lower : Level::Upper)};
+        // Half height ends on the upper level, or on a thin wall's hole at full height (half_height()).
+        const Bead bead{bead_of(!halves ? Level::Full :
+            end == End::Start ? Level::Lower : plan.links.back().level_after)};
         const double bend{ramp(points, ways[index], end, rings[on], on, rings[walks[index]],
             end == End::Start ? plan.start : plan.end, span, shape, bead)};
         built.tightest_bend = std::min(built.tightest_bend, bend);
@@ -1226,8 +1230,11 @@ std::optional<Built> build(
         // The level of the link itself: that of the internal it leaves or goes to.
         const Level on{link.level_after == Level::Full ? level : link.level_after};
         // Half height, onto or off the hole's external: the link is at the height of the layer all along, and
-        // its bead is that of the wall it is on: half a bead on the internal, a full one on the external.
+        // its bead is as high as that of the wall it is on: half a bead on the internal, a full one on the
+        // external. half_height_half_loops() has two such links, which cross; half_height() has one, onto the
+        // external, where the path ends.
         const bool hole{halves && is_hole_joint(link, loops.size())};
+        const bool hole_crossed{hole && plan.links.back().level_after == Level::Upper};
         const Bead bead{bead_of(hole ? Level::Full : on)};
         const bool leaves_external{
             halves && link.kind == LinkKind::Joint && !hole && on == Level::Upper};
@@ -1260,11 +1267,20 @@ std::optional<Built> build(
                 share * target.attributes(on_target(step)).mm3_per_mm};
             double height{bead.height};
             if (hole) {
-                // No mixing and no thinning: the two links cross, and what one of them lacks on a wall the
-                // other has.
                 height = bead_of((left ? link.to : link.from) == 0 ? Level::Full : Level::Upper).height;
-                section = left ? target.attributes(on_target(step)).mm3_per_mm :
-                                 source.attributes(on_source(step)).mm3_per_mm;
+                if (hole_crossed)
+                    // No mixing and no thinning: the two links cross, and what one of them lacks on a wall
+                    // the other has.
+                    section = left ? target.attributes(on_target(step)).mm3_per_mm :
+                                     source.attributes(on_source(step)).mm3_per_mm;
+                else
+                    // The plastic goes from the half bead of the internal to the full one of the hole as on
+                    // the other links, whatever the height of the element (STEP-37). The written width follows
+                    // from the two.
+                    section = ((1. - share) * bead_of(Level::Upper).height *
+                                   source.attributes(on_source(step)).mm3_per_mm +
+                               share * target.attributes(on_target(step)).mm3_per_mm) /
+                        height;
             } else if (joint != nullptr) {
                 const auto beside = [walks_external](const Station &at) { return walks_external ? at.walk : at.partner; };
                 const double before{beside(way.stations[i == 0 ? 0 : i - 1])};

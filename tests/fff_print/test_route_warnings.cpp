@@ -234,7 +234,8 @@ TEST_CASE("Routes warnings: every route of the menu is built", "[Routes][Warning
 }
 
 // Whole walls have their joints beside the outer seam, wherever the offset is: no text may send the user
-// to the offset.
+// to the offset to move them. The other order needs one above 0, or it routes nothing, so the advice to
+// take it says so.
 TEST_CASE("Routes warnings: Half height says that its joints line up at the outer seam", "[Routes][Warnings]")
 {
     const auto names_offset = [](const std::string &text) {
@@ -245,9 +246,9 @@ TEST_CASE("Routes warnings: Half height says that its joints line up at the oute
     report.lined_up_layers = 9;
     const std::string lined{warning_text("part", report, settings_of(ContinuousRoute::HalfHeight))};
     INFO(lined);
-    CHECK(has(lined, "Half height changes perimeter at the outer seam"));
-    CHECK(has(lined, "'Half height + half loops' separates the joints from 3 perimeters on."));
-    CHECK_FALSE(names_offset(lined));
+    CHECK(has(lined, "This is expected: Half height changes perimeter at the outer seam, on thin walls too."));
+    CHECK(has(lined, "'Half height + half loops' separates the joints from 3 perimeters on. It needs 'Internal "
+                     "seam offset' above 0."));
 
     // Half height keeps the route under Strict.
     Report unmet;
@@ -257,22 +258,30 @@ TEST_CASE("Routes warnings: Half height says that its joints line up at the oute
     INFO(strict);
     CHECK(has(strict, "Continuous route: please note."));
     CHECK(has(strict, "The route is kept although 'Strict' joint protection is not met on 9 layer(s)."));
-    CHECK(has(strict, "Half height cannot meet Strict on a wall with infill"));
-    CHECK(has(strict, "'Half height + half loops' meets it from 3 perimeters on."));
+    CHECK(has(strict, "Half height changes perimeter at the outer seam and cannot meet Strict"));
+    CHECK(has(strict, "'Half height + half loops' meets it from 3 perimeters on. It needs 'Internal seam offset' "
+                      "above 0."));
     CHECK_FALSE(has(strict, "printed normally"));
-    CHECK_FALSE(names_offset(strict));
 
     const std::string no_room{text_of(Reason::NoRoom, settings_of(ContinuousRoute::HalfHeight))};
     INFO(no_room);
     CHECK(has(no_room, "'Continuous route: link length'"));
-    CHECK(has(no_room, "use 'Opposite' for 'Internal seam offset: holes'"));
-    CHECK_FALSE(has(no_room, "Same as outer"));
+    // Half height places no join by the holes setting (STEP-37): there is nothing to say about it.
+    CHECK_FALSE(has(no_room, "thin wall"));
+    CHECK_FALSE(has(no_room, "Internal seam offset: holes"));
     CHECK_FALSE(names_offset(no_room));
-    // With Opposite there is nothing to say about the holes.
-    const std::string opposite{
-        text_of(Reason::NoRoom, {ContinuousRoute::HalfHeight, isohOpposite, false})};
-    INFO(opposite);
-    CHECK_FALSE(has(opposite, "thin wall"));
+
+    // It says where the hole of a thin wall is joined when the holes setting asks for another place.
+    Report joined;
+    joined.routed_layers = 9;
+    joined.hole_join_layers = 7;
+    const std::string hole{warning_text("part", joined, settings_of(ContinuousRoute::HalfHeight))};
+    INFO(hole);
+    CHECK(has(hole, "Continuous route: please note."));
+    CHECK(has(hole, "On 7 layer(s) the hole's join is at the outer seam, beside the other joins, not where "
+                    "'Internal seam offset: holes' or a seam painted on the hole asks for it."));
+    CHECK_FALSE(has(hole, "printed normally"));
+    CHECK(lines_of(hole) == 4);
 
     // With half loops the joints are apart from 3 perimeters on, by the offset.
     const std::string half_loops{warning_text("part", report, settings_of(ContinuousRoute::HalfHeightHalfLoops))};

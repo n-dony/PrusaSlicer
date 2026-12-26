@@ -49,6 +49,9 @@ struct Report
     std::size_t lined_up_layers{};
     // Layers with a route of Half height that is kept although Strict is not met.
     std::size_t strict_unmet_layers{};
+    // Layers with a route of Half height on a thin wall which joins the hole's external at the outer seam
+    // although the holes setting, or a seam painted on the hole, asks for another place (STEP-37).
+    std::size_t hole_join_layers{};
 };
 
 class Planner

@@ -13,6 +13,12 @@ namespace Slic3r::GCode::Routes {
 
 namespace {
 
+// The other order of Half height, as the advice of a route of whole walls. It refuses an offset of 0.
+std::string half_loops_advice(const std::string &what_it_does)
+{
+    return what_it_does + " " + _u8L("It needs 'Internal seam offset' above 0.");
+}
+
 // Why walls are printed normally, with the number of layers (%1%) and the first height (%2%).
 std::string reason_text(const Reason reason)
 {
@@ -74,14 +80,9 @@ std::string advice_text(const Reason reason, const WarningSettings &settings)
     case Reason::TwoExternalsOnly:
         return _u8L("A route needs an internal perimeter between them.");
     case Reason::NoRoom: {
-        // Half height does not read the offset for the places of its links. Which wall had no room is not known:
-        // on a thin wall the holes setting can make it impossible.
-        if (settings.route == ContinuousRoute::HalfHeight) {
-            std::string text{_u8L("A shorter 'Continuous route: link length' may help.")};
-            if (settings.holes != isohOpposite)
-                text += " " + _u8L("On a thin wall, use 'Opposite' for 'Internal seam offset: holes'.");
-            return text;
-        }
+        // Half height reads neither the offset nor the holes setting.
+        if (settings.route == ContinuousRoute::HalfHeight)
+            return _u8L("A shorter 'Continuous route: link length' may help.");
         std::string text{_u8L("A shorter 'Continuous route: link length' or another 'Internal seam offset' may help.")};
         // Which wall had no room is not known: a thin wall is what this setting can make impossible.
         if (settings.holes == isohSame)
@@ -147,15 +148,22 @@ std::string warning_text(const std::string &object_name, const Report &report, c
         lines += "\n" + Slic3r::format(_u8L("The route is kept although all its joints line up on %1% layer(s)."),
                             report.lined_up_layers) +
             " " + (settings.route == ContinuousRoute::HalfHeight ?
-                _u8L("Half height changes perimeter at the outer seam; 'Half height + half loops' separates the "
-                     "joints from 3 perimeters on.") :
+                // Whole walls always do this, so this is no finding about the model.
+                half_loops_advice(_u8L("This is expected: Half height changes perimeter at the outer seam, on thin "
+                                       "walls too. 'Half height + half loops' separates the joints from 3 "
+                                       "perimeters on.")) :
                 _u8L("Another 'Internal seam offset' may separate them, except on a wall of two perimeters."));
     if (report.strict_unmet_layers > 0)
         lines += "\n" + Slic3r::format(_u8L("The route is kept although 'Strict' joint protection is not met on "
                                             "%1% layer(s)."),
                             report.strict_unmet_layers) +
-            " " + _u8L("Half height cannot meet Strict on a wall with infill; 'Half height + half loops' meets it "
-                       "from 3 perimeters on.");
+            " " + half_loops_advice(_u8L("Half height changes perimeter at the outer seam and cannot meet Strict; "
+                                         "'Half height + half loops' meets it from 3 perimeters on."));
+    if (report.hole_join_layers > 0)
+        lines += "\n" + Slic3r::format(_u8L("On %1% layer(s) the hole's join is at the outer seam, beside the other "
+                                            "joins, not where 'Internal seam offset: holes' or a seam painted on the "
+                                            "hole asks for it."),
+                            report.hole_join_layers);
     if (report.slowed_layers > 0) {
         lines += "\n" + Slic3r::format(_u8L("The route is slowed at its links or on its ramp on %1% layer(s)."),
                             report.slowed_layers) +
