@@ -177,6 +177,15 @@ TEST_CASE("Routes warnings: all lines together", "[Routes][Warnings]")
     INFO(text);
     CHECK(lines_of(text) == 7);
     CHECK(has(text, some_walls));
+
+    // The line about the nozzle is the only protection: it comes first, under the header.
+    report.too_close_layers = 3;
+    report.too_close_z = 0.4;
+    report.too_close.materials = materials_of(Material::Support);
+    const std::string close{warning_text("part", report, settings)};
+    INFO(close);
+    CHECK(lines_of(close) == 8);
+    CHECK(has(close, some_walls + "\nThe route is kept although finished material is too close for the lowered nozzle"));
 }
 
 // STEP-38: the facts for the user to judge, and no advice on what was not printed normally.
@@ -198,6 +207,15 @@ TEST_CASE("Routes warnings: what is too close is told with its smallest gap", "[
                     "half a layer. The gap is reckoned from 'Nozzle flat diameter'."));
     CHECK_FALSE(has(near, "printed normally"));
     CHECK(has(text_with(-0.2), "The nozzle flat overlaps it by 0.20 mm at the closest place."));
+    // Higher than half a layer, as a finished object is: the height is told instead.
+    report.too_close_above_half = true;
+    report.too_close.above = 1.7;
+    const std::string high{text_with(0.052)};
+    INFO(high);
+    CHECK(has(high, "is 0.05 mm. It stands up to 1.70 mm higher than the nozzle. The gap is reckoned from 'Nozzle "
+                    "flat diameter'."));
+    CHECK_FALSE(has(high, "half a layer"));
+    report.too_close_above_half = false;
     // What cannot be checked has no gap.
     report.too_close.materials = materials_of(Material::Unknown);
     const std::string unknown{text_with(std::numeric_limits<double>::infinity())};
@@ -279,8 +297,10 @@ TEST_CASE("Routes warnings: Half height says that its joints line up at the oute
     const std::string lined{warning_text("part", report, settings_of(ContinuousRoute::HalfHeight))};
     INFO(lined);
     CHECK(has(lined, "This is expected: Half height changes perimeter at the outer seam, on thin walls too."));
-    CHECK(has(lined, "'Half height + half loops' separates the joints from 3 perimeters on. It needs 'Internal "
-                     "seam offset' above 0."));
+    const std::string no_offset{"Half height needs no 'Internal seam offset'. Set it above 0 only if you switch to "
+                                "'Half height + half loops'."};
+    CHECK(has(lined, "'Half height + half loops' separates the joints from 3 perimeters on. " + no_offset));
+    CHECK_FALSE(has(lined, "It needs"));
 
     // Half height keeps the route under Strict.
     Report unmet;
@@ -291,8 +311,8 @@ TEST_CASE("Routes warnings: Half height says that its joints line up at the oute
     CHECK(has(strict, "Continuous route: please note."));
     CHECK(has(strict, "The route is kept although 'Strict' joint protection is not met on 9 layer(s)."));
     CHECK(has(strict, "Half height changes perimeter at the outer seam and cannot meet Strict"));
-    CHECK(has(strict, "'Half height + half loops' meets it from 3 perimeters on. It needs 'Internal seam offset' "
-                      "above 0."));
+    CHECK(has(strict, "'Half height + half loops' meets it from 3 perimeters on. " + no_offset));
+    CHECK_FALSE(has(strict, "It needs"));
     CHECK_FALSE(has(strict, "printed normally"));
 
     const std::string no_room{text_of(Reason::NoRoom, settings_of(ContinuousRoute::HalfHeight))};

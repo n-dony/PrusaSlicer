@@ -534,6 +534,8 @@ void Planner::init(
                 if (report.too_close_layers++ == 0)
                     report.too_close_z = layers[i]->print_z;
                 report.too_close.add(results[i].too_close);
+                report.too_close_above_half = report.too_close_above_half ||
+                    results[i].too_close.above > layers[i]->height / 2. + EPSILON;
             }
             for (const Reason reason : results[i].reasons)
                 ++report.normal.try_emplace(reason, 0, layers[i]->print_z).first->second.first;

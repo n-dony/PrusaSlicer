@@ -15,11 +15,12 @@ namespace Slic3r::GCode::Routes {
 
 namespace {
 
-// The other order of Half height, as the advice of a route of whole walls. It refuses an offset of 0 where it
-// puts something at it.
+// The other order of Half height, as the advice of a route of whole walls. Half height reads no offset; the other
+// order refuses an offset of 0 where it puts something at it.
 std::string half_loops_advice(const std::string &what_it_does)
 {
-    return what_it_does + " " + _u8L("It needs 'Internal seam offset' above 0.");
+    return what_it_does + " " + _u8L("Half height needs no 'Internal seam offset'. Set it above 0 only if you "
+                                     "switch to 'Half height + half loops'.");
 }
 
 // Why walls are printed normally, with the number of layers (%1%) and the first height (%2%).
@@ -175,6 +176,25 @@ std::string warning_text(const std::string &object_name, const Report &report, c
     if (settings.spiral_vase)
         return name + "\n" + _u8L("Continuous route: 'Spiral vase' is on. All walls are printed normally.");
 
+    // The facts, for the user to judge (STEP-38). It is the only protection of the print: it comes first.
+    std::string close;
+    if (report.too_close_layers > 0) {
+        close = "\n" + Slic3r::format(_u8L("The route is kept although finished material is too close for the "
+                                           "lowered nozzle on %1% layer(s), first at height %2% mm: %3%."),
+                           report.too_close_layers, report.too_close_z, materials_text(report.too_close.materials));
+        if (const double gap{report.too_close.gap}; std::isfinite(gap))
+            close += " " + (gap < -0.005 ?
+                Slic3r::format(_u8L("The nozzle flat overlaps it by %1% mm at the closest place."),
+                    Slic3r::format("%.2f", -gap)) :
+                Slic3r::format(_u8L("The smallest gap between the nozzle flat and it is %1% mm."),
+                    Slic3r::format("%.2f", std::max(gap, 0.))));
+        close += " " + (report.too_close_above_half ?
+            Slic3r::format(_u8L("It stands up to %1% mm higher than the nozzle."),
+                Slic3r::format("%.2f", report.too_close.above)) :
+            _u8L("The nozzle may brush it by at most half a layer."));
+        close += " " + _u8L("The gap is reckoned from 'Nozzle flat diameter'.");
+    }
+
     std::string lines;
     for (const auto &[reason, counted] : report.normal) {
         lines += "\n" + Slic3r::format(reason_text(reason), counted.first, counted.second);
@@ -185,20 +205,6 @@ std::string warning_text(const std::string &object_name, const Report &report, c
                                millimetres(std::ceil(report.no_room->needed * 10. - 1e-6) / 10.));
         if (const std::string advice{advice_text(reason, report, settings)}; !advice.empty())
             lines += " " + advice;
-    }
-    // The facts, for the user to judge (STEP-38).
-    if (report.too_close_layers > 0) {
-        lines += "\n" + Slic3r::format(_u8L("The route is kept although finished material is too close for the "
-                                            "lowered nozzle on %1% layer(s), first at height %2% mm: %3%."),
-                            report.too_close_layers, report.too_close_z, materials_text(report.too_close.materials));
-        if (const double gap{report.too_close.gap}; std::isfinite(gap))
-            lines += " " + (gap < -0.005 ?
-                Slic3r::format(_u8L("The nozzle flat overlaps it by %1% mm at the closest place."),
-                    Slic3r::format("%.2f", -gap)) :
-                Slic3r::format(_u8L("The smallest gap between the nozzle flat and it is %1% mm."),
-                    Slic3r::format("%.2f", std::max(gap, 0.))));
-        lines += " " + _u8L("The nozzle may brush it by at most half a layer. The gap is reckoned from 'Nozzle flat "
-                           "diameter'.");
     }
     if (report.lined_up_layers > 0)
         lines += "\n" + Slic3r::format(_u8L("The route is kept although all its joints line up on %1% layer(s)."),
@@ -233,7 +239,7 @@ std::string warning_text(const std::string &object_name, const Report &report, c
                                             "route on %1% layer(s)."),
                             report.routed_layers);
     // How much is routed is no reason to warn by itself.
-    if (lines.empty())
+    if (close.empty() && lines.empty())
         return {};
 
     const std::string header{report.normal.empty()     ? _u8L("Continuous route: please note.") :
@@ -241,7 +247,7 @@ std::string warning_text(const std::string &object_name, const Report &report, c
                                                          _u8L("Continuous route: some walls are printed normally.")};
     if (report.routed_layers > 0)
         lines = "\n" + Slic3r::format(_u8L("A route is printed on %1% layer(s)."), report.routed_layers) + lines;
-    return name + "\n" + header + lines;
+    return name + "\n" + header + close + lines;
 }
 
 std::vector<std::string> route_warnings(const Print &print, const Planner &planner)

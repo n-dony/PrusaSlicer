@@ -147,6 +147,11 @@ TEST_CASE("Routes clearance: the smallest gap between the flat and what is too c
         const TooClose found{too_close(route, finished, flat)};
         CHECK(found.gap == Approx(-0.1));
     }
+    // How far the highest of them stands above the nozzle which is too close to it.
+    CHECK(too_close(route, {beside(0.8, 0.45, Material::Wall)}, flat).above == Approx(print_z - low_z));
+    FinishedLine tall{beside(-0.6, 0.4, Material::OtherObject)};
+    tall.top_z = 5.;
+    CHECK(too_close(route, {tall, beside(0.8, 0.45, Material::Wall)}, flat).above == Approx(5. - low_z));
     const TooClose far{too_close(route, {beside(0.9, 0.45, Material::Wall)}, flat)};
     CHECK(far.materials == 0);
     CHECK(far.gap == std::numeric_limits<double>::infinity());

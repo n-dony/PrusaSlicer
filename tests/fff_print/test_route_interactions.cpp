@@ -708,11 +708,18 @@ bool support_beside(const Output &off, const int layer)
 }
 
 // The moves of routes below the height of their layer that pass too close to something printed before
-// their wall that stands higher than the nozzle.
-std::size_t lowered_moves_too_close(const Output &out)
+// their wall that stands higher than the nozzle, and how far the highest of that stands above it, mm.
+struct CloseMoves
+{
+    std::size_t moves{0};
+    double height{0.};
+};
+
+CloseMoves lowered_moves_too_close(const Output &out)
 {
     const std::vector<Bead> beads{beads_of(out)};
-    std::size_t lowered{0}, close{0};
+    std::size_t lowered{0};
+    CloseMoves close;
     for (const auto &[key, runs] : out.walls) {
         if (runs.size() != 1)
             continue;
@@ -730,11 +737,14 @@ std::size_t lowered_moves_too_close(const Output &out)
             const Vec2d from{out.lines[i - 1].x, out.lines[i - 1].y}, to{out.lines[i].x, out.lines[i].y};
             const int steps{std::max(1, int(std::ceil((to - from).norm() / 0.2)))};
             bool hit{false};
-            for (int step = 0; step <= steps && !hit; ++step)
+            for (int step = 0; step <= steps; ++step)
                 for (const Bead *bead : higher)
-                    hit = hit || (bead->z > nozzle + 1e-3 &&
-                                  within_clearance(from + (to - from) * (double(step) / steps), *bead));
-            close += hit;
+                    if (bead->z > nozzle + 1e-3 && (!hit || bead->z - nozzle > close.height) &&
+                        within_clearance(from + (to - from) * (double(step) / steps), *bead)) {
+                        hit = true;
+                        close.height = std::max(close.height, bead->z - nozzle);
+                    }
+            close.moves += hit;
         }
     }
     CHECK(lowered > 0);
@@ -1107,7 +1117,10 @@ TEST_CASE("Routes interactions: support, brim, raft and skirt", "[Routes][Intera
                     CHECK(beside > 0);
                     CHECK(clear > 0);
                     CHECK(warns_too_close(out));
-                    CHECK(lowered_moves_too_close(out) > 0);
+                    const CloseMoves close{lowered_moves_too_close(out)};
+                    CHECK(close.moves > 0);
+                    // Half of the 0.2 mm layer, which is what the warning promises.
+                    CHECK(close.height <= 0.1 + 1e-3);
                 }
             }
         }
@@ -1131,7 +1144,9 @@ TEST_CASE("Routes interactions: a lowered route beside a close skirt is kept and
             check_route(out, layer, *c.route);
         }
         CHECK(warns_too_close(out));
-        CHECK(lowered_moves_too_close(out) > 0);
+        const CloseMoves close{lowered_moves_too_close(out)};
+        CHECK(close.moves > 0);
+        CHECK(close.height <= 0.1 + 1e-3);
     }
 }
 
