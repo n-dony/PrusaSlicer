@@ -8,13 +8,17 @@
 
 #include "libslic3r/AABBTreeLines.hpp"
 #include "libslic3r/ClipperUtils.hpp"
+#include "libslic3r/CustomGCode.hpp"
+#include "libslic3r/Feature/FullSpectrum/VirtualExtruder.hpp"
 #include "libslic3r/GCode/ExtrusionProcessor.hpp"
 #include "libslic3r/GCode/RouteDefaults.hpp"
-#include "libslic3r/GCode/SeamOffset.hpp"
+#include "libslic3r/I18N.hpp"
 #include "libslic3r/Layer.hpp"
 #include "libslic3r/LayerRegion.hpp"
 #include "libslic3r/Line.hpp"
+#include "libslic3r/Model.hpp"
 #include "libslic3r/Print.hpp"
+#include "libslic3r/format.hpp"
 
 namespace Slic3r {
 // Of GCode.cpp, which declares it in no header: the volumetric limits on a speed.
@@ -183,27 +187,93 @@ bool overhang_speed_or_fan_acts(const Wall &wall, const Layer &layer, const Prin
     return false;
 }
 
+// The extruders which may print the perimeters of the object, 0-based.
+std::vector<unsigned int> perimeter_extruders(const Print &print, const PrintObject &object)
+{
+    // A tool change of the custom G-code gives a layer another one.
+    const std::vector<CustomGCode::Item> &custom{print.model().custom_gcode_per_print_z().gcodes};
+    if (std::any_of(custom.begin(), custom.end(),
+            [](const CustomGCode::Item &item) { return item.type == CustomGCode::ToolChange; }))
+        return print.extruders();
+    std::vector<unsigned int> extruders;
+    for (const PrintRegion &region : object.all_regions()) {
+        PrintRegionConfig of_perimeters{region.config()};
+        of_perimeters.fill_density.value = 0.;
+        of_perimeters.top_solid_layers.value = 0;
+        of_perimeters.bottom_solid_layers.value = 0;
+        PrintRegion::collect_object_printing_extruders(
+            print.config(), of_perimeters, print.has_brim(), extruders, print.virtual_extruders());
+    }
+    return extruders;
+}
+
+// The limits of the values, which validate() in PrintConfig.cpp holds too but does not see on an object.
+bool ramp_is_bad(const PrintObjectConfig &config)
+{
+    return prints_half_heights(config.continuous_route.value) && // only they have a ramp
+        !(config.continuous_route_ramp_length.value >= MinRampLength);
+}
+bool link_is_bad(const PrintObjectConfig &config) { return !(config.continuous_route_link_length.value >= 1.); }
+bool percent_is_bad(const double value) { return !(value >= 0. && value <= 100.); }
+bool steepness_is_bad(const PrintObjectConfig &config)
+{
+    const double steepness{config.continuous_route_steepness.value};
+    return !(steepness >= MinSigmoidSteepness && steepness <= MaxSigmoidSteepness);
+}
+
 } // namespace
 
-// The limits of the values are those of validate() in PrintConfig.cpp, which does not see the settings
-// of an object.
+std::string route_error(const Print &print, const PrintObject &object)
+{
+    const PrintObjectConfig &config{object.config()};
+    // Spiral vase has no route.
+    if (config.continuous_route.value == ContinuousRoute::Off || print.config().spiral_vase.value)
+        return {};
+    const auto invalid = [](const std::string &label, const std::string &limits) {
+        return Slic3r::format(_u8L("Invalid value for '%1%': %2%."), label, limits);
+    };
+    if (link_is_bad(config))
+        return invalid(_u8L("Continuous route: link length"), _u8L("at least 1 mm"));
+    if (percent_is_bad(config.continuous_route_overlap.value))
+        return invalid(_u8L("Continuous route: overlap"), _u8L("0% to 100%"));
+    if (percent_is_bad(config.continuous_route_crossing_taper.value))
+        return invalid(_u8L("Continuous route: crossing taper"), _u8L("0% to 100%"));
+    if (steepness_is_bad(config))
+        return invalid(_u8L("Continuous route: curve steepness"), _u8L("6 to 20"));
+    if (ramp_is_bad(config))
+        return invalid(_u8L("Continuous route: ramp length"), _u8L("at least 1 mm"));
+    if (!(config.internal_seam_offset.value >= 0.))
+        return invalid(_u8L("Internal seam offset"), _u8L("0 or more"));
+    if (!prints_half_heights(config.continuous_route.value))
+        return {};
+    // The flat is what keeps the lowered nozzle clear; it surrounds the opening.
+    for (const unsigned int extruder : perimeter_extruders(print, object)) {
+        const double flat{print.config().nozzle_flat_diameter.get_at(extruder)};
+        const double nozzle{print.config().nozzle_diameter.get_at(extruder)};
+        if (!(flat > nozzle + EPSILON))
+            return Slic3r::format(_u8L("'Nozzle flat diameter' of extruder %1% is %2% mm, not above its nozzle "
+                                       "diameter of %3% mm. Half height needs the diameter of the flat at the tip of "
+                                       "the nozzle, which is larger than the nozzle diameter. Measure it."),
+                extruder + 1, flat, nozzle);
+    }
+    return {};
+}
+
+void follow_single_nozzle(DynamicPrintConfig &config, const std::size_t extruder)
+{
+    if (!config.opt_bool("single_extruder_multi_material"))
+        return;
+    auto *flats{config.option<ConfigOptionFloats>("nozzle_flat_diameter")};
+    if (flats != nullptr && extruder < flats->values.size())
+        std::fill(flats->values.begin(), flats->values.end(), double(flats->values[extruder]));
+}
+
 std::vector<Reason> object_refusals(const PrintObject &object)
 {
     const PrintObjectConfig &config{object.config()};
     std::vector<Reason> reasons;
-    // D6. On a loop of 1 mm: also 0 for a percentage that is a number of whole turns. Not asked of Half
-    // height: its whole walls change perimeter at the seam, a thin wall's hole included (STEP-37).
-    if (config.continuous_route.value != ContinuousRoute::HalfHeight &&
-        !(Seams::Offset::Settings::from_config(config).length_on(1.) > 0.))
-        reasons.push_back(Reason::NoOffset);
-    const double overlap{config.continuous_route_overlap.value};
-    const double taper{config.continuous_route_crossing_taper.value};
-    const double steepness{config.continuous_route_steepness.value};
-    if (!(config.continuous_route_link_length.value >= 1.) || !(overlap >= 0. && overlap <= 100.) ||
-        (prints_half_heights(config.continuous_route.value) && // only they have a ramp
-            !(config.continuous_route_ramp_length.value > 0.)) ||
-        !(taper >= 0. && taper <= 100.) ||
-        !(steepness >= MinSigmoidSteepness && steepness <= MaxSigmoidSteepness))
+    if (link_is_bad(config) || percent_is_bad(config.continuous_route_overlap.value) || ramp_is_bad(config) ||
+        percent_is_bad(config.continuous_route_crossing_taper.value) || steepness_is_bad(config))
         reasons.push_back(Reason::BadValue);
     // Both settings are those of a region, but the whole object is refused: combined loops are missing
     // on some layers and doubled on others.

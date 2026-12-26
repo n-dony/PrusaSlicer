@@ -10,9 +10,9 @@
 //    holes menu names), a crossing at 0 or at the owner's offset; protection is checked on those places;
 //  - the layer counts of the warning are those found in the G-code.
 // The first 65 cases cover each pair of values of the eight dimensions (shape, generator, route,
-// protection, offset, link length, perimeters, holes menu) at least once. A case with offset 0 routes
-// nothing, so it only counts for the pairs that name the offset. The last 5 are thin walls that must be
-// routed on every layer.
+// protection, offset, link length, perimeters, holes menu) at least once. A case with offset 0 routes only
+// walls on which nothing is put at the offset (STEP-38), so it only counts for the pairs that name the
+// offset. The last 5 are thin walls that must be routed on every layer.
 
 #include <catch2/catch_test_macros.hpp>
 
@@ -419,6 +419,7 @@ double wrapped(const double t, const double lap) // to -lap/2 .. lap/2
 struct Seen
 {
     std::size_t layers{}, routed_layers{}, normal_layers{}, slowed_layers{};
+    bool unmet_here{}; // a route of the layer at hand does not meet Strict
 };
 
 struct Crossing
@@ -745,9 +746,8 @@ bool check_route(
     for (const auto &[end, loop] : {std::pair{path.front().first, first_loop}, std::pair{path.back().first, last_loop}})
         all.push_back({coordinate(end, loop), 0., loop, loop, false, halves && loop < external});
     const auto [most_loops, most_pairs]{most_joined(all, lap, halves)};
-    // Half height keeps a route which does not meet Strict, and warns.
-    if (c.protection == Strict && c.route != HalfHeight)
-        CHECK(most_loops < count);
+    // A route which does not meet Strict is kept and warned about (STEP-38).
+    seen.unmet_here = seen.unmet_here || (c.protection == Strict && most_loops >= count);
     return most_pairs + 1 >= count;
 }
 
@@ -757,7 +757,7 @@ struct Warned
 {
     std::vector<std::pair<std::size_t, double>> normal; // one per reason: layers, first height
     std::vector<std::string> reasons;
-    std::size_t lined_up{0}, slowed{0};
+    std::size_t lined_up{0}, slowed{0}, strict_unmet{0};
 };
 
 Warned warned_of(const Print &print)
@@ -770,12 +770,16 @@ Warned warned_of(const Print &print)
         std::istringstream stream{warning.message};
         for (std::string line; std::getline(stream, line);) {
             std::smatch match;
-            if (!std::regex_search(line, match, counted))
+            // What stands too close leaves the route where it is.
+            if (!std::regex_search(line, match, counted) ||
+                line.find("too close for the lowered nozzle") != std::string::npos)
                 continue;
             const std::size_t layers{std::stoul(match[1])};
             if (match[2].matched) {
                 result.normal.emplace_back(layers, std::stod(match[2]));
                 result.reasons.push_back(line.substr(0, line.find('.', size_t(match.position()))));
+            } else if (line.find("'Strict' joint protection is not met") != std::string::npos) {
+                result.strict_unmet += layers;
             } else if (line.find("line up") != std::string::npos) {
                 result.lined_up += layers;
             } else if (line.find("route is slowed at its links") != std::string::npos) {
@@ -809,13 +813,11 @@ Seen check_case(const Case &c)
     const std::vector<std::vector<Move>> off_moves{wall_moves_of(off_lines, centre, layers)};
     const RT::Planned planned{print};
 
-    // With no offset nothing changes, and every layer above the first is warned about. Half height needs none.
+    // With no offset only walls on which nothing would be put at it are routed. Half height needs none.
     const bool no_offset{c.offset == None && c.route != HalfHeight};
-    if (no_offset)
-        CHECK(RT::body_of(gcode) == RT::body_of(off_gcode));
 
     std::vector<std::size_t> normal; // layers with a wall of two loops or more printed normally
-    std::size_t lined_up{0};
+    std::size_t lined_up{0}, strict_unmet{0};
     for (std::size_t layer = 0; layer < layers; ++layer) {
         INFO("layer " << layer << " at " << object.layers()[layer]->print_z);
         const std::vector<const ExtrusionEntity *> entities{entities_of(*object.layers()[layer])};
@@ -826,8 +828,15 @@ Seen check_case(const Case &c)
             if (const Route *route{planned.planner.find(entity)})
                 routes.insert(route);
         }
-        if (layer == 0 || no_offset)
+        if (layer == 0)
             CHECK(routes.empty());
+        if (no_offset)
+            for (const Route *route : routes) {
+                // At most two loops, or a thin wall with one internal whose hole's joint is not at the offset.
+                const bool thin{route->members.front()->paths.front().role().is_external_perimeter()};
+                CHECK(route->members.size() <= (thin ? 3u : 2u));
+                CHECK_FALSE((thin && route->members.size() == 3 && c.holes == Alternate));
+            }
 
         // Every loop outside a route is printed move for move as with Off.
         std::map<std::string, int> outside;
@@ -872,17 +881,26 @@ Seen check_case(const Case &c)
         CHECK(std::abs(volume_of_moves(lines, others, config) - planned_volume) <= 0.005 * planned_volume);
 
         bool slowed{false}, lined{false};
+        seen.unmet_here = false;
         std::set<const Route *> printed;
         for (const std::vector<Move> &stretch : stretches) {
+            // By all its moves: two walls which both have a route can be closer than their loops.
             const Route *nearest{nullptr};
             double distance{1e9};
-            const Vec2d at{(stretch.front().from + stretch.front().to) / 2.};
-            for (std::size_t i = 0; i < entities.size(); ++i)
-                if (const Route *route{planned.planner.find(entities[i])};
-                    route != nullptr && shapes[i].near(at).distance < distance) {
-                    distance = shapes[i].near(at).distance;
+            for (const Route *route : routes) {
+                double sum{0.};
+                for (const Move &move : stretch) {
+                    double closest{1e9};
+                    for (std::size_t i = 0; i < entities.size(); ++i)
+                        if (planned.planner.find(entities[i]) == route)
+                            closest = std::min(closest, shapes[i].near((move.from + move.to) / 2.).distance);
+                    sum += closest;
+                }
+                if (sum < distance) {
+                    distance = sum;
                     nearest = route;
                 }
+            }
             REQUIRE(nearest != nullptr);
             CHECK(printed.insert(nearest).second);
             lined = check_route(c, *nearest, lines, stretch, off_moves[layer], object.layers()[layer]->print_z,
@@ -896,6 +914,7 @@ Seen check_case(const Case &c)
         seen.routed_layers += !routes.empty();
         seen.slowed_layers += slowed;
         lined_up += lined && c.protection == Keep;
+        strict_unmet += seen.unmet_here;
 
         // A loop printed normally with another loop beside it is a wall that has to be warned about.
         bool wall_left{false};
@@ -927,7 +946,7 @@ Seen check_case(const Case &c)
                 }
             }
         }
-        if (wall_left || (no_offset && layer > 0 && !off_moves[layer].empty()))
+        if (wall_left)
             normal.push_back(layer);
     }
     seen.normal_layers = normal.size();
@@ -951,6 +970,7 @@ Seen check_case(const Case &c)
         CHECK(std::abs(first - object.layers()[normal.front()]->print_z) < 1e-3);
     CHECK(warned.slowed == seen.slowed_layers);
     CHECK(warned.lined_up == lined_up);
+    CHECK(warned.strict_unmet == strict_unmet);
     return seen;
 }
 
@@ -989,7 +1009,7 @@ TEST_CASE("Routes matrix: shapes and settings, read from the G-code", "[Routes][
             CHECK(seen.normal_layers == 0);
         }
     }
-    // Nothing is routed in a case with offset 0; the list must not have become one where nothing is.
+    // Little is routed in a case with offset 0; the list must not have become one where nothing is.
     CHECK(routed_cases >= 25);
 }
 

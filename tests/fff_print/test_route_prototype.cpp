@@ -177,10 +177,11 @@ struct Difference
     double start{0.}, end{0.};               // mm
 };
 
-// At the same place t, with the flow as the volume over 0.5 mm, as route_profile.py --compare.
-Difference compare(const Profile &built, const Profile &reference, const double external_radius, const double bead_area)
+// At the same place t, with the flow as the volume over `window` mm: 0.5 mm, as route_profile.py --compare.
+Difference compare(const Profile &built, const Profile &reference, const double external_radius, const double bead_area,
+    const double window)
 {
-    constexpr double grid{0.05}, window{0.5};
+    constexpr double grid{0.05};
     // The same place may be a whole number of turns apart.
     const double turn{2. * PI * external_radius};
     const double shift{std::round((built.t.front() - reference.t.front()) / turn) * turn};
@@ -196,7 +197,7 @@ Difference compare(const Profile &built, const Profile &reference, const double 
     };
     const std::vector<double> volume_a{volumes(built)}, volume_b{volumes(reference)};
     const std::vector<double> length_a{cumulative(built.length)}, length_b{cumulative(reference.length)};
-    const auto flow = [bead_area](const double at, const std::vector<double> &ts, const std::vector<double> &volume,
+    const auto flow = [bead_area, window](const double at, const std::vector<double> &ts, const std::vector<double> &volume,
                           const std::vector<double> &length) {
         const double low{std::max(ts.front(), at - window / 2.)}, high{std::min(ts.back(), at + window / 2.)};
         const double path{interpolate(high, ts, length) - interpolate(low, ts, length)};
@@ -226,12 +227,12 @@ Difference compare(const Profile &built, const Profile &reference, const double 
 namespace {
 
 // The tolerances of STEP-12.
-void check_references(const std::vector<std::string> &names)
+void check_references(const std::vector<std::string> &names, const double window = 0.5)
 {
     for (const std::string &name : names) {
         const Reference reference{read_reference(name)};
         const Difference largest{compare(built_profile(reference.params), reference.profile,
-            number(reference.params, "radius"), number(reference.params, "bead_area"))};
+            number(reference.params, "radius"), number(reference.params, "bead_area"), window)};
         INFO(name << ": radius " << largest.radius << " mm, height " << largest.height << " mm, flow "
                   << largest.flow << " of a bead, volume " << 100. * largest.volume << " %, ends "
                   << largest.start << " and " << largest.end << " mm");
@@ -279,7 +280,9 @@ TEST_CASE("Half height matches the prototype of route B", "[Routes][Prototype]")
     const std::vector<std::string> names{
         "half_height_n3_ramp3", "half_height_n3_ramp5", "half_height_n4_ramp3", "half_height_n4_ramp5",
         "half_height_whole_n3_ramp3", "half_height_whole_n4_ramp3"};
-    check_references(names);
+    // The prototype writes the ramp and its fade in moves of 1 mm, build() in shorter ones (STEP-38): the flow
+    // is compared over one of its moves, in which the two lay the same plastic.
+    check_references(names, 1.);
     for (const std::string &name : names) {
         const Reference reference{read_reference(name)};
         const double largest{middle_flow_difference(

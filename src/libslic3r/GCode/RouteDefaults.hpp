@@ -15,6 +15,8 @@ constexpr double DefaultLinkLength = 5.;
 constexpr double DefaultOverlapPercent = 75.;
 // D3, mm: the owner feels that 5 mm is long (2026-12-24); print P1 decides.
 constexpr double DefaultRampLength = 3.;
+// STEP-38, mm: the shortest ramp of a Half height that is accepted.
+constexpr double MinRampLength = 1.;
 // D4, percent: full flow at internal crossings. Awaiting owner; print P3 compares.
 constexpr double DefaultCrossingTaperPercent = 0.;
 // D5: k of the sigmoid, the default of the prototype's --steepness.
@@ -39,10 +41,12 @@ constexpr double MinFlowFraction = 0.01;
 // Half height, mm on the external: space between two neighbouring crossings, so that they never touch
 // (CROSSING_GAP of the prototype).
 constexpr double CrossingGap = 0.1;
-// Half height, mm: nominal length of a segment on the ramp and on its fade (RAMP_STEP of the prototype).
-constexpr double RampStep = 1.;
-// Half height, mm: the first segment of the ramp and of its fade, and the first flat one after the ramp,
-// are at least this long, above the 1 mm "short segment" limit of the firmware (MIN_BLOCK).
+// Half height, mm: longest segment on the ramp and on its fade. A move has one flow, so a long one lays the
+// wrong amount at its ends: in the bead model of audit 020 the upper half beside the ramp is filled to 88 % with
+// segments of 1 mm, to 99 % with these.
+constexpr double RampStep = 0.2;
+// Half height, mm: the first flat segment after the ramp is at least this long, above the 1 mm "short
+// segment" limit of the firmware (MIN_BLOCK).
 constexpr double MinRampBlock = 1.05;
 // Half height, mm: on the ramp, on its fade and in the segment after the ramp a vertex of the loop is left
 // out if the line moves by less than this (proposal of the review, not measured). Corners are kept.

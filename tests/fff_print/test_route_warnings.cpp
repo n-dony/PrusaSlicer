@@ -11,6 +11,7 @@
 
 #include "libslic3r/GCode/RouteWarnings.hpp"
 #include "libslic3r/Model.hpp"
+#include "libslic3r/Tesselate.hpp"
 #include "route_fixtures.hpp"
 
 using namespace RouteTest;
@@ -27,6 +28,16 @@ std::string text_of(const Reason reason, const WarningSettings &settings = {})
     Report report;
     report.normal[reason] = {3, 0.4};
     report.routed_layers = 9;
+    return warning_text("part", report, settings);
+}
+
+// The same for a thin wall without room.
+std::string thin_no_room(const WarningSettings &settings)
+{
+    Report report;
+    report.normal[Reason::NoRoom] = {3, 0.4};
+    report.routed_layers = 9;
+    report.no_room_thin = true;
     return warning_text("part", report, settings);
 }
 
@@ -56,7 +67,6 @@ TEST_CASE("Routes warnings: each reason has its line with layers, first height a
         {Reason::Overhang, {"overhang or a bridge", "dynamic overhang speed or fan"}},
         {Reason::NoRoom, {"no room", "'Continuous route: link length'"}},
         {Reason::Corner, {"corner", "'Continuous route: link length'"}},
-        {Reason::StrictNotMet, {"'Strict'", "'No lined-up opening'"}},
         {Reason::Combined, {"combined over layers", "'Combine first internal perimeter every'",
                             "'Combine 2nd and deeper perimeters every'",
                             "'Automatic internal perimeters combination'"}},
@@ -64,7 +74,6 @@ TEST_CASE("Routes warnings: each reason has its line with layers, first height a
         {Reason::FuzzySkin, {"Fuzzy skin"}},
         {Reason::InfillFirst, {"Infill", "'Infill before perimeters'"}},
         {Reason::HalfTooThin, {"minimum layer height", "thicker layer"}},
-        {Reason::NearbyMaterial, {"too close", "wipe tower"}},
         {Reason::TwoPassBridge, {"two-pass bridge", "Turn off 'Two-pass bridges'"}},
         {Reason::OuterOnly, {"Only the outer perimeters are in the route"}},
     };
@@ -170,18 +179,49 @@ TEST_CASE("Routes warnings: all lines together", "[Routes][Warnings]")
     CHECK(has(text, some_walls));
 }
 
+// STEP-38: the facts for the user to judge, and no advice on what was not printed normally.
+TEST_CASE("Routes warnings: what is too close is told with its smallest gap", "[Routes][Warnings]")
+{
+    Report report;
+    report.routed_layers = 9;
+    report.too_close_layers = 3;
+    report.too_close_z = 0.4;
+    report.too_close.materials = materials_of(Material::Support) | materials_of(Material::GapFill);
+    const auto text_with = [&report](const double gap) {
+        report.too_close.gap = gap;
+        return warning_text("part", report, settings_of(ContinuousRoute::HalfHeight));
+    };
+    const std::string near{text_with(0.052)};
+    INFO(near);
+    CHECK(has(near, "too close for the lowered nozzle on 3 layer(s), first at height 0.4 mm: gap fill, support. "
+                    "The smallest gap between the nozzle flat and it is 0.05 mm. The nozzle may brush it by at most "
+                    "half a layer. The gap is reckoned from 'Nozzle flat diameter'."));
+    CHECK_FALSE(has(near, "printed normally"));
+    CHECK(has(text_with(-0.2), "The nozzle flat overlaps it by 0.20 mm at the closest place."));
+    // What cannot be checked has no gap.
+    report.too_close.materials = materials_of(Material::Unknown);
+    const std::string unknown{text_with(std::numeric_limits<double>::infinity())};
+    INFO(unknown);
+    CHECK(has(unknown, "something that cannot be checked"));
+    CHECK_FALSE(has(unknown, "inf"));
+    CHECK_FALSE(has(unknown, "overlaps"));
+    CHECK_FALSE(has(unknown, "smallest gap"));
+}
+
 TEST_CASE("Routes warnings: no room names the holes setting when it is Same as outer", "[Routes][Warnings]")
 {
-    CHECK_FALSE(has(text_of(Reason::NoRoom), "use Alternate or Opposite"));
-    const std::string text{text_of(Reason::NoRoom, {ContinuousRoute::HalfLoops, isohSame, false})};
+    CHECK_FALSE(has(thin_no_room({}), "use Alternate or Opposite"));
+    const std::string text{thin_no_room({ContinuousRoute::HalfLoops, isohSame, false})};
     INFO(text);
     CHECK(has(text, "use Alternate or Opposite for 'Internal seam offset: holes'"));
+    // Where no thin wall was without room, nothing is said of one.
+    CHECK_FALSE(has(text_of(Reason::NoRoom, {ContinuousRoute::HalfLoops, isohSame, false}), "thin wall"));
 }
 
 TEST_CASE("Routes warnings: no room with One crossing names the holes setting for thin walls", "[Routes][Warnings]")
 {
-    CHECK_FALSE(has(text_of(Reason::NoRoom), "One crossing"));
-    const std::string text{text_of(Reason::NoRoom, settings_of(ContinuousRoute::OneCrossing))};
+    CHECK_FALSE(has(thin_no_room({}), "One crossing"));
+    const std::string text{thin_no_room(settings_of(ContinuousRoute::OneCrossing))};
     INFO(text);
     CHECK(has(text, "'Same as outer' for 'Internal seam offset: holes'"));
     CHECK(lines_of(text) == 4);
@@ -190,7 +230,7 @@ TEST_CASE("Routes warnings: no room with One crossing names the holes setting fo
 TEST_CASE("Routes warnings: no room with half loops in Half height names the holes setting for thin walls",
           "[Routes][Warnings]")
 {
-    const std::string text{text_of(Reason::NoRoom, settings_of(ContinuousRoute::HalfHeightHalfLoops))};
+    const std::string text{thin_no_room(settings_of(ContinuousRoute::HalfHeightHalfLoops))};
     INFO(text);
     CHECK(has(text, "'Same as outer' for 'Internal seam offset: holes'"));
 }
@@ -205,14 +245,6 @@ TEST_CASE("Routes warnings: spiral vase prints all walls normally", "[Routes][Wa
     CHECK(has(text, "Spiral vase"));
     CHECK(has(text, "All walls are printed normally."));
     CHECK(lines_of(text) == 2);
-}
-
-TEST_CASE("Routes warnings: what meets Strict", "[Routes][Warnings]")
-{
-    const std::string half_loops{text_of(Reason::StrictNotMet)};
-    INFO(half_loops);
-    CHECK(has(half_loops, "odd number of perimeters"));
-    CHECK(has(half_loops, "One crossing meets Strict"));
 }
 
 TEST_CASE("Routes warnings: every route of the menu is built", "[Routes][Warnings]")
@@ -279,7 +311,8 @@ TEST_CASE("Routes warnings: Half height says that its joints line up at the oute
     INFO(hole);
     CHECK(has(hole, "Continuous route: please note."));
     CHECK(has(hole, "On 7 layer(s) the hole's join is at the outer seam, beside the other joins, not where "
-                    "'Internal seam offset: holes' or a seam painted on the hole asks for it."));
+                    "'Internal seam offset: holes', the Rotating seam's 'Seam on holes' or a seam painted on the "
+                    "hole asks for it."));
     CHECK_FALSE(has(hole, "printed normally"));
     CHECK(lines_of(hole) == 4);
 
@@ -447,4 +480,113 @@ TEST_CASE("Routes warnings: fuzzy skin is named, not what follows from it", "[Ro
         CHECK(has(warnings.front(), "Fuzzy skin"));
         CHECK_FALSE(has(warnings.front(), "all the way round"));
     }
+}
+
+namespace {
+
+// A ring of 1 mm height between two circles around (0, 0).
+TriangleMesh small_ring(const double outer_radius, const double inner_radius)
+{
+    const auto circle = [](const double radius, const bool clockwise) {
+        Polygon result;
+        for (int i = 0; i < 90; ++i) {
+            const double angle{(clockwise ? -2. : 2.) * PI * i / 90};
+            result.points.emplace_back(Point::new_scale(radius * std::cos(angle), radius * std::sin(angle)));
+        }
+        return result;
+    };
+    ExPolygon shape;
+    shape.contour = circle(outer_radius, false);
+    shape.holes = {circle(inner_radius, true)};
+    indexed_triangle_set its;
+    const auto add_triangles = [&its](const std::vector<Vec3d> &vertices) {
+        for (std::size_t i = 0; i + 2 < vertices.size(); i += 3) {
+            const int first{int(its.vertices.size())};
+            for (std::size_t k = 0; k < 3; ++k)
+                its.vertices.emplace_back(vertices[i + k].cast<float>());
+            its.indices.emplace_back(first, first + 1, first + 2);
+        }
+    };
+    add_triangles(triangulate_expolygon_3d(shape, 1., NORMALS_UP));
+    add_triangles(triangulate_expolygon_3d(shape, 0., NORMALS_DOWN));
+    its_merge(its, wall_strip(shape.contour, 0., 1.));
+    its_merge(its, wall_strip(shape.holes.front(), 0., 1.));
+    its_merge_vertices(its);
+    return TriangleMesh{its};
+}
+
+} // namespace
+
+// STEP-38: what the lines about Strict and about the hole's join say.
+TEST_CASE("Routes warnings: Strict that is not met says what meets it, in each mode", "[Routes][Warnings]")
+{
+    Report unmet;
+    unmet.routed_layers = 9;
+    unmet.strict_unmet_layers = 9;
+    for (const ContinuousRoute route :
+         {ContinuousRoute::HalfLoops, ContinuousRoute::OneCrossing, ContinuousRoute::HalfHeightHalfLoops}) {
+        const std::string text{warning_text("part", unmet, settings_of(route))};
+        INFO(text);
+        CHECK(has(text, "The route is kept although 'Strict' joint protection is not met on 9 layer(s)."));
+        CHECK_FALSE(has(text, "cannot meet Strict"));
+        CHECK(has(text, "from 3 perimeters on"));
+        CHECK(has(text, "odd number of perimeters") == (route == ContinuousRoute::HalfLoops));
+    }
+    Report joined;
+    joined.routed_layers = 9;
+    joined.hole_join_layers = 7;
+    const std::string hole{warning_text("part", joined, settings_of(ContinuousRoute::HalfHeight))};
+    INFO(hole);
+    CHECK(has(hole, "'Seam on holes'"));
+}
+
+// STEP-38: no room says how long the wall has to be, names the ramp of Half height where a shorter one helps,
+// and speaks of thin walls only where a thin wall was refused.
+TEST_CASE("Routes warnings: no room says what length is needed", "[Routes][Warnings][Gcode]")
+{
+    // A cylinder whose outer perimeter is this long, mm.
+    const auto of_length = [](const double length, const Items &items) {
+        return slice_mesh(config_with(items), make_cylinder(length / (2. * PI) + 0.225, 1.));
+    };
+    const auto warning_of = [](const Sliced &sliced) {
+        const Planned planned{sliced.print};
+        std::string result;
+        for (const std::string &warning : route_warnings(sliced.print, planned.planner))
+            result += warning + "\n";
+        return result;
+    };
+    for (const std::string route : {"half_height", "half_height_half_loops"}) {
+        INFO(route);
+        const Items items{{"continuous_route", route}, {"seam_position", "rear"}};
+        const std::string warning{warning_of(*of_length(20., items))};
+        INFO(warning);
+        CHECK(has(warning, "There is no room for the links and joints"));
+        CHECK(has(warning, "'Continuous route: ramp length'"));
+        CHECK_FALSE(has(warning, "thin wall"));
+        const std::size_t at{warning.find("needs about ")};
+        REQUIRE(at != std::string::npos);
+        CHECK(has(warning, "The outer perimeter there is 20"));
+        const double needed{std::stod(warning.substr(at + 12))};
+        CHECK(needed > 22.);
+        CHECK(needed < 40.);
+        CHECK_FALSE(has(warning_of(*of_length(needed + 0.4, items)), "There is no room"));
+        CHECK(has(warning_of(*of_length(needed - 1., items)), "There is no room"));
+        // At the shortest ramp there is nothing to gain by it.
+        Items short_ramp{items};
+        short_ramp.emplace_back("continuous_route_ramp_length", "1");
+        const std::string other{warning_of(*of_length(18., short_ramp))};
+        INFO(other);
+        CHECK(has(other, "There is no room"));
+        CHECK_FALSE(has(other, "ramp length' may help"));
+    }
+    const Items crossing{{"continuous_route", "one_crossing"}, {"perimeter_generator", "arachne"}};
+    const std::string plain{warning_of(*of_length(10., crossing))};
+    INFO(plain);
+    CHECK(has(plain, "There is no room"));
+    CHECK_FALSE(has(plain, "thin wall"));
+    const auto thin{slice_mesh(config_with(crossing), small_ring(2.2, 0.9))};
+    const std::string on_thin{warning_of(*thin)};
+    INFO(on_thin);
+    CHECK(has(on_thin, "There is no room"));
+    CHECK(has(on_thin, "On a thin wall"));
 }

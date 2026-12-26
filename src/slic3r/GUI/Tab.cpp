@@ -28,6 +28,7 @@
 #include "libslic3r/SLAPrint.hpp"
 #include "libslic3r/GCode/GCodeProcessor.hpp"
 #include "libslic3r/GCode/GCodeWriter.hpp"
+#include "libslic3r/GCode/RouteFallback.hpp"
 #include "libslic3r/GCode/Thumbnails.hpp"
 #include "libslic3r/CustomParametersHandling.hpp"
 
@@ -2845,6 +2846,10 @@ void TabPrinter::build_fff()
                                     break;
                                 }
                             }
+                            // One nozzle, one flat: that of the first extruder.
+                            DynamicPrintConfig one_flat = *m_config;
+                            GCode::Routes::follow_single_nozzle(one_flat, 0);
+                            load_config(one_flat);
                         }
 
                         m_preset_bundle->update_compatible(PresetSelectCompatibleType::Never);
@@ -3355,6 +3360,8 @@ void TabPrinter::build_extruder_pages(size_t n_before_extruders)
                                 continue;
                             nozzle_diameters[i] = new_nd;
                         }
+                        // The one nozzle's flat goes with its diameter.
+                        GCode::Routes::follow_single_nozzle(new_conf, extruder_idx);
                     }
                     else
                         nozzle_diameters[extruder_idx] = nozzle_diameters[extruder_idx == 0 ? 1 : 0];
@@ -3362,6 +3369,14 @@ void TabPrinter::build_extruder_pages(size_t n_before_extruders)
                     new_conf.set_key_value("nozzle_diameter", new ConfigOptionFloats(nozzle_diameters));
                     load_config(new_conf);
                 }
+            }
+
+            if (is_single_extruder_MM && m_extruders_count > 1 && opt_key.find("nozzle_flat_diameter") != std::string::npos)
+            {
+                SuppressBackgroundProcessingUpdate sbpu;
+                DynamicPrintConfig new_conf = *m_config;
+                GCode::Routes::follow_single_nozzle(new_conf, extruder_idx);
+                load_config(new_conf);
             }
 
             if (is_single_extruder_MM && m_extruders_count > 1 && is_high_flow_changed)

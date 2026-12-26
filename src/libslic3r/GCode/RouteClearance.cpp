@@ -62,8 +62,17 @@ bool stays_clear(
     const double nozzle_flat_diameter
 )
 {
+    return too_close(lowered, finished, nozzle_flat_diameter).materials == 0;
+}
+
+TooClose too_close(
+    const std::vector<LoweredSegment> &lowered,
+    const std::vector<FinishedLine> &finished,
+    const double nozzle_flat_diameter
+)
+{
     if (lowered.empty() || finished.empty())
-        return true;
+        return {};
 
     // Only what stands higher than the lowest nozzle and near the route can be in its way.
     BoundingBoxf box;
@@ -90,8 +99,9 @@ bool stays_clear(
         lines.emplace_back(line.from, line.to);
     }
     if (near.empty())
-        return true;
+        return {};
 
+    TooClose result;
     const AABBTreeLines::LinesDistancer<Linef> distancer{std::move(lines)};
     for (const LoweredSegment &segment : lowered) {
         // Every line within reach of the segment is within this radius of its middle.
@@ -99,12 +109,14 @@ bool stays_clear(
         const double radius{(segment.to - segment.from).norm() / 2. + reach};
         for (const std::size_t i : distancer.all_lines_in_radius(middle, radius)) {
             const FinishedLine &line{*near[i]};
-            if (line.top_z > segment.nozzle_z + EPSILON &&
-                segment_distance(segment.from, segment.to, line.from, line.to) < clearance(nozzle_flat_diameter, line.width))
-                return false;
+            if (line.top_z <= segment.nozzle_z + EPSILON)
+                continue;
+            const double distance{segment_distance(segment.from, segment.to, line.from, line.to)};
+            if (distance < clearance(nozzle_flat_diameter, line.width))
+                result.add({materials_of(line.material), distance - nozzle_flat_diameter / 2. - line.width / 2.});
         }
     }
-    return true;
+    return result;
 }
 
 } // namespace Slic3r::GCode::Routes

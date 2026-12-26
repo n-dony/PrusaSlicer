@@ -40,6 +40,9 @@ struct Sample
     // Tightest bend (mm) of the link or end bead the segment ending here belongs to; infinity: it is on
     // neither.
     double bend{std::numeric_limits<double>::infinity()};
+    // Set on the link onto the hole's external of Half height alone: the width (mm) to be written. The height of
+    // the segment then follows from it and its section.
+    std::optional<double> across;
 };
 
 // What limits the speed of one element of the path of a route besides the speed of the route (STEP-35).
@@ -91,13 +94,14 @@ double crossing_flow(double u, const Shape &shape);
 // may miss that place by spacing x CornerAngle / 2, as on a hole no link ends everywhere. There the
 // external climbs from half to full height on a straight ramp of shape.ramp mm, its flow rising with it,
 // laps at full height and fades over its own ramp. The ramp and the fade are cut at the same places, in
-// segments of about 1 mm (FINDING-15), so that the two add up to one bead.
+// segments of at most RampStep, so that the two add up to one bead.
 // A thin wall in Half height also goes onto the hole's external, loop 0, from the upper level, at the
 // height of the layer and without a ramp. A link of it is as high as the wall it is on: up to its middle as
 // the loop it leaves, after it as the loop it goes to, so half a bead on the internal and a full one on the
 // external. In half_height_half_loops() two links, onto it and off it, cross, and each has the bead of the
 // wall it is on (STEP-36). In half_height() there is one link, onto it: its plastic goes from the half bead to
-// the full one along the S-curve, and the path ends on the external with its narrowed bead there, on the side
+// the full one along the S-curve, its written width from that of the one wall to that of the other, with the
+// height which gives both (STEP-38), and the path ends on the external with its narrowed bead there, on the side
 // of the hole's face (STEP-37). Half height reads neither shape.overlap nor, at this joint, shape.taper.
 std::optional<Built> build(
     const std::vector<LoopLine> &loops, const Plan &plan, const Shape &shape, double reference_t0,

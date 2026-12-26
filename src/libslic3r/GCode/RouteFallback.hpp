@@ -1,26 +1,31 @@
 #ifndef libslic3r_RouteFallback_hpp_
 #define libslic3r_RouteFallback_hpp_
 
+#include <cstddef>
 #include <optional>
+#include <string>
 #include <vector>
 
 #include "libslic3r/GCode/RouteWalls.hpp"
 
 namespace Slic3r {
+class DynamicPrintConfig;
 class Layer;
+class Print;
 class PrintObject;
 class PrintRegion;
 } // namespace Slic3r
 
-// Continuous routes: when a wall or an object is printed normally. Owner: stream B (STEP-16). The
-// planner calls these three functions; what they refuse is decided here alone.
+// Continuous routes: when a wall or an object is printed normally, and which settings stop the slicing.
+// Owner: stream B (STEP-16). The planner calls the first three functions; what they refuse is decided here
+// alone.
 namespace Slic3r::GCode::Routes {
 
 // Why a wall or an object is printed normally. RoutePlanner counts them and RouteWarnings names them.
 // OuterOnly is no refusal: the wall has a route, over its outer perimeters only.
 enum class Reason {
-    NoOffset, BadValue, TwoExternalsOnly, NotNested, Overhang, NoRoom, Corner, StrictNotMet,
-    Combined, SubLayers, FuzzySkin, InfillFirst, HalfTooThin, NearbyMaterial, TwoPassBridge,
+    NoOffset, BadValue, TwoExternalsOnly, NotNested, Overhang, NoRoom, Corner,
+    Combined, SubLayers, FuzzySkin, InfillFirst, HalfTooThin, TwoPassBridge,
     OuterOnly
 };
 
@@ -37,6 +42,14 @@ std::optional<Reason> reason_of(
 // Why this wall is printed normally, asked before it is planned. `region` is that of its island.
 // Called from several threads, for different layers.
 std::optional<Reason> wall_refusal(const Wall &wall, const Layer &layer, const PrintRegion &region);
+
+// Asked by Print::validate(), per object: the error of a route which is on and has a setting outside its
+// limits, or a Half height and a nozzle flat which is not above the nozzle diameter; empty: none.
+std::string route_error(const Print &print, const PrintObject &object);
+
+// A single-extruder multi-material printer has one nozzle: with it, the flat of every extruder becomes that
+// of `extruder` (0-based). Nothing for other printers.
+void follow_single_nozzle(DynamicPrintConfig &config, std::size_t extruder);
 
 } // namespace Slic3r::GCode::Routes
 

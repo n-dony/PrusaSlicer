@@ -837,6 +837,84 @@ TEST_CASE("Routes planner: a painted seam on the hole wins over the menu", "[Rou
     check_all_normal(close->print, refused.planner, Reason::NoRoom);
 }
 
+// STEP-38: with Nearest and no internal seam offset the export takes the seam nearest to the nozzle, which is
+// not known when a route is planned. A route takes the held one, from layer to layer.
+TEST_CASE("Routes planner: with Nearest and no offset the seam of a route stays where it was", "[Routes][Planner]")
+{
+    // A leaning cylinder: its middle moves from one side of the middle of the object to the other.
+    indexed_triangle_set its{make_cylinder(10., 2.).its};
+    for (stl_vertex &vertex : its.vertices)
+        vertex.x() += vertex.z() - 1.f;
+    const auto sliced{slice(TriangleMesh{its}, {{"seam_position", "nearest"}, {"internal_seam_offset", "0"},
+        {"continuous_route", "half_height"}, {"overhangs", "0"}})};
+    const Planned planned{sliced->print};
+    const auto found{routes(*sliced->print.objects().front(), planned.planner)};
+    REQUIRE(found.size() == sliced->print.objects().front()->layers().size() - 1);
+    std::optional<double> below;
+    for (const auto &[island, route] : found) {
+        INFO("layer " << island.layer_index);
+        const auto external{std::find_if(route->path.begin(), route->path.end(),
+            [](const GCode::SmoothPathElement &element) { return element.path_attributes.role.is_external(); })};
+        REQUIRE(external != route->path.end());
+        const Polygon outline{route->members.back()->polygon()};
+        Vec2d middle{Vec2d::Zero()};
+        for (const Point &point : outline.points)
+            middle += unscaled(point) / double(outline.points.size());
+        const double angle{degrees_of(unscaled(external->path.front().point) - middle)};
+        if (below)
+            CHECK(std::abs(std::remainder(angle - *below, 360.)) < 10.);
+        below = angle;
+    }
+}
+
+TEST_CASE("Routes planner: with Nearest and no offset a seam painted on the hole is known", "[Routes][Planner]")
+{
+    const auto sliced{painted_hole(8.7, 200., {{"perimeter_generator", "arachne"}, {"seam_position", "nearest"},
+        {"internal_seam_offset", "0"}, {"continuous_route", "half_height"}})};
+    const Planned planned{sliced->print};
+    std::size_t seen{0};
+    for (const Island &island : islands(sliced->print)) {
+        INFO("layer " << island.layer_index);
+        for (const ExtrusionLoop *loop : island.loops) {
+            const Polygon outline{loop->polygon()};
+            if (!loop->paths.front().role().is_external() ||
+                std::abs(unscaled(outline.points.front()).norm() - 8.9) > 0.2)
+                continue;
+            const std::optional<Point> painted{
+                planned.placer.painted_seam(island.layer, &island.region->region(), *loop, false)};
+            REQUIRE(painted.has_value());
+            CHECK(std::abs(std::remainder(degrees_of(unscaled(*painted)) - 200., 360.)) < 6.);
+            ++seen;
+        }
+    }
+    CHECK(seen == sliced->print.objects().front()->layers().size());
+}
+
+// STEP-38: without an internal seam offset the Rotating seam has a "Seam on holes" of its own, and Half height
+// joins the hole at the outer seam whatever it says.
+TEST_CASE("Routes planner: Half height counts what the Rotating seam asks for its holes", "[Routes][Planner]")
+{
+    struct Asked
+    {
+        const char *option, *offset;
+        bool counted;
+    };
+    for (const Asked &asked : {Asked{"opposite", "0", true}, Asked{"same", "0", false},
+             // With the offset on, its own holes setting replaces the option.
+             Asked{"opposite", "50%", false}}) {
+        INFO(asked.option << ", offset " << asked.offset);
+        const auto sliced{slice(ring(10., 8.7), {{"perimeter_generator", "arachne"},
+            {"continuous_route", "half_height"}, {"seam_position", "rotating"},
+            {"internal_seam_offset", asked.offset}, {"internal_seam_offset_holes", "same"},
+            {"seam_rotation_hole_offset", asked.option}})};
+        const Planned planned{sliced->print};
+        const Report &report{planned.planner.reports().at(sliced->print.objects().front())};
+        const std::size_t layers{sliced->print.objects().front()->layers().size()};
+        CHECK(report.routed_layers == layers - 1);
+        CHECK(report.hole_join_layers == (asked.counted ? layers - 1 : 0));
+    }
+}
+
 TEST_CASE("Routes planner: One crossing on a thin wall", "[Routes][Planner]")
 {
     // One internal: the path of Half loops.
@@ -988,17 +1066,15 @@ TEST_CASE("Routes planner: the two protections", "[Routes][Planner]")
         items.emplace_back("continuous_route_protection", "strict");
         const auto strict{slice(asked.mesh, items)};
         const Planned other{strict->print};
-        if (!asked.strict) {
-            check_all_normal(strict->print, other.planner, Reason::StrictNotMet);
-            CHECK(other.planner.reports().at(strict->print.objects().front()).lined_up_layers == 0);
-            continue;
-        }
-        // Strict never changes a route: it keeps it or removes it.
+        // Strict never changes a route: where it is not met, that is counted and no more (STEP-38).
         const auto kept{routes(*strict->print.objects().front(), other.planner)};
         REQUIRE(kept.size() == found.size());
         for (std::size_t i = 0; i < kept.size(); ++i)
             CHECK(same_path(*kept[i].second, *found[i].second));
-        CHECK(other.planner.reports().at(strict->print.objects().front()).normal.empty());
+        const Report &report{other.planner.reports().at(strict->print.objects().front())};
+        CHECK(report.normal.empty());
+        CHECK(report.strict_unmet_layers == (asked.strict ? 0 : layers - 1));
+        CHECK(report.lined_up_layers == 0);
     }
 }
 

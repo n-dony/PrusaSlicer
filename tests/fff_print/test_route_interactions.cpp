@@ -182,9 +182,9 @@ TEST_CASE("Routes with the seam offset: the holes menu line does not count joine
 
 TEST_CASE("Routes with the seam offset: the loops of walls without a route are still counted", "[Routes][SeamOffset]")
 {
-    // A thin wall with two internals and "same": both joints at one place, so Strict prints it normally.
+    // A thin wall whose links of 40 mm have no room: it is printed normally, and "same" joins its loops.
     const auto thin{offset_warnings(
-        route_config({{"internal_seam_offset_holes", "same"}, {"continuous_route_protection", "strict"}}), ring(1.7))};
+        route_config({{"internal_seam_offset_holes", "same"}, {"continuous_route_link_length", "40"}}), ring(1.7))};
     REQUIRE(thin.size() == 1);
     INFO(thin.front());
     CHECK(has(thin.front(), "Seams still touch on 5 layer(s)"));
@@ -1075,8 +1075,8 @@ TEST_CASE("Routes interactions: support, brim, raft and skirt", "[Routes][Intera
         }
     }
     // Support under the disk of a mushroom touches the walls of its stem. No route that stays at full
-    // height minds it; a lowered one is normal where support stands higher than its nozzle. The first layer
-    // of the disk hangs over and is normal.
+    // height minds it; a lowered one is kept where support stands higher than its nozzle, and warns (STEP-38).
+    // The first layer of the disk hangs over and is normal.
     for (const RouteUnderTest &route : built_routes) {
         for (const char *generator : {"classic", "arachne"}) {
             for (const char *raft : {"0", "2"}) {
@@ -1098,11 +1098,8 @@ TEST_CASE("Routes interactions: support, brim, raft and skirt", "[Routes][Intera
                         CHECK(runs_on(out, layer) > 1);
                         if (i == 10)
                             CHECK(moves_of(out, only) == moves_of(off, only));
-                    } else if (route.lowered && support_beside(off, layer)) {
-                        ++beside;
-                        CHECK(runs_on(out, layer) > 1);
                     } else {
-                        ++clear;
+                        ++(route.lowered && support_beside(off, layer) ? beside : clear);
                         check_route(out, layer, route);
                     }
                 }
@@ -1110,14 +1107,15 @@ TEST_CASE("Routes interactions: support, brim, raft and skirt", "[Routes][Intera
                     CHECK(beside > 0);
                     CHECK(clear > 0);
                     CHECK(warns_too_close(out));
-                    CHECK(lowered_moves_too_close(out) == 0);
+                    CHECK(lowered_moves_too_close(out) > 0);
                 }
             }
         }
     }
 }
 
-TEST_CASE("Routes interactions: a lowered route stays away from a close skirt", "[Routes][Interactions]")
+TEST_CASE("Routes interactions: a lowered route beside a close skirt is kept and warned about",
+    "[Routes][Interactions]")
 {
     // A skirt of 3 layers, 0.2 mm from the cylinder: it stands higher than the lowered nozzle on layers 1
     // and 2 only.
@@ -1130,13 +1128,10 @@ TEST_CASE("Routes interactions: a lowered route stays away from a close skirt", 
         CHECK(out.has(";TYPE:Skirt/Brim"));
         for (int layer = 1; layer < out.layers(); ++layer) {
             INFO("layer " << layer);
-            if (layer < 3)
-                CHECK(runs_on(out, layer) > 1);
-            else
-                check_route(out, layer, *c.route);
+            check_route(out, layer, *c.route);
         }
         CHECK(warns_too_close(out));
-        CHECK(lowered_moves_too_close(out) == 0);
+        CHECK(lowered_moves_too_close(out) > 0);
     }
 }
 

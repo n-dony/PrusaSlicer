@@ -1,7 +1,7 @@
 #ifndef route_crossings_hpp_
 #define route_crossings_hpp_
 
-// Continuous routes: whether a path round a ring crosses its own earlier pass.
+// Continuous routes: whether a path round a ring, or round a square wall, crosses its own earlier pass.
 
 #include <algorithm>
 #include <cmath>
@@ -13,12 +13,19 @@
 
 namespace RouteTest {
 
+// The distance from (0, 0) whose level lines are circles, and the one whose level lines are squares along the
+// axes.
+inline double round_radius(const Slic3r::Vec2d &point) { return point.norm(); }
+inline double square_radius(const Slic3r::Vec2d &point) { return point.cwiseAbs().maxCoeff(); }
+
 // How often a path round (0, 0) changes sides with an earlier pass of itself at one height of the nozzle.
 // `path`: its points and the height of the nozzle there, in print order. It is read as radius and height
 // over the angle, and each lap is compared with each earlier one: a crossing through a shared point counts,
-// and two passes lying over each other, closer than `near` mm, do not.
+// and two passes lying over each other, closer than `near` mm, do not. `radius`: square_radius() for the
+// walls of a square.
 inline std::size_t crossings_at_one_height(
-    const std::vector<std::pair<Slic3r::Vec2d, double>> &path, const double near = 0.03)
+    const std::vector<std::pair<Slic3r::Vec2d, double>> &path, const double near = 0.03,
+    double (*radius)(const Slic3r::Vec2d &) = round_radius)
 {
     if (path.size() < 2)
         return 0;
@@ -33,13 +40,13 @@ inline std::size_t crossings_at_one_height(
         angles.push_back(std::max(angles.back(), angles.back() + turn));
     }
     // Radius and height at an angle of the path.
-    const auto at = [&path, &angles](const double angle) {
+    const auto at = [&path, &angles, radius](const double angle) {
         const std::size_t next{std::clamp<std::size_t>(
             std::lower_bound(angles.begin(), angles.end(), angle) - angles.begin(), 1, angles.size() - 1)};
         const double span{angles[next] - angles[next - 1]};
         const double share{span > 0. ? std::clamp((angle - angles[next - 1]) / span, 0., 1.) : 1.};
         return std::make_pair(
-            path[next - 1].first.norm() + share * (path[next].first.norm() - path[next - 1].first.norm()),
+            radius(path[next - 1].first) + share * (radius(path[next].first) - radius(path[next - 1].first)),
             path[next - 1].second + share * (path[next].second - path[next - 1].second));
     };
     constexpr double step{0.002}; // radians: well below the length of a link

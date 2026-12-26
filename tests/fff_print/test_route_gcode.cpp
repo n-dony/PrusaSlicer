@@ -15,6 +15,7 @@
 
 #include "libslic3r/GCode.hpp"
 #include "libslic3r/GCode/RouteDefaults.hpp"
+#include "libslic3r/GCode/RouteWarnings.hpp"
 #include "libslic3r/Tesselate.hpp"
 #include "route_crossings.hpp"
 #include "route_fixtures.hpp"
@@ -1065,7 +1066,10 @@ void check_half_height_routes(
             const double length{(move.to - move.from).norm()};
             const bool half{std::abs(move.height - height / 2.) < ZTolerance};
             const bool whole{std::abs(move.height - height) < ZTolerance};
-            REQUIRE((half || whole));
+            // STEP-38: on the one link onto the hole's external the height grows from half to full.
+            const bool joining{!half && !whole && thin && hole_last && (phase == 3 || phase == 4) &&
+                move.height > height / 2. && move.height < height};
+            REQUIRE((half || whole || joining));
             const bool at_low{std::abs(move.z_to - (top - height / 2.)) < ZTolerance};
             const bool at_top{std::abs(move.z_to - top) < ZTolerance};
             if (half) {
@@ -1082,7 +1086,7 @@ void check_half_height_routes(
                 REQUIRE(phase <= 1);
                 phase = 1;
                 ramp += length;
-            } else if (whole && thin && (phase == 3 || phase == 4)) {
+            } else if (joining || (whole && thin && (phase == 3 || phase == 4))) {
                 REQUIRE(at_top);
                 phase = 4;
                 hole += length;
@@ -1191,6 +1195,83 @@ void check_routed(const Sliced &sliced, const std::size_t routes_per_layer)
     check_half_height(sliced, routes_per_layer);
 }
 
+// The route warnings of the print, as the export words them.
+std::string warnings_of(const Sliced &sliced)
+{
+    const Planned planned{sliced.print};
+    std::string result;
+    for (const std::string &warning : route_warnings(sliced.print, planned.planner))
+        result += warning + "\n";
+    return result;
+}
+
+bool mentions(const std::string &text, const std::string &part) { return text.find(part) != std::string::npos; }
+
+// STEP-38: the smallest gap the warning tells, negative where it says that they overlap.
+double told_gap(const std::string &warning)
+{
+    for (const auto &[words, sign] : {std::pair<std::string, double>{"between the nozzle flat and it is ", 1.},
+             std::pair<std::string, double>{"The nozzle flat overlaps it by ", -1.}})
+        if (const std::size_t at{warning.find(words)}; at != std::string::npos)
+            return sign * std::stod(warning.substr(at + words.size()));
+    FAIL("no gap in: " << warning);
+    return 0.;
+}
+
+// The same read from the G-code, for two parts on either side of y = `split`: the smallest distance of a lowered
+// move of one from a bead of the other which stands higher than its nozzle, less half the flat and half the bead.
+double gap_between_halves(const Sliced &sliced, const double split)
+{
+    const std::vector<Move> moves{extrusions_of(sliced.gcode)};
+    double gap{std::numeric_limits<double>::infinity()};
+    for (const Move &low : moves) {
+        const double nozzle{std::min(low.z_from, low.z_to)};
+        if (low.layer < 1 || nozzle > low.layer_z - ZTolerance)
+            continue;
+        for (const Move &other : moves) {
+            if ((other.from.y() < split) == (low.from.y() < split) || other.layer != low.layer ||
+                std::max(other.z_from, other.z_to) <= nozzle + ZTolerance ||
+                (other.from - low.from).norm() > 5.)
+                continue;
+            const int steps{std::max(1, int(std::ceil((low.to - low.from).norm() / 0.01)))};
+            for (int i = 0; i <= steps; ++i)
+                gap = std::min(gap, distance_to_segment(low.from + (low.to - low.from) * (double(i) / steps),
+                    other.from, other.to) - flat_of(sliced) / 2. - other.width / 2.);
+        }
+    }
+    return gap;
+}
+
+// STEP-38: what stands too close for the lowered nozzle is warned about and nothing else. Every layer above
+// the first is routed and the nozzle is lowered; the warning says `what` stands too close, on how many layers
+// (`layers`, 0: not asked), and that the nozzle may brush it by at most half a layer.
+void check_warned(const Sliced &sliced, const std::vector<std::string> &what, const std::size_t layers = 0,
+    const std::size_t object = 0)
+{
+    const Planned planned{sliced.print};
+    const Report &report{report_of(planned, sliced, object)};
+    CHECK(report.normal.empty());
+    CHECK(report.routed_layers == layers_of(sliced, object) - 1);
+    CHECK_FALSE(never_low(sliced));
+    const std::string warning{warnings_of(sliced)};
+    INFO(warning);
+    CHECK(mentions(warning, "The route is kept although finished material is too close for the lowered nozzle on "));
+    CHECK(mentions(warning, "The nozzle may brush it by at most half a layer."));
+    CHECK(mentions(warning, "'Nozzle flat diameter'"));
+    CHECK((mentions(warning, "The smallest gap between the nozzle flat and it is ") ||
+        mentions(warning, "The nozzle flat overlaps it by ")));
+    CHECK_FALSE(mentions(warning, "further from the wall"));
+    CHECK_FALSE(mentions(warning, "printed normally"));
+    // What is named as standing too close, apart from the advice behind it.
+    const std::size_t begin{warning.find("too close for the lowered nozzle on ")};
+    const std::size_t end{warning.find("The nozzle may brush it")};
+    const std::string listed{begin < end && end != std::string::npos ? warning.substr(begin, end - begin) : ""};
+    for (const std::string &part : what)
+        CHECK(mentions(listed, part));
+    if (layers > 0)
+        CHECK(mentions(warning, "too close for the lowered nozzle on " + std::to_string(layers) + " layer(s)"));
+}
+
 TriangleMesh cylinder(const double radius = 10., const double height = 2.) { return make_cylinder(radius, height); }
 
 // A cylinder with a wider disk on top, which needs support all around the wall below.
@@ -1287,8 +1368,7 @@ TEST_CASE("Routes G-code: Half height with gap fill just inside the innermost pe
             {"seam_position", "rear"}, {"internal_seam_offset", "25%"}, {"gap_fill_speed", "20"}};
         const auto with_gap_fill{slice_mesh(half_height_with(with(bar, {{"gap_fill_enabled", "1"}})), mesh)};
         REQUIRE(with_gap_fill->gcode.find(";TYPE:Gap fill") != std::string::npos);
-        check_refused(*with_gap_fill, Reason::NearbyMaterial);
-        CHECK(never_low(*with_gap_fill));
+        check_warned(*with_gap_fill, {"gap fill"});
 
         const auto without{slice_mesh(half_height_with(with(bar, {{"gap_fill_enabled", "0"}})), mesh)};
         const Planned planned{without->print};
@@ -1400,8 +1480,9 @@ TEST_CASE("Routes G-code: Half height beside finished material", "[Routes][Gcode
     SECTION("two instances 0.8 mm apart, centre line to centre line") {
         // External centre lines at radius 9.775: 0.8 mm between those of the two walls.
         const auto sliced{slice_placed(configured(rear), {cylinder()}, {{{100., 80.}, {100., 100.35}}})};
-        check_refused(*sliced, Reason::NearbyMaterial);
-        CHECK(never_low(*sliced));
+        check_warned(*sliced, {"another object or copy"}, layers_of(*sliced) - 1);
+        // The gap told is that of the G-code.
+        CHECK(told_gap(warnings_of(*sliced)) == Approx(gap_between_halves(*sliced, 90.175)).margin(0.012));
     }
     SECTION("two objects, the other one normal and with thinner layers") {
         const auto sliced{slice_placed(configured(rear), {cylinder(), cylinder()},
@@ -1409,8 +1490,6 @@ TEST_CASE("Routes G-code: Half height beside finished material", "[Routes][Gcode
                 model.objects.back()->config.set_deserialize_strict("continuous_route", "off");
                 model.objects.back()->config.set_deserialize_strict("layer_height", "0.15");
             })};
-        const Planned planned{sliced->print};
-        const Report &report{report_of(planned, *sliced, 0)};
         // A layer of the other one stands above the nozzle, half a layer down, on some layers only.
         std::size_t beside{0};
         const auto &layers{sliced->print.objects()[0]->layers()};
@@ -1422,10 +1501,7 @@ TEST_CASE("Routes G-code: Half height beside finished material", "[Routes][Gcode
                 });
         REQUIRE(beside > 3);
         REQUIRE(beside < layers.size() - 1);
-        CHECK(report.routed_layers == layers.size() - 1 - beside);
-        REQUIRE(report.normal.count(Reason::NearbyMaterial) == 1);
-        CHECK(report.normal.at(Reason::NearbyMaterial).first == beside);
-        check_clear_of_material(*sliced);
+        check_warned(*sliced, {"another object or copy"}, beside);
     }
     SECTION("support touching the wall") {
         const Items support{{"support_material", "1"}, {"support_material_spacing", "0.5"},
@@ -1433,8 +1509,6 @@ TEST_CASE("Routes G-code: Half height beside finished material", "[Routes][Gcode
             {"support_material_contact_distance", "0"}};
         const auto sliced{slice_mesh(configured(with(rear, support)), mushroom())};
         REQUIRE(sliced->gcode.find(";TYPE:Support material") != std::string::npos);
-        const Planned planned{sliced->print};
-        const Report &report{report_of(planned, *sliced)};
         // The support stands above the nozzle where one of its layers lies in the upper half of the layer.
         std::size_t beside{0};
         const PrintObject *object{sliced->print.objects().front()};
@@ -1445,16 +1519,23 @@ TEST_CASE("Routes G-code: Half height beside finished material", "[Routes][Gcode
                         support->print_z < layer->print_z + EPSILON;
                 });
         REQUIRE(beside >= 5);
-        REQUIRE(report.normal.count(Reason::NearbyMaterial) == 1);
-        CHECK(report.normal.at(Reason::NearbyMaterial).first == beside);
+        // The first layer of the cap hangs over and is printed normally; nothing else is.
+        const Planned planned{sliced->print};
+        const Report &report{report_of(planned, *sliced)};
+        CHECK(report.normal.size() == report.normal.count(Reason::Overhang));
+        const std::string warning{warnings_of(*sliced)};
+        INFO(warning);
+        CHECK(mentions(warning, "too close for the lowered nozzle on " + std::to_string(beside) +
+            " layer(s), first at height 0.8 mm: support. The nozzle flat overlaps it by "));
+        CHECK(mentions(warning, " The nozzle may brush it by at most half a layer."));
         check_head_heights(*sliced);
-        check_clear_of_material(*sliced);
 
         const auto away{slice_mesh(configured(with(rear, with(support,
             {{"support_material_xy_spacing", "2"}}))), mushroom())};
         REQUIRE(away->gcode.find(";TYPE:Support material") != std::string::npos);
         const Planned far_planned{away->print};
         CHECK(report_of(far_planned, *away).routed_layers >= 8);
+        CHECK_FALSE(mentions(warnings_of(*away), "too close"));
         check_head_heights(*away);
         check_clear_of_material(*away);
     }
@@ -1462,12 +1543,7 @@ TEST_CASE("Routes G-code: Half height beside finished material", "[Routes][Gcode
     SECTION("a skirt close to the wall") {
         const auto sliced{slice(configured(with(rear,
             {{"skirts", "1"}, {"skirt_distance", "0.2"}, {"skirt_height", "100"}})))};
-        const Planned planned{sliced->print};
-        const Report &report{report_of(planned, *sliced)};
-        CHECK(report.routed_layers == 0);
-        REQUIRE(report.normal.count(Reason::NearbyMaterial) == 1);
-        CHECK(report.normal.at(Reason::NearbyMaterial).first == layers_of(*sliced) - 1);
-        CHECK(never_low(*sliced));
+        check_warned(*sliced, {"the skirt"}, layers_of(*sliced) - 1);
     }
     SECTION("gap fill beside a routed loop") {
         // Two loops in a bar leave a gap in the middle, between the two sides of the inner loop.
@@ -1477,26 +1553,25 @@ TEST_CASE("Routes G-code: Half height beside finished material", "[Routes][Gcode
         const auto with_gap_fill{slice_mesh(configured(with(bar, {{"gap_fill_enabled", "1"},
             {"gap_fill_speed", "20"}})), mesh)};
         REQUIRE(with_gap_fill->gcode.find(";TYPE:Gap fill") != std::string::npos);
-        check_refused(*with_gap_fill, Reason::NearbyMaterial);
-        CHECK(never_low(*with_gap_fill));
+        check_warned(*with_gap_fill, {"gap fill"});
 
         const auto without{slice_mesh(configured(with(bar, {{"gap_fill_enabled", "0"}})), mesh)};
         check_routed(*without, 1);
     }
     SECTION("a wipe tower close by") {
         const auto sliced{with_wipe_tower(0.15, route)};
+        const std::string warning{warnings_of(*sliced)};
+        INFO(warning);
         const Planned planned{sliced->print};
         const Report &report{report_of(planned, *sliced)};
-        CHECK(report.routed_layers == 0);
-        CHECK(report.normal.count(Reason::NearbyMaterial) == 1);
+        CHECK(report.normal.empty());
+        CHECK(report.routed_layers == layers_of(*sliced) - 1);
+        CHECK(mentions(warning, ": the wipe tower"));
     }
     SECTION("the walls of a ring which touch each other") {
         const auto sliced{slice_mesh(configured({{"perimeters", "2"}, {"perimeter_generator", "classic"}}),
             wall_of_two_contours())};
-        const Planned planned{sliced->print};
-        CHECK(report_of(planned, *sliced).routed_layers == 0);
-        CHECK(report_of(planned, *sliced).normal.count(Reason::NearbyMaterial) == 1);
-        CHECK(never_low(*sliced));
+        check_warned(*sliced, {"another perimeter of the same part"});
     }
 }
 
@@ -1763,12 +1838,10 @@ TEST_CASE("Routes G-code: Half height on thin walls", "[Routes][Gcode][HalfHeigh
         // 0.8 mm between the centre lines of the two walls.
         const auto beside{slice_placed(configured(arachne), {ring_mesh(10., 8.7)},
             {{{100., 80.}, {100., 100.35}}})};
-        check_refused(*beside, Reason::NearbyMaterial);
-        CHECK(never_low(*beside));
+        check_warned(*beside, {"another object or copy"});
         const auto skirt{slice_mesh(configured(with(arachne,
             {{"skirts", "1"}, {"skirt_distance", "0.2"}, {"skirt_height", "100"}})), ring_mesh(10., 8.7))};
-        check_refused(*skirt, Reason::NearbyMaterial);
-        CHECK(never_low(*skirt));
+        check_warned(*skirt, {"the skirt"});
         const auto same{slice_mesh(configured(with(arachne, {{"internal_seam_offset_holes", "same"}})),
             ring_mesh(10., 8.7))};
         // Half height places no join by this setting; the other order needs room for the hole's two links.
@@ -1824,7 +1897,8 @@ TEST_CASE("Routes G-code: Half height without an internal seam offset", "[Routes
 namespace {
 
 // How often the routes of `moves`, one run each, cross themselves at one height of the nozzle round `centre`.
-std::size_t crossings_of(const std::vector<Move> &moves, const Vec2d &centre)
+std::size_t crossings_of(
+    const std::vector<Move> &moves, const Vec2d &centre, double (*radius)(const Vec2d &) = RouteTest::round_radius)
 {
     std::size_t result{0};
     std::vector<std::pair<Vec2d, double>> path;
@@ -1835,7 +1909,7 @@ std::size_t crossings_of(const std::vector<Move> &moves, const Vec2d &centre)
         if (i + 1 == moves.size() || moves[i + 1].run != moves[i].run) {
             // A route starts below the height of its layer; other walls have one pass each.
             if (path.front().second < moves[i].layer_z - ZTolerance)
-                result += crossings_at_one_height(path);
+                result += crossings_at_one_height(path, 0.03, radius);
             path.clear();
         }
     }
@@ -1919,9 +1993,25 @@ TEST_CASE("Routes G-code: Half height prints the hole's line of a thin wall last
                 const Move &move{moves[i]};
                 REQUIRE(radius((move.from + move.to) / 2.) <= hole + 0.03);
                 REQUIRE(move.z_to == Approx(move.layer_z).margin(ZTolerance));
-                REQUIRE(move.height == Approx(0.2));
+                // Full height, but for the end of the link onto it, whose height grows with its plastic.
+                if (radius((move.from + move.to) / 2.) > hole + 0.005) {
+                    REQUIRE(move.height > 0.18);
+                    REQUIRE(move.height < 0.2 + 1e-3);
+                } else {
+                    REQUIRE(move.height == Approx(0.2).margin(4e-3));
+                }
                 length += (move.to - move.from).norm();
             }
+            // No bead is wider than the walls are.
+            double widest{0.};
+            for (const ExtrusionLoop *member : route->members)
+                for (const ExtrusionPath &path : member->paths)
+                    widest = std::max(widest, double(path.width()));
+            double written{0.};
+            for (std::size_t i = first; i < end; ++i)
+                written = std::max(written, moves[i].width);
+            INFO("widest written " << written << ", widest wall " << widest);
+            CHECK(written <= widest + 0.002);
             CHECK(length > 2. * PI * hole - 0.5);
             CHECK(length < 2. * PI * hole + 6.);
             // It ends there with the narrowed bead, beside the line, towards the face.
@@ -1963,6 +2053,283 @@ TEST_CASE("Routes G-code: Half height prints the hole's line of a thin wall last
         {"seam_position", "rear"}, {"perimeter_generator", "arachne"}}), ring_mesh(10., 8.7))};
     const std::vector<Move> moves{extrusions_of(other->gcode)};
     CHECK(crossings_of(moves, centres_of(other->print).front()) == layers_of(*other) - 1);
+}
+
+namespace {
+
+// plastic_of_hole_line() for a square wall round `centre`: the upper level of one route on the hole's line, in
+// 120 sectors, in full beads of that line. `hole` and `internal`: half the side of the hole's line and of the
+// internal beside it.
+std::vector<double> plastic_of_square_hole(const std::vector<Move> &moves, const Vec2d &centre, const double hole,
+    const double internal, const double full, const double internal_full)
+{
+    constexpr int sectors{120};
+    constexpr double sector{2. * PI / sectors};
+    const auto sector_of = [](const Vec2d &point) {
+        const double angle{std::atan2(point.y(), point.x())};
+        return std::min(sectors - 1, int((angle < 0. ? angle + 2. * PI : angle) / sector));
+    };
+    // The length of the hole's line in each sector.
+    std::vector<double> line(sectors, 0.);
+    constexpr int pieces{4000};
+    const Vec2d corners[]{{hole, -hole}, {hole, hole}, {-hole, hole}, {-hole, -hole}, {hole, -hole}};
+    for (std::size_t side = 0; side < 4; ++side)
+        for (int i = 0; i < pieces; ++i)
+            line[sector_of(corners[side] + (corners[side + 1] - corners[side]) * ((i + 0.5) / pieces))] +=
+                2. * hole / pieces;
+    std::vector<double> result(sectors, 0.);
+    for (const Move &move : moves) {
+        if (std::abs(move.z_to - move.layer_z) > ZTolerance)
+            continue;
+        const double length{(move.to - move.from).norm()};
+        const int parts{std::max(1, int(std::ceil(length / 0.02)))};
+        for (int i = 0; i < parts; ++i) {
+            const Vec2d point{move.from - centre + (move.to - move.from) * ((i + 0.5) / parts)};
+            const double radius{RouteTest::square_radius(point)};
+            if (radius > internal - 0.02)
+                continue;
+            const double on_internal{std::clamp((radius - hole) / (internal - hole), 0., 1.)};
+            const int at{sector_of(point)};
+            result[at] += (move.e * PI * 0.25 * 1.75 * 1.75 - on_internal * 0.5 * internal_full * length) / parts /
+                (full * line[at]);
+        }
+    }
+    return result;
+}
+
+// A square thin wall of 1.7 mm with sharp corners, 2 mm high: its sides are along the axes.
+TriangleMesh square_wall()
+{
+    const auto square = [](const double half, const bool clockwise) {
+        Polygon result;
+        for (const Vec2d &corner : {Vec2d{-1., -1.}, {1., -1.}, {1., 1.}, {-1., 1.}})
+            result.points.emplace_back(Point::new_scale(half * corner.x(), half * corner.y()));
+        if (clockwise)
+            result.reverse();
+        return result;
+    };
+    ExPolygon shape;
+    shape.contour = square(10., false);
+    shape.holes = {square(8.3, true)};
+    indexed_triangle_set its;
+    const auto add_triangles = [&its](const std::vector<Vec3d> &vertices) {
+        for (std::size_t i = 0; i + 2 < vertices.size(); i += 3) {
+            const int first{int(its.vertices.size())};
+            for (std::size_t k = 0; k < 3; ++k)
+                its.vertices.emplace_back(vertices[i + k].cast<float>());
+            its.indices.emplace_back(first, first + 1, first + 2);
+        }
+    };
+    add_triangles(triangulate_expolygon_3d(shape, 2., NORMALS_UP));
+    add_triangles(triangulate_expolygon_3d(shape, 0., NORMALS_DOWN));
+    its_merge(its, wall_strip(shape.contour, 0., 2.));
+    for (const Polygon &hole : shape.holes)
+        its_merge(its, wall_strip(hole, 0., 2.));
+    its_merge_vertices(its);
+    return TriangleMesh{its};
+}
+
+} // namespace
+
+// The end on the hole's line beside a corner: the rings above do not have one.
+TEST_CASE("Routes G-code: Half height on a square thin wall prints the hole's line last, whole, and crosses nothing",
+    "[Routes][Gcode][HalfHeight]")
+{
+    const Items classic{{"internal_seam_offset", "0"}, {"seam_position", "rear"}, {"perimeter_generator", "classic"},
+        {"gap_fill_enabled", "0"}};
+    const auto sliced{slice_mesh(half_height_with(classic), square_wall())};
+    const Planned planned{sliced->print};
+    CHECK(report_of(planned, *sliced).normal.empty());
+    REQUIRE(report_of(planned, *sliced).routed_layers == layers_of(*sliced) - 1);
+    const Route *route{route_of(sliced->print, planned.planner, 1)};
+    REQUIRE(route != nullptr);
+    REQUIRE(route->members.size() >= 3);
+    const Vec2d centre{centres_of(sliced->print).front()};
+    const auto radius = [&centre](const Vec2d &point) { return RouteTest::square_radius(point - centre); };
+    // Half the side of the hole's line and of the internal beside it.
+    const auto half_side = [](const ExtrusionLoop &loop) {
+        const BoundingBox box{loop.polygon().bounding_box()};
+        return unscaled(box.size().x()) / 2.;
+    };
+    const double hole{half_side(*route->members[0])}, internal{half_side(*route->members[1])};
+    double widest{0.}, volume{0.};
+    for (const ExtrusionLoop *member : route->members)
+        for (const ExtrusionPath &path : member->paths) {
+            widest = std::max(widest, double(path.width()));
+            volume += unscaled(path.length()) * path.mm3_per_mm();
+        }
+
+    const std::vector<Move> moves{extrusions_of(sliced->gcode)};
+    std::size_t routes{0};
+    for (std::size_t first = 0; first < moves.size();) {
+        std::size_t end{first + 1};
+        while (end < moves.size() && moves[end].run == moves[first].run)
+            ++end;
+        const Move &start{moves[first]};
+        if (!(start.layer >= 1 && start.z_from < start.layer_z - ZTolerance)) {
+            first = end;
+            continue;
+        }
+        INFO("layer " << start.layer);
+        ++routes;
+        const std::vector<Move> of_route(moves.begin() + first, moves.begin() + end);
+        CHECK(crossings_of(of_route, centre, RouteTest::square_radius) == 0);
+
+        // Once, whole, last.
+        std::size_t on_hole{first};
+        while (on_hole < end && radius((moves[on_hole].from + moves[on_hole].to) / 2.) > hole + 0.03)
+            ++on_hole;
+        REQUIRE(on_hole < end);
+        double length{0.};
+        for (std::size_t i = on_hole; i < end; ++i) {
+            REQUIRE(radius((moves[i].from + moves[i].to) / 2.) <= hole + 0.03);
+            REQUIRE(moves[i].z_to == Approx(moves[i].layer_z).margin(ZTolerance));
+            length += (moves[i].to - moves[i].from).norm();
+        }
+        CHECK(length > 8. * hole - 0.5);
+        CHECK(length < 8. * hole + 6.);
+
+        // The plastic of the layer is that of its loops, and one bead all round the hole's line.
+        double laid{0.}, written_widest{0.};
+        std::size_t wrong{0};
+        const double filament{PI * 0.25 * 1.75 * 1.75};
+        for (std::size_t i = first; i < end; ++i) {
+            const Move &move{moves[i]};
+            const double step{(move.to - move.from).norm()};
+            laid += move.e * filament;
+            written_widest = std::max(written_widest, move.width);
+            if (step < 0.1 || std::abs(move.z_from - move.z_to) > ZTolerance)
+                continue;
+            const double written{move.height * (move.width - move.height * (1. - 0.25 * PI))};
+            wrong += std::abs(move.e * filament / step - written) > 0.03 * written + 0.002;
+        }
+        CHECK(laid == Approx(volume).epsilon(0.015));
+        CHECK(wrong == 0);
+        CHECK(written_widest <= widest + 0.002);
+        const std::vector<double> laid_on_hole{plastic_of_square_hole(of_route, centre, hole, internal,
+            route->members[0]->paths.front().mm3_per_mm(), route->members[1]->paths.front().mm3_per_mm())};
+        const auto [least, most]{std::minmax_element(laid_on_hole.begin(), laid_on_hole.end())};
+        INFO("plastic on the hole's line from " << *least << " to " << *most << " beads");
+        CHECK(*least > 0.9);
+        CHECK(*most < 1.1);
+        first = end;
+    }
+    CHECK(routes == layers_of(*sliced) - 1);
+    // The check sees the two links of the other order, which cross once on each layer.
+    const auto other{slice_mesh(half_height_with(with(classic, {{"continuous_route", "half_height_half_loops"},
+        {"internal_seam_offset", "50%"}})), square_wall())};
+    const std::vector<Move> other_moves{extrusions_of(other->gcode)};
+    CHECK(crossings_of(other_moves, centres_of(other->print).front(), RouteTest::square_radius) > 0);
+}
+
+// STEP-38: the contour's ramp and its fade are moves of constant plastic each. In the bead model of audit 020
+// moves of 1 mm leave 88 % of the upper half; 0.2 mm ones 99 %.
+TEST_CASE("Routes G-code: the ramp and the fade of Half height are written in short moves of their own plastic",
+    "[Routes][Gcode][HalfHeight]")
+{
+    for (const double ramp : {1., 3.}) {
+        INFO("ramp " << ramp);
+        const auto sliced{slice(half_height_with({{"continuous_route_ramp_length", std::to_string(ramp)},
+            {"seam_position", "rear"}}))};
+        const Planned planned{sliced->print};
+        const Route *route{route_of(sliced->print, planned.planner, 1)};
+        REQUIRE(route != nullptr);
+        const double full{route->members.back()->paths.front().mm3_per_mm()};
+        // The fade starts one lap of the external after the ramp does.
+        const double lap{unscaled(route->members.back()->length())};
+        const double filament{PI * 0.25 * 1.75 * 1.75};
+
+        const std::vector<Move> moves{extrusions_of(sliced->gcode)};
+        std::size_t routes{0};
+        for (std::size_t first = 0; first < moves.size();) {
+            std::size_t end{first + 1};
+            while (end < moves.size() && moves[end].run == moves[first].run)
+                ++end;
+            const Move &start{moves[first]};
+            if (!(start.layer >= 1 && start.z_from < start.layer_z - ZTolerance)) {
+                first = end;
+                continue;
+            }
+            INFO("layer " << start.layer);
+            ++routes;
+            std::size_t bottom{first};
+            while (bottom < end && moves[bottom].z_to <= moves[bottom].z_from + 2e-4)
+                ++bottom;
+            double along{0.}, climbed{0.}, faded{0.};
+            std::size_t climbing{0};
+            for (std::size_t i = bottom; i < end; ++i) {
+                const Move &move{moves[i]};
+                const double length{(move.to - move.from).norm()};
+                const double middle{along + length / 2.};
+                along += length;
+                // Each has the plastic of a straight ramp, or of its fade, at its middle.
+                double share;
+                if (move.z_to > move.z_from + 2e-4) {
+                    share = (1. + middle / ramp) / 2.;
+                    climbed += length;
+                    ++climbing;
+                } else if (middle > lap && middle < lap + ramp) {
+                    share = (1. - (middle - lap) / ramp) / 2.;
+                    faded += length;
+                } else
+                    continue;
+                CHECK(length <= 0.21);
+                CHECK(move.e * filament / length == Approx(share * full).margin(0.03 * full));
+            }
+            CHECK(climbing >= std::size_t(ramp / 0.21));
+            CHECK(climbed == Approx(ramp).margin(0.02));
+            CHECK(faded == Approx(ramp).margin(0.15));
+            first = end;
+        }
+        CHECK(routes == layers_of(*sliced) - 1);
+    }
+}
+
+// STEP-38: an offset of 0 refuses a wall only where the route would put something at it, and Strict only warns.
+TEST_CASE("Routes G-code: an offset of 0 refuses no wall on which nothing is put at it", "[Routes][Gcode]")
+{
+    const Items zero{{"internal_seam_offset", "0"}, {"seam_position", "rear"}};
+    for (const std::string route : {"half_loops", "one_crossing", "half_height_half_loops"}) {
+        INFO(route);
+        // Two perimeters: no crossing between two internals.
+        const auto two{slice(half_height_with(with(zero, {{"continuous_route", route}, {"perimeters", "2"}})))};
+        const Planned planned{two->print};
+        CHECK(report_of(planned, *two).normal.empty());
+        CHECK(report_of(planned, *two).routed_layers == layers_of(*two) - 1);
+        // Three: the crossing is at the offset.
+        const auto three{slice(half_height_with(with(zero, {{"continuous_route", route}})))};
+        const Planned other{three->print};
+        CHECK(report_of(other, *three).normal.count(Reason::NoOffset) == 1);
+        CHECK(report_of(other, *three).routed_layers == 0);
+        // A thin wall with one internal: the hole's joint is at the offset with "Alternate" only.
+        const Items thin{with(zero, {{"continuous_route", route}, {"perimeter_generator", "arachne"}})};
+        const auto opposite{slice_mesh(half_height_with(with(thin, {{"internal_seam_offset_holes", "opposite"}})),
+            ring_mesh(10., 8.7))};
+        const Planned across{opposite->print};
+        CHECK(report_of(across, *opposite).normal.empty());
+        CHECK(report_of(across, *opposite).routed_layers == layers_of(*opposite) - 1);
+        const auto alternate{slice_mesh(half_height_with(with(thin, {{"internal_seam_offset_holes", "alternate"}})),
+            ring_mesh(10., 8.7))};
+        const Planned in_turn{alternate->print};
+        CHECK(report_of(in_turn, *alternate).normal.count(Reason::NoOffset) == 1);
+    }
+}
+
+TEST_CASE("Routes G-code: Strict that cannot be met is warned about in every mode", "[Routes][Gcode]")
+{
+    for (const std::string route : {"half_loops", "one_crossing", "half_height_half_loops", "half_height"}) {
+        INFO(route);
+        const auto strict{slice(half_height_with({{"continuous_route", route}, {"perimeters", "2"},
+            {"seam_position", "rear"}, {"continuous_route_protection", "strict"}}))};
+        const Planned planned{strict->print};
+        CHECK(report_of(planned, *strict).normal.empty());
+        CHECK(report_of(planned, *strict).routed_layers == layers_of(*strict) - 1);
+        CHECK(report_of(planned, *strict).strict_unmet_layers == layers_of(*strict) - 1);
+        const std::string warning{warnings_of(*strict)};
+        INFO(warning);
+        CHECK(mentions(warning, "The route is kept although 'Strict' joint protection is not met on "));
+        CHECK_FALSE(mentions(warning, "printed normally"));
+    }
 }
 
 TEST_CASE("Routes G-code: Half height routes a round hole on every layer", "[Routes][Gcode][HalfHeight]")
@@ -2040,7 +2407,7 @@ TEST_CASE("Routes G-code: each link of the hole's join is as wide and high as th
         const double r{at_radius((move.from + move.to) / 2.)};
         return move.layer >= 1 && r > radius[0] + 0.03 && r < radius[1] - 0.03;
     };
-    std::size_t on_hole{0}, on_internal{0}, links{0};
+    std::size_t on_hole{0}, on_internal{0}, links{0}, between_heights{0};
     for (std::size_t first = 0; first < moves.size();) {
         if (!between(moves[first])) {
             ++first;
@@ -2060,12 +2427,19 @@ TEST_CASE("Routes G-code: each link of the hole's join is as wide and high as th
                 const double r{at_radius((move.from + move.to) / 2.)};
                 const bool nearer_hole{r < (radius[0] + radius[1]) / 2.};
                 INFO("layer " << move.layer << " at radius " << r << " of " << radius[0] << " and " << radius[1]);
-                CHECK(move.height == Approx(nearer_hole ? 0.2 : 0.1));
                 const int wall{nearer_hole ? 0 : 1};
-                // The one link of half_height blends the plastic of the two walls, and its widths follow that.
                 if (crossing) {
+                    CHECK(move.height == Approx(nearer_hole ? 0.2 : 0.1));
                     CHECK(move.width >= narrowest[wall] - 0.002);
                     CHECK(move.width <= widest[wall] + 0.002);
+                } else {
+                    // The one link of half_height blends the plastic of the two walls: its width goes from that
+                    // of one to that of the other, and its height follows from the two (STEP-38).
+                    CHECK(move.width >= narrowest[0] - 0.002);
+                    CHECK(move.width <= widest[1] + 0.002);
+                    CHECK(move.height >= 0.1 - 1e-3);
+                    CHECK(move.height <= 0.2 + 1e-3);
+                    between_heights += move.height > 0.11 && move.height < 0.19;
                 }
                 ++(nearer_hole ? on_hole : on_internal);
             }
@@ -2073,6 +2447,8 @@ TEST_CASE("Routes G-code: each link of the hole's join is as wide and high as th
         first = end;
     }
     CHECK(links == (crossing ? 2 : 1) * (layers_of(*sliced) - 1));
+    if (!crossing)
+        CHECK(between_heights > 0);
     CHECK(on_hole > 10);
     CHECK(on_internal > 10);
 }

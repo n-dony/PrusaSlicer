@@ -1,6 +1,8 @@
 #ifndef libslic3r_RouteClearance_hpp_
 #define libslic3r_RouteClearance_hpp_
 
+#include <algorithm>
+#include <limits>
 #include <vector>
 
 #include "libslic3r/GCode/SmoothPath.hpp"
@@ -17,12 +19,20 @@ struct LoweredSegment
     double nozzle_z; // mm, the lowest of the two ends
 };
 
+// What finished material is, as the warning names it. Unknown: it cannot be told what stands there.
+enum class Material { GapFill, Wall, Infill, Support, Skirt, Brim, WipeTower, OtherObject, Unknown };
+
+// A set of them, one bit each.
+using Materials = unsigned;
+constexpr Materials materials_of(const Material material) { return 1u << static_cast<unsigned>(material); }
+
 // Finished material: the centre line of a bead.
 struct FinishedLine
 {
     Vec2d from, to; // mm
     double width;   // mm
     double top_z;   // mm
+    Material material{Material::Wall};
 };
 
 // The lowered segments of the path of a route printed at `print_z`, at the heights _extrude() writes.
@@ -32,9 +42,31 @@ std::vector<LoweredSegment> lowered_segments(const GCode::SmoothPath &path, doub
 // stands higher than it (D24).
 double clearance(double nozzle_flat_diameter, double bead_width);
 
-// Whether every lowered segment keeps that distance from every finished line that stands higher than its
-// nozzle. `finished` must hold neither the route itself nor what is certainly printed after it; anything
-// else may be in it.
+// What stands too close for the lowered nozzle, as the warning tells it (STEP-38).
+struct TooClose
+{
+    Materials materials{0}; // 0: nothing
+    // mm, the smallest gap between the flat of the nozzle and a bead of these: the distance of the centre lines
+    // less half the flat and half the width; negative: they overlap. Infinity: not known.
+    double gap{std::numeric_limits<double>::infinity()};
+
+    void add(const TooClose &other)
+    {
+        materials |= other.materials;
+        gap = std::min(gap, other.gap);
+    }
+};
+
+// The finished lines that stand higher than the nozzle of a lowered segment and closer to it than that.
+// `finished` must hold neither the route itself nor what is certainly printed after it; anything else may be
+// in it.
+TooClose too_close(
+    const std::vector<LoweredSegment> &lowered,
+    const std::vector<FinishedLine> &finished,
+    double nozzle_flat_diameter
+);
+
+// Whether too_close() finds nothing.
 bool stays_clear(
     const std::vector<LoweredSegment> &lowered,
     const std::vector<FinishedLine> &finished,

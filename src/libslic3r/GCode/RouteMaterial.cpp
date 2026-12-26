@@ -82,12 +82,14 @@ bool prints_wipe_tower(const Print &print)
 }
 
 // `owner`: what the strokes of `entity` belong to; nullptr: the first entity inside that is no collection.
-void FinishedMaterial::add(const ExtrusionEntity &entity, const ExtrusionEntity *owner, Sheet &sheet, bool &two_pass)
+// `material`: what they are, but for gap fill.
+void FinishedMaterial::add(const ExtrusionEntity &entity, const ExtrusionEntity *owner, const Material material,
+    Sheet &sheet, bool &two_pass)
 {
     if (const auto *collection{dynamic_cast<const ExtrusionEntityCollection *>(&entity)}) {
         for (const ExtrusionEntity *child : collection->entities)
             if (child != nullptr)
-                this->add(*child, owner, sheet, two_pass);
+                this->add(*child, owner, material, sheet, two_pass);
         return;
     }
     if (owner == nullptr)
@@ -99,7 +101,8 @@ void FinishedMaterial::add(const ExtrusionEntity &entity, const ExtrusionEntity 
         Box box;
         for (const Point &point : path.polyline.points)
             box.extend(unscaled(point));
-        sheet.strokes.push_back({&path.polyline, box, path.width(), owner, path.role() == ExtrusionRole::GapFill});
+        sheet.strokes.push_back({&path.polyline, box, path.width(), owner,
+            path.role() == ExtrusionRole::GapFill ? Material::GapFill : material});
         sheet.box.extend(box);
         sheet.widest = std::max(sheet.widest, double(path.width()));
     };
@@ -125,12 +128,12 @@ FinishedMaterial::FinishedMaterial(const Print &print) : m_print{print}
             Sheet sheet{layer, layer->print_z};
             bool two_pass{false};
             for (const LayerRegion *region : layer->regions()) {
-                this->add(region->perimeters(), nullptr, sheet, two_pass);
+                this->add(region->perimeters(), nullptr, Material::Wall, sheet, two_pass);
                 // A fill is one entry of the collection, which the islands of the layer refer to.
                 for (const ExtrusionEntity *fill : region->fills().entities)
-                    this->add(*fill, fill, sheet, two_pass);
+                    this->add(*fill, fill, Material::Infill, sheet, two_pass);
                 for (const ExtrusionEntityCollection &pass : region->external_sub_passes())
-                    this->add(pass, nullptr, sheet, two_pass);
+                    this->add(pass, nullptr, Material::Wall, sheet, two_pass);
             }
             if (two_pass)
                 two_pass_heights.insert(layer->print_z);
@@ -139,7 +142,7 @@ FinishedMaterial::FinishedMaterial(const Print &print) : m_print{print}
         for (const SupportLayer *layer : object->support_layers()) {
             Sheet sheet{layer, layer->print_z};
             bool two_pass{false};
-            this->add(layer->support_fills, nullptr, sheet, two_pass);
+            this->add(layer->support_fills, nullptr, Material::Support, sheet, two_pass);
             sheets.push_back(std::move(sheet));
         }
         std::sort(sheets.begin(), sheets.end(), [](const Sheet &a, const Sheet &b) { return a.top < b.top; });
@@ -149,9 +152,9 @@ FinishedMaterial::FinishedMaterial(const Print &print) : m_print{print}
 
     bool two_pass{false};
     m_skirt = {nullptr, skirt_top(print)};
-    this->add(print.skirt(), nullptr, m_skirt, two_pass);
+    this->add(print.skirt(), nullptr, Material::Skirt, m_skirt, two_pass);
     m_brim = {nullptr, first_top(print)};
-    this->add(print.brim(), nullptr, m_brim, two_pass);
+    this->add(print.brim(), nullptr, Material::Brim, m_brim, two_pass);
 
     if (!prints_wipe_tower(print))
         return;
@@ -166,7 +169,8 @@ FinishedMaterial::FinishedMaterial(const Print &print) : m_print{print}
                 // Without a width it is a travel.
                 if (change.extrusions[i].width > 0.f)
                     lines.push_back({place * change.extrusions[i - 1].pos.cast<double>(),
-                        place * change.extrusions[i].pos.cast<double>(), change.extrusions[i].width, change.print_z});
+                        place * change.extrusions[i].pos.cast<double>(), change.extrusions[i].width, change.print_z,
+                        Material::WipeTower});
         if (!lines.empty())
             m_tower.push_back(std::move(lines));
     }
@@ -185,12 +189,13 @@ std::optional<std::vector<FinishedLine>> FinishedMaterial::lines_near(
     const bool sequential{m_print.config().complete_objects.value};
     std::vector<FinishedLine> lines;
 
-    const auto take = [&](const Stroke &stroke, const Vec2d &offset, const double top) {
+    const auto take = [&](const Stroke &stroke, const Vec2d &offset, const double top, const Material material) {
         if (!reaches(stroke.box, offset, box, clearance(flat, stroke.width)))
             return;
         const Points &points{stroke.line->points};
         for (std::size_t i = 1; i < points.size(); ++i)
-            lines.push_back({unscaled(points[i - 1]) + offset, unscaled(points[i]) + offset, stroke.width, top});
+            lines.push_back(
+                {unscaled(points[i - 1]) + offset, unscaled(points[i]) + offset, stroke.width, top, material});
     };
 
     for (std::size_t index = 0; index < m_sheets.size(); ++index) {
@@ -210,9 +215,11 @@ std::optional<std::vector<FinishedLine>> FinishedMaterial::lines_near(
                 for (const Stroke &stroke : sheet->strokes) {
                     if (same && sheet->layer == own.layer &&
                         (contains(own.loops, stroke.owner) ||
-                         (!stroke.gap_fill && contains(own.infill, stroke.owner))))
+                         (stroke.material != Material::GapFill && contains(own.infill, stroke.owner))))
                         continue;
-                    take(stroke, offset, sheet->top);
+                    // Support is support whoever it is of; the rest of another object or copy is that.
+                    take(stroke, offset, sheet->top,
+                        same || stroke.material == Material::Support ? stroke.material : Material::OtherObject);
                 }
             }
         }
@@ -222,10 +229,10 @@ std::optional<std::vector<FinishedLine>> FinishedMaterial::lines_near(
     const double skirt{sequential ? m_skirt.top : std::min(m_skirt.top, print_z)};
     if (skirt > nozzle_z + EPSILON)
         for (const Stroke &stroke : m_skirt.strokes)
-            take(stroke, Vec2d::Zero(), skirt);
+            take(stroke, Vec2d::Zero(), skirt, stroke.material);
     if (m_brim.top > nozzle_z + EPSILON)
         for (const Stroke &stroke : m_brim.strokes)
-            take(stroke, Vec2d::Zero(), m_brim.top);
+            take(stroke, Vec2d::Zero(), m_brim.top, stroke.material);
 
     for (const std::vector<FinishedLine> &layer : m_tower) {
         const double top{layer.front().top_z};
@@ -243,12 +250,12 @@ std::optional<std::vector<FinishedLine>> FinishedMaterial::lines_near(
     return lines;
 }
 
-bool FinishedMaterial::stays_clear(
+TooClose FinishedMaterial::too_close(
     const std::vector<LoweredSegment> &lowered, const OwnRoute &own, const double flat
 ) const
 {
     if (lowered.empty())
-        return true;
+        return {};
 
     BoundingBoxf local;
     double nozzle_z{lowered.front().nozzle_z};
@@ -258,6 +265,7 @@ bool FinishedMaterial::stays_clear(
         nozzle_z = std::min(nozzle_z, segment.nozzle_z);
     }
 
+    TooClose result;
     std::vector<LoweredSegment> placed{lowered};
     for (std::size_t instance = 0; instance < own.object->instances().size(); ++instance) {
         const Vec2d offset{unscaled(own.object->instances()[instance].shift)};
@@ -269,10 +277,9 @@ bool FinishedMaterial::stays_clear(
             placed[i].to = lowered[i].to + offset;
         }
         const std::optional<std::vector<FinishedLine>> near{this->lines_near(own, instance, box, nozzle_z, flat)};
-        if (!near || !Routes::stays_clear(placed, *near, flat))
-            return false;
+        result.add(near ? Routes::too_close(placed, *near, flat) : TooClose{materials_of(Material::Unknown)});
     }
-    return true;
+    return result;
 }
 
 bool FinishedMaterial::two_pass_bridge_at(const double print_z) const
