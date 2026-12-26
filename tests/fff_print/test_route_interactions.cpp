@@ -226,8 +226,7 @@ struct RouteUnderTest
 const std::vector<RouteUnderTest> built_routes{
     {"half_loops", true},
     {"one_crossing", true},
-    // Its hole joint has no room on the 1.7 mm ring with the default holes setting.
-    {"half_height", false, true, true},
+    {"half_height", true, true, true},
     {"half_height_half_loops", true, true},
 };
 

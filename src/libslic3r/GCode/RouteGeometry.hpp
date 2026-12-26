@@ -92,11 +92,13 @@ double crossing_flow(double u, const Shape &shape);
 // external climbs from half to full height on a straight ramp of shape.ramp mm, its flow rising with it,
 // laps at full height and fades over its own ramp. The ramp and the fade are cut at the same places, in
 // segments of about 1 mm (FINDING-15), so that the two add up to one bead.
-// A thin wall in Half height also has a joint on the hole's external, loop 0, from the upper level, at the
-// height of the layer and without a ramp. Its two links cross. Each has the bead of the wall it is on: up to
-// its middle that of the loop it leaves, after it that of the loop it goes to, so half a bead on the internal
-// and a full one on the external (STEP-36). Half height reads neither shape.overlap nor, at this joint,
-// shape.taper.
+// A thin wall in Half height also goes onto the hole's external, loop 0, from the upper level, at the
+// height of the layer and without a ramp. A link of it is as high as the wall it is on: up to its middle as
+// the loop it leaves, after it as the loop it goes to, so half a bead on the internal and a full one on the
+// external. In half_height_half_loops() two links, onto it and off it, cross, and each has the bead of the
+// wall it is on (STEP-36). In half_height() there is one link, onto it: its plastic goes from the half bead to
+// the full one along the S-curve, and the path ends on the external with its narrowed bead there, on the side
+// of the hole's face (STEP-37). Half height reads neither shape.overlap nor, at this joint, shape.taper.
 std::optional<Built> build(
     const std::vector<LoopLine> &loops, const Plan &plan, const Shape &shape, double reference_t0,
     Refusal *refusal = nullptr

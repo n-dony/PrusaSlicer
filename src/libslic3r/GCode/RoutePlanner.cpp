@@ -38,6 +38,7 @@ struct LayerResult
     std::set<Reason> reasons;
     bool lined_up{}; // a route is kept although all its joints line up (STEP-17)
     bool strict_unmet{}; // a route of Half height is kept although Strict is not met
+    bool hole_join{};    // a route of Half height joins the hole at the seam, another place being asked for
 };
 
 Shape shape_of(const PrintObjectConfig &config)
@@ -227,7 +228,7 @@ void plan_wall(
     Request request{lengths, offset.length_on(length), shape};
     if (wall.two_externals) {
         // The hole's joint is not where place_seam() would start the hole: a route counts joints, not loops
-        // (D28). A painted seam is kept.
+        // (D28). A painted seam is kept. Half height joins at the seam and reads this for its warning only.
         request.thin = ThinWall{hole_seam_of(offset.holes)};
         const ExtrusionLoop &hole{*wall.loops.front()};
         const std::optional<Point> painted{seam_placer.painted_seam(
@@ -288,6 +289,9 @@ void plan_wall(
         result.reasons.insert(Reason::OuterOnly); // D16
     result.lined_up = result.lined_up || (!strict && most_joined_pairs(*planned.plan, request) + 1 >= lines.size());
     result.strict_unmet = result.strict_unmet || strict_unmet;
+    // Warned only (STEP-37): no setting is changed.
+    result.hole_join = result.hole_join ||
+        (menu == ContinuousRoute::HalfHeight && hole_join_asked_elsewhere(request));
 }
 
 // The island which holds all loops of the wall, and its region; nothing if they are in several.
@@ -453,6 +457,8 @@ void Planner::init(
                 ++report.lined_up_layers;
             if (results[i].strict_unmet)
                 ++report.strict_unmet_layers;
+            if (results[i].hole_join)
+                ++report.hole_join_layers;
             if (!results[i].routes.empty())
                 ++report.routed_layers;
             std::move(results[i].routes.begin(), results[i].routes.end(), std::back_inserter(m_routes));

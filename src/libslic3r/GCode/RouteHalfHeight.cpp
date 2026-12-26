@@ -60,7 +60,8 @@ Refusal take(const Request &request, Halves &halves)
     return Refusal::None;
 }
 
-// A thin wall with one internal: the hole's joint must not meet the contour's joint and ramp on it.
+// half_height_half_loops, a thin wall with one internal: the hole's joint must not meet the contour's joint
+// and ramp on it.
 bool hole_fits_beside_the_contour(const Request &request, const Halves &wall)
 {
     const double half{span(request, 0) / 2.}; // half of all the joint takes
@@ -69,10 +70,10 @@ bool hole_fits_beside_the_contour(const Request &request, const Halves &wall)
         from + 2. * half > wall.length - wall.onto + wall.tolerance);
 }
 
-// The joint onto the hole's external, at full height, at the first place behind `t`, the end of the last
-// link, which leaves room for it: onto it at the centre of the joint, off it one lap later, so that the two
-// links lie in the same stretch of wall and cross, whatever the overlap (STEP-36). Returns the end of the
-// link off it.
+// half_height_half_loops: the joint onto the hole's external, at full height, at the first place behind `t`,
+// the end of the last link, which leaves room for it: onto it at the centre of the joint, off it one lap
+// later, so that the two links lie in the same stretch of wall and cross, whatever the overlap (STEP-36).
+// Returns the end of the link off it.
 double add_hole_joint(Plan &plan, const Request &request, const Halves &wall, const double t)
 {
     const double half{span(request, 0) / 2.};
@@ -169,20 +170,6 @@ PlanResult half_height(const Request &request)
     const std::size_t external{wall.external}, beside{wall.beside}, innermost{wall.innermost};
     const std::size_t internals{external - innermost};
 
-    // Thin walls: the hole's joint is on the last lap of the upper half, that of the innermost internal.
-    // It must not meet the links of that half, which are all at one place, `ramp` and half a link behind
-    // the seam; with one internal, the contour's joint and ramp are on that loop too. Nothing is moved.
-    if (wall.thin) {
-        if (internals == 1) {
-            if (!hole_fits_beside_the_contour(request, wall))
-                return {std::nullopt, Refusal::NoRoom};
-        } else {
-            const double way{wrapped(wall.hole - (ramp + onto / 2.), length)};
-            if (std::min(way, length - way) < (span(request, 0) + span(request, innermost)) / 2. - tolerance)
-                return {std::nullopt, Refusal::NoRoom};
-        }
-    }
-
     // The path starts in the middle of the link onto the external, a whole lap per internal before it. The
     // centres of the links of one half are one lap apart, so that each loop is exactly one lap.
     Plan plan{-onto / 2., 0., innermost, Level::Lower, {}, true};
@@ -196,16 +183,31 @@ PlanResult half_height(const Request &request)
     plan.links.push_back({off_at, external, beside, LinkKind::Joint, Level::Upper});
     for (std::size_t j = 1; j < internals; ++j)
         plan.links.push_back({off_at + double(j) * length, beside - j + 1, beside - j, LinkKind::Plain, Level::Upper});
-    // A lap on the innermost internal behind the last link; a thin wall goes onto the hole's external on
-    // that lap, which costs one lap more.
+    // A lap on the innermost internal behind the last link. A thin wall has one lap more: the hole's
+    // external, in one pass. One link leads onto it, at the seam beside the others, and none back, so that
+    // no two links cross (STEP-37).
     plan.end = off_at + double(external) * length;
     double t{off_at + double(internals - 1) * length + (internals > 1 ? span(request, innermost) : onto) / 2.};
-    if (wall.thin)
-        t = add_hole_joint(plan, request, wall, t);
+    if (wall.thin) {
+        const double on_hole{plan.end - length};
+        plan.links.push_back({on_hole, innermost, 0, LinkKind::Joint, Level::Full});
+        t = on_hole + span(request, 0) / 2.;
+    }
     // The last link has to end before the fade at the end starts.
     if (t > plan.end - onto / 2. + tolerance)
         return {std::nullopt, Refusal::NoRoom};
     return {std::move(plan), Refusal::None};
+}
+
+bool hole_join_asked_elsewhere(const Request &request)
+{
+    if (!request.thin)
+        return false;
+    const double length{request.lengths.back()};
+    const double onto{span(request, request.lengths.size() - 2)};
+    // The joins at the seam reach from the start of the link onto the contour's external, a link before the
+    // seam, to the end of the links of the upper half, the ramp and a link behind it.
+    return wrapped(hole_joint_place(request) + onto, length) > request.shape.ramp + 2. * onto;
 }
 
 std::optional<Reason> half_height_refusal(const PrintConfig &config, const int extruder, const double layer_height)

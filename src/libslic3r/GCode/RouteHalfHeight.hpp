@@ -16,26 +16,32 @@ namespace Slic3r::GCode::Routes {
 // the external ends at the wall coordinate 0, where the ramp starts. They have end ramps: `start` and `end`
 // are the middles of the fades, each as long as the link onto and off the external.
 // A thin wall: the internals are the loops between the two externals, and the reference external is the
-// contour's. In the upper half only, at the innermost internal, the path goes onto the hole's external,
-// which it prints at full height as a joint without a ramp and back: the two links cross, both centred on
-// hole_joint_place() (shape.overlap is not read by either Half height). So nothing is laid below the height
-// of the layer after it.
+// contour's. The hole's external is printed once, at full height and without a ramp, after the internals
+// of the lower half, so nothing is laid below the height of the layer after it. The two orders differ in
+// when and how (shape.overlap is not read by either Half height).
 // NoRoom if two links and the ramp do not fit into half a lap; else as below. Nothing is moved.
 
 // Half height (route B of the prototype, variant b1): every internal is printed whole. The path starts on
-// the innermost internal, takes the internals outwards, the external, and the internals inwards again, and
-// ends where it started. The links of the lower half are all just before the seam, one lap apart, those of
-// the upper half all just behind the ramp. The offset is not read; on a thin wall it may set the hole's
-// joint. A thin wall is NoRoom if that joint meets the contour's joint and ramp on the one internal, or the
-// links of the upper half.
+// the innermost internal, takes the internals outwards, the external, and the internals inwards again. The
+// links of the lower half are all just before the seam, one lap apart, those of the upper half all just
+// behind the ramp. A wall with infill ends there, where it started. A thin wall goes on from the innermost
+// internal onto the hole's external, beside the links of the upper half, laps it once and ends on it: one
+// link onto it and none back, so no two links cross (STEP-37). Neither the offset nor the holes setting nor
+// a painted seam is read.
 PlanResult half_height(const Request &request);
 
 // Half height + half loops (variant b3 with upper shift 0, D29): the path starts on the loop beside the
 // external, and each half goes inwards and back with one crossing per pair of internals. Next to the
 // external the crossing is at the offset, each further one inwards follows CrossingGap after the previous
-// one. NoRoom if a crossing does not fit between the links onto and off the external; a thin wall also if
-// the hole's joint meets the contour's joint and ramp on the one internal, or the crossing beside the hole.
+// one. A thin wall goes onto the hole's external in the upper half, at the innermost internal, and
+// back: the two links cross, both centred on hole_joint_place().
+// NoRoom if a crossing does not fit between the links onto and off the external; a thin wall also if the
+// hole's joint meets the contour's joint and ramp on the one internal, or the crossing beside the hole.
 PlanResult half_height_half_loops(const Request &request);
+
+// Thin walls: half_height() joins the hole's external at the outer seam, beside the other joins. True if
+// the holes setting, or a seam painted on the hole, asks for a place away from them (hole_joint_place()).
+bool hole_join_asked_elsewhere(const Request &request);
 
 // HalfTooThin if half a layer is below the minimum layer height of the extruder (1-based).
 std::optional<Reason> half_height_refusal(const PrintConfig &config, int extruder, double layer_height);

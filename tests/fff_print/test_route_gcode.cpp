@@ -16,6 +16,7 @@
 #include "libslic3r/GCode.hpp"
 #include "libslic3r/GCode/RouteDefaults.hpp"
 #include "libslic3r/Tesselate.hpp"
+#include "route_crossings.hpp"
 #include "route_fixtures.hpp"
 #include "route_joint.hpp"
 
@@ -960,6 +961,7 @@ struct Move
     int layer;
     std::size_t run; // extrusions without a travel or a retraction between them
     double f;        // mm/min
+    double e;        // mm of filament
 };
 
 std::vector<Move> extrusions_of(const std::string &gcode)
@@ -985,7 +987,7 @@ std::vector<Move> extrusions_of(const std::string &gcode)
         broken = false;
         const GcodeLine &before{lines[i - 1]};
         moves.push_back({{before.x, before.y}, {line.x, line.y}, before.z, line.z, layer_z, height, width,
-            line.layer, run, line.f});
+            line.layer, run, line.f, line.e});
     }
     return moves;
 }
@@ -1026,9 +1028,11 @@ void check_clear_of_material(const Sliced &sliced)
 
 // Each route of the G-code: half beads at z - h/2 first, a ramp of full height elements up to z, the
 // external at z, half beads at z last. The ";HEIGHT:" tags are right all along.
-// `thin`: the upper half goes onto the hole's external, at full height, and back.
+// `thin`: a thin wall, whose hole's external is printed at full height, in half_height_half_loops on the way
+// through the upper half and back, with `hole_last` (half_height) at the end of the path.
 void check_half_height_routes(
-    const Sliced &sliced, const double height, const std::size_t expected_per_layer, const bool thin = false
+    const Sliced &sliced, const double height, const std::size_t expected_per_layer, const bool thin = false,
+    const bool hole_last = false
 )
 {
     const std::map<long, std::vector<Vec2d>> starts{route_starts(sliced.print)};
@@ -1098,7 +1102,7 @@ void check_half_height_routes(
         CHECK(full > 10.);
         CHECK(upper > 10.);
         if (thin) {
-            CHECK(phase == 5);
+            CHECK(phase == (hole_last ? 4 : 5));
             CHECK(hole > 10.);
         }
         first = end;
@@ -1712,14 +1716,15 @@ TEST_CASE("Routes G-code: Half height on thin walls", "[Routes][Gcode][HalfHeigh
         return half_height_with(with({{"continuous_route", route}}, items));
     };
     const Items rear{{"seam_position", "rear"}};
+    const bool hole_last{route == "half_height"};
     // Every layer above the first is one route, and STEP-24's checks hold.
-    const auto check_thin = [](const Sliced &sliced) {
+    const auto check_thin = [hole_last](const Sliced &sliced) {
         const Planned planned{sliced.print};
         const Report &report{report_of(planned, sliced)};
         CHECK(report.normal.empty());
         REQUIRE(report.routed_layers == layers_of(sliced) - 1);
         check_head_heights(sliced);
-        check_half_height_routes(sliced, 0.2, 1, true);
+        check_half_height_routes(sliced, 0.2, 1, true, hole_last);
         check_clear_of_material(sliced);
     };
     SECTION("1.3 mm, one internal, also in Strict") {
@@ -1735,8 +1740,7 @@ TEST_CASE("Routes G-code: Half height on thin walls", "[Routes][Gcode][HalfHeigh
         for (const std::string generator : {"classic", "arachne"}) {
             INFO(generator);
             const Items items{with(rear, {{"perimeter_generator", generator}, {"gap_fill_enabled", "0"}})};
-            // Whole walls: with Alternate, the hole's joint is at the seam behind two internals. Without an
-            // overlap it has room there (STEP-36); Opposite keeps it off the seam.
+            // Whole walls do not follow the holes setting (STEP-37).
             if (route == "half_height")
                 check_thin(*slice_mesh(configured(with(items, {{"internal_seam_offset_holes", "opposite"}})),
                     ring_mesh(10., 8.3)));
@@ -1750,7 +1754,7 @@ TEST_CASE("Routes G-code: Half height on thin walls", "[Routes][Gcode][HalfHeigh
                 {{"perimeter_generator", "arachne"}, {"seam_position", "rear"}})), {ring_mesh(10., 8.7)},
                 {{{100., 100.}, {130., 100.}}})};
             check_head_heights(*sliced);
-            check_half_height_routes(*sliced, 0.2, 2, true);
+            check_half_height_routes(*sliced, 0.2, 2, true, hole_last);
             check_clear_of_material(*sliced);
         }
     }
@@ -1767,17 +1771,21 @@ TEST_CASE("Routes G-code: Half height on thin walls", "[Routes][Gcode][HalfHeigh
         CHECK(never_low(*skirt));
         const auto same{slice_mesh(configured(with(arachne, {{"internal_seam_offset_holes", "same"}})),
             ring_mesh(10., 8.7))};
-        check_refused(*same, Reason::NoRoom);
-        CHECK(never_low(*same));
+        // Half height places no join by this setting; the other order needs room for the hole's two links.
+        if (hole_last) {
+            check_thin(*same);
+        } else {
+            check_refused(*same, Reason::NoRoom);
+            CHECK(never_low(*same));
+        }
         const auto two{slice_mesh(configured(arachne), ring_mesh(10., 9.1))};
         check_refused(*two, Reason::TwoExternalsOnly);
         CHECK(never_low(*two));
     }
 }
 
-// Without an offset, Alternate and Same as outer put the hole's joint at the outer seam, where the joints
-// of the contour are. With one internal they meet on it, and only Opposite has room. With two the hole's
-// joint, which takes no overlap (STEP-36), has its own room 5.5 mm behind the links of the upper half.
+// Without an offset. Half height joins the hole's external at the outer seam whatever the holes setting
+// says, and warns where that asks for another place (STEP-37): no thin wall is refused for it.
 TEST_CASE("Routes G-code: Half height without an internal seam offset", "[Routes][Gcode][HalfHeight]")
 {
     const Items zero{{"internal_seam_offset", "0"}, {"seam_position", "rear"}};
@@ -1793,20 +1801,168 @@ TEST_CASE("Routes G-code: Half height without an internal seam offset", "[Routes
                 INFO(holes);
                 const auto sliced{slice_mesh(half_height_with(with(items, {{"internal_seam_offset_holes", holes}})),
                     ring_mesh(10., inner))};
-                if (holes != "opposite" && inner == 8.7) {
-                    check_refused(*sliced, Reason::NoRoom);
-                    CHECK(never_low(*sliced));
-                    continue;
-                }
                 const Planned planned{sliced->print};
-                CHECK(report_of(planned, *sliced).normal.empty());
-                REQUIRE(report_of(planned, *sliced).routed_layers == layers_of(*sliced) - 1);
+                const Report &report{report_of(planned, *sliced)};
+                CHECK(report.normal.empty());
+                REQUIRE(report.routed_layers == layers_of(*sliced) - 1);
+                CHECK(report.hole_join_layers == (holes == "opposite" ? report.routed_layers : 0));
                 check_head_heights(*sliced);
-                check_half_height_routes(*sliced, 0.2, 1, true);
+                check_half_height_routes(*sliced, 0.2, 1, true, true);
                 check_clear_of_material(*sliced);
+                const auto state{sliced->print.step_state_with_warnings(psGCodeExport)};
+                const bool told{std::any_of(state.warnings.begin(), state.warnings.end(),
+                    [](const PrintStateBase::Warning &warning) {
+                        return warning.current &&
+                            warning.message.find("the hole's join is at the outer seam") != std::string::npos;
+                    })};
+                CHECK(told == (holes == "opposite"));
             }
         }
     }
+}
+
+namespace {
+
+// How often the routes of `moves`, one run each, cross themselves at one height of the nozzle round `centre`.
+std::size_t crossings_of(const std::vector<Move> &moves, const Vec2d &centre)
+{
+    std::size_t result{0};
+    std::vector<std::pair<Vec2d, double>> path;
+    for (std::size_t i = 0; i < moves.size(); ++i) {
+        if (path.empty())
+            path.emplace_back(moves[i].from - centre, moves[i].z_from);
+        path.emplace_back(moves[i].to - centre, moves[i].z_to);
+        if (i + 1 == moves.size() || moves[i + 1].run != moves[i].run) {
+            // A route starts below the height of its layer; other walls have one pass each.
+            if (path.front().second < moves[i].layer_z - ZTolerance)
+                result += crossings_at_one_height(path);
+            path.clear();
+        }
+    }
+    return result;
+}
+
+// The plastic which the upper level of one route lays on the hole's line, in 120 sectors round `centre`, in
+// full beads of that line. `hole` and `internal`: the radii of the hole's line and of the internal beside it,
+// `full` and `internal_full`: their mm3 per mm. Of what a link lays between the two, the share that is the
+// internal's half bead there is taken off.
+std::vector<double> plastic_of_hole_line(const std::vector<Move> &moves, const Vec2d &centre, const double hole,
+    const double internal, const double full, const double internal_full)
+{
+    constexpr int sectors{120};
+    constexpr double sector{2. * PI / sectors};
+    std::vector<double> result(sectors, 0.);
+    for (const Move &move : moves) {
+        const Vec2d a{move.from - centre}, b{move.to - centre};
+        const double radius{(a + b).norm() / 2.};
+        if (radius > internal - 0.02 || std::abs(move.z_to - move.layer_z) > ZTolerance)
+            continue;
+        const double on_internal{std::clamp((radius - hole) / (internal - hole), 0., 1.)};
+        const double volume{move.e * PI * 0.25 * 1.75 * 1.75 -
+            on_internal * 0.5 * internal_full * (move.to - move.from).norm()};
+        const double from{std::atan2(a.y(), a.x())};
+        const double turn{std::atan2(cross2(a, b), a.dot(b))};
+        const double low{std::min(from, from + turn)}, high{std::max(from, from + turn)};
+        for (int i = int(std::floor(low / sector)); i * sector < high; ++i) {
+            const double part{std::min(high, (i + 1) * sector) - std::max(low, i * sector)};
+            result[((i % sectors) + sectors) % sectors] += volume * part / (high - low) / (full * hole * sector);
+        }
+    }
+    return result;
+}
+
+} // namespace
+
+// STEP-37, on the G-code of the owner's kind of wall: a wide internal between two externals, no offset.
+TEST_CASE("Routes G-code: Half height prints the hole's line of a thin wall last, and no two links cross",
+    "[Routes][Gcode][HalfHeight]")
+{
+    for (const auto &[inner, internals] : {std::pair{8.7, 1u}, std::pair{8.3, 2u}}) {
+        INFO("internals " << internals);
+        const auto sliced{slice_mesh(half_height_with({{"internal_seam_offset", "0"},
+            {"internal_seam_offset_holes", "alternate"}, {"seam_position", "rear"},
+            {"perimeter_generator", "arachne"}, {"gap_fill_enabled", "0"}}), ring_mesh(10., inner))};
+        const Planned planned{sliced->print};
+        CHECK(report_of(planned, *sliced).normal.empty());
+        REQUIRE(report_of(planned, *sliced).routed_layers == layers_of(*sliced) - 1);
+        const Route *route{route_of(sliced->print, planned.planner, 1)};
+        REQUIRE(route != nullptr);
+        REQUIRE(route->members.size() == internals + 2);
+        const Vec2d centre{centres_of(sliced->print).front()};
+        const double hole{unscaled(route->members.front()->paths.front().polyline.points.front()).norm()};
+        const auto radius = [&centre](const Vec2d &point) { return (point - centre).norm(); };
+
+        const std::vector<Move> moves{extrusions_of(sliced->gcode)};
+        std::size_t routes{0};
+        for (std::size_t first = 0; first < moves.size();) {
+            std::size_t end{first + 1};
+            while (end < moves.size() && moves[end].run == moves[first].run)
+                ++end;
+            const Move &start{moves[first]};
+            if (!(start.layer >= 1 && start.z_from < start.layer_z - ZTolerance)) {
+                first = end;
+                continue;
+            }
+            INFO("layer " << start.layer);
+            ++routes;
+            const std::vector<Move> of_route(moves.begin() + first, moves.begin() + end);
+            CHECK(crossings_of(of_route, centre) == 0);
+
+            // From the first move on the hole's line on, the path stays there or towards the hole's face, at
+            // full height: the line is printed once, whole, last.
+            std::size_t on_hole{first};
+            while (on_hole < end && radius((moves[on_hole].from + moves[on_hole].to) / 2.) > hole + 0.03)
+                ++on_hole;
+            REQUIRE(on_hole < end);
+            double length{0.};
+            for (std::size_t i = on_hole; i < end; ++i) {
+                const Move &move{moves[i]};
+                REQUIRE(radius((move.from + move.to) / 2.) <= hole + 0.03);
+                REQUIRE(move.z_to == Approx(move.layer_z).margin(ZTolerance));
+                REQUIRE(move.height == Approx(0.2));
+                length += (move.to - move.from).norm();
+            }
+            CHECK(length > 2. * PI * hole - 0.5);
+            CHECK(length < 2. * PI * hole + 6.);
+            // It ends there with the narrowed bead, beside the line, towards the face.
+            const Move &last{moves[end - 1]};
+            CHECK(radius(last.to) < hole - 0.1);
+            CHECK(last.width < 0.2);
+
+            // The hole's line has one full bead of plastic all round, also where it begins and ends: its start
+            // is the link's, and the narrowed bead at its end, as high as the line (above), is what that leaves.
+            const double internal{unscaled(route->members[1]->paths.front().polyline.points.front()).norm()};
+            const std::vector<double> laid_on_hole{plastic_of_hole_line(of_route, centre, hole, internal,
+                route->members[0]->paths.front().mm3_per_mm(), route->members[1]->paths.front().mm3_per_mm())};
+            const auto [least, most]{std::minmax_element(laid_on_hole.begin(), laid_on_hole.end())};
+            INFO("plastic on the hole's line from " << *least << " to " << *most << " beads");
+            CHECK(*least > 0.93);
+            CHECK(*most < 1.07);
+
+            // Each written width and height matches the plastic.
+            const double filament{PI * 0.25 * 1.75 * 1.75};
+            std::size_t wrong{0}, seen{0};
+            for (std::size_t i = first; i < end; ++i) {
+                const Move &move{moves[i]};
+                const double step{(move.to - move.from).norm()};
+                if (step < 0.1 || std::abs(move.z_from - move.z_to) > ZTolerance)
+                    continue;
+                ++seen;
+                const double written{move.height * (move.width - move.height * (1. - 0.25 * PI))};
+                const double laid{move.e * filament / step};
+                wrong += std::abs(laid - written) > 0.03 * written + 0.002;
+            }
+            CHECK(seen > 200);
+            CHECK(wrong == 0);
+            first = end;
+        }
+        CHECK(routes == layers_of(*sliced) - 1);
+    }
+    // The check sees the two links of the other order, which cross once on each layer.
+    const auto other{slice_mesh(half_height_with({{"continuous_route", "half_height_half_loops"},
+        {"seam_position", "rear"}, {"perimeter_generator", "arachne"}}), ring_mesh(10., 8.7))};
+    const std::vector<Move> moves{extrusions_of(other->gcode)};
+    CHECK(crossings_of(moves, centres_of(other->print).front()) == layers_of(*other) - 1);
 }
 
 TEST_CASE("Routes G-code: Half height routes a round hole on every layer", "[Routes][Gcode][HalfHeight]")
@@ -1845,12 +2001,18 @@ TEST_CASE("Routes G-code: the hole's join of a thin wall does not follow the ove
     CHECK(body_of(sliced("0%", "100%")->gcode) == body_of(reference->gcode));
 }
 
+// Half height + half loops: the hole's join is two links which cross. Half height has one, up to its middle
+// at half the height and beyond it at the full one.
 TEST_CASE("Routes G-code: each link of the hole's join is as wide and high as the wall it is on",
     "[Routes][Gcode][HalfHeight]")
 {
-    const auto sliced{slice_mesh(half_height_with({{"seam_position", "rear"}, {"perimeter_generator", "arachne"},
-        {"continuous_route_overlap", "75%"}, {"external_perimeter_extrusion_width", "0.45"},
-        {"perimeter_extrusion_width", "0.55"}}), ring_mesh(10., 8.7))};
+    const std::string order = GENERATE(as<std::string>{}, "half_height", "half_height_half_loops");
+    INFO(order);
+    const bool crossing{order == "half_height_half_loops"};
+    const auto sliced{slice_mesh(half_height_with({{"continuous_route", order}, {"seam_position", "rear"},
+        {"perimeter_generator", "arachne"}, {"continuous_route_overlap", "75%"},
+        {"external_perimeter_extrusion_width", "0.45"}, {"perimeter_extrusion_width", "0.55"}}),
+        ring_mesh(10., 8.7))};
     const Planned planned{sliced->print};
     const Route *route{route_of(sliced->print, planned.planner, 1)};
     REQUIRE(route != nullptr);
@@ -1900,14 +2062,17 @@ TEST_CASE("Routes G-code: each link of the hole's join is as wide and high as th
                 INFO("layer " << move.layer << " at radius " << r << " of " << radius[0] << " and " << radius[1]);
                 CHECK(move.height == Approx(nearer_hole ? 0.2 : 0.1));
                 const int wall{nearer_hole ? 0 : 1};
-                CHECK(move.width >= narrowest[wall] - 0.002);
-                CHECK(move.width <= widest[wall] + 0.002);
+                // The one link of half_height blends the plastic of the two walls, and its widths follow that.
+                if (crossing) {
+                    CHECK(move.width >= narrowest[wall] - 0.002);
+                    CHECK(move.width <= widest[wall] + 0.002);
+                }
                 ++(nearer_hole ? on_hole : on_internal);
             }
         }
         first = end;
     }
-    CHECK(links == 2 * (layers_of(*sliced) - 1));
+    CHECK(links == (crossing ? 2 : 1) * (layers_of(*sliced) - 1));
     CHECK(on_hole > 10);
     CHECK(on_internal > 10);
 }

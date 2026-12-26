@@ -3454,13 +3454,14 @@ void PrintConfigDef::init_fff_params()
     def->label = L("Internal seam offset: holes");
     def->category = L("Layers and Perimeters");
     def->tooltip = L("Seam on holes when 'Internal seam offset' is above 0. It replaces the Rotating seam option of the same name. "
-                     "A Half height continuous route uses it for the hole's joint of a thin wall also with an offset of 0.\n"
+                     "A Half height continuous route does not follow it: it joins the hole's external perimeter of a "
+                     "thin wall at the outer seam, and warns when this option or a painted seam asks for another place.\n"
                      "Thin wall (the perimeters around the contour and around the hole meet, with no infill in "
                      "between) - the seam of the hole's external perimeter:\n"
                      "Alternate: takes its turn in the alternation through the wall. With an even number of internal "
                      "perimeters this puts the hole's visible seam at the offset, not in line with the contour's seam. "
-                     "In a continuous route it is an odd number of internal perimeters that does this: Alternate then "
-                     "puts the hole's joint at the offset, not in line with the outer seam.\n"
+                     "In a continuous route other than Half height it is an odd number of internal perimeters that does "
+                     "this: Alternate then puts the hole's joint at the offset, not in line with the outer seam.\n"
                      "Same as outer: at the external seam of the contour.\n"
                      "Opposite: half of the hole's loop away from the external seam of the contour.\n"
                      "A painted seam enforcer on the hole wins over this option.\n"
@@ -3491,8 +3492,9 @@ void PrintConfigDef::init_fff_params()
                      "again in the upper half, from the outside inwards, then infill. Each perimeter is printed whole. "
                      "The path changes perimeter beside the outer seam: in the lower half just before it, in the upper "
                      "half just behind the ramp. On a thin wall with two visible sides, the hole's external perimeter "
-                     "is printed in full height on the way through the upper half; the place of that joint, with 'Alternate' "
-                     "for holes, is the only thing the 'Internal seam offset' can change in Half height.\n"
+                     "comes last, in one pass of full height, and the path ends on it; it goes onto it beside the other "
+                     "joins at the outer seam, whatever 'Internal seam offset: holes' says, and no two of its joins "
+                     "cross. The 'Internal seam offset' places no join of Half height.\n"
                      "Half height + half loops: as Half height, but each internal perimeter is printed in two parts in "
                      "each half, and the path crosses its own earlier pass where the 'Internal seam offset' says; with "
                      "several internal perimeters only the first crossing is at the offset.\n"
@@ -3502,10 +3504,8 @@ void PrintConfigDef::init_fff_params()
                      "it clears the print. At the joint a step of half a layer stays under the ramp; the move up to the "
                      "next layer is made as your printer settings say.\n"
                      "Half loops, One crossing and Half height + half loops need 'Internal seam offset' above 0; with "
-                     "0 the object is printed normally. Half height needs none. With 0, 'Alternate' for holes puts the "
-                     "hole's joint of a thin wall at the outer seam, as 'Same as outer' does, where there is often no "
-                     "room: use 'Opposite'. With 0 and the 'Nearest' seam position the route does not follow the nozzle and "
-                     "its seam can jump from layer to layer. The slicer never changes the offset. On a wall of two perimeters the offset "
+                     "0 the object is printed normally. Half height needs none. With 0 and the 'Nearest' seam position "
+                     "the route does not follow the nozzle and its seam can jump from layer to layer. The slicer never changes the offset. On a wall of two perimeters the offset "
                      "value has no effect: Half loops and One crossing start opposite the seam, both Half heights at "
                      "the seam.\n"
                      "Printed normally: the first layer (also on a raft), walls with a single perimeter, bridges and "
@@ -3545,11 +3545,11 @@ void PrintConfigDef::init_fff_params()
                      "Strict: no place where every perimeter has a joint, a crossing, a start or an end. A wall that "
                      "cannot meet this is printed normally, with a warning. Half height is the exception: it keeps the "
                      "route and only warns.\n"
-                     "Half height changes perimeter at the outer seam, so on a wall with infill its joints line up "
-                     "(neither rule is met), while on a thin wall with two visible sides it meets both rules.\n"
+                     "Half height changes perimeter at the outer seam, so its joints line up there on every wall, thin "
+                     "walls with two visible sides included: it meets neither rule.\n"
                      "A wall of two perimeters meets neither rule. With Half loops, Strict needs an odd number of "
-                     "perimeters. Holes of a thin wall follow 'Internal seam offset: holes'; 'Same as outer' needs room "
-                     "for both joints, else the wall is printed normally.");
+                     "perimeters. Except in Half height, holes of a thin wall follow 'Internal seam offset: holes'; "
+                     "'Same as outer' needs room for both joints, else the wall is printed normally.");
     def->set_enum<RouteProtection>({
         { "no_opening",     L("No lined-up opening") },
         { "strict",         L("Strict") }
@@ -3573,9 +3573,10 @@ void PrintConfigDef::init_fff_params()
     def->category = L("Layers and Perimeters");
     def->tooltip = L("Length over which the path runs over its own start on the external perimeter, as a percentage of "
                      "the link length. A longer overlap leaves a longer hollow behind the outer joint. Neither Half "
-                     "height uses it: on the external perimeter of the contour the ramp takes its place, and on the "
-                     "hole's external perimeter of a thin wall the two links of the joint cross, each with the line "
-                     "width and height of the perimeter it is on.");
+                     "height uses it: on the external perimeter of the contour the ramp takes its place, and the "
+                     "hole's external perimeter of a thin wall has none. Half height goes onto it once and ends on it; "
+                     "Half height + half loops joins it by two links which cross, each with the line width and height "
+                     "of the perimeter it is on.");
     def->sidetext = L("%");
     def->min = 0;
     def->max = 100;
@@ -3597,7 +3598,8 @@ void PrintConfigDef::init_fff_params()
     def->label = L("Continuous route: crossing taper");
     def->category = L("Layers and Perimeters");
     def->tooltip = L("Lowers the flow where two passes of the wall cross; 0 % = full flow. Half height has no "
-                     "crossing, and the hole's joint of a thin wall in both Half heights is not tapered.");
+                     "crossing. In Half height + half loops the two links of the hole's joint of a thin wall cross "
+                     "too, but are not tapered.");
     def->sidetext = L("%");
     def->min = 0;
     def->max = 100;

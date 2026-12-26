@@ -654,6 +654,10 @@ bool check_route(
     const bool one{c.route == OneCrossing && count > (thin ? 3u : 2u)};
     const auto allowed = [&](const std::size_t inner) -> std::vector<double> {
         const bool hole_joint{thin && inner == 0};
+        // Half height (STEP-37): one link onto the hole's external, where the links of the upper half are,
+        // whatever the holes setting.
+        if (hole_joint && c.route == HalfHeight)
+            return {DefaultRampLength + on_reference(link, external, external - 1) / 2.};
         if (inner + 1 == external || hole_joint) {
             const double centre{hole_joint ? hole_place : 0.};
             const std::size_t a{hole_joint ? 0 : external}, b{hole_joint ? 1 : external - 1};
@@ -661,7 +665,7 @@ bool check_route(
                 const double onto{on_reference(link, a, b)};
                 return {centre - onto / 2., centre + DefaultRampLength + onto / 2.};
             }
-            // In both Half heights the two links of the hole's joint cross, without an overlap.
+            // In Half height + half loops the two links of the hole's joint cross, without an overlap.
             const double shift{halves && hole_joint ? 0. : on_reference(overlap, a, b)};
             return {centre - shift / 2., centre + shift / 2.};
         }
@@ -713,13 +717,20 @@ bool check_route(
     // Every loop is taken: the joints twice, the other pairs as often as the route asks.
     for (std::size_t inner = 0; inner + 1 < count; ++inner) {
         const bool joint{inner + 1 == external || (thin && inner == 0)};
-        const std::size_t expected{joint ? 2u : c.route == HalfHeightHalfLoops ? 4u : one ? 1u : 2u};
+        const bool hole_once{thin && inner == 0 && c.route == HalfHeight};
+        const std::size_t expected{
+            hole_once ? 1u : joint ? 2u : c.route == HalfHeightHalfLoops ? 4u : one ? 1u : 2u};
         INFO("links between loops " << inner << " and " << inner + 1);
         CHECK(per_pair[inner] == expected);
     }
 
     // Protection, on the places of the links.
     for (const auto &[inner, at] : joints) {
+        // Half height goes onto the hole's external once: that link counts on every level.
+        if (at.size() == 1 && thin && inner == 0 && c.route == HalfHeight) {
+            const double span{on_reference(link, 0, 1)};
+            all.push_back({at[0] - span / 2., span, 0, 1, true, false});
+        }
         if (at.size() != 2)
             continue;
         const std::size_t a{inner}, b{inner + 1};

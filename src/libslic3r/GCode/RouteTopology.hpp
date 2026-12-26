@@ -34,9 +34,9 @@ struct Shape
     double link, overlap, ramp, taper, steepness; // mm, mm, mm, 0..1, -
 };
 
-// Thin walls (D28): where the external of the hole joins the route. Alternate: the joints go through
-// the wall from the contour's at 0, in turn at the offset and at 0. SameAsOuter: at 0. Opposite: half
-// the reference external from 0.
+// Thin walls (D28): where the external of the hole joins the route (not read by half_height(), which joins it
+// at the seam). Alternate: the joints go through the wall from the contour's at 0, in turn at the offset and
+// at 0. SameAsOuter: at 0. Opposite: half the reference external from 0.
 enum class HoleSeam { Alternate, SameAsOuter, Opposite };
 
 struct ThinWall
