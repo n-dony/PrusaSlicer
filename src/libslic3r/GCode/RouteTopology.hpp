@@ -57,6 +57,11 @@ struct Request
     std::optional<ThinWall> thin{}; // set: lengths[0] is the hole's external
 };
 
+// Whether half_loops(), one_crossing() or half_height_half_loops() put something at request.offset: a
+// crossing or a parallel link between two internals, or the hole's joint of HoleSeam::Alternate. With one
+// internal or none, a thin wall's one internal included, only that joint. half_height() reads no offset.
+bool uses_offset(const Request &request);
+
 // Wall coordinate of the centre of the joint of the hole's external of a thin wall, from 0 to below the
 // length of the reference external. `request.thin` is set.
 double hole_joint_place(const Request &request);

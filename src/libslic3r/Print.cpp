@@ -32,6 +32,7 @@
 #include "ShortestPath.hpp"
 #include "Thread.hpp"
 #include "GCode.hpp"
+#include "libslic3r/GCode/RouteFallback.hpp"
 #include "libslic3r/GCode/WipeTower.hpp"
 #include "libslic3r/GCode/ConflictChecker.hpp"
 #include "Utils.hpp"
@@ -534,6 +535,9 @@ std::string Print::validate(std::vector<std::string>* warnings) const
         if (const ConfigOptionFloatOrPercent &offset = object->config().internal_seam_offset;
             offset.percent && offset.value >= 100)
             return _u8L("Invalid value for Internal seam offset: a percentage must be below 100%.");
+    for (const PrintObject *object : m_objects)
+        if (std::string error{GCode::Routes::route_error(*this, *object)}; !error.empty())
+            return error;
 
     for (const PrintObject *object : m_objects)
         if (object->config().external_perimeter_sublayers.value > 1) {

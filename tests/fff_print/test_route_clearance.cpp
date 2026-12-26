@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <limits>
 #include <memory>
 #include <optional>
 #include <vector>
@@ -127,6 +128,28 @@ TEST_CASE("Routes clearance: the distance is that between the segments", "[Route
     CHECK_FALSE(stays_clear(straight, {{{20., 5.}, {20., 0.8}, 0.45, print_z}}, flat));
     // A line of no length.
     CHECK_FALSE(stays_clear(straight, {{{20., 0.5}, {20., 0.5}, 0.45, print_z}}, flat));
+}
+
+// STEP-38: what the warning tells of the smallest gap, the distance of the centre lines less half the flat and
+// half the bead; negative: they overlap. It is told of what is too close only.
+TEST_CASE("Routes clearance: the smallest gap between the flat and what is too close", "[Routes][Clearance]")
+{
+    const std::vector<LoweredSegment> route{{{0., 0.}, {30., 0.}, low_z}};
+    const auto beside = [](const double distance, const double width, const Material material) {
+        return FinishedLine{{0., distance}, {30., distance}, width, print_z, material};
+    };
+    CHECK(too_close(route, {beside(0.8, 0.45, Material::Wall)}, flat).gap == Approx(0.075));
+    CHECK(too_close(route, {beside(0.5, 0.45, Material::Wall)}, flat).gap == Approx(-0.225));
+    // The smallest of all, whichever is looked at first.
+    for (const std::vector<FinishedLine> &finished :
+        {std::vector<FinishedLine>{beside(0.8, 0.45, Material::Wall), beside(-0.6, 0.4, Material::Wall)},
+            std::vector<FinishedLine>{beside(-0.6, 0.4, Material::Support), beside(0.8, 0.45, Material::Wall)}}) {
+        const TooClose found{too_close(route, finished, flat)};
+        CHECK(found.gap == Approx(-0.1));
+    }
+    const TooClose far{too_close(route, {beside(0.9, 0.45, Material::Wall)}, flat)};
+    CHECK(far.materials == 0);
+    CHECK(far.gap == std::numeric_limits<double>::infinity());
 }
 
 TEST_CASE("Routes clearance: the lowered segments of a path", "[Routes][Clearance]")

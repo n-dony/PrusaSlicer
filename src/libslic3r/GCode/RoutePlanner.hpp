@@ -5,12 +5,14 @@
 #include <functional>
 #include <map>
 #include <mutex>
+#include <optional>
 #include <set>
 #include <unordered_map>
 #include <utility>
 #include <vector>
 
 #include "libslic3r/ExtrusionEntity.hpp"
+#include "libslic3r/GCode/RouteClearance.hpp"
 #include "libslic3r/GCode/RouteFallback.hpp"
 #include "libslic3r/GCode/RouteGeometry.hpp"
 #include "libslic3r/GCode/SmoothPath.hpp"
@@ -37,21 +39,39 @@ struct Route
     std::vector<Limit> limits{};
 };
 
+// A wall without room for its links and joints (Reason::NoRoom): the length of its outer perimeter and the
+// length at which they would have room, mm; 0: none was found.
+struct NoRoomWall
+{
+    double length, needed;
+};
+
 // What the planner and the export counted in one object. The warnings of STEP-18 (RouteWarnings) read
 // it; Planner fills it.
 struct Report
 {
-    // Layers and first z of each reason. StrictNotMet is that of the protection (STEP-17).
+    // Layers and first z of each reason.
     std::map<Reason, std::pair<std::size_t, double>> normal;
     std::size_t routed_layers{};
     std::size_t slowed_layers{}; // D27 and the Z jerk, counted by count_slowed() during the export
     // Layers with a route that is kept although all its joints line up (STEP-17, default protection).
     std::size_t lined_up_layers{};
-    // Layers with a route of Half height that is kept although Strict is not met.
+    // Layers with a route that is kept although Strict is not met: Strict only warns (STEP-38).
     std::size_t strict_unmet_layers{};
     // Layers with a route of Half height on a thin wall which joins the hole's external at the outer seam
-    // although the holes setting, or a seam painted on the hole, asks for another place (STEP-37).
+    // although the holes setting, the Rotating seam's "Seam on holes" or a seam painted on the hole asks for
+    // another place (STEP-37, STEP-38).
     std::size_t hole_join_layers{};
+    // D24, STEP-38: layers with a route beside which finished material stands too close for the lowered nozzle,
+    // the first z of them, what it is and how close.
+    std::size_t too_close_layers{};
+    double too_close_z{};
+    TooClose too_close;
+    // Of the walls without room: one on the first such layer, nothing where its plan had room and its geometry
+    // had not; whether a thin wall was among them, and whether a shorter ramp would make room.
+    std::optional<NoRoomWall> no_room;
+    bool no_room_thin{};
+    bool no_room_ramp{};
 };
 
 class Planner

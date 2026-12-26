@@ -10,6 +10,7 @@
 #include <boost/filesystem.hpp>
 
 #include "libslic3r/GCode/RouteDefaults.hpp"
+#include "libslic3r/GCode/RouteFallback.hpp"
 #include "libslic3r/Model.hpp"
 #include "libslic3r/Preset.hpp"
 #include "libslic3r/Print.hpp"
@@ -350,4 +351,98 @@ TEST_CASE("Nozzle flat diameter re-exports only and is written to the G-code", "
     CHECK(print.is_step_done(psSkirtBrim));
     CHECK(print.is_step_done(posPerimeters));
     CHECK(Test::contains(Test::gcode(print), "; nozzle_flat_diameter = 0.8"));
+}
+
+// STEP-38: what Print::validate() says before slicing.
+
+namespace {
+
+using Settings = std::vector<std::pair<std::string, std::string>>;
+
+// Of one cube; `of_object`: settings of the object itself.
+std::string print_error(const Settings &settings, const Settings &of_object = {})
+{
+    DynamicPrintConfig config = DynamicPrintConfig::full_print_config();
+    config.set_deserialize_strict("internal_seam_offset", "50%");
+    for (const auto &[key, value] : settings)
+        config.set_deserialize_strict(key, value);
+    Print print;
+    Model model;
+    Test::init_print({make_cube(10., 10., 1.)}, print, model, config);
+    for (const auto &[key, value] : of_object)
+        model.objects.front()->config.set_deserialize_strict(key, value);
+    print.apply(model, config);
+    return print.validate();
+}
+
+Settings with(Settings settings, const Settings &more)
+{
+    settings.insert(settings.end(), more.begin(), more.end());
+    return settings;
+}
+
+} // namespace
+
+TEST_CASE("A nozzle flat not above the nozzle diameter is an error before slicing with a Half height on",
+    "[Routes][Config]")
+{
+    for (const std::string route : {"half_height", "half_height_half_loops"}) {
+        INFO(route);
+        const Settings on{{"continuous_route", route}};
+        CHECK(print_error(with(on, {{"nozzle_flat_diameter", "0.41"}})).empty());
+        for (const std::string flat : {"0.4", "0.1"}) {
+            const std::string error = print_error(with(on, {{"nozzle_flat_diameter", flat}}));
+            INFO(flat << ": " << error);
+            CHECK(Test::contains(error, "'Nozzle flat diameter'"));
+        }
+    }
+    for (const std::string route : {"off", "half_loops", "one_crossing"}) {
+        INFO(route);
+        CHECK(print_error({{"continuous_route", route}, {"nozzle_flat_diameter", "0.1"}}).empty());
+    }
+    // The route of an object, and the extruder which prints its perimeters.
+    CHECK(Test::contains(print_error({{"nozzle_flat_diameter", "0.4"}}, {{"continuous_route", "half_height"}}),
+        "'Nozzle flat diameter'"));
+    const Settings two{{"continuous_route", "half_height"}, {"nozzle_diameter", "0.4,0.6"},
+        {"filament_diameter", "1.75,1.75"}, {"temperature", "200,200"}, {"first_layer_temperature", "200,200"},
+        {"nozzle_flat_diameter", "1,0.6"}};
+    CHECK(print_error(two).empty());
+    CHECK(Test::contains(print_error(with(two, {{"perimeter_extruder", "2"}})), "'Nozzle flat diameter'"));
+}
+
+TEST_CASE("The new route settings are checked per object before slicing", "[Routes][Config]")
+{
+    const std::vector<std::pair<std::pair<std::string, std::string>, std::string>> bad{
+        {{"continuous_route_link_length", "0.5"}, "'Continuous route: link length'"},
+        {{"continuous_route_overlap", "101%"}, "'Continuous route: overlap'"},
+        {{"continuous_route_crossing_taper", "101%"}, "'Continuous route: crossing taper'"},
+        {{"continuous_route_steepness", "30"}, "'Continuous route: curve steepness'"},
+        {{"continuous_route_ramp_length", "0.5"}, "'Continuous route: ramp length'"},
+        {{"internal_seam_offset", "-5"}, "'Internal seam offset'"},
+    };
+    for (const auto &[setting, label] : bad) {
+        INFO(setting.first << " = " << setting.second);
+        const std::string error = print_error({{"continuous_route", "half_height"}}, {setting});
+        INFO(error);
+        CHECK(Test::contains(error, label));
+        // Of an object without a route nothing is asked.
+        CHECK(print_error({}, {setting}).empty());
+    }
+    // Only Half height has a ramp.
+    CHECK(print_error({{"continuous_route", "half_loops"}, {"continuous_route_ramp_length", "0.5"}}).empty());
+    // The fields do not take what the checks refuse.
+    CHECK(print_config_def.get("continuous_route_ramp_length")->min == 1.);
+    CHECK(print_config_def.get("nozzle_flat_diameter")->min > 0.);
+}
+
+TEST_CASE("On a single-extruder multi-material printer the nozzle flat follows the nozzle", "[Routes][Config]")
+{
+    DynamicPrintConfig config = DynamicPrintConfig::full_print_config();
+    config.set_deserialize_strict("nozzle_flat_diameter", "0.6,1,1");
+    GCode::Routes::follow_single_nozzle(config, 0);
+    CHECK(config.opt_serialize("nozzle_flat_diameter") == "0.6,1,1");
+    config.set_deserialize_strict("single_extruder_multi_material", "1");
+    GCode::Routes::follow_single_nozzle(config, 0);
+    CHECK(config.opt_serialize("nozzle_flat_diameter") == "0.6,0.6,0.6");
+    CHECK(Test::contains(print_config_def.get("nozzle_flat_diameter")->tooltip, "assumption"));
 }

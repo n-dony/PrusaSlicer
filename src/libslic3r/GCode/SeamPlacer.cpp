@@ -185,16 +185,25 @@ void Placer::init(
 
     ObjectLayerPerimeters perimeters{get_perimeters(objects, params, object_painting, throw_if_canceled)};
     ObjectLayerPerimeters perimeters_for_precalculation;
+    std::vector<const PrintObject *> held_for_routes;
 
     for (auto &[print_object, layer_perimeters] : perimeters) {
         // With the offset off, nearest is chosen during the export, from the nozzle position.
         if (print_object->config().seam_position.value == spNearest &&
             !Offset::Settings::from_config(print_object->config()).enabled) {
             this->perimeters_per_layer[print_object] = std::move(layer_perimeters);
+            // A continuous route is planned before that: its seam is held from layer to layer.
+            if (print_object->config().continuous_route.value != ContinuousRoute::Off)
+                held_for_routes.push_back(print_object);
         } else {
             perimeters_for_precalculation[print_object] = std::move(layer_perimeters);
         }
     }
+    // Made again: a perimeter refers to its own points and cannot be copied.
+    if (!held_for_routes.empty())
+        for (auto &[print_object, layer_perimeters] :
+             get_perimeters(held_for_routes, params, object_painting, throw_if_canceled))
+            perimeters_for_precalculation[print_object] = std::move(layer_perimeters);
 
     this->params = params;
     this->rotating_pass_seams.clear();
@@ -942,44 +951,69 @@ boost::variant<Point, Scarf::Scarf> Placer::place_seam(
             staggered_inner_seams, half_loop, flipped, thick_bridges, min_gap
         );
     } else {
-        const std::vector<SeamPerimeterChoice> &seams_on_perimeters{this->seams_per_object.at(po)[layer_index]};
-        // Rotating loop mode: per-sub-pass seam choices, parallel to seams_on_perimeters.
-        const std::vector<SeamChoice> *pass_choices{this->sub_pass_choices(po, layer_index, sub_pass)};
-        const auto choice_of = [&](const SeamPerimeterChoice &entry) -> const SeamChoice & {
-            return pass_choices != nullptr ? (*pass_choices)[&entry - seams_on_perimeters.data()] : entry.choice;
-        };
+        return this->stored_seam(layer, region, loop, flipped, sub_pass);
+    }
+}
 
-        // Special case.
-        // If there are only two perimeters and the current perimeter is hole (clockwise).
-        const Polygon loop_polygon{Geometry::to_polygon(loop)};
-        const LoopWallRole wall_role{loop_wall_role(loop)};
-        const SeamPerimeterChoice &closest_seam{choose_closest_seam(seams_on_perimeters, loop_polygon)};
+boost::variant<Point, Scarf::Scarf> Placer::route_seam(
+    const Layer *layer, const PrintRegion *region, const ExtrusionLoop &loop, const bool flipped
+) const {
+    const PrintObject *po{layer->object()};
+    if (po->config().seam_position.value == spNearest && !Offset::Settings::from_config(po->config()).enabled &&
+        this->seams_per_object.count(po) > 0)
+        return this->stored_seam(layer, region, loop, flipped, std::nullopt);
+    return this->place_seam(layer, region, loop, flipped, Point::Zero());
+}
 
-        const int perimeter_count{get_perimeter_count(layer)};
-        const bool has_2_or_3_perimeters{perimeter_count == 2 || perimeter_count == 3};
-        // The 2-or-3 special case exists for the degenerate ring case, where the outer and
-        // hole bounding boxes nest and bbox matching is unreliable. It feeds the non-hole
-        // seam entry to every external loop (the contour and the hole's external loop, so
-        // their seams line up), decided from the loop itself (base wall role), never from
-        // the matching. Inner and Unknown loops keep their own matching: feeding them that
-        // entry would locate the seam on foreign geometry.
-        if (has_2_or_3_perimeters &&
-            seams_on_perimeters.size() == 2 &&
-            seams_on_perimeters[0].perimeter.is_hole != seams_on_perimeters[1].perimeter.is_hole &&
-            wall_role == LoopWallRole::Outer) {
-            const SeamPerimeterChoice &non_hole_seam{
-                seams_on_perimeters[0].perimeter.is_hole ? seams_on_perimeters[1] :
-                                                           seams_on_perimeters[0]};
-            return finalize_seam_position(
-                loop, region, choice_of(non_hole_seam), non_hole_seam.perimeter,
-                staggered_inner_seams, half_loop, flipped, thick_bridges, min_gap
-            );
-        }
+boost::variant<Point, Scarf::Scarf> Placer::stored_seam(
+    const Layer *layer, const PrintRegion *region, const ExtrusionLoop &loop, const bool flipped,
+    const std::optional<std::size_t> sub_pass
+) const {
+    const PrintObject *po{layer->object()};
+    const size_t layer_index{layer->id() - po->slicing_parameters().raft_layers()};
+    const bool offset_is_on{Offset::Settings::from_config(po->config()).enabled};
+    const bool thick_bridges{po->config().thick_bridges.value};
+    const bool staggered_inner_seams{!offset_is_on && po->config().staggered_inner_seams.value};
+    const bool half_loop{po->config().staggered_inner_seams_mode.value == sismHalfLoop};
+    const std::optional<double> min_gap{min_seam_gap(*po)};
+    const std::vector<SeamPerimeterChoice> &seams_on_perimeters{this->seams_per_object.at(po)[layer_index]};
+    // Rotating loop mode: per-sub-pass seam choices, parallel to seams_on_perimeters.
+    const std::vector<SeamChoice> *pass_choices{this->sub_pass_choices(po, layer_index, sub_pass)};
+    const auto choice_of = [&](const SeamPerimeterChoice &entry) -> const SeamChoice & {
+        return pass_choices != nullptr ? (*pass_choices)[&entry - seams_on_perimeters.data()] : entry.choice;
+    };
 
+    // Special case.
+    // If there are only two perimeters and the current perimeter is hole (clockwise).
+    const Polygon loop_polygon{Geometry::to_polygon(loop)};
+    const LoopWallRole wall_role{loop_wall_role(loop)};
+    const SeamPerimeterChoice &closest_seam{choose_closest_seam(seams_on_perimeters, loop_polygon)};
+
+    const int perimeter_count{get_perimeter_count(layer)};
+    const bool has_2_or_3_perimeters{perimeter_count == 2 || perimeter_count == 3};
+    // The 2-or-3 special case exists for the degenerate ring case, where the outer and
+    // hole bounding boxes nest and bbox matching is unreliable. It feeds the non-hole
+    // seam entry to every external loop (the contour and the hole's external loop, so
+    // their seams line up), decided from the loop itself (base wall role), never from
+    // the matching. Inner and Unknown loops keep their own matching: feeding them that
+    // entry would locate the seam on foreign geometry.
+    if (has_2_or_3_perimeters &&
+        seams_on_perimeters.size() == 2 &&
+        seams_on_perimeters[0].perimeter.is_hole != seams_on_perimeters[1].perimeter.is_hole &&
+        wall_role == LoopWallRole::Outer) {
+        const SeamPerimeterChoice &non_hole_seam{
+            seams_on_perimeters[0].perimeter.is_hole ? seams_on_perimeters[1] :
+                                                       seams_on_perimeters[0]};
         return finalize_seam_position(
-            loop, region, choice_of(closest_seam), closest_seam.perimeter,
+            loop, region, choice_of(non_hole_seam), non_hole_seam.perimeter,
             staggered_inner_seams, half_loop, flipped, thick_bridges, min_gap
         );
     }
+
+    return finalize_seam_position(
+        loop, region, choice_of(closest_seam), closest_seam.perimeter,
+        staggered_inner_seams, half_loop, flipped, thick_bridges, min_gap
+    );
 }
+
 } // namespace Slic3r::Seams

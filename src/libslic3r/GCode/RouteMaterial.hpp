@@ -47,9 +47,9 @@ public:
         const OwnRoute &own, std::size_t instance, const BoundingBoxf &box, double nozzle_z, double flat
     ) const;
 
-    // Whether the lowered segments of `own`, in the coordinates of its object, stay clear at every
-    // instance. False also when it cannot be told.
-    bool stays_clear(const std::vector<LoweredSegment> &lowered, const OwnRoute &own, double flat) const;
+    // What stands too close to the lowered segments of `own`, in the coordinates of its object, at any
+    // instance (too_close()). Material::Unknown, without a gap, when it cannot be told.
+    TooClose too_close(const std::vector<LoweredSegment> &lowered, const OwnRoute &own, double flat) const;
 
     // Whether something printed at this height has two-pass bridge paths, whose nozzle goes down before
     // it travels to them.
@@ -67,7 +67,7 @@ private:
         Box box;
         double width;
         const ExtrusionEntity *owner; // the loop or the fill it belongs to
-        bool gap_fill;
+        Material material;            // of its object: gap fill, wall, infill, support, skirt or brim
     };
     // A layer of an object or of its support.
     struct Sheet
@@ -79,7 +79,8 @@ private:
         std::vector<Stroke> strokes;
     };
 
-    void add(const ExtrusionEntity &entity, const ExtrusionEntity *owner, Sheet &sheet, bool &two_pass);
+    void add(const ExtrusionEntity &entity, const ExtrusionEntity *owner, Material material, Sheet &sheet,
+        bool &two_pass);
 
     const Print &m_print;
     // Of each object of the print, by height.

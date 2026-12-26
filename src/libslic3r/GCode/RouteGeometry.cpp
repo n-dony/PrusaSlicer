@@ -22,6 +22,18 @@ struct Bead
     double z, height;
 };
 
+// What a rounded bead is wider than its section over its height, per mm of height.
+constexpr double BeadRounding{1. - PI / 4.};
+
+// The width written for a bead: that of the rounded rectangle of its section (mm2) and height.
+double width_of_bead(const double section, const double height) { return section / height + height * BeadRounding; }
+
+// Its height, from its section and its width.
+double height_of_bead(const double section, const double width)
+{
+    return (width - std::sqrt(std::max(0., width * width - 4. * BeadRounding * section))) / (2. * BeadRounding);
+}
+
 Bead bead_of(const Level level)
 {
     switch (level) {
@@ -688,18 +700,14 @@ void follow(
     }
 }
 
-// Where the points of a ramp or of its fade lie, from its start (vertices() of the prototype): segments of
-// about RampStep, the first at least MinRampBlock, so that the Z slope does not change into a move under
-// 1 mm. Too short for two such segments: one.
+// Where the points of a ramp or of its fade lie, from its start (vertices() of the prototype): even segments
+// of at most RampStep.
 std::vector<double> ramp_cuts(const double length)
 {
-    const int count{int(length / RampStep + ArcTolerance)};
-    const double first{std::max(MinRampBlock, length / std::max(count, 1))};
-    if (count < 2 || first >= length - ArcTolerance)
-        return {0., length};
-    std::vector<double> cuts{0.};
-    for (int i = 0; i < count; ++i)
-        cuts.push_back(first + (length - first) * i / (count - 1));
+    const int count{std::max(1, int(std::ceil(length / RampStep - ArcTolerance)))};
+    std::vector<double> cuts;
+    for (int i = 0; i <= count; ++i)
+        cuts.push_back(length * i / count);
     return cuts;
 }
 
@@ -1266,6 +1274,7 @@ std::optional<Built> build(
                 (1. - share) * source.attributes(on_source(step)).mm3_per_mm +
                 share * target.attributes(on_target(step)).mm3_per_mm};
             double height{bead.height};
+            std::optional<double> across;
             if (hole) {
                 height = bead_of((left ? link.to : link.from) == 0 ? Level::Full : Level::Upper).height;
                 if (hole_crossed)
@@ -1273,14 +1282,17 @@ std::optional<Built> build(
                     // the other has.
                     section = left ? target.attributes(on_target(step)).mm3_per_mm :
                                      source.attributes(on_source(step)).mm3_per_mm;
-                else
+                else {
                     // The plastic goes from the half bead of the internal to the full one of the hole as on
-                    // the other links, whatever the height of the element (STEP-37). The written width follows
-                    // from the two.
-                    section = ((1. - share) * bead_of(Level::Upper).height *
-                                   source.attributes(on_source(step)).mm3_per_mm +
-                               share * target.attributes(on_target(step)).mm3_per_mm) /
-                        height;
+                    // the other links, whatever the height of the element (STEP-37), and the written width
+                    // from that of the one to that of the other (STEP-38).
+                    const ExtrusionAttributes &from_wall{source.attributes(on_source(step))};
+                    const ExtrusionAttributes &to_wall{target.attributes(on_target(step))};
+                    const double half{bead_of(Level::Upper).height};
+                    section = ((1. - share) * half * from_wall.mm3_per_mm + share * to_wall.mm3_per_mm) / height;
+                    across = (1. - share) * width_of_bead(half * from_wall.mm3_per_mm, half * from_wall.height) +
+                        share * width_of_bead(to_wall.mm3_per_mm, to_wall.height);
+                }
             } else if (joint != nullptr) {
                 const auto beside = [walks_external](const Station &at) { return walks_external ? at.walk : at.partner; };
                 const double before{beside(way.stations[i == 0 ? 0 : i - 1])};
@@ -1295,7 +1307,7 @@ std::optional<Built> build(
                 i == 0 || i + 1 == way.stations.size() ? Keep::LinkEnd : Keep::No};
             points.add({start + (end - start) * weight, link.at + (u - 0.5) * span, section * height, bead.z,
                 left ? link.to : link.from, left ? target.segment(on_target(step)) : source.segment(on_source(step)),
-                height, bend}, {true, keep});
+                height, bend, across}, {true, keep});
             u_before = u;
         }
         built.tightest_bend = std::min(built.tightest_bend, bend);
@@ -1336,6 +1348,11 @@ std::optional<Built> build(
         return std::nullopt;
     points.marks.front().keep = points.marks.back().keep = Keep::Corner;
     built.samples = merge_short(points);
+    // After the merging, which gives a segment the mean section of its pieces.
+    for (Sample &sample : built.samples)
+        if (sample.across)
+            sample.height = height_of_bead(sample.section, *sample.across) /
+                loops[sample.loop].attributes[sample.segment].height;
     for (std::size_t i = 1; i < built.samples.size(); ++i) {
         const double run{(built.samples[i].point - built.samples[i - 1].point).norm()};
         if (run > 0.)

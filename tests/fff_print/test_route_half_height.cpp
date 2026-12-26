@@ -282,7 +282,8 @@ void check_heights_never_decrease(const Built &built)
         lowest = sample.z;
         CHECK(sample.z >= 0.5);
         CHECK(sample.z <= 1.);
-        CHECK((sample.height == 0.5 || sample.height == 1.));
+        // Half or full, but on the one link onto the hole's external (STEP-38).
+        CHECK((sample.height == 0.5 || sample.height == 1. || sample.across));
     }
 }
 
@@ -490,12 +491,11 @@ TEST_CASE("A Half height path climbs on a ramp of the asked length", "[Routes][H
             CHECK(length == Approx(ramp).margin(2e-3));
             CHECK(built->steepest_rise == Approx(0.5 / ramp).epsilon(0.01));
 
-            // Segments of about 1 mm, the first at least 1.05 mm, and so is the first flat one after it.
-            CHECK(climb.size() == std::size_t(std::floor(ramp / RampStep + 1e-9)));
-            CHECK(segments[climb.front()].length >= MinRampBlock - 1e-3);
-            for (std::size_t i = 1; i < climb.size(); ++i) {
-                CHECK(segments[climb[i]].length >= 0.9);
-                CHECK(segments[climb[i]].length <= 1.2);
+            // Short segments of even length (STEP-38); the first flat one after the ramp is at least 1.05 mm.
+            CHECK(climb.size() == std::size_t(std::ceil(ramp / RampStep - 1e-9)));
+            for (const std::size_t i : climb) {
+                CHECK(segments[i].length >= MinLinkStep);
+                CHECK(segments[i].length <= RampStep + 1e-3);
             }
             CHECK(segments[climb.back() + 1].length >= MinRampBlock - 1e-3);
 
@@ -1226,8 +1226,10 @@ TEST_CASE("A half_height path of a thin wall goes onto the hole's line once and 
         const auto on_hole{std::find_if(built->samples.begin(), built->samples.end(),
             [](const Sample &sample) { return sample.loop == 0; })};
         REQUIRE(on_hole != built->samples.end());
+        // On the link onto it the height is still on its way from half to full (STEP-38).
         CHECK(std::all_of(on_hole, built->samples.end(),
-            [](const Sample &sample) { return sample.loop == 0 && sample.z == 1. && sample.height == 1.; }));
+            [](const Sample &sample) { return sample.loop == 0 && sample.z == 1. && sample.height > 0.7; }));
+        CHECK(built->samples.back().height == 1.);
         double swept{0.};
         for (auto sample{std::next(on_hole)}; sample < built->samples.end(); ++sample)
             swept += (sample->point - std::prev(sample)->point).norm();
@@ -1260,6 +1262,14 @@ TEST_CASE("A half_height path of a thin wall goes onto the hole's line once and 
         const double span{span_of(request, 0, 1)};
         const double at{plan.links.back().at};
         double previous{half_bead};
+        // And its written width from that of the one wall to that of the other, with the height which gives
+        // both (STEP-38).
+        const double layer{loops[0].attributes.front().height};
+        const auto written = [](const double section, const double height) {
+            return section / height + height * (1. - PI / 4.);
+        };
+        const double narrow{written(half_bead, 0.5 * layer)}, wide{written(full_bead, layer)};
+        double previous_height{0.5};
         std::size_t on_link{0};
         for (std::size_t i = 1; i < built->samples.size(); ++i) {
             const Sample &sample{built->samples[i]};
@@ -1270,7 +1280,11 @@ TEST_CASE("A half_height path of a thin wall goes onto the hole's line once and 
             INFO("u " << u);
             CHECK(sample.z == 1.);
             CHECK(sample.loop == (u < 0.5 ? 1u : 0u));
-            CHECK(sample.height == (u < 0.5 ? 0.5 : 1.));
+            CHECK(sample.height >= previous_height - 1e-9);
+            CHECK(sample.height <= 1. + 1e-9);
+            previous_height = sample.height;
+            CHECK(written(sample.section, sample.height * layer) >= std::min(narrow, wide) - 1e-9);
+            CHECK(written(sample.section, sample.height * layer) <= std::max(narrow, wide) + 1e-9);
             CHECK((sample.section - previous) * (full_bead - half_bead) >= -1e-9);
             previous = sample.section;
         }

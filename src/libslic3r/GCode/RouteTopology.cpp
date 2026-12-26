@@ -138,6 +138,15 @@ PlanResult half_loops(const Request &request)
     return {std::move(plan), Refusal::None};
 }
 
+bool uses_offset(const Request &request)
+{
+    const std::size_t loops{request.lengths.size()};
+    const bool thin{request.thin.has_value()};
+    if (loops > (thin ? 3u : 2u))
+        return true;
+    return thin && !request.thin->painted && request.thin->holes == HoleSeam::Alternate && loops % 2 == 1;
+}
+
 double hole_joint_place(const Request &request)
 {
     const double length{request.lengths.back()};

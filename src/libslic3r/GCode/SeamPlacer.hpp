@@ -68,9 +68,16 @@ public:
         std::optional<std::size_t> sub_pass = std::nullopt
     ) const;
 
+    // Continuous routes: the seam of an external loop of a route, which is planned before the export. That of
+    // place_seam(), but with Nearest without the internal seam offset, where the export takes the point nearest
+    // to the nozzle, the one held from layer to layer (STEP-38).
+    boost::variant<Point, Scarf::Scarf> route_seam(
+        const Layer *layer, const PrintRegion *region, const ExtrusionLoop &loop, bool flipped
+    ) const;
+
     // Continuous routes (D28). Where the user has painted the seam of this external loop, or nothing where
     // it is not painted; painted as the internal seam offset judges it. The parameters are those of
-    // place_seam(). Nothing too with Nearest without the internal seam offset, which routes nothing.
+    // place_seam(). With Nearest without the internal seam offset it is known for objects with a route on.
     std::optional<Point> painted_seam(
         const Layer *layer, const PrintRegion *region, const ExtrusionLoop &loop, bool flipped
     ) const;
@@ -80,6 +87,11 @@ public:
     std::vector<std::pair<const PrintObject *, Offset::Report>> offset_reports(const Offset::Joined &joined) const;
 
 private:
+    // The seam of a loop from the choices of seams_per_object.
+    boost::variant<Point, Scarf::Scarf> stored_seam(
+        const Layer *layer, const PrintRegion *region, const ExtrusionLoop &loop, bool flipped,
+        std::optional<std::size_t> sub_pass
+    ) const;
     // Rotating loop mode: the choices of an external sub-pass, parallel to seams_per_object[object][layer].
     // Null: the sub-pass uses the choices of the layer.
     const std::vector<SeamChoice> *sub_pass_choices(

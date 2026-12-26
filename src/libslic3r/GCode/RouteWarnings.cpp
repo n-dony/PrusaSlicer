@@ -1,5 +1,7 @@
 #include "RouteWarnings.hpp"
 
+#include <algorithm>
+#include <cmath>
 #include <utility>
 
 #include "libslic3r/GCode/RouteDefaults.hpp"
@@ -13,7 +15,8 @@ namespace Slic3r::GCode::Routes {
 
 namespace {
 
-// The other order of Half height, as the advice of a route of whole walls. It refuses an offset of 0.
+// The other order of Half height, as the advice of a route of whole walls. It refuses an offset of 0 where it
+// puts something at it.
 std::string half_loops_advice(const std::string &what_it_does)
 {
     return what_it_does + " " + _u8L("It needs 'Internal seam offset' above 0.");
@@ -41,8 +44,6 @@ std::string reason_text(const Reason reason)
         return _u8L("There is no room for the links and joints on %1% layer(s), first at height %2% mm.");
     case Reason::Corner:
         return _u8L("A link does not fit at a corner or a tight place on %1% layer(s), first at height %2% mm.");
-    case Reason::StrictNotMet:
-        return _u8L("'Strict' joint protection cannot be met on %1% layer(s), first at height %2% mm.");
     case Reason::Combined:
         return _u8L("Perimeters are combined over layers on %1% layer(s), first at height %2% mm.");
     case Reason::SubLayers:
@@ -55,9 +56,6 @@ std::string reason_text(const Reason reason)
     case Reason::HalfTooThin:
         return _u8L("Half the layer height is below the minimum layer height on %1% layer(s), "
                     "first at height %2% mm.");
-    case Reason::NearbyMaterial:
-        return _u8L("Finished material is too close for the lowered nozzle on %1% layer(s), "
-                    "first at height %2% mm.");
     case Reason::TwoPassBridge:
         return _u8L("A two-pass bridge, for which the nozzle goes down before it travels, is printed at the same "
                     "height on %1% layer(s), first at height %2% mm.");
@@ -67,24 +65,75 @@ std::string reason_text(const Reason reason)
     return {};
 }
 
+// mm with one decimal.
+std::string millimetres(const double value) { return Slic3r::format("%.1f", value); }
+
+// What stands too close for the lowered nozzle.
+std::string materials_text(const Materials materials)
+{
+    const std::pair<Material, std::string> names[]{
+        {Material::GapFill, _u8L("gap fill")},
+        {Material::Wall, _u8L("another perimeter of the same part")},
+        {Material::Infill, _u8L("infill of the same part")},
+        {Material::Support, _u8L("support")},
+        {Material::Skirt, _u8L("the skirt")},
+        {Material::Brim, _u8L("the brim")},
+        {Material::WipeTower, _u8L("the wipe tower")},
+        {Material::OtherObject, _u8L("another object or copy")},
+        {Material::Unknown, _u8L("something that cannot be checked")},
+    };
+    std::string result;
+    for (const auto &[material, name] : names)
+        if ((materials & materials_of(material)) != 0)
+            result += (result.empty() ? "" : ", ") + name;
+    return result;
+}
+
+// Where Strict is met, by the route which did not meet it.
+std::string strict_advice(const WarningSettings &settings)
+{
+    if (settings.route == ContinuousRoute::HalfHeight)
+        return half_loops_advice(_u8L("Half height changes perimeter at the outer seam and cannot meet Strict; "
+                                      "'Half height + half loops' meets it from 3 perimeters on."));
+    std::string text;
+    if (settings.route == ContinuousRoute::HalfLoops)
+        text = _u8L("With Half loops, Strict needs an odd number of perimeters, 3 or more.") + " " +
+            _u8L("One crossing meets Strict from 3 perimeters on.");
+    else if (settings.route == ContinuousRoute::OneCrossing)
+        text = _u8L("One crossing meets Strict from 3 perimeters on.");
+    else
+        text = _u8L("'Half height + half loops' meets Strict from 3 perimeters on.");
+    if (settings.holes == isohSame)
+        text += " " + _u8L("On a thin wall, 'Same as outer' for 'Internal seam offset: holes' can put two joints "
+                           "at one place.");
+    return text;
+}
+
 // What to change; empty where no setting is to be named.
-std::string advice_text(const Reason reason, const WarningSettings &settings)
+std::string advice_text(const Reason reason, const Report &report, const WarningSettings &settings)
 {
     switch (reason) {
     case Reason::NoOffset:
         return _u8L("Set 'Internal seam offset' above 0.");
     case Reason::BadValue:
         return Slic3r::format(_u8L("Link length: at least 1 mm. Overlap and crossing taper: 0 to 100%%. "
-                                   "Ramp length: above 0. Curve steepness: %1% to %2%."),
+                                   "Ramp length: at least 1 mm. Curve steepness: %1% to %2%."),
             MinSigmoidSteepness, MaxSigmoidSteepness);
     case Reason::TwoExternalsOnly:
         return _u8L("A route needs an internal perimeter between them.");
     case Reason::NoRoom: {
         // Half height reads neither the offset nor the holes setting.
         if (settings.route == ContinuousRoute::HalfHeight)
-            return _u8L("A shorter 'Continuous route: link length' may help.");
-        std::string text{_u8L("A shorter 'Continuous route: link length' or another 'Internal seam offset' may help.")};
-        // Which wall had no room is not known: a thin wall is what this setting can make impossible.
+            return report.no_room_ramp ?
+                _u8L("A shorter 'Continuous route: link length' or 'Continuous route: ramp length' may help.") :
+                _u8L("A shorter 'Continuous route: link length' may help.");
+        std::string text{report.no_room_ramp ?
+            _u8L("A shorter 'Continuous route: link length' or 'Continuous route: ramp length', or another "
+                 "'Internal seam offset', may help.") :
+            _u8L("A shorter 'Continuous route: link length' or another 'Internal seam offset' may help.")};
+        // Only a thin wall is what this setting can make impossible.
+        if (!report.no_room_thin)
+            return text;
         if (settings.holes == isohSame)
             text += " " + _u8L("On a thin wall, 'Same as outer' needs room for both joints: use Alternate or "
                                "Opposite for 'Internal seam offset: holes'.");
@@ -96,15 +145,6 @@ std::string advice_text(const Reason reason, const WarningSettings &settings)
     }
     case Reason::Corner:
         return _u8L("A shorter 'Continuous route: link length' or another seam position may help.");
-    case Reason::StrictNotMet: {
-        // Never of Half height, which keeps the route.
-        std::string text;
-        if (settings.route == ContinuousRoute::HalfLoops) {
-            text = _u8L("With Half loops, Strict needs an odd number of perimeters, 3 or more.") + " ";
-            text += _u8L("One crossing meets Strict from 3 perimeters on.") + " ";
-        }
-        return text + _u8L("'No lined-up opening' for 'Continuous route: joint protection' keeps the route.");
-    }
     case Reason::Combined:
         return _u8L("Set 'Combine first internal perimeter every' and 'Combine 2nd and deeper perimeters every' "
                     "to 1 and turn off 'Automatic internal perimeters combination'.");
@@ -115,9 +155,6 @@ std::string advice_text(const Reason reason, const WarningSettings &settings)
                     "extruder for infill and perimeters.");
     case Reason::HalfTooThin:
         return _u8L("Use a thicker layer.");
-    case Reason::NearbyMaterial:
-        return _u8L("Move support, skirt, brim, the wipe tower and other objects further from the wall. Gap fill "
-                    "and other walls of the same part beside the wall count too.");
     case Reason::TwoPassBridge:
         return _u8L("Turn off 'Two-pass bridges' to route these layers.");
     case Reason::OuterOnly:
@@ -141,8 +178,27 @@ std::string warning_text(const std::string &object_name, const Report &report, c
     std::string lines;
     for (const auto &[reason, counted] : report.normal) {
         lines += "\n" + Slic3r::format(reason_text(reason), counted.first, counted.second);
-        if (const std::string advice{advice_text(reason, settings)}; !advice.empty())
+        if (reason == Reason::NoRoom && report.no_room && report.no_room->needed > 0.)
+            // What is needed is rounded up.
+            lines += " " + Slic3r::format(_u8L("The outer perimeter there is %1% mm long and needs about %2% mm."),
+                               millimetres(report.no_room->length),
+                               millimetres(std::ceil(report.no_room->needed * 10. - 1e-6) / 10.));
+        if (const std::string advice{advice_text(reason, report, settings)}; !advice.empty())
             lines += " " + advice;
+    }
+    // The facts, for the user to judge (STEP-38).
+    if (report.too_close_layers > 0) {
+        lines += "\n" + Slic3r::format(_u8L("The route is kept although finished material is too close for the "
+                                            "lowered nozzle on %1% layer(s), first at height %2% mm: %3%."),
+                            report.too_close_layers, report.too_close_z, materials_text(report.too_close.materials));
+        if (const double gap{report.too_close.gap}; std::isfinite(gap))
+            lines += " " + (gap < -0.005 ?
+                Slic3r::format(_u8L("The nozzle flat overlaps it by %1% mm at the closest place."),
+                    Slic3r::format("%.2f", -gap)) :
+                Slic3r::format(_u8L("The smallest gap between the nozzle flat and it is %1% mm."),
+                    Slic3r::format("%.2f", std::max(gap, 0.))));
+        lines += " " + _u8L("The nozzle may brush it by at most half a layer. The gap is reckoned from 'Nozzle flat "
+                           "diameter'.");
     }
     if (report.lined_up_layers > 0)
         lines += "\n" + Slic3r::format(_u8L("The route is kept although all its joints line up on %1% layer(s)."),
@@ -157,12 +213,11 @@ std::string warning_text(const std::string &object_name, const Report &report, c
         lines += "\n" + Slic3r::format(_u8L("The route is kept although 'Strict' joint protection is not met on "
                                             "%1% layer(s)."),
                             report.strict_unmet_layers) +
-            " " + half_loops_advice(_u8L("Half height changes perimeter at the outer seam and cannot meet Strict; "
-                                         "'Half height + half loops' meets it from 3 perimeters on."));
+            " " + strict_advice(settings);
     if (report.hole_join_layers > 0)
         lines += "\n" + Slic3r::format(_u8L("On %1% layer(s) the hole's join is at the outer seam, beside the other "
-                                            "joins, not where 'Internal seam offset: holes' or a seam painted on the "
-                                            "hole asks for it."),
+                                            "joins, not where 'Internal seam offset: holes', the Rotating seam's "
+                                            "'Seam on holes' or a seam painted on the hole asks for it."),
                             report.hole_join_layers);
     if (report.slowed_layers > 0) {
         lines += "\n" + Slic3r::format(_u8L("The route is slowed at its links or on its ramp on %1% layer(s)."),

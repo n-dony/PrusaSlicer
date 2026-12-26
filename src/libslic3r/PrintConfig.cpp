@@ -2956,9 +2956,10 @@ void PrintConfigDef::init_fff_params()
                      "Measure it on your nozzle: it is larger than the nozzle diameter. It keeps the lowered "
                      "nozzle of a continuous route clear of material already printed, which only Half height and "
                      "Half height + half loops need. A value smaller than the real flat lets the nozzle run into the "
-                     "print.");
+                     "print. With a Half height on it must be above the nozzle diameter. The default of 1 mm is an "
+                     "assumption: measure your nozzle.");
     def->sidetext = L("mm");
-    def->min = 0;
+    def->min = 0.1;
     def->mode = comAdvanced;
     def->set_default_value(new ConfigOptionFloats { GCode::Routes::NozzleFlatDiameter });
 
@@ -3503,9 +3504,11 @@ void PrintConfigDef::init_fff_params()
                      "with several nozzles fixed on one head, the idle nozzle is lowered too and nothing checks that "
                      "it clears the print. At the joint a step of half a layer stays under the ramp; the move up to the "
                      "next layer is made as your printer settings say.\n"
-                     "Half loops, One crossing and Half height + half loops need 'Internal seam offset' above 0; with "
-                     "0 the object is printed normally. Half height needs none. With 0 and the 'Nearest' seam position "
-                     "the route does not follow the nozzle and its seam can jump from layer to layer. The slicer never changes the offset. On a wall of two perimeters the offset "
+                     "Half loops, One crossing and Half height + half loops put crossings at the 'Internal seam "
+                     "offset' on a wall of more than two perimeters (a thin wall: more than three, or three with "
+                     "'Alternate' holes); with 0 such a wall is printed normally. Half height puts nothing at it. With "
+                     "0 and the 'Nearest' seam position the seam of a route is held from layer to layer instead of "
+                     "following the nozzle. The slicer never changes the offset. On a wall of two perimeters the offset "
                      "value has no effect: Half loops and One crossing start opposite the seam, both Half heights at "
                      "the seam.\n"
                      "Printed normally: the first layer (also on a raft), walls with a single perimeter, bridges and "
@@ -3513,11 +3516,15 @@ void PrintConfigDef::init_fff_params()
                      "side all the way round, thin walls with no internal perimeter between their two external ones, "
                      "and walls without room for the transitions or with a corner they cannot follow.\n"
                      "Combined perimeters, external perimeter sub-layers, spiral vase and fuzzy skin do not work with a "
-                     "route. Both Half heights also need half a layer at or above the minimum layer height, perimeters "
-                     "printed before infill and by the same extruder, and free space around the wall: support, skirt, "
-                     "brim, the wipe tower, gap fill, other walls and other objects must stay half the nozzle flat "
-                     "diameter, half their line width and 0.1 mm away from the lowered nozzle. They do not take layers "
-                     "printed at the height of a two-pass bridge. What custom G-code extrudes is not checked.\n"
+                     "route. Both Half heights also need half a layer at or above the minimum layer height and "
+                     "perimeters printed before infill and by the same extruder. They do not take layers printed at the "
+                     "height of a two-pass bridge.\n"
+                     "Both Half heights check the space around the wall. Where support, skirt, brim, the wipe tower, "
+                     "gap fill, infill, other walls or other objects come closer to the lowered nozzle than half the "
+                     "nozzle flat diameter, half their line width and 0.1 mm, the route is kept and a warning says what, "
+                     "on how many layers and the smallest gap to the nozzle flat; the nozzle may brush it by at most "
+                     "half a layer. What custom G-code "
+                     "extrudes is not checked.\n"
                      "Gap fill and open perimeters are printed as usual, outside the route. A warning gives the reason "
                      "when a wall is printed normally; the first layer and single perimeters are not reported.\n"
                      "A route runs at the lowest of its perimeter speeds. It is slowed only for the bends of its "
@@ -3542,9 +3549,8 @@ void PrintConfigDef::init_fff_params()
                      "No lined-up opening: no place where all pairs of neighbouring perimeters are joined on the same "
                      "level. If the 'Internal seam offset' makes them line up, the route is kept and a warning is "
                      "issued.\n"
-                     "Strict: no place where every perimeter has a joint, a crossing, a start or an end. A wall that "
-                     "cannot meet this is printed normally, with a warning. Half height is the exception: it keeps the "
-                     "route and only warns.\n"
+                     "Strict: no place where every perimeter has a joint, a crossing, a start or an end. Where a wall "
+                     "cannot meet this, its route is kept and a warning is issued.\n"
                      "Half height changes perimeter at the outer seam, so its joints line up there on every wall, thin "
                      "walls with two visible sides included: it meets neither rule.\n"
                      "A wall of two perimeters meets neither rule. With Half loops, Strict needs an odd number of "
@@ -3587,10 +3593,11 @@ void PrintConfigDef::init_fff_params()
     def->label = L("Continuous route: ramp length");
     def->category = L("Layers and Perimeters");
     def->tooltip = L("Both Half heights only: length of the straight ramp on which the nozzle rises to the full "
-                     "layer height while extruding. Above 0. A short ramp is printed slower, so that the nozzle "
-                     "rises no faster than the Z jerk of the printer allows; the rest of the route keeps its speed.");
+                     "layer height while extruding. At least 1 mm. A short ramp is printed slower, so that the "
+                     "nozzle rises no faster than the Z jerk of the printer allows; the rest of the route keeps its "
+                     "speed.");
     def->sidetext = L("mm");
-    def->min = 0;
+    def->min = GCode::Routes::MinRampLength;
     def->mode = comAdvanced;
     def->set_default_value(new ConfigOptionFloat(GCode::Routes::DefaultRampLength));
 
@@ -6671,8 +6678,9 @@ std::string validate(const FullPrintConfig &cfg)
         return "Invalid value for --continuous-route-overlap: 0% to 100%";
     // Only the two Half heights have a ramp.
     if (cfg.continuous_route_ramp_length.value < 0 ||
-        (cfg.continuous_route_ramp_length.value == 0 && prints_half_heights(cfg.continuous_route.value)))
-        return "Invalid value for --continuous-route-ramp-length: above 0 mm";
+        (cfg.continuous_route_ramp_length.value < GCode::Routes::MinRampLength &&
+            prints_half_heights(cfg.continuous_route.value)))
+        return "Invalid value for --continuous-route-ramp-length: at least 1 mm";
     if (cfg.continuous_route_crossing_taper.value < 0 || cfg.continuous_route_crossing_taper.value > 100)
         return "Invalid value for --continuous-route-crossing-taper: 0% to 100%";
     if (cfg.continuous_route_steepness.value < GCode::Routes::MinSigmoidSteepness ||
@@ -6750,6 +6758,9 @@ std::string validate(const FullPrintConfig &cfg)
             // Do not check nil values
             continue;
         }
+        // The minimum of its field holds for the Half heights only, which is checked above.
+        if (opt_key == "continuous_route_ramp_length")
+            continue;
 
         bool out_of_range = false;
         switch (opt->type()) {

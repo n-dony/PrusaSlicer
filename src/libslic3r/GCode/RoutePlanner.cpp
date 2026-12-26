@@ -12,6 +12,7 @@
 
 #include "libslic3r/AABBTreeLines.hpp"
 #include "libslic3r/GCode/RouteClearance.hpp"
+#include "libslic3r/GCode/RouteDefaults.hpp"
 #include "libslic3r/GCode/RouteFallback.hpp"
 #include "libslic3r/GCode/RouteGeometry.hpp"
 #include "libslic3r/GCode/RouteHalfHeight.hpp"
@@ -37,8 +38,12 @@ struct LayerResult
     std::vector<Route> routes;
     std::set<Reason> reasons;
     bool lined_up{}; // a route is kept although all its joints line up (STEP-17)
-    bool strict_unmet{}; // a route of Half height is kept although Strict is not met
+    bool strict_unmet{}; // a route is kept although Strict is not met
     bool hole_join{};    // a route of Half height joins the hole at the seam, another place being asked for
+    TooClose too_close; // what stands too close for the lowered nozzle of a route
+    std::optional<NoRoomWall> no_room; // as in Report
+    bool no_room_thin{};
+    bool no_room_ramp{};
 };
 
 Shape shape_of(const PrintObjectConfig &config)
@@ -86,6 +91,77 @@ HoleSeam hole_seam_of(const InternalSeamOffsetHoles holes)
     case isohAlternate: break;
     }
     return HoleSeam::Alternate;
+}
+
+PlanResult plan_of(const ContinuousRoute menu, const Request &request)
+{
+    switch (menu) {
+    case ContinuousRoute::HalfHeight: return half_height(request);
+    case ContinuousRoute::HalfHeightHalfLoops: return half_height_half_loops(request);
+    case ContinuousRoute::OneCrossing: return one_crossing(request);
+    case ContinuousRoute::Off:
+    case ContinuousRoute::HalfLoops: break;
+    }
+    return half_loops(request);
+}
+
+// The length of the outer perimeter at which the plan of this wall has room, all its perimeters longer by the
+// same; nothing up to 500 mm more. Found in steps of 1 mm, then of 0.05 mm.
+std::optional<double> length_with_room(
+    const Request &request, const ContinuousRoute menu, const Seams::Offset::Settings &offset
+)
+{
+    const double length{request.lengths.back()};
+    const auto fits = [&](const double more) {
+        Request longer{request};
+        for (double &of_loop : longer.lengths)
+            of_loop += more;
+        longer.offset = offset.length_on(longer.lengths.back());
+        if (longer.thin && longer.thin->painted)
+            *longer.thin->painted *= longer.lengths.back() / length;
+        return plan_of(menu, longer).plan.has_value();
+    };
+    if (fits(0.))
+        return length;
+    for (int whole = 1; whole <= 500; ++whole)
+        if (fits(whole)) {
+            for (int part = 1; part < 20; ++part)
+                if (fits(whole - 1 + part * 0.05))
+                    return length + whole - 1 + part * 0.05;
+            return length + whole;
+        }
+    return std::nullopt;
+}
+
+// What the warning says of a wall whose plan has no room.
+void add_no_room(
+    Request request, const ContinuousRoute menu, const Seams::Offset::Settings &offset, LayerResult &result
+)
+{
+    result.no_room_thin = result.no_room_thin || request.thin.has_value();
+    // The lengths are searched for one wall of the layer: with many small ones each would cost as much.
+    if (result.no_room)
+        return;
+    const std::optional<double> needed{length_with_room(request, menu, offset)};
+    result.no_room = NoRoomWall{request.lengths.back(), needed.value_or(0.)};
+    // A shorter ramp helps where with the shortest one a shorter wall would do.
+    if (prints_half_heights(menu) && request.shape.ramp > MinRampLength) {
+        request.shape.ramp = MinRampLength;
+        const std::optional<double> shorter{length_with_room(request, menu, offset)};
+        result.no_room_ramp = result.no_room_ramp || (shorter && (!needed || *shorter < *needed - 0.01));
+    }
+}
+
+// With the internal seam offset off the Rotating seam places the seams of holes itself, by "Seam on holes"
+// (STEP-38). A seam painted on the hole wins over it.
+bool rotating_asks_elsewhere(Request request, const PrintObjectConfig &config)
+{
+    if (!request.thin || request.thin->painted || config.seam_position.value != spRotating ||
+        config.seam_rotation_hole_offset.value != srhoOpposite ||
+        Seams::Offset::Settings::from_config(config).enabled)
+        return false;
+    request.thin->holes = HoleSeam::Opposite;
+    return hole_join_asked_elsewhere(request);
 }
 
 // What Half height needs to know of the print.
@@ -215,10 +291,8 @@ void plan_wall(
     const double length{lengths.back()};
 
     // The wall coordinate is 0 at the seam of the external; D19: of a scarf, at its full-height point.
-    // The position of the nozzle matters only to "Nearest" without an internal seam offset, which only Half
-    // height takes: the route is planned before the export, so its seam is then nearest to (0, 0) of the object.
     const boost::variant<Point, Seams::Scarf::Scarf> seam{
-        seam_placer.place_seam(&layer, &region, external, flipped, Point::Zero())};
+        seam_placer.route_seam(&layer, &region, external, flipped)};
     const Seams::Scarf::Scarf *scarf{boost::get<Seams::Scarf::Scarf>(&seam)};
     const double seam_arc{
         nearest_on(lines.back(), unscaled(scarf != nullptr ? scarf->end_point : boost::get<Point>(seam))).second};
@@ -241,26 +315,30 @@ void plan_wall(
             request.thin->painted = nearest_on(lines.back(), point).second - seam_arc;
         }
     }
-    const PlanResult planned{menu == ContinuousRoute::HalfHeight          ? half_height(request) :
-                             menu == ContinuousRoute::HalfHeightHalfLoops ? half_height_half_loops(request) :
-                             menu == ContinuousRoute::OneCrossing         ? one_crossing(request) :
-                                                                            half_loops(request)};
+    // STEP-38: an offset of 0 refuses a wall only where the plan would put something at it. Half height reads
+    // no offset.
+    if (menu != ContinuousRoute::HalfHeight && !(request.offset > 0.) && uses_offset(request)) {
+        result.reasons.insert(Reason::NoOffset);
+        return;
+    }
+    const PlanResult planned{plan_of(menu, request)};
     if (!planned.plan) {
         result.reasons.insert(Reason::NoRoom); // the walls of two loops or more are taken
+        add_no_room(request, menu, offset, result);
         return;
     }
-    // STEP-17: Strict leaves a wall that cannot meet it, the default keeps it and counts a line-up. Half
-    // height cannot meet it on a wall with infill: there the route is kept and counted instead.
+    // STEP-17: the default counts a line-up. Strict that is not met is counted too and the route is kept
+    // (STEP-38: a selected feature does not switch itself off).
     const bool strict{config.continuous_route_protection.value == RouteProtection::Strict};
     const bool strict_unmet{strict && most_joined_loops(*planned.plan, request) >= lines.size()};
-    if (strict_unmet && menu != ContinuousRoute::HalfHeight) {
-        result.reasons.insert(Reason::StrictNotMet);
-        return;
-    }
     Refusal refusal{Refusal::None};
     const std::optional<Built> built{build(lines, *planned.plan, shape, seam_arc, &refusal)};
     if (!built) {
         result.reasons.insert(refusal == Refusal::NoRoom ? Reason::NoRoom : Reason::Corner); // D18
+        if (refusal == Refusal::NoRoom) {
+            result.no_room_thin = result.no_room_thin || wall.two_externals;
+            result.no_room_ramp = result.no_room_ramp || (halves && shape.ramp > MinRampLength);
+        }
         return;
     }
     std::vector<Limit> limits;
@@ -268,15 +346,11 @@ void plan_wall(
     Route route{wall.loops, nullptr, std::move(path), 0., built->tightest_bend};
     route.steepest_rise = built->steepest_rise * layer.height;
     route.limits = std::move(limits);
-    // D24. One instance too close to something: the wall is normal at all of them.
+    // D24. What stands too close at any instance is warned about; the route stays (STEP-38).
     if (halves) {
         const OwnRoute own{layer.object(), &layer, {wall.loops.begin(), wall.loops.end()}, std::move(fills.entities)};
-        const double flat{flat_of(region, *lowered)};
-        if (!(flat > 0.) ||
-            !lowered->material.stays_clear(lowered_segments(route.path, layer.print_z), own, flat)) {
-            result.reasons.insert(Reason::NearbyMaterial);
-            return;
-        }
+        result.too_close.add(lowered->material.too_close(
+            lowered_segments(route.path, layer.print_z), own, flat_of(region, *lowered)));
     }
     const auto first{std::find_if(island.entities.begin(), island.entities.end(), [&wall](const ExtrusionEntity *entity) {
         return std::find(wall.loops.begin(), wall.loops.end(), entity) != wall.loops.end();
@@ -290,8 +364,8 @@ void plan_wall(
     result.lined_up = result.lined_up || (!strict && most_joined_pairs(*planned.plan, request) + 1 >= lines.size());
     result.strict_unmet = result.strict_unmet || strict_unmet;
     // Warned only (STEP-37): no setting is changed.
-    result.hole_join = result.hole_join ||
-        (menu == ContinuousRoute::HalfHeight && hole_join_asked_elsewhere(request));
+    result.hole_join = result.hole_join || (menu == ContinuousRoute::HalfHeight &&
+        (hole_join_asked_elsewhere(request) || rotating_asks_elsewhere(request, config)));
 }
 
 // The island which holds all loops of the wall, and its region; nothing if they are in several.
@@ -451,6 +525,16 @@ void Planner::init(
 
         Report &report{m_reports[object]};
         for (std::size_t i = 1; i < results.size(); ++i) {
+            // The lengths of the warning are those of the first layer without room.
+            if (results[i].reasons.count(Reason::NoRoom) > 0 && report.normal.count(Reason::NoRoom) == 0)
+                report.no_room = results[i].no_room;
+            report.no_room_thin = report.no_room_thin || results[i].no_room_thin;
+            report.no_room_ramp = report.no_room_ramp || results[i].no_room_ramp;
+            if (results[i].too_close.materials != 0) {
+                if (report.too_close_layers++ == 0)
+                    report.too_close_z = layers[i]->print_z;
+                report.too_close.add(results[i].too_close);
+            }
             for (const Reason reason : results[i].reasons)
                 ++report.normal.try_emplace(reason, 0, layers[i]->print_z).first->second.first;
             if (results[i].lined_up)
