@@ -539,11 +539,13 @@ void PrintObject::slice()
     m_typed_slices = false;
     this->clear_layers();
     m_layers = new_layers(this, generate_object_layers(m_slicing_params, layer_height_profile));
-    // External perimeter resolution: decide the number of stacked external passes k of every layer.
+    // External perimeter resolution: decide the number of stacked external passes k of every layer. The number asked
+    // for is the layer's own: a height range can set it.
     // k stays 1 where the sub-slices cannot be produced or consumed: the first object layer, spiral vase, multi-material / fuzzy skin painted
     // objects, interlocking, virtual extruders, multi-extruder prints (a level cannot host a tool change) and the classic perimeter generator.
     // TODO: layers whose regions end up with PerimeterRegions are only known in Layer::make_perimeters(), where the sub-passes are skipped.
-    if (const int requested = m_config.external_perimeter_sublayers.value; requested > 1 && ! m_layers.empty() &&
+    const auto requested = [](const Layer &layer) { return layer.object_config().external_perimeter_sublayers.value; };
+    if (std::any_of(m_layers.begin(), m_layers.end(), [&requested](const Layer *layer) { return requested(*layer) > 1; }) &&
         m_config.perimeter_generator.value == PerimeterGeneratorType::Arachne &&
         ! m_print->config().spiral_vase.value && ! this->is_mm_painted() && ! this->is_fuzzy_skin_painted() &&
         ! m_config.interlocking_beam.value && m_print->virtual_extruders().empty() &&
@@ -558,7 +560,7 @@ void PrintObject::slice()
         if (min_lh == std::numeric_limits<double>::max())
             min_lh = 0.07;
         for (size_t i = 1; i < m_layers.size(); ++ i)
-            m_layers[i]->m_external_resolution = uint8_t(external_resolution_factor(m_layers[i]->height, min_lh, requested));
+            m_layers[i]->m_external_resolution = uint8_t(external_resolution_factor(m_layers[i]->height, min_lh, requested(*m_layers[i])));
     }
     this->slice_volumes();
     m_print->throw_if_canceled();

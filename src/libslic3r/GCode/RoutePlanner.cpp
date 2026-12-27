@@ -1508,7 +1508,7 @@ LayerResult plan_layer(
                 result.findings[choice.route != ContinuousRoute::Off ? choice.route : other->route].covered = true;
             if (choice.route == ContinuousRoute::Off)
                 continue;
-            const std::vector<Reason> refusals{setting_refusals(choice, layer_region->region(), object)};
+            const std::vector<Reason> refusals{setting_refusals(choice, layer_region->region(), layer.object_config())};
             if (refusals.empty())
                 islands.push_back({lines, layer_region, choice});
             else

@@ -5,6 +5,7 @@
 #include <catch2/generators/catch_generators.hpp>
 
 #include <algorithm>
+#include <functional>
 #include <map>
 #include <memory>
 #include <set>
@@ -74,8 +75,7 @@ const std::vector<std::string> fork_object_keys{
 const std::set<std::string> pending_keys{
     "staggered_inner_seams_mode", "internal_seam_offset", "internal_seam_offset_holes",
     "seam_rotation_define_by", "seam_rotation_count", "seam_rotation_step", "seam_rotation_start",
-    "seam_rotation_order", "seam_rotation_drift", "seam_rotation_hole_offset", "seam_rotation_sublayers",
-    "external_perimeter_sublayers"};
+    "seam_rotation_order", "seam_rotation_drift", "seam_rotation_hole_offset", "seam_rotation_sublayers"};
 
 bool contains(const std::vector<std::string> &keys, const std::string &key)
 {
@@ -513,13 +513,14 @@ Items with(const Items &base, const Items &more)
     return out;
 }
 
-// The G-code of each print height.
+// The G-code of each print height, without the statistics at its end.
 std::map<double, std::string> layers_of(const std::string &gcode)
 {
     std::map<double, std::string> layers;
     std::istringstream in{gcode};
     double z{0.};
-    for (std::string line; std::getline(in, line) && line.rfind("; prusaslicer_config = begin", 0) != 0;) {
+    for (std::string line; std::getline(in, line) && line.rfind("; objects_info", 0) != 0 &&
+         line.rfind("; prusaslicer_config = begin", 0) != 0;) {
         if (line.rfind(";Z:", 0) == 0)
             z = std::stod(line.substr(3));
         if (z > 0.)
@@ -716,4 +717,204 @@ TEST_CASE("Range settings: a setting added to a height range starts with the obj
     CHECK(range_start_value("perimeters", object, print)->getInt() == 5);
     // The object has none of its own: the print's.
     CHECK(range_start_value("top_solid_layers", object, print)->getInt() == print.opt_int("top_solid_layers"));
+}
+
+namespace {
+
+// Relative E: what is extruded inside a height range would else change every E value above it.
+const Items sublayer_print{{"layer_height", "0.2"}, {"first_layer_height", "0.2"}, {"perimeters", "3"},
+    {"perimeter_generator", "arachne"}, {"skirts", "0"}, {"cooling", "0"}, {"use_relative_e_distances", "1"}};
+
+// Every layer prints its external perimeter in the number of passes `expected` gives for its middle.
+void check_passes(const PrintObject &object, const std::function<unsigned(double)> &expected)
+{
+    for (const Layer *layer : object.layers()) {
+        if (layer == object.layers().front())
+            continue;
+        INFO(layer->slice_z);
+        const unsigned passes{expected(layer->slice_z)};
+        CHECK(layer->external_resolution() == passes);
+        for (const LayerRegion *region : layer->regions())
+            CHECK(region->external_sub_passes().size() == (passes > 1 ? passes - 1 : 0));
+    }
+}
+
+std::map<double, std::string> sublayer_layers(const Items &items)
+{
+    auto sliced = place(make_cube(20., 20., 6.), items);
+    return layers_of(Test::gcode(sliced->print));
+}
+
+// The layers with a print height in (from, to] are those of `expected`.
+void check_same_layers(const std::map<double, std::string> &layers, const std::map<double, std::string> &expected,
+                       const double from, const double to)
+{
+    size_t count{0};
+    for (const auto &[z, text] : layers)
+        if (z > from + 1e-3 && z < to + 1e-3) {
+            INFO(z);
+            ++count;
+            const auto other{expected.find(z)};
+            REQUIRE(other != expected.end());
+            CHECK(text == other->second);
+        }
+    CHECK(count > 3);
+}
+
+} // namespace
+
+TEST_CASE("Range settings: external perimeter sub-layers in a height range only", "[RangeSettings]")
+{
+    auto sliced = place(make_cube(20., 20., 6.), sublayer_print);
+    set_range(*sliced, 2., 4., {{"external_perimeter_sublayers", "2"}});
+    sliced->apply();
+    const auto ranged{layers_of(Test::gcode(sliced->print))};
+    check_passes(sliced->print_object(), [](const double z) { return z > 2. && z < 4. ? 2u : 1u; });
+
+    // Outside the range as without it, inside as with sub-layers everywhere. The layer at a border starts where
+    // the layer below ended, which differs.
+    const auto plain{sublayer_layers(sublayer_print)};
+    const auto all{sublayer_layers(with(sublayer_print, {{"external_perimeter_sublayers", "2"}}))};
+    check_same_layers(ranged, plain, 0., 2.);
+    check_same_layers(ranged, plain, 4.2, 6.);
+    check_same_layers(ranged, all, 2.2, 4.);
+}
+
+TEST_CASE("Range settings: a height range switches external perimeter sub-layers off", "[RangeSettings]")
+{
+    auto sliced = place(make_cube(20., 20., 6.), with(sublayer_print, {{"external_perimeter_sublayers", "2"}}));
+    set_range(*sliced, 2., 4., {{"external_perimeter_sublayers", "1"}});
+    sliced->apply();
+    sliced->print.process();
+    check_passes(sliced->print_object(), [](const double z) { return z > 2. && z < 4. ? 1u : 2u; });
+}
+
+TEST_CASE("Range settings: a height range with the inherited sub-layers changes no G-code", "[RangeSettings]")
+{
+    const Items print{with(sublayer_print, {{"external_perimeter_sublayers", "2"}})};
+    auto plain = place(make_cube(20., 20., 6.), print);
+    auto ranged = place(make_cube(20., 20., 6.), print);
+    set_range(*ranged, 2., 4., {{"external_perimeter_sublayers", "2"}});
+    ranged->apply();
+    CHECK(moves_of(Test::gcode(plain->print)) == moves_of(Test::gcode(ranged->print)));
+}
+
+TEST_CASE("Range settings: a changed number of sub-layers of a height range slices its object again",
+          "[RangeSettings]")
+{
+    auto sliced = place(make_cube(20., 20., 6.), sublayer_print);
+    set_range(*sliced, 2., 4., {{"external_perimeter_sublayers", "1"}});
+    sliced->apply();
+    sliced->print.process();
+    ModelConfig &range{sliced->object().layer_config_ranges[{2., 4.}]};
+    const auto redone = [&sliced]() {
+        CHECK_FALSE(sliced->print_object().is_step_done(posSlice));
+        sliced->print.process();
+    };
+
+    range.set_deserialize_strict("external_perimeter_sublayers", "2");
+    CHECK(sliced->apply() == PrintBase::APPLY_STATUS_INVALIDATED);
+    redone();
+    check_passes(sliced->print_object(), [](const double z) { return z > 2. && z < 4. ? 2u : 1u; });
+
+    CHECK(sliced->apply() == PrintBase::APPLY_STATUS_UNCHANGED);
+
+    range.erase("external_perimeter_sublayers");
+    CHECK(sliced->apply() == PrintBase::APPLY_STATUS_INVALIDATED);
+    redone();
+    check_passes(sliced->print_object(), [](const double) { return 1u; });
+}
+
+TEST_CASE("Range settings: sub-layers of a height range follow the minimum layer height and the perimeter extruder",
+          "[RangeSettings]")
+{
+    const std::string key = GENERATE("min_layer_height", "perimeter_extruder");
+    const bool asked = GENERATE(false, true);
+    CAPTURE(key, asked);
+    auto sliced = place(make_cube(20., 20., 6.), with(sublayer_print, {{"nozzle_diameter", "0.4,0.4"}}));
+    set_range(*sliced, 2., 4., {{"external_perimeter_sublayers", asked ? "2" : "1"}});
+    sliced->apply();
+    sliced->print.process();
+
+    sliced->config.set_deserialize_strict(key, key == "min_layer_height" ? "0.15,0.15" : "2");
+    sliced->apply();
+    // The number of passes depends on it; without sub-layers the slices stay.
+    CHECK(sliced->print_object().is_step_done(posSlice) == !asked);
+}
+
+TEST_CASE("Range settings: sub-layers asked by a height range are refused as those of the print", "[RangeSettings]")
+{
+    const std::string cause = GENERATE("classic", "spiral vase", "two extruders", "above the object", "none");
+    CAPTURE(cause);
+    Items items{sublayer_print};
+    if (cause == "classic" || cause == "above the object")
+        items.emplace_back("perimeter_generator", "classic");
+    if (cause == "spiral vase")
+        items = with(items, {{"spiral_vase", "1"}, {"perimeters", "1"}, {"top_solid_layers", "0"},
+                             {"fill_density", "0"}});
+    if (cause == "two extruders")
+        items = with(items, {{"nozzle_diameter", "0.4,0.4"}, {"infill_extruder", "2"}});
+    auto sliced = place(make_cube(20., 20., 6.), items);
+    if (cause == "above the object")
+        set_range(*sliced, 6., 9., {{"external_perimeter_sublayers", "2"}});
+    else
+        set_range(*sliced, 2., 4., {{"external_perimeter_sublayers", "2"}});
+    sliced->apply();
+    const std::string error{sliced->print.validate()};
+    INFO(error);
+    if (cause == "none" || cause == "above the object")
+        CHECK(error.empty());
+    else
+        CHECK(Test::contains(error, "External perimeter sub-layers"));
+}
+
+TEST_CASE("Range settings: an external perimeter printed in fewer passes than asked is warned about",
+          "[RangeSettings]")
+{
+    SECTION("the layers are too thin, asked by a height range") {
+        // Half of 0.1 mm is below the minimum layer height of 0.07 mm.
+        auto sliced = place(make_cube(20., 20., 6.), with(sublayer_print, {{"layer_height", "0.1"}}));
+        set_range(*sliced, 2., 4., {{"external_perimeter_sublayers", "2"}});
+        sliced->apply();
+        const std::vector<std::string> warnings{export_warnings(sliced->print)};
+        REQUIRE(warnings.size() == 1);
+        INFO(warnings.front());
+        CHECK(Test::contains(warnings.front(), "External perimeter sub-layers"));
+        CHECK(Test::contains(warnings.front(), sliced->object().name + "\n"));
+        CHECK(Test::contains(warnings.front(), "on 20 layer(s), first at height 2.10 mm"));
+        // Nothing was switched off.
+        CHECK(sliced->print_object().config_at(3.).external_perimeter_sublayers.value == 2);
+    }
+    SECTION("fewer passes than asked, the layers being thick enough for some") {
+        auto sliced = place(make_cube(20., 20., 6.), with(sublayer_print, {{"external_perimeter_sublayers", "3"}}));
+        const std::vector<std::string> warnings{export_warnings(sliced->print)};
+        REQUIRE(warnings.size() == 1);
+        // Every layer above the first: the first is never split.
+        CHECK(Test::contains(warnings.front(), "on 29 layer(s), first at height 0.40 mm"));
+    }
+    SECTION("walls of regions which share them") {
+        auto sliced = place(make_cube(20., 20., 6.), sublayer_print);
+        set_range(*sliced, 2., 4., {{"external_perimeter_sublayers", "2"}});
+        // Half of the cube with fuzzy skin: its walls are made together with those of the other half.
+        ModelVolume *modifier{sliced->object().add_volume(TriangleMesh{make_cube(10., 20., 6.)})};
+        modifier->set_type(ModelVolumeType::PARAMETER_MODIFIER);
+        modifier->translate(Vec3d{-5., 0., 0.});
+        modifier->config.set_deserialize_strict("fuzzy_skin", "external");
+        sliced->apply();
+        const std::vector<std::string> warnings{export_warnings(sliced->print)};
+        REQUIRE(warnings.size() == 1);
+        INFO(warnings.front());
+        CHECK(Test::contains(warnings.front(), "External perimeter sub-layers"));
+        CHECK(Test::contains(warnings.front(), "on 10 layer(s), first at height 2.20 mm"));
+    }
+    SECTION("asked and printed") {
+        auto sliced = place(make_cube(20., 20., 6.), with(sublayer_print, {{"external_perimeter_sublayers", "2"}}));
+        CHECK(export_warnings(sliced->print).empty());
+    }
+    SECTION("asked for no external perimeter") {
+        auto sliced = place(make_cube(20., 20., 6.), with(sublayer_print,
+            {{"external_perimeter_sublayers", "3"}, {"perimeters", "0"}, {"top_solid_layers", "0"},
+             {"bottom_solid_layers", "0"}}));
+        CHECK(export_warnings(sliced->print).empty());
+    }
 }

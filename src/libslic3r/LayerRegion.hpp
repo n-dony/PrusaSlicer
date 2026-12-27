@@ -118,6 +118,7 @@ public:
     // Lower passes 0..k-2 of the external perimeters (flat: loops of all islands, in the order of the islands' external slots).
     // The top pass k-1 replaces the normal external perimeters inside m_perimeters. Empty if k == 1 or all islands fell back.
     [[nodiscard]] const std::vector<ExtrusionEntityCollection>& external_sub_passes() const { return m_external_sub_passes; }
+    [[nodiscard]] bool external_sub_passes_missed() const { return m_external_sub_passes_missed; }
 
     // ordered collection of extrusion paths to fill surfaces
     // (this collection contains only ExtrusionEntityCollection objects)
@@ -244,6 +245,9 @@ private:
     std::vector<ExPolygons>     m_sub_slices;
     // Lower passes 0..k-2 of the external perimeters, produced by make_perimeters().
     std::vector<ExtrusionEntityCollection> m_external_sub_passes;
+    // An external perimeter made by this region stays in one pass though its layer has several: the walls of
+    // several regions made together, or an island whose passes do not correspond.
+    bool                                   m_external_sub_passes_missed{false};
 
     // Generate the high-definition external perimeters of the islands of this region (k > 1) and replace the normal ones.
     void    make_external_sub_passes(

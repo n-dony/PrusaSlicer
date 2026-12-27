@@ -914,7 +914,8 @@ bool PrintObject::invalidate_state_by_config_options(
             || opt_key == "thin_walls"
             || opt_key == "thick_bridges") {
             // The per-layer external resolution factor depends on the minimum layer height of the perimeter extruder.
-            if (opt_key == "perimeter_extruder" && m_config.external_perimeter_sublayers.value > 1)
+            if (opt_key == "perimeter_extruder" &&
+                this->any_config([](const PrintObjectConfig &config) { return config.external_perimeter_sublayers.value > 1; }))
                 steps.emplace_back(posSlice);
             steps.emplace_back(posPerimeters);
             steps.emplace_back(posSupportMaterial);

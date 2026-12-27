@@ -4612,7 +4612,8 @@ void PrintConfigDef::init_fff_params()
     def->category = L("Layers and Perimeters");
     def->tooltip = L("Print the external perimeter in N thinner sub-layers per layer (each layer_height/N, sliced at its own height) "
                      "while internal perimeters and infill keep the full layer height. Gives a fine outer surface on a thick-layer print. "
-                     "Arachne perimeters only. N is reduced where layer_height/N would fall below the extruder's minimum layer height. 1 = off.");
+                     "Arachne perimeters only. N is reduced where layer_height/N would fall below the extruder's minimum layer height; "
+                     "the first layer is never split. 1 = off.");
     def->sidetext = L("per layer");
     def->min = 1;
     def->max = 8;
@@ -7637,6 +7638,9 @@ const std::vector<std::string>& height_range_object_keys()
     static const std::vector<std::string> keys{
         // PerimeterGenerator (through LayerRegion::make_perimeters()) and Layer::make_fills().
         "two_pass_bridge_scope",
+        // PrintObject::slice(), which gives each layer its number of passes. What must know it of a whole object
+        // asks every height (PrintObject::any_config()), the routes ask their layer.
+        "external_perimeter_sublayers",
         // GCodeGenerator, which hands it to the cooling buffer with each layer.
         "combined_layers_cooling",
     };

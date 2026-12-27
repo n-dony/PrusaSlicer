@@ -223,7 +223,7 @@ void follow_single_nozzle(DynamicPrintConfig &config, const std::size_t extruder
         std::fill(flats->values.begin(), flats->values.end(), double(flats->values[extruder]));
 }
 
-std::vector<Reason> setting_refusals(const WallChoice &choice, const PrintRegion &holder, const PrintObject &object)
+std::vector<Reason> setting_refusals(const WallChoice &choice, const PrintRegion &holder, const PrintObjectConfig &config)
 {
     std::vector<Reason> reasons;
     if (link_is_bad(choice) || percent_is_bad(choice.overlap_percent) || ramp_is_bad(choice) ||
@@ -238,7 +238,7 @@ std::vector<Reason> setting_refusals(const WallChoice &choice, const PrintRegion
         of_holder.second_internal_perimeter_every_layers.value > 1 ||
         of_holder.automatic_internal_perimeters_combination.value)
         reasons.push_back(Reason::Combined);
-    if (object.config().external_perimeter_sublayers.value > 1)
+    if (config.external_perimeter_sublayers.value > 1)
         reasons.push_back(Reason::SubLayers);
     return reasons;
 }

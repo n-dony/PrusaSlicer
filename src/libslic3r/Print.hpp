@@ -371,6 +371,16 @@ public:
     // height range there overrides (height_range_object_keys()). Below the object, where the raft is, the
     // object's own. A height on a border belongs to the range above, as for the region settings.
     const PrintObjectConfig&    config_at(double object_z) const;
+    // Whether the object settings of some height of the object fulfil `condition`. For what must be known of
+    // the whole object before it has layers.
+    template<class Condition> bool any_config(Condition &&condition) const {
+        if (m_range_configs.empty())
+            return condition(m_config);
+        return std::any_of(m_range_configs.begin(), m_range_configs.end(), [this, &condition](const RangeConfig &range) {
+            // A range which begins above the object holds nowhere.
+            return range.z_range.first < unscaled<double>(this->height()) && condition(range.config);
+        });
+    }
 
     bool                        has_support()           const { return m_config.support_material || m_config.support_material_enforce_layers > 0; }
     bool                        has_raft()              const { return m_config.raft_layers > 0; }

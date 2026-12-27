@@ -53,6 +53,44 @@ bool misses_a_bridge_pass(const Layer &layer)
     return false;
 }
 
+// An external perimeter: the loop or the open line of the outermost wall.
+bool has_external_perimeter(const ExtrusionEntity &entity)
+{
+    const auto outermost = [](const ExtrusionPaths &paths) {
+        return !paths.empty() && paths.front().attributes().perimeter_index == std::optional<uint16_t>{0};
+    };
+    if (const auto *collection = dynamic_cast<const ExtrusionEntityCollection *>(&entity))
+        return std::any_of(collection->entities.begin(), collection->entities.end(),
+            [](const ExtrusionEntity *child) { return has_external_perimeter(*child); });
+    if (const auto *loop = dynamic_cast<const ExtrusionLoop *>(&entity))
+        return outermost(loop->paths);
+    const auto *multi_path = dynamic_cast<const ExtrusionMultiPath *>(&entity);
+    return multi_path != nullptr && outermost(multi_path->paths);
+}
+
+// 'External perimeter sub-layers' of this layer asks for more passes of an external perimeter than it has.
+bool misses_an_external_pass(const Layer &layer)
+{
+    const int asked{layer.object_config().external_perimeter_sublayers.value};
+    if (asked <= 1)
+        return false;
+    const bool fewer{int(layer.external_resolution()) < asked};
+    return std::any_of(layer.regions().begin(), layer.regions().end(), [fewer](const LayerRegion *region) {
+        return region->external_sub_passes_missed() || (fewer && has_external_perimeter(region->perimeters()));
+    });
+}
+
+// The layers of the object, from `first_index` on, on which `misses` holds, and the height of the lowest.
+template<class Misses> std::pair<size_t, double> count_layers(const PrintObject &object, const size_t first_index,
+                                                             Misses &&misses)
+{
+    std::pair<size_t, double> result{0, 0.};
+    for (size_t i = first_index; i < object.layers().size(); ++i)
+        if (const Layer &layer{*object.layers()[i]}; misses(layer) && result.first++ == 0)
+            result.second = layer.print_z;
+    return result;
+}
+
 // Copies of an object with other rotations have the same text.
 void add(std::vector<std::string> &result, const PrintObject &object, const std::string &text)
 {
@@ -80,19 +118,21 @@ std::vector<std::string> settings_warnings(const Print &print,
                                                      "group, asks for it at that height."),
                                                 heights.size(), Slic3r::format("%1$.2f", *heights.begin())));
     }
-    for (const PrintObject *object : print.objects()) {
-        size_t layers{0};
-        double first{0.};
-        for (const Layer *layer : object->layers())
-            if (misses_a_bridge_pass(*layer) && layers++ == 0)
-                first = layer->print_z;
-        if (layers == 0)
-            continue;
-        add(result, *object, Slic3r::format(_u8L("Two-pass bridges: a bridge is printed in one pass on %1% layer(s), "
-                                                 "first at height %2% mm. Half the layer height is below the minimum "
-                                                 "layer height there, or the bridge of this layer cannot be split."),
-                                            layers, Slic3r::format("%1$.2f", first)));
-    }
+    for (const PrintObject *object : print.objects())
+        if (const auto [layers, first]{count_layers(*object, 0, misses_a_bridge_pass)}; layers > 0)
+            add(result, *object, Slic3r::format(_u8L("Two-pass bridges: a bridge is printed in one pass on %1% layer(s), "
+                                                     "first at height %2% mm. Half the layer height is below the minimum "
+                                                     "layer height there, or the bridge of this layer cannot be split."),
+                                                layers, Slic3r::format("%1$.2f", first)));
+    // The first layer of an object is never split: from the second on.
+    for (const PrintObject *object : print.objects())
+        if (const auto [layers, first]{count_layers(*object, 1, misses_an_external_pass)}; layers > 0)
+            add(result, *object, Slic3r::format(_u8L("External perimeter sub-layers: the external perimeter is printed "
+                                                     "in fewer passes than asked on %1% layer(s), first at height "
+                                                     "%2% mm. The layer is too thin for them there, or its wall cannot "
+                                                     "be split: painting, interlocking, a virtual extruder, or walls of "
+                                                     "several regions made together."),
+                                                layers, Slic3r::format("%1$.2f", first)));
     return result;
 }
 

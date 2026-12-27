@@ -284,6 +284,7 @@ void LayerRegion::make_perimeters(
     m_perimeters.clear();
     m_thin_fills.clear();
     m_external_sub_passes.clear();
+    m_external_sub_passes_missed = false;
 
     perimeter_and_gapfill_ranges.reserve(perimeter_and_gapfill_ranges.size() + slices.size());
     // There may be more expolygons produced per slice, thus this reserve is conservative.
@@ -362,8 +363,12 @@ void LayerRegion::make_perimeters(
         this->layer()->object()->config().perimeter_generator.value == PerimeterGeneratorType::Arachne) {
         if (&slices == &m_slices && perimeter_regions.empty())
             this->make_external_sub_passes(params, slices, perimeter_and_gapfill_ranges);
-        else
+        else {
             ext_res_stats(this->layer()->object()).fallback_layer_unsupported += slices.size();
+            std::vector<const ExtrusionEntity*> externals;
+            collect_external_entities(m_perimeters, externals);
+            m_external_sub_passes_missed = ! externals.empty();
+        }
     } else if (ext_res_dump_dir() != nullptr && region_config.perimeters > 0)
         ext_res_dump_plain_externals(*this, m_perimeters);
 }
@@ -524,6 +529,7 @@ void LayerRegion::make_external_sub_passes(
             ok = island_nsub[s][j] == 1 && sub_claims[j][size_t(island_sub[s][j])] == 1;
         if (! ok) {
             ++ stats.fallback_mapping;
+            m_external_sub_passes_missed = true;
             BOOST_LOG_TRIVIAL(trace) << "External resolution fallback (mapping): layer " << layer->id() << " print_z " << layer->print_z << " island " << s;
             continue;
         }
@@ -532,6 +538,7 @@ void LayerRegion::make_external_sub_passes(
             ok = m_sub_slices[j][size_t(island_sub[s][j])].holes.size() == surface.expolygon.holes.size();
         if (! ok) {
             ++ stats.fallback_holes;
+            m_external_sub_passes_missed = true;
             BOOST_LOG_TRIVIAL(trace) << "External resolution fallback (holes): layer " << layer->id() << " print_z " << layer->print_z << " island " << s;
             continue;
         }
@@ -565,6 +572,7 @@ void LayerRegion::make_external_sub_passes(
             for (ExtrusionEntity *e : all_fresh)
                 delete e;
             ++ stats.fallback_counts;
+            m_external_sub_passes_missed = true;
             BOOST_LOG_TRIVIAL(trace) << "External resolution fallback (counts): layer " << layer->id() << " print_z " << layer->print_z << " island " << s;
             continue;
         }

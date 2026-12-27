@@ -341,7 +341,7 @@ bool Print::invalidate_state_by_config_options(const ConfigOptionResolver & /* n
             invalidated |= object->invalidate_step(ostep);
     if (min_layer_height_changed)
         for (PrintObject *object : m_objects)
-            if (object->config().external_perimeter_sublayers.value > 1)
+            if (object->any_config([](const PrintObjectConfig &config) { return config.external_perimeter_sublayers.value > 1; }))
                 invalidated |= object->invalidate_step(posSlice);
     return invalidated;
 }
@@ -540,7 +540,7 @@ std::string Print::validate(std::vector<std::string>* warnings) const
             return error;
 
     for (const PrintObject *object : m_objects)
-        if (object->config().external_perimeter_sublayers.value > 1) {
+        if (object->any_config([](const PrintObjectConfig &config) { return config.external_perimeter_sublayers.value > 1; })) {
             if (m_config.spiral_vase)
                 return _u8L("External perimeter sub-layers greater than 1 cannot be used in Spiral Vase mode.");
             if (object->config().perimeter_generator.value != PerimeterGeneratorType::Arachne)

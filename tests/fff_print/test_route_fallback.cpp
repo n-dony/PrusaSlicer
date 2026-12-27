@@ -525,7 +525,7 @@ TEST_CASE("Routes fallback: what the whole object is refused for", "[Routes][Fal
     const auto reasons = [](const Items &items) {
         const auto sliced{process(items, make_cylinder(10., 2.))};
         const PrintRegion &region{object_of(*sliced).printing_region(0)};
-        return setting_refusals(choice_from(region.config()), region, object_of(*sliced));
+        return setting_refusals(choice_from(region.config()), region, object_of(*sliced).config());
     };
     CHECK(reasons({}).empty());
     CHECK(reasons({{"seam_position", "nearest"}}).empty());
@@ -535,6 +535,37 @@ TEST_CASE("Routes fallback: what the whole object is refused for", "[Routes][Fal
     CHECK(reasons({{"external_perimeter_sublayers", "2"}}) == std::vector<Reason>{Reason::SubLayers});
     // Fuzzy skin refuses walls, not the object.
     CHECK(reasons({{"fuzzy_skin", "external"}}).empty());
+}
+
+TEST_CASE("Routes fallback: external sub-layers refuse the layers of the height range which asks for them",
+          "[Routes][Fallback]")
+{
+    for (const bool range_on : {true, false}) {
+        CAPTURE(range_on);
+        // Sub-layers asked by a height range alone, or by the print and switched off by the range.
+        Sliced sliced;
+        sliced.config = config_with(range_on ? Items{} : Items{{"external_perimeter_sublayers", "2"}});
+        sliced.config.set_deserialize_strict("perimeter_generator", "arachne");
+        Test::init_print({make_cylinder(10., 6.)}, sliced.print, sliced.model, sliced.config);
+        ModelConfig &range{sliced.model.objects.front()->layer_config_ranges[{2., 4.}]};
+        range.set_deserialize_strict("layer_height", "0.2");
+        range.set_deserialize_strict("external_perimeter_sublayers", range_on ? "2" : "1");
+        sliced.print.apply(sliced.model, sliced.config);
+        sliced.print.process();
+
+        const Planned planned{sliced.print};
+        const std::set<std::size_t> routed{routed_layers(sliced, planned.planner)};
+        std::size_t inside{0};
+        for (std::size_t i = 1; i < object_of(sliced).layers().size(); ++i) {
+            const Layer &layer{*object_of(sliced).layers()[i]};
+            const bool in_range{layer.slice_z > 2. && layer.slice_z < 4.};
+            inside += in_range;
+            INFO(layer.slice_z);
+            CHECK(routed.count(i) == (in_range == range_on ? 0 : 1));
+        }
+        CHECK(layers_with(sliced, planned.planner, Reason::SubLayers) ==
+              (range_on ? inside : object_of(sliced).layers().size() - 1 - inside));
+    }
 }
 
 TEST_CASE("Routes fallback: a move limit below 0 in a height range stops slicing and refuses its walls",
@@ -560,7 +591,7 @@ TEST_CASE("Routes fallback: a move limit below 0 in a height range stops slicing
             const PrintObject &object{object_of(sliced)};
             std::size_t refused{0};
             for (const PrintRegion &region : object.all_regions())
-                refused += setting_refusals(choice_from(region.config()), region, object) ==
+                refused += setting_refusals(choice_from(region.config()), region, object.config()) ==
                     std::vector<Reason>{Reason::BadValue};
             CHECK(refused == (value == "-1" ? 1 : 0));
         }
@@ -588,7 +619,7 @@ TEST_CASE("Routes fallback: a largest overhang outside its limits in a height ra
         const PrintObject &object{object_of(sliced)};
         std::size_t refused{0};
         for (const PrintRegion &region : object.all_regions())
-            refused += setting_refusals(choice_from(region.config()), region, object) ==
+            refused += setting_refusals(choice_from(region.config()), region, object.config()) ==
                 std::vector<Reason>{Reason::BadValue};
         CHECK(refused == (bad ? 1 : 0));
     }

@@ -13,6 +13,7 @@ class DynamicPrintConfig;
 class Layer;
 class Print;
 class PrintObject;
+class PrintObjectConfig;
 class PrintRegion;
 } // namespace Slic3r
 
@@ -32,8 +33,8 @@ enum class Reason {
 };
 
 // Why an island of perimeters which takes `choice` is printed normally, whatever its walls are; empty: it is
-// not. `holder` is the region which holds its perimeters.
-std::vector<Reason> setting_refusals(const WallChoice &choice, const PrintRegion &holder, const PrintObject &object);
+// not. `holder` is the region which holds its perimeters, `config` the object settings of its layer.
+std::vector<Reason> setting_refusals(const WallChoice &choice, const PrintRegion &holder, const PrintObjectConfig &config);
 
 // The reason counted for a wall that find_walls() or find_thin_walls() refused; nothing: not reported.
 // `externals` are those of the refused wall: fuzzy skin on one of them is named instead of NotNested,
