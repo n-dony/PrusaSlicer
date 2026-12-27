@@ -1307,9 +1307,9 @@ TEST_CASE("A half_height path of a thin wall goes onto the hole's line once and 
         double swept{0.};
         for (auto sample{std::next(on_hole)}; sample < built->samples.end(); ++sample)
             swept += (sample->point - std::prev(sample)->point).norm();
-        // A lap, half of the link onto it, and half of the narrowed bead behind the lap, which stops where 5 % of a line
-        // are left, 1.3 mm short of its full length (audit 2026-12-27-049).
-        CHECK(swept == Approx(loops.front().arc.back() + request.shape.link / 2. - 1.3).margin(0.3));
+        // A lap, half of the link onto it, and half of the narrowed bead behind the lap, which stops where the narrowing
+        // bead would have 1 % of a line left, 0.65 mm short of its full length (audits 2026-12-27-049 and -051).
+        CHECK(swept == Approx(loops.front().arc.back() + request.shape.link / 2. - 0.65).margin(0.3));
 
         // It ends with the narrowed bead, beside the lap, towards the hole's face (the smaller circle), but no more
         // than 0.1 mm from the middle of the line.

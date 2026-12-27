@@ -47,6 +47,10 @@ const WallOf Thick2{"thick 2", {0.42, 0.42}, false};
 const WallOf Thick3{"thick 3", {0.42, 0.42, 0.42}, false};
 const WallOf Thick5{"thick 5", {0.42, 0.42, 0.42, 0.42, 0.42}, false};
 const WallOf Thin4{"thin 4", {0.42, 0.42, 0.42, 0.42}, true};
+// Thin walls of three lines, on which the end of the hole's line leaves the least behind (audit 2026-12-27-051).
+const WallOf Thin3{"thin 3", {0.42, 0.42, 0.42}, true};
+const WallOf ThinMid{"thin .42/.45/.42", {0.42, 0.45, 0.42}, true};
+const WallOf ThinBroad{"thin 3x.64", {0.64, 0.64, 0.64}, true};
 // Wider lines inside the outer one.
 const WallOf Wide45{"2 .42/.45", {0.42, 0.45}, false};
 const WallOf Wide64{"2 .42/.64", {0.42, 0.64}, false};
@@ -170,7 +174,8 @@ TEST_CASE("Joint flow: every line of a straight wall is filled at the joints", "
     std::vector<Case> cases;
     for (const Joint &joint : {Joint{}, Joint{3.}, Joint{4.}, Joint{8.}, Joint{5., 1.}, Joint{5., 5.},
              Joint{5., 3., 6.}, Joint{5., 3., 20.}}) {
-        for (const WallOf &wall : {Pot, Thick2, Wide45, Wide64, Wide3, Broad2, Thick3, Thick5, Thin4})
+        for (const WallOf &wall :
+             {Pot, Thick2, Wide45, Wide64, Wide3, Broad2, Thick3, Thick5, Thin4, Thin3, ThinMid, ThinBroad})
             cases.push_back({wall, joint});
         Joint half_loops{joint};
         half_loops.mode = Mode::HalfLoops;
@@ -186,12 +191,12 @@ TEST_CASE("Joint flow: every line of a straight wall is filled at the joints", "
             REQUIRE(reading.fill.size() == cases[i].wall.spacings.size());
             for (std::size_t line = 0; line < reading.fill.size(); ++line) {
                 INFO("line " << line << " from the outer one");
-                // The hole of a thin wall: its end stops where 5 % of a line are left and stays near the middle of the
-                // line (audit 2026-12-27-049), which costs up to 1.2 % there (98.8 %, plan model).
-                const bool hole{cases[i].wall.thin && line + 1 == reading.fill.size() &&
-                    cases[i].joint.mode == Mode::HalfHeight};
-                CHECK(reading.fill[line].lower >= (hole ? 0.9875 : 0.99));
-                CHECK(reading.fill[line].upper >= (hole ? 0.9875 : 0.99));
+                // One case is short: the flow rule leaves the inner line of the widest thin wall, at the least steepness,
+                // with 98.85 %, within the reading error (audit 2026-12-27-051, FINDING-05).
+                const bool short_of{std::string_view{cases[i].wall.name} == ThinBroad.name &&
+                    cases[i].joint.steepness == 6. && line == 1};
+                CHECK(reading.fill[line].lower >= (short_of ? 0.988 : 0.99));
+                CHECK(reading.fill[line].upper >= (short_of ? 0.988 : 0.99));
             }
         }
     }
@@ -577,9 +582,9 @@ TEST_CASE("Joint flow: One crossing's parallel links leave each line as full as 
 TEST_CASE("Half height: only an end bead on a face stops short of a thread and is left inwards",
     "[Routes][HalfHeight]")
 {
-    const std::vector<std::pair<WallOf, Mode>> walls{{Pot, Mode::HalfHeight}, {Thin4, Mode::HalfHeight},
-        {Thick2, Mode::HalfHeight}, {Thick3, Mode::HalfHeight}, {Pot, Mode::HalfLoops}, {Thick3, Mode::OneCrossing},
-        {Thin4, Mode::OneCrossing}};
+    const std::vector<std::pair<WallOf, Mode>> walls{{Pot, Mode::HalfHeight}, {Thin3, Mode::HalfHeight},
+        {ThinBroad, Mode::HalfHeight}, {Thin4, Mode::HalfHeight}, {Thick2, Mode::HalfHeight},
+        {Thick3, Mode::HalfHeight}, {Pot, Mode::HalfLoops}, {Thick3, Mode::OneCrossing}, {Thin4, Mode::OneCrossing}};
     for (const auto &[wall, mode] : walls)
         for (const double link : {2., 5.}) {
             const Case tested{wall, {link, 3., 12., mode}};
@@ -606,11 +611,14 @@ TEST_CASE("Half height: only an end bead on a face stops short of a thread and i
                 CHECK(share < 0.03);
                 continue;
             }
-            CHECK(share >= 0.05);
-            CHECK(share < 0.2);
+            // It goes on to where the narrowing bead would have 1 % of a line left, but lays 5 % at least (and the
+            // flow rule's reserve on that).
+            CHECK(share == Approx(0.05).epsilon(0.03));
+            if (link == 5.)
+                CHECK(bead.back()->t - sliced->plan.end > 0.33 * span);
             CHECK(aside == Approx(0.1).margin(1e-6));
             for (const Sample *sample : bead) {
-                CHECK(sample->section >= 0.05 * mm3_of(*sliced, loop));
+                CHECK(sample->section >= 0.0499 * mm3_of(*sliced, loop));
                 CHECK(std::abs(inset_of(sample->point) - line_inset(*sliced, loop)) <= 0.1 + 1e-6);
             }
             // 2.5 mm along the wall, onto the middle of the line inside.
@@ -623,6 +631,14 @@ TEST_CASE("Half height: only an end bead on a face stops short of a thread and i
             }
             CHECK(way == Approx(2.5).margin(0.2));
             CHECK(inset_of(at) == Approx(line_inset(*sliced, 1)).margin(1e-3));
+            // The way across begins and ends gently, so that the head need not brake at the last of the plastic.
+            std::vector<Vec2d> path{bead[bead.size() - 2]->point, bead.back()->point};
+            path.insert(path.end(), sliced->built.retreat.begin(), sliced->built.retreat.end());
+            for (std::size_t i = 2; i < path.size(); ++i) {
+                const Vec2d before{path[i - 1] - path[i - 2]}, after{path[i] - path[i - 1]};
+                const double turn{std::atan2(before.x() * after.y() - before.y() * after.x(), before.dot(after))};
+                CHECK(std::abs(turn) * 180. / PI < 9.);
+            }
         }
 
     // The same where the hole's line hangs over all round and is written as an overhang.

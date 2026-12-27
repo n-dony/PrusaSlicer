@@ -1078,8 +1078,8 @@ enum class End { Start, Finish };
 // the link leaves room for it: half of what is missing to a full bead beside the loop, mitred at the
 // corners of the model. `centre` is the wall coordinate of the middle of the ramp, `bead` that of the
 // level it is on. The bead curves like a link, half as far to the side: its samples have the tightest bend
-// of that curve (STEP-35), which is returned. `off`: of an end bead which lies on a face. It stops before it is a thread
-// and stays near the middle of its loop, and `off` gets the way from its end onto the other loop (RouteDefaults,
+// of that curve (STEP-35), which is returned. `off`: of an end bead which lies on a face. It never becomes a thread and
+// stays near the middle of its loop, and `off` gets the way from its end onto the other loop (RouteDefaults,
 // FaceEndFlow).
 double ramp(
     Points &points, const Trace &way, const End end, const Ring &ring, const std::size_t loop,
@@ -1127,7 +1127,7 @@ double ramp(
             sigmoid(behind(u, lag_share(place_lag, step.spacing, shape.link)), shape.steepness)};
         const double across{sigmoid((u_before + u) / 2., shape.steepness)};
         u_before = u;
-        if (off != nullptr && 1. - across < FaceEndFlow)
+        if (off != nullptr && 1. - across < FaceEndStop)
             break;
         const ExtrusionAttributes &attributes{ring.attributes(arc)};
         const double missing{end == End::Start ? 1. - place : place};
@@ -1145,7 +1145,8 @@ double ramp(
                 continue;
         }
         after_corner = beside.corner;
-        const double share{(1. + rule.reserve) * (end == End::Start ? across : 1. - across)};
+        const double profile{end == End::Start ? across : 1. - across};
+        const double share{(1. + rule.reserve) * (off != nullptr ? std::max(profile, FaceEndFlow) : profile)};
         const Keep keep{walked.at_sharp_vertex(step.walk) ? Keep::Corner :
             i == 0 || i + 1 == way.stations.size() ? Keep::LinkEnd : Keep::No};
         points.add({beside.point, centre + (u - 0.5) * span, share * bead.height * attributes.mm3_per_mm, bead.z,
@@ -1154,12 +1155,14 @@ double ramp(
         end_aside = aside;
     }
     if (off != nullptr) {
-        // The other loop lies the other way, a line spacing from this one.
-        constexpr int Pieces{5};
+        // The other loop lies the other way, a line spacing from this one. Across begins and ends gently: a turn at once
+        // makes the printer brake over the last of the plastic (audit 2026-12-27-051, FINDING-06).
+        constexpr int Pieces{10};
         for (int i = 1; i <= Pieces; ++i) {
             const double done{double(i) / Pieces};
-            off->push_back(
-                ring.beside(end_arc + done * FaceEndRetreat, away * (end_aside * (1. - done) - pitch * done)).point);
+            const double across{done * done * (3. - 2. * done)};
+            off->push_back(ring.beside(end_arc + done * FaceEndRetreat,
+                away * (end_aside * (1. - across) - pitch * across)).point);
         }
     }
     return bend;

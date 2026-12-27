@@ -59,10 +59,12 @@ constexpr double JointLastStepBehindReserve{0.03};
 constexpr double JointRuleMinLink{3.};
 // The end of a path on a face (audit 2026-12-27-049). Half height ends on the hole's external of a thin wall: its end
 // bead narrowed there to a thread of 1 % on the face itself, with the retraction on it. Where an end bead lies on a face,
-// its plastic stops at this share of the line, the nozzle goes at most this far (mm) outside the middle of the line, and
-// then, without a stop and without plastic, this far (mm) on along the wall and onto the middle of the line inside, where
-// it retracts.
+// it lays no less than this share of the line, up to where the narrowing bead would have FaceEndStop of it left (stopping
+// at the share laid took up to 2.8 % of the hole's line, audit 2026-12-27-051), the nozzle goes at most this far (mm)
+// outside the middle of the line, and then, without a stop and without plastic, this far (mm) on along the wall and
+// gently onto the middle of the line inside, where it retracts.
 constexpr double FaceEndFlow{0.05};
+constexpr double FaceEndStop{0.01};
 constexpr double FaceEndOutside{0.1};
 constexpr double FaceEndRetreat{2.5};
 // D4, percent: full flow at internal crossings. Awaiting owner; print P3 compares.
