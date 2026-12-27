@@ -419,3 +419,18 @@ TEST_CASE("ExtrusionEntityCollection: Chained path with no explicit starting poi
     auto chained   = chain_polylines(polylines);
     REQUIRE(chained == target);
 }
+
+TEST_CASE("Fork: overhangs of all internal perimeters are recognized, external ones are not", "[ExtrusionEntity]")
+{
+    const auto internal_overhang = [](const ExtrusionRoleModifiers wall, const bool bridging = true) {
+        return ExtrusionRole(bridging ? wall | ExtrusionRoleModifier::Bridge : wall).is_internal_overhang_perimeter();
+    };
+
+    CHECK(internal_overhang(ExtrusionRole::Perimeter));
+    CHECK(internal_overhang(ExtrusionRole::FirstInternalPerimeter));
+    CHECK(internal_overhang(ExtrusionRole::SecondInternalPerimeter));
+
+    CHECK_FALSE(internal_overhang(ExtrusionRole::ExternalPerimeter));
+    CHECK_FALSE(internal_overhang(ExtrusionRole::FirstInternalPerimeter, false));
+    CHECK_FALSE(ExtrusionRole(ExtrusionRole::BridgeInfill).is_internal_overhang_perimeter());
+}

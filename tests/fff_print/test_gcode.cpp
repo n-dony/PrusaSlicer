@@ -10,6 +10,7 @@
 #include <fstream>
 
 #include "libslic3r/GCode.hpp"
+#include "libslic3r/GCode/PressureEqualizer.hpp"
 #include "libslic3r/Geometry/ConvexHull.hpp"
 #include "test_data.hpp"
 
@@ -344,4 +345,42 @@ TEST_CASE("M201 for acceleation reset", "[GCode]") {
     CHECK(has_accel);
     INFO("M204 is not generated for repetier firmware");
     CHECK(!has_m204);
+}
+
+
+// One layer of extrusions for the pressure equalizer, each with its role tag as GCodeGenerator writes it.
+static std::string equalize(const std::vector<std::pair<GCodeExtrusionRole, int>> &moves)
+{
+    GCodeConfig config;
+    config.apply(FullPrintConfig::defaults(), true);
+    config.use_relative_e_distances.value = true;
+    config.max_volumetric_extrusion_rate_slope_positive.value = 1.;
+    config.max_volumetric_extrusion_rate_slope_negative.value = 1.;
+
+    std::string gcode;
+    double      x = 0.;
+    for (const auto &[role, feedrate] : moves) {
+        x += 20.;
+        gcode += ";_EXTRUSION_ROLE:" + std::to_string(int(role)) + "\n";
+        gcode += "G1 F" + std::to_string(feedrate) + ";_EXTRUDE_SET_SPEED\n";
+        gcode += "G1 X" + std::to_string(int(x)) + " Y0 E1\n";
+        gcode += ";_EXTRUDE_END\n";
+    }
+
+    PressureEqualizer equalizer(config);
+    equalizer.process_layer(LayerResult{gcode, 0});
+    return equalizer.process_layer(LayerResult::make_nop_layer_result()).gcode;
+}
+
+TEST_CASE("Fork: the pressure equalizer treats all inner walls as one role", "[GCode]")
+{
+    // Upstream has one role for all inner walls and the equalizer keeps state per role. Around an
+    // ironing move that state decides how fast the flow may rise.
+    const auto print = [](const GCodeExtrusionRole first, const GCodeExtrusionRole second) {
+        return equalize({ { first, 3000 }, { GCodeExtrusionRole::Ironing, 3000 }, { second, 600 },
+            { second, 6000 }, { second, 6000 } });
+    };
+
+    const std::string upstream = print(GCodeExtrusionRole::Perimeter, GCodeExtrusionRole::Perimeter);
+    CHECK(print(GCodeExtrusionRole::FirstInternalPerimeter, GCodeExtrusionRole::SecondInternalPerimeter) == upstream);
 }

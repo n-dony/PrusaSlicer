@@ -495,3 +495,45 @@ Old Perl tests, which were disabled by Vojtech at the time of first Support Gene
 }
 
 */
+
+TEST_CASE("Fork: supports treat an overhang of any inner wall as a bridge", "[SupportMaterial]")
+{
+    // A 10 mm post with a 13 mm plate on it. The 1.5 mm ledge is printed with perimeters only: an
+    // external one and two internal ones, all overhanging.
+    constexpr double ledge_z = 5.;
+
+    for (const char *generator : { "classic", "arachne" }) {
+        DYNAMIC_SECTION(generator) {
+            TriangleMesh mesh  = make_cube(10, 10, ledge_z);
+            TriangleMesh plate = make_cube(13, 13, 2);
+            plate.translate(-1.5f, -1.5f, float(ledge_z));
+            mesh.merge(plate);
+
+            Print print;
+            init_and_process_print({ mesh }, print, {
+                { "support_material",                  1 },
+                { "support_material_contact_distance", 0.2 },
+                { "dont_support_bridges",              0 },
+                { "thick_bridges",                     1 },
+                { "perimeters",                        4 },
+                { "layer_height",                      0.2 },
+                { "first_layer_height",                0.2 },
+                { "perimeter_generator",               generator }
+            });
+
+            // Highest support under the inner part of the ledge, where only the internal walls are.
+            // Coordinates are centred on the object.
+            double top_z = 0.;
+            for (const SupportLayer *layer : print.objects().front()->support_layers())
+                for (const Polyline &polyline : layer->support_fills.as_polylines())
+                    for (const Point &point : polyline.points)
+                        if (std::max(std::abs(unscale<double>(point.x())), std::abs(unscale<double>(point.y()))) < 5.8)
+                            top_z = std::max(top_z, layer->print_z);
+
+            // The overhanging walls are printed as thick bridges, which reach one nozzle diameter
+            // down from the top of their layer (5.2 mm). Support has to end the contact distance below.
+            CHECK(top_z > 0.);
+            CHECK(top_z <= 5.2 - 0.4 - 0.2 + EPSILON);
+        }
+    }
+}

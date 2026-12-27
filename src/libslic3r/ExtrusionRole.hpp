@@ -102,6 +102,9 @@ struct ExtrusionRole : public ExtrusionRoleModifiers
     bool is_first_internal() const { return this->ExtrusionRoleModifiers::has(ExtrusionRoleModifier::FirstInternal); }
     bool is_second_internal() const { return this->ExtrusionRoleModifiers::has(ExtrusionRoleModifier::SecondInternal); }
     bool is_bridge() const { return this->ExtrusionRoleModifiers::has(ExtrusionRoleModifier::Bridge); }
+    // Bridging part of any internal perimeter. Upstream has one such role, OverhangPerimeter; the first
+    // and second internal perimeters add their own modifier to it, so do not compare for equality.
+    bool is_internal_overhang_perimeter() const { return this->is_perimeter() && this->is_bridge() && ! this->is_external(); }
 
     bool is_support() const { return this->ExtrusionRoleModifiers::has(ExtrusionRoleModifier::Support); }
     bool is_support_base() const { return this->is_support() && ! this->is_external(); }
