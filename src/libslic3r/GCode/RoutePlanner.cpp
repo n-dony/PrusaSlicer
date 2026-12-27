@@ -46,6 +46,7 @@ namespace {
 struct RouteNotes
 {
     bool lined_up{}, strict_unmet{}, hole_join{}, outer_only{}, overhang{};
+    Beyond beyond{}; // of the lines left out of it for their limit
 };
 
 // What one layer adds to the report of its object, of the islands which take one route.
@@ -67,6 +68,7 @@ struct Findings
     // STEP-46: what was moved on the layer, and whether a painted seam stopped a path.
     Moved moved;
     bool painted{};
+    Beyond beyond; // as Report::beyond_seam and beyond_hidden
     bool covered{};  // as Report::covered_layers
     bool other_extruder{}; // as Report::other_extruder_layers
     bool overhang{};       // as Report::overhang_layers
@@ -96,6 +98,12 @@ struct LayerResult
     std::vector<const ExtrusionEntity *> unscarfed; // as Planner::takes_no_scarf(), besides those in halves
     std::map<ContinuousRoute, Findings> findings; // by the route of the islands
 };
+
+void add_beyond(Beyond &to, const Beyond &beyond)
+{
+    to.seam = std::max(to.seam, beyond.seam);
+    to.hidden = std::max(to.hidden, beyond.hidden);
+}
 
 // Puts the path of a route into elements.
 void finish(Route &route, const Draft &draft, const double layer_height)
@@ -1130,6 +1138,7 @@ void count_routes(const std::vector<bool> &given_up, LayerResult &result)
         findings.moved.inner = std::max(findings.moved.inner, moved.inner);
         findings.moved.seam = std::max(findings.moved.seam, moved.seam);
         findings.moved.hole = std::max(findings.moved.hole, moved.hole);
+        add_beyond(findings.beyond, notes.beyond);
         kept.push_back(std::move(result.routes[i]));
     }
     result.routes = std::move(kept);
@@ -1143,11 +1152,13 @@ enum class Outcome {
     NoFit,   // a link does not fit, or the lines are not beside each other
 };
 
-// What was moved of a wall, and whether a painted seam stopped its path (STEP-46).
+// What was moved of a wall, and whether a painted seam stopped its path (STEP-46). `beyond`: what had no place within
+// its limit; with a path, of the lines left out of it.
 struct Moves
 {
     Moved moved;
     bool painted{false};
+    Beyond beyond{};
 };
 
 // The path of a wall, or why there is none.
@@ -1182,14 +1193,17 @@ BadPlace bad_place(
 // where they do (STEP-46); if there is none, without its innermost line (STEP-44). `lines`, `wall` and `request`
 // end up as the path has them, `seam` moved if it had to be.
 Path half_height_path(
-    std::vector<LoopLine> &lines, Wall &wall, Request &request, double &seam, const bool seam_painted, Moves &moves
+    std::vector<LoopLine> &lines, Wall &wall, Request &request, double &seam, const bool seam_painted,
+    const MoveLimits &limits, Moves &moves
 )
 {
     const Shape shape{request.shape};
     const bool thin{wall.two_externals};
     const std::optional<double> hole_painted{request.thin ? request.thin->painted : std::nullopt};
+    double left_out{0.}; // the way needed for a line which is left out by now
     while (true) {
         Path path;
+        moves.beyond = {};
         const std::size_t count{lines.size()};
         if (count < 2) {
             path.not_nested = true;
@@ -1202,8 +1216,10 @@ Path half_height_path(
             path.planned = half_height(request);
             if (path.planned.plan)
                 path.built = build(lines, *path.planned.plan, shape, seam, &path.refusal, request.lengths);
-            if (path.built)
+            if (path.built) {
+                moves.beyond = {0., left_out};
                 return path;
+            }
         } else {
             path.not_nested = true;
         }
@@ -1214,7 +1230,7 @@ Path half_height_path(
         for (int round = 0; !no_room && round < MaxStepRounds; ++round) {
             bool painted{false};
             const std::optional<HalfHeightSteps> steps{half_height_steps(lines, std::min(wall.all_round, count),
-                shape, seam, seam_painted, thin, hole_painted, bad, painted)};
+                shape, seam, seam_painted, thin, hole_painted, bad, painted, limits, &moves.beyond)};
             moves.painted = moves.painted || painted;
             if (!steps)
                 break;
@@ -1232,7 +1248,7 @@ Path half_height_path(
                 lines = steps->lines;
                 request = moved;
                 seam = steps->seam;
-                moves = {steps->moved, false};
+                moves = {steps->moved, false, {0., std::max(left_out, moves.beyond.hidden)}};
                 return found;
             }
             if (found.refusal == Refusal::NoRoom || failed >= found.planned.plan->links.size())
@@ -1241,6 +1257,7 @@ Path half_height_path(
         }
         if (thin || count <= 2)
             return path;
+        left_out = std::max(left_out, moves.beyond.hidden);
         wall.loops.erase(wall.loops.begin());
         lines.erase(lines.begin());
     }
@@ -1250,7 +1267,7 @@ Path half_height_path(
 // (STEP-46).
 Path offset_path(
     const std::vector<LoopLine> &lines, const ContinuousRoute menu, Request &request, double &seam,
-    const bool seam_painted, Moves &moves
+    const bool seam_painted, const MoveLimits &limits, Moves &moves
 )
 {
     Path path{plan_of(menu, request)};
@@ -1265,7 +1282,7 @@ Path offset_path(
     double at{seam};
     std::optional<Built> built{move_steps(
         lines, [menu](const Request &of) { return plan_of(menu, of); }, menu == ContinuousRoute::OneCrossing,
-        with_moves, at, seam_painted, plan, moved, moves.painted, refusal)};
+        with_moves, at, seam_painted, plan, moved, moves.painted, refusal, limits, &moves.beyond)};
     if (built) {
         path.planned = {std::move(plan), Refusal::None};
         path.built = std::move(built);
@@ -1285,7 +1302,8 @@ Outcome plan_wall(
     const bool prefer_clockwise_movements,
     const LoweredChecks *lowered, // of both Half heights, else nullptr
     const bool report_no_path,    // count why there is no path
-    LayerResult &result
+    LayerResult &result,
+    Beyond &beyond                // what had no place within its limit; it is counted here
 )
 {
     const ExtrusionEntityCollection &island{*of.lines};
@@ -1351,14 +1369,16 @@ Outcome plan_wall(
     }
     Moves moves;
     Path path_of{menu == ContinuousRoute::HalfHeight ?
-            half_height_path(lines, wall, request, seam_arc, seam.painted, moves) :
-            offset_path(lines, menu, request, seam_arc, seam.painted, moves)};
+            half_height_path(lines, wall, request, seam_arc, seam.painted, choice.limits, moves) :
+            offset_path(lines, menu, request, seam_arc, seam.painted, choice.limits, moves)};
+    beyond = moves.beyond;
     const PlanResult &planned{path_of.planned};
     const std::optional<Built> &built{path_of.built};
     const Refusal refusal{path_of.refusal};
     if (!built) {
         const Outcome outcome{!path_of.not_nested && refusal != Refusal::None ? Outcome::NoPath : Outcome::NoFit};
         const bool no_room{!path_of.not_nested && (!planned.plan || refusal == Refusal::NoRoom)};
+        add_beyond(findings.beyond, moves.beyond);
         if (!report_no_path)
             return no_room ? Outcome::NoPath : Outcome::NoFit;
         if (moves.painted) {
@@ -1406,6 +1426,7 @@ Outcome plan_wall(
         wall.inner_left_out,
         // In both Half heights the lower halves of the inner lines are there before the outer line.
         !halves && outer_line_hangs_over(wall, layer, region),
+        moves.beyond,
     });
     return Outcome::Routed;
 }
@@ -1501,10 +1522,16 @@ LayerResult plan_layer(
         if (!halves_without_path(island) || reason == Reason::Overhang || reason == Reason::FuzzySkin)
             keep(chain);
     };
+    // The externals of the walls whose own search says what is past a limit, or which are refused for another reason:
+    // the notes of extend_at_seam() are not asked for them.
+    std::unordered_set<const ExtrusionLoop *> judged;
     const auto plan = [&](const Wall &wall, const std::size_t island, const bool report_no_path) {
         const std::size_t routes{result.routes.size()};
+        Beyond beyond;
         const Outcome outcome{plan_wall(wall, islands[island], layer, seam_placer, prefer_clockwise_movements,
-            lowered, report_no_path, result)};
+            lowered, report_no_path, result, beyond)};
+        if (outcome == Outcome::Refused || beyond.seam > 0. || beyond.hidden > 0.)
+            judged.insert(wall.loops.back());
         if (outcome == Outcome::Routed)
             routes_of[island].push_back(routes);
         // STEP-46: in Half height + half loops a wall whose link fits nowhere is printed in halves too.
@@ -1589,7 +1616,7 @@ LayerResult plan_layer(
                 [&](const ExtrusionLoop &external) {
                     return seam_start(layer, region, external, seam_placer, prefer_clockwise_movements);
                 },
-                shape.link, shape.ramp, thin_loops);
+                shape.link, shape.ramp, thin_loops, island.choice.limits);
         }
         std::vector<const ExtrusionLoop *> alone;
         for (std::size_t k = 0; k < searches[i].refused.size(); ++k) {
@@ -1621,6 +1648,15 @@ LayerResult plan_layer(
             } else {
                 refuse(i, WallIssue::NotNested, {wall.loops.front(), wall.loops.back()}, wall.loops);
             }
+        }
+        for (const OutOfReach &note : searches[i].out_of_reach) {
+            Wall alone;
+            alone.loops = {note.external};
+            alone.all_round = 1;
+            // Without the limit such a wall would have no path either.
+            if (judged.count(note.external) == 0 && !wall_refusal(alone, layer) &&
+                !island_refusal(layer, region, fills_of(layer, *island.lines), *lowered))
+                add_beyond(findings_of(i).beyond, note.beyond);
         }
     }
     std::vector<bool> given_up(result.routes.size(), false);
@@ -1692,6 +1728,8 @@ void add_layer(Report &report, const Findings &found, const Layer &layer, const 
     count_moved(report.moved_inner, found.moved.inner);
     count_moved(report.moved_seam, found.moved.seam);
     count_moved(report.moved_hole, found.moved.hole);
+    count_moved(report.beyond_seam, found.beyond.seam);
+    count_moved(report.beyond_hidden, found.beyond.hidden);
     if (found.painted && report.painted_layers++ == 0)
         report.painted_z = z;
     if (found.covered && report.covered_layers++ == 0)
