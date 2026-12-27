@@ -810,6 +810,6 @@ TEST_CASE("Routes warnings: what kept walls from joining the infill is told", "[
     Report apart{report};
     apart.join_apart = {4, 0.6};
     check(apart,
-        "On 4 layer(s), first at height 0.6 mm, other lines are printed between the path and the infill, or another "
-        "wall has to come last: the nozzle travels to the infill.");
+        "On 4 layer(s), first at height 0.6 mm, the walls do not join the infill: other lines are printed after "
+        "their paths. The seam stays where the seam setting puts it.");
 }

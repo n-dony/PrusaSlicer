@@ -105,9 +105,9 @@ struct Report
     MovedSteps moved_inner, moved_seam, moved_hole;
     // The join at the infill start (RouteJoin): the layers on which a wall joins there, and the farthest way its seam
     // moved from where the seam setting puts it, mm; the layers on which the seam move limit refused every start, with
-    // the farthest way one would have needed; those on which the join stays at a painted seam, on which the path does
-    // not fit at the start, on which no start is beside the wall, and on which other lines come between the path and
-    // the infill, or another wall has to come last.
+    // the farthest way one would have needed; those on which the join stays at a painted seam, on which every place
+    // is painted as no place for one, on which the path does not fit at the start, on which no start is beside the
+    // wall, and on which other lines are printed after the paths.
     MovedSteps join_moved, join_beyond;
     struct LayersOf
     {

@@ -357,8 +357,8 @@ std::string warning_text(const std::string &object_name, const Report &report, c
     counted(report.join_far,
         _u8L("On %1% layer(s), first at height %2% mm, no infill starts beside a wall: the nozzle travels to it."));
     counted(report.join_apart,
-        _u8L("On %1% layer(s), first at height %2% mm, other lines are printed between the path and the infill, or "
-             "another wall has to come last: the nozzle travels to the infill."));
+        _u8L("On %1% layer(s), first at height %2% mm, the walls do not join the infill: other lines are printed "
+             "after their paths. The seam stays where the seam setting puts it."));
     if (report.covered_layers > 0)
         lines += "\n" + Slic3r::format(_u8L("On %1% layer(s), first at height %2% mm, a modifier or a part with another "
                                             "continuous route covers only the smaller part of a wall. The setting of "

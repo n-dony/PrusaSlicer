@@ -611,6 +611,56 @@ Items joined(const std::string &route, const std::string &generator, const bool 
 
 TriangleMesh cylinder_of(const double radius = 10., const double height = 2.) { return make_cylinder(radius, height); }
 
+// A polygon from z 0 to `height`.
+TriangleMesh prism(const std::vector<Vec2d> &outline, const double height)
+{
+    ExPolygon shape;
+    for (const Vec2d &point : outline)
+        shape.contour.points.emplace_back(Point::new_scale(point.x(), point.y()));
+    indexed_triangle_set its;
+    for (const double z : {0., height}) {
+        const std::vector<Vec3d> vertices{triangulate_expolygon_3d(shape, z, z > 0. ? NORMALS_UP : NORMALS_DOWN)};
+        for (std::size_t i = 0; i + 2 < vertices.size(); i += 3) {
+            const int first{int(its.vertices.size())};
+            for (std::size_t k = 0; k < 3; ++k)
+                its.vertices.emplace_back(vertices[i + k].cast<float>());
+            its.indices.emplace_back(first, first + 1, first + 2);
+        }
+    }
+    its_merge(its, wall_strip(shape.contour, 0., height));
+    its_merge_vertices(its);
+    return TriangleMesh{its};
+}
+
+// A block with a narrow fin which has a wider head: some of the fin's lines are in no path.
+TriangleMesh finned()
+{
+    return prism({{0., 0.}, {14.45, 0.}, {14.45, 8.45}, {8.22, 8.45}, {8.22, 9.35}, {9.22, 9.35}, {9.22, 11.72},
+                     {5.22, 11.72}, {5.22, 9.35}, {6.22, 9.35}, {6.22, 8.45}, {0., 8.45}},
+        4.);
+}
+
+// Two blocks held together by a neck of 1.8 mm.
+TriangleMesh necked()
+{
+    return prism({{0., 0.}, {15., 0.}, {15., 9.1}, {31., 9.1}, {31., 0.}, {46., 0.}, {46., 20.}, {31., 20.},
+                     {31., 10.9}, {15., 10.9}, {15., 20.}, {0., 20.}},
+        4.);
+}
+
+// The way of the travel moves of each layer, mm.
+std::map<int, double> travels(const std::string &gcode)
+{
+    std::map<int, double> result;
+    GcodeLine before;
+    for (const GcodeLine &line : parse(gcode)) {
+        if (line.e <= 0.)
+            result[line.layer] += std::hypot(line.x - before.x, line.y - before.y);
+        before = line;
+    }
+    return result;
+}
+
 // A square with a square hole, the hole's side half of that of the square.
 TriangleMesh framed()
 {
@@ -999,6 +1049,49 @@ TEST_CASE("Routes join: the seam is not moved to where it is painted not to be",
                 CHECK(report.join_painted.layers == 0);
             }
     }
+}
+
+TEST_CASE("Routes join: the seam is not moved for the infill where other lines are printed after the path",
+    "[Routes][Join]")
+{
+    // Of a finned block and of two blocks on a neck some lines are in no path and are printed after it.
+    for (const std::string &route : half_heights)
+        for (const std::string &generator : generators)
+            for (const bool neck : {false, true}) {
+                INFO(route << ", " << generator << ", " << (neck ? "neck" : "fin"));
+                const Items items{{"fill_pattern", "rectilinear"}, {"infill_every_layers", "2"}};
+                const auto mesh = [neck]() { return neck ? necked() : finned(); };
+                const auto off{slice_mesh(config_with(joined(route, generator, false, items)), mesh())};
+                const auto on{slice_mesh(config_with(joined(route, generator, true, items)), mesh())};
+                const auto without{external_joints(off->gcode)}, with{external_joints(on->gcode)};
+                const auto way_off{travels(off->gcode)}, way_on{travels(on->gcode)};
+                double sum_off{0.}, sum_on{0.};
+                for (std::size_t layer = 1; layer < layers_of(*on); ++layer) {
+                    INFO("layer " << layer);
+                    sum_off += way_off.at(int(layer));
+                    sum_on += way_on.at(int(layer));
+                    CHECK(with.at(int(layer)) == without.at(int(layer)));
+                }
+                CHECK(sum_on <= sum_off + 1.);
+                // The warning is for the layers with infill, of which there are some without: the sparse one is
+                // combined over two layers.
+                std::size_t with_infill{0};
+                for (std::size_t layer = 1; layer < layers_of(*on); ++layer) {
+                    const Layer &of{*on->print.objects().front()->layers()[layer]};
+                    const bool any{std::any_of(of.lslices_ex.begin(), of.lslices_ex.end(), [&of](const LayerSlice &slice) {
+                        return std::any_of(slice.islands.begin(), slice.islands.end(), [&of](const LayerIsland &island) {
+                            return !Order::infill_starts(of, island, Point{0, 0}).empty();
+                        });
+                    })};
+                    with_infill += any;
+                }
+                const Planned planned{on->print};
+                const Report &report{only_report(planned.planner, on->print.objects().front())};
+                CHECK(report.join_moved.layers == 0);
+                CHECK(with_infill >= 3);
+                CHECK(with_infill < layers_of(*on) - 1);
+                CHECK(report.join_apart.layers == with_infill);
+            }
 }
 
 TEST_CASE("Routes join: of a part with a hole one wall ends at the infill, the other keeps its seam", "[Routes][Join]")
