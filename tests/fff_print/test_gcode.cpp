@@ -384,6 +384,11 @@ TEST_CASE("Fork: the pressure equalizer treats all inner walls as one role", "[G
     };
 
     const std::string upstream = print(GCodeExtrusionRole::Perimeter, GCodeExtrusionRole::Perimeter);
+    // The equalizer is at work: it splits some of the five moves to change their speed along the way.
+    size_t moves = 0;
+    for (size_t at = upstream.find("G1 X"); at != std::string::npos; at = upstream.find("G1 X", at + 1))
+        ++ moves;
+    REQUIRE(moves > 5);
     CHECK(print(GCodeExtrusionRole::FirstInternalPerimeter, GCodeExtrusionRole::SecondInternalPerimeter) == upstream);
 }
 
