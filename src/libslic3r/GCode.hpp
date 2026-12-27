@@ -533,10 +533,11 @@ private:
         // height to height, so a nozzle may be left at an offset where none is to act.
         struct Nozzle {
             // Away: the last temperature sent to it was not its base temperature. Returned: its base temperature
-            // was sent early, at the start of a layer, and is still to be waited for.
-            enum class State { Clear, Away, Returned };
+            // was sent early, at the start of a layer, and is still to be waited for. Parked: it was due and is
+            // being left, with a temperature set by custom G-code; due again once it is used again.
+            enum class State { Clear, Away, Returned, Parked };
             State state{State::Clear};
-            // Away or Returned: whether the settings which sent the offset wait for temperatures.
+            // Not Clear: whether the settings which sent the offset wait for temperatures.
             bool wait{false};
         };
         // By the number of the extruder; one nozzle with single_extruder_multi_material. Not listed: Clear.
@@ -578,10 +579,13 @@ private:
     // At the start of a layer on which no object or support layer has offsets on: the nozzles which were left
     // at an offset go back, before the layer's custom G-code and the wipe tower.
     std::string return_temperatures(const ObjectsLayerToPrint &layers);
-    // Custom G-code which may set the temperature of a nozzle has the last word on it: a wait which is still due
-    // for the active nozzle is sent before it, not after. Returns that wait, if any, and the custom G-code.
-    // `active_stays` is false for the tool change G-code: the active nozzle is being left.
-    std::string before_custom_gcode(const std::string &gcode, bool active_stays = true);
+    // Where custom G-code is inserted: within a layer; where the active nozzle is being left (end of filament and
+    // tool change G-code); between two objects printed one after the other.
+    enum class CustomPlace { InLayer, ToolChange, BetweenObjects };
+    // Custom G-code has the last word on the temperatures it sets. Within a layer a wait which is still due for the
+    // active nozzle is sent before G-code which may set its temperature, not after. What is due for a nozzle is
+    // dropped only where a command surely sets its temperature. Returns the wait, if any, and the custom G-code.
+    std::string before_custom_gcode(const std::string &gcode, CustomPlace place = CustomPlace::InLayer);
     std::unique_ptr<GCodeFindReplace>   m_find_replace;
     std::unique_ptr<PressureEqualizer>  m_pressure_equalizer;
     std::unique_ptr<GCode::WipeTowerIntegration> m_wipe_tower;

@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cctype>
 #include <cstdlib>
+#include <cstring>
 #include <optional>
 #include <sstream>
 
@@ -59,36 +60,59 @@ bool TemperatureSettings::waits_between_perimeters() const
 CustomTemperatures custom_temperatures(const std::string &gcode, const GCodeFlavor flavor)
 {
     const bool reprap{flavor == gcfRepRapFirmware};
+    // These give the temperature with P, which GCodeWriter writes for them.
+    const bool temperature_with_p{flavor == gcfMach3 || flavor == gcfMachinekit};
     const auto is_digit = [](const char c) { return std::isdigit(static_cast<unsigned char>(c)) != 0; };
-    const auto upper = [](const char c) { return char(std::toupper(static_cast<unsigned char>(c))); };
 
     CustomTemperatures result;
     std::optional<unsigned int> selected; // by a tool change within this G-code
-    const auto set = [&result, &selected](const std::optional<unsigned int> named) {
-        if (const std::optional<unsigned int> tool{named ? named : selected})
-            result.named.insert(*tool);
-        else
-            result.current = true;
+    // A command which gives a temperature; `in_use` if it is the one the tool prints with, not its standby one.
+    const auto set = [&result, &selected](const std::optional<unsigned int> named, const bool in_use) {
+        if (const std::optional<unsigned int> tool{named ? named : selected}) {
+            result.may_set.insert(*tool);
+            if (in_use)
+                result.sets.insert(*tool);
+        } else {
+            result.may_set_active = true;
+            result.sets_active = result.sets_active || in_use;
+        }
     };
     std::istringstream lines{gcode};
     for (std::string line; std::getline(lines, line);) {
         line.erase(std::min(line.find(';'), line.size()));
+        // Commands and parameters are read in either case.
+        for (char &c : line)
+            c = char(std::toupper(static_cast<unsigned char>(c)));
         size_t at{line.find_first_not_of(" \t\r")};
         // A line number.
-        if (at != std::string::npos && upper(line[at]) == 'N' && at + 1 < line.size() && is_digit(line[at + 1]))
+        if (at != std::string::npos && line[at] == 'N' && at + 1 < line.size() && is_digit(line[at + 1]))
             at = line.find_first_not_of(" \t\r", line.find_first_of(" \t\r", at));
         if (at == std::string::npos)
             continue;
-        const char letter{upper(line[at])};
+        const char letter{line[at]};
         const bool code{(letter == 'G' || letter == 'M' || letter == 'T') && at + 1 < line.size() &&
                         is_digit(line[at + 1])};
         if (!code) {
-            // A firmware macro or a command of Klipper, which may name its heater.
-            const size_t heater{line.find("HEATER=extruder")};
+            // A firmware macro or a command of Klipper, which may name its heater: "extruder" is that of tool 0.
+            constexpr const char *heater_name{"HEATER=EXTRUDER"};
+            const size_t heater{line.find(heater_name)};
             std::optional<unsigned int> named;
-            if (heater != std::string::npos && heater + 15 < line.size() && is_digit(line[heater + 15]))
-                named = unsigned(std::atoi(line.c_str() + heater + 15));
-            set(named);
+            if (heater != std::string::npos) {
+                const size_t after{heater + std::strlen(heater_name)};
+                if (after < line.size() && is_digit(line[after]))
+                    named = unsigned(std::atoi(line.c_str() + after));
+                else if (after >= line.size() || std::isspace(static_cast<unsigned char>(line[after])))
+                    named = 0;
+            }
+            if (named && line.compare(at, std::strlen("SET_HEATER_TEMPERATURE"), "SET_HEATER_TEMPERATURE") == 0) {
+                result.may_set.insert(*named);
+                result.sets.insert(*named);
+            } else {
+                // Any other macro may set anything, also the temperature of the active tool.
+                result.may_set_active = true;
+                if (named)
+                    result.may_set.insert(*named);
+            }
             continue;
         }
         char *end{nullptr};
@@ -98,25 +122,24 @@ CustomTemperatures custom_temperatures(const std::string &gcode, const GCodeFlav
             continue;
         }
         if (letter == 'M' && number == 98) {
-            set({}); // a macro file
+            result.may_set_active = true; // a macro file
             continue;
         }
-        if (!(letter == 'M' && (number == 104 || number == 109 || (reprap && number == 568))) &&
-            !(reprap && letter == 'G' && number == 10))
+        const bool m104{letter == 'M' && (number == 104 || number == 109)};
+        if (!m104 && !(reprap && ((letter == 'M' && number == 568) || (letter == 'G' && number == 10))))
             continue;
-        // RepRapFirmware names the tool of its own two commands with P.
-        const char tool{letter == 'M' && (number == 104 || number == 109) ? 'T' : 'P'};
-        bool temperature{false};
+        // RepRapFirmware names the tool of its own two commands with P, and R is their standby temperature.
+        const char tool{m104 ? 'T' : 'P'};
+        bool temperature{false}, in_use{false};
         std::optional<unsigned int> named;
-        for (const char *c = end; *c != 0; ++c) {
-            const char parameter{upper(*c)};
-            if (parameter == 'S' || parameter == 'R')
+        for (const char *c = end; *c != 0; ++c)
+            if (*c == 'S' || *c == 'R' || (m104 && temperature_with_p && *c == 'P')) {
                 temperature = true;
-            else if (parameter == tool)
+                in_use = in_use || m104 || *c == 'S';
+            } else if (*c == tool)
                 named = unsigned(std::atoi(c + 1));
-        }
         if (temperature)
-            set(named);
+            set(named, in_use);
     }
     return result;
 }

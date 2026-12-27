@@ -1509,7 +1509,7 @@ void GCodeGenerator::_do_export(Print& print, GCodeOutputStream &file, Thumbnail
                 // Set first layer bed and extruder temperatures, don't wait for it to reach the temperature.
                 this->_print_first_layer_bed_temperature(file, print, between_objects_gcode, initial_extruder_id, false);
                 this->_print_first_layer_extruder_temperatures(file, print, between_objects_gcode, initial_extruder_id, false);
-                file.writeln(this->before_custom_gcode(between_objects_gcode));
+                file.writeln(this->before_custom_gcode(between_objects_gcode, CustomPlace::BetweenObjects));
                 // User G-code may contain M104/M109; declare the cache stale so the next
                 // region extrusion re-evaluates rather than suppressing its temperature command.
                 m_temperature_manager.invalidate();
@@ -2270,7 +2270,7 @@ void GCodeGenerator::_print_first_layer_extruder_temperatures(GCodeOutputStream 
         if (autoemit && temp_by_gcode >= 0 && temp_by_gcode < 1000)
             temp = temp_by_gcode;
         m_writer.set_temperature(temp, wait, first_printing_extruder_id);
-        m_temperature_manager.nozzles.erase(this->nozzle_of(first_printing_extruder_id));
+        // Which nozzles the custom G-code sets, and so need no return, is seen where it is inserted.
     } else {
         // Custom G-code does not set the extruder temperature. Do it now.
         if (print.config().single_extruder_multi_material.value) {
@@ -4963,30 +4963,52 @@ std::string GCodeGenerator::return_temperatures(const ObjectsLayerToPrint &layer
     return gcode;
 }
 
-std::string GCodeGenerator::before_custom_gcode(const std::string &gcode, const bool active_stays)
+std::string GCodeGenerator::before_custom_gcode(const std::string &gcode, const CustomPlace place)
 {
     using Nozzle = RegionTemperatureManager::Nozzle;
     // Where the temperature settings are the same all over the print, no nozzle is ever due for anything.
     if (!m_temperature_settings_differ || m_writer.extruder() == nullptr)
         return gcode;
-    const GCode::CustomTemperatures sets{GCode::custom_temperatures(gcode, m_config.gcode_flavor)};
+    const GCode::CustomTemperatures custom{GCode::custom_temperatures(gcode, m_config.gcode_flavor)};
     const unsigned int current{m_writer.extruder()->id()};
+    const unsigned int active_nozzle{this->nozzle_of(current)};
+    const auto includes = [this, active_nozzle](const bool active, const std::set<unsigned int> &tools,
+                                                const unsigned int nozzle) {
+        return (active && nozzle == active_nozzle) ||
+            std::any_of(tools.begin(), tools.end(),
+                [this, nozzle](const unsigned int tool) { return this->nozzle_of(tool) == nozzle; });
+    };
 
     std::string wait;
     auto &nozzles{m_temperature_manager.nozzles};
-    if (const auto found{nozzles.find(this->nozzle_of(current))};
-        active_stays && found != nozzles.end() && found->second.state == Nozzle::State::Returned &&
-        (sets.current || sets.named.count(current) > 0))
-        // Sent after the custom G-code it would override what that sets.
-        if (const int base{m_config.temperature.get_at(current)}; base > 0) {
-            wait = m_writer.set_temperature(base, true, current);
-            m_temperature_manager.note_temperature_set(base);
-            nozzles.erase(found);
+    for (auto it = nozzles.begin(); it != nozzles.end();) {
+        auto &[id, nozzle] = *it;
+        const bool active{id == active_nozzle};
+        const bool sets{includes(custom.sets_active, custom.sets, id)};
+        bool drop{false};
+        if (place == CustomPlace::InLayer && active && nozzle.state == Nozzle::State::Returned) {
+            // Sent after the custom G-code the wait would override what that sets.
+            const int base{m_config.temperature.get_at(current)};
+            if (base > 0 && includes(custom.may_set_active, custom.may_set, id)) {
+                wait = m_writer.set_temperature(base, true, current);
+                m_temperature_manager.note_temperature_set(base);
+                drop = true;
+            }
+        } else if (place == CustomPlace::InLayer) {
+            // The active nozzle left at an offset goes back with the next line of a place with offsets off.
+            drop = sets && (!active || nozzle.state == Nozzle::State::Parked);
+        } else if (place == CustomPlace::ToolChange && active && !m_config.single_extruder_multi_material) {
+            // What is set for the nozzle being left holds while it is parked.
+            if (sets && nozzle.state != Nozzle::State::Clear)
+                nozzle.state = Nozzle::State::Parked;
+        } else if (place == CustomPlace::BetweenObjects) {
+            drop = sets;
+        } else {
+            // A single nozzle is set again for its new filament after the tool change G-code.
+            drop = sets && !active;
         }
-    // Another nozzle which it names is set anew.
-    for (const unsigned int tool : sets.named)
-        if (this->nozzle_of(tool) != this->nozzle_of(current))
-            nozzles.erase(this->nozzle_of(tool));
+        it = drop ? nozzles.erase(it) : std::next(it);
+    }
     return wait + gcode;
 }
 
@@ -5042,7 +5064,9 @@ std::string GCodeGenerator::set_extruder(unsigned int extruder_id, double print_
             config.set_key_value("layer_z",   new ConfigOptionFloat(m_writer.get_position().z() - m_config.z_offset.value));
             config.set_key_value("max_layer_z", new ConfigOptionFloat(m_max_layer_z));
             config.set_key_value("filament_extruder_id", new ConfigOptionInt(int(old_extruder_id)));
-            gcode += placeholder_parser_process("end_filament_gcode", end_filament_gcode, old_extruder_id, &config);
+            gcode += this->before_custom_gcode(
+                placeholder_parser_process("end_filament_gcode", end_filament_gcode, old_extruder_id, &config),
+                CustomPlace::ToolChange);
             check_add_eol(gcode);
         }
     }
@@ -5071,8 +5095,7 @@ std::string GCodeGenerator::set_extruder(unsigned int extruder_id, double print_
         config.set_key_value("toolchange_z",      new ConfigOptionFloat(print_z));
         config.set_key_value("max_layer_z",       new ConfigOptionFloat(m_max_layer_z));
         toolchange_gcode_parsed = placeholder_parser_process("toolchange_gcode", toolchange_gcode, extruder_id, &config);
-        // The nozzle which is being left needs no wait any more; one which is named here is set anew.
-        gcode += this->before_custom_gcode(toolchange_gcode_parsed, false);
+        gcode += this->before_custom_gcode(toolchange_gcode_parsed, CustomPlace::ToolChange);
         check_add_eol(gcode);
     }
 
@@ -5142,6 +5165,12 @@ std::string GCodeGenerator::set_extruder(unsigned int extruder_id, double print_
         // Ooze prevention just commanded a standby/operating temperature of its own.
         m_temperature_manager.invalidate();
     }
+
+    // A nozzle which was parked while due, and whose temperature no custom G-code has set since, is due again.
+    if (const auto found{m_temperature_manager.nozzles.find(this->nozzle_of(extruder_id))};
+        found != m_temperature_manager.nozzles.end() &&
+        found->second.state == RegionTemperatureManager::Nozzle::State::Parked)
+        found->second.state = RegionTemperatureManager::Nozzle::State::Away;
 
     // The position is now known after the tool change.
     this->last_position = std::nullopt;

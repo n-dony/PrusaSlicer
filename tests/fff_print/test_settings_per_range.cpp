@@ -2614,30 +2614,160 @@ TEST_CASE("Range temperature: which nozzles custom G-code may set", "[RangeSetti
     {
         GCodeFlavor            flavor;
         std::string            gcode;
-        bool                   current;
-        std::set<unsigned int> named;
+        // Which tools' temperature it may set, and which it surely sets; -1 is the active tool.
+        std::set<int>          may;
+        std::set<int>          sets;
     };
     const Case example = GENERATE(values<Case>({
-        {gcfMarlinFirmware, "", false, {}},
-        {gcfMarlinFirmware, "M104 S200", true, {}},
-        {gcfMarlinFirmware, "m109 r200", true, {}},
-        {gcfMarlinFirmware, "M104 T1 S200", false, {1}},
-        {gcfMarlinFirmware, "N10 M104 S200*5", true, {}},
-        {gcfMarlinFirmware, "T1\nM104 S200", false, {1}},
-        {gcfMarlinFirmware, "M104 S200 ; T1", true, {}},
-        {gcfMarlinFirmware, "M104\nM117 M104 S200\n;M109 S200\nM140 S60\nG92 E0\nG10 S1", false, {}},
-        {gcfKlipper, "SET_HEATER_TEMPERATURE HEATER=extruder TARGET=200", true, {}},
-        {gcfKlipper, "SET_HEATER_TEMPERATURE HEATER=extruder1 TARGET=200", false, {1}},
-        {gcfKlipper, "PRINT_STATS", true, {}},
-        {gcfRepRapFirmware, "G10 P1 S200", false, {1}},
-        {gcfRepRapFirmware, "M568 P2 R150", false, {2}},
-        {gcfRepRapFirmware, "G10\nG10 P1 X5 Y0\nM568 P1 A2", false, {}},
-        {gcfRepRapFirmware, "M104 S200 T1", false, {1}},
-        {gcfRepRapFirmware, "M109 S200 T1", false, {1}},
-        {gcfRepRapFirmware, "M98 P\"heat.g\"", true, {}},
+        {gcfMarlinFirmware, "", {}, {}},
+        {gcfMarlinFirmware, "M104 S200", {-1}, {-1}},
+        {gcfMarlinFirmware, "m109 r200", {-1}, {-1}},
+        {gcfMarlinFirmware, "M104 T1 S200", {1}, {1}},
+        {gcfMarlinFirmware, "N10 M104 S200*5", {-1}, {-1}},
+        {gcfMarlinFirmware, "T1\nM104 S200", {1}, {1}},
+        {gcfMarlinFirmware, "M104 S200 ; T1", {-1}, {-1}},
+        {gcfMarlinFirmware, "M104\nM104 P230\nM117 M104 S200\n;M109 S200\nM140 S60\nG92 E0\nG10 S1", {}, {}},
+        // A macro may set anything, so it surely sets nothing, also after a tool command.
+        {gcfMarlinFirmware, "T1\nCLEAN_NOZZLE", {-1}, {}},
+        {gcfKlipper, "PRINT_STATS", {-1}, {}},
+        {gcfKlipper, "SET_HEATER_TEMPERATURE HEATER=extruder TARGET=200", {0}, {0}},
+        {gcfKlipper, "T1\nSET_HEATER_TEMPERATURE HEATER=extruder TARGET=170", {0}, {0}},
+        {gcfKlipper, "set_heater_temperature heater=extruder1 target=200", {1}, {1}},
+        {gcfKlipper, "PREHEAT HEATER=extruder1", {-1, 1}, {}},
+        {gcfKlipper, "SET_HEATER_TEMPERATURE HEATER=heater_bed TARGET=60", {-1}, {}},
+        {gcfRepRapFirmware, "G10 P1 S200", {1}, {1}},
+        {gcfRepRapFirmware, "M568 P2 S200 R150", {2}, {2}},
+        // Only the standby temperature of the tool.
+        {gcfRepRapFirmware, "M568 P2 R150", {2}, {}},
+        {gcfRepRapFirmware, "G10 P1 R150", {1}, {}},
+        {gcfRepRapFirmware, "G10\nG10 P1 X5 Y0\nM568 P1 A2", {}, {}},
+        {gcfRepRapFirmware, "M104 S200 T1", {1}, {1}},
+        {gcfRepRapFirmware, "M109 S200 T1", {1}, {1}},
+        {gcfRepRapFirmware, "M98 P\"heat.g\"", {-1}, {}},
+        {gcfMach3, "M104 P230", {-1}, {-1}},
+        {gcfMachinekit, "m109 p230 t1", {1}, {1}},
     }));
     CAPTURE(int(example.flavor), example.gcode);
-    const GCode::CustomTemperatures sets{GCode::custom_temperatures(example.gcode, example.flavor)};
-    CHECK(sets.current == example.current);
-    CHECK(sets.named == example.named);
+    const GCode::CustomTemperatures custom{GCode::custom_temperatures(example.gcode, example.flavor)};
+    const auto tools = [](const bool active, const std::set<unsigned int> &named) {
+        std::set<int> out(named.begin(), named.end());
+        if (active)
+            out.insert(-1);
+        return out;
+    };
+    CHECK(tools(custom.may_set_active, custom.may_set) == example.may);
+    CHECK(tools(custom.sets_active, custom.sets) == example.sets);
+}
+
+// ---- Review 050 ----
+
+namespace {
+
+const Items two_nozzles{{"nozzle_diameter", "0.4,0.4"}, {"temperature", "200,230"},
+    {"first_layer_temperature", "210,235"}, {"wipe_tower", "0"}};
+
+// The height of the first layer above `z` on which tool 1 extrudes.
+double first_of_tool_1_above(const std::vector<Extruded> &extrusions, const double z)
+{
+    for (const Extruded &extruded : extrusions)
+        if (extruded.tool == 1 && extruded.z > z)
+            return extruded.z;
+    return 0.;
+}
+
+} // namespace
+
+// Finding 01.
+TEST_CASE("Range temperature: a macro in the tool change G-code takes no wait", "[RangeSettings][Temperature]")
+{
+    auto sliced = place_cube(with(with(all_offsets, two_nozzles), {{"infill_extruder", "2"},
+        {"toolchange_gcode", "T{next_extruder}\nCLEAN_NOZZLE"}}));
+    set_range(*sliced, 2., 4., waited_range);
+    sliced->apply();
+    const std::string gcode{Test::gcode(sliced->print)};
+    const double z{first_of_tool_1_above(extrusions_of(gcode), 4.1)};
+    REQUIRE(z > 0.);
+    const Chunk above{chunk_at(gcode, z)};
+    CAPTURE(z);
+    // The wait of the second nozzle, at its first extrusion after it was picked up.
+    const size_t picked{line_of(above, [](const std::string &line) { return line == "T1"; })};
+    const size_t wait{line_of(above, [](const std::string &line) { return command_of(line) == "M109 S230"; })};
+    REQUIRE(picked < above.lines.size());
+    CHECK(wait < above.lines.size());
+    CHECK(picked < wait);
+}
+
+TEST_CASE("Range temperature: a macro in the tool change G-code takes no return", "[RangeSettings][Temperature]")
+{
+    auto sliced = place_two_cubes(with(with(all_offsets, two_nozzles), {{"infill_extruder", "2"},
+        {"toolchange_gcode", "T{next_extruder}\nCLEAN_NOZZLE"}}), {}, offsets_on, 4., 4.);
+    const std::vector<Extruded> extrusions{extrusions_of(Test::gcode(sliced->print))};
+    CHECK(temperatures_where(extrusions, [](const Extruded &e) {
+        return of_object(e, "first") && e.tool == 1 && e.z > 0.5;
+    }) == std::set<int>{230});
+}
+
+// Finding 02.
+TEST_CASE("Range temperature: a nozzle which the tool change G-code cools down is not heated by the return",
+          "[RangeSettings][Temperature]")
+{
+    const Items standby{{"toolchange_gcode",
+        "{if previous_extruder >= 0}M104 T{previous_extruder} S170 ; standby{endif}\nT{next_extruder}"}};
+    SECTION("it is not used again") {
+        auto sliced = place_cube(with(with(all_offsets, two_nozzles), standby));
+        set_range(*sliced, 2., 4., with(waited_range, {{"infill_extruder", "2"}}));
+        sliced->apply();
+        const std::string gcode{Test::gcode(sliced->print)};
+        for (const Chunk &chunk : chunks_of(gcode))
+            if (chunk.z > 4.1)
+                for (const std::string &command : temperature_commands(chunk))
+                    if (value_of(command, "T") == 1.) {
+                        CAPTURE(chunk.z, command);
+                        CHECK(value_of(command, "S") == 170.);
+                    }
+    }
+    SECTION("it comes back without a temperature of its own") {
+        auto sliced = place_cube(with(with(all_offsets, two_nozzles), with(standby, {{"infill_extruder", "2"}})));
+        set_range(*sliced, 2., 4., waited_range);
+        sliced->apply();
+        const std::vector<Extruded> extrusions{extrusions_of(Test::gcode(sliced->print))};
+        const double z{first_of_tool_1_above(extrusions, 4.1)};
+        REQUIRE(z > 0.);
+        CHECK(temperatures_where(extrusions, [z](const Extruded &e) {
+            return e.tool == 1 && std::abs(e.z - z) < 1e-3;
+        }) == std::set<int>{230});
+    }
+}
+
+// Finding 03.
+TEST_CASE("Range temperature: between objects a command for another nozzle leaves the first one due",
+          "[RangeSettings][Temperature]")
+{
+    auto sliced = place_two_cubes(with(all_offsets, {{"complete_objects", "1"}, {"nozzle_diameter", "0.4,0.4"},
+        {"temperature", "210,210"}, {"first_layer_temperature", "210,210"},
+        {"between_objects_gcode", "M104 S210 T1 ; between"}}), offsets_on, {}, 3., 3.);
+    const std::string gcode{Test::gcode(sliced->print)};
+    const std::vector<Extruded> extrusions{extrusions_of(gcode)};
+    REQUIRE(temperatures_where(extrusions, [](const Extruded &e) { return of_object(e, "first"); }).size() > 1);
+    CHECK(temperatures_where(extrusions, [](const Extruded &e) { return of_object(e, "second"); }) ==
+          std::set<int>{210});
+}
+
+// Finding 04.
+TEST_CASE("Range temperature: a command for another filament sets the only nozzle", "[RangeSettings][Temperature]")
+{
+    const Items print{with(with(all_offsets, two_filaments), {{"temperature", "200,200"},
+        {"first_layer_temperature", "210,210"}, {"wipe_tower", "0"},
+        {"layer_gcode", "{if layer_z > 4.1 and layer_z < 4.3}M104 S230 T1{endif}"}})};
+    auto sliced = place_cube(print);
+    set_range(*sliced, 2., 4., waited_range);
+    sliced->apply();
+    const std::string gcode{Test::gcode(sliced->print)};
+    const Chunk above{chunk_at(gcode, 4.2)};
+    const size_t wait{line_of(above, [](const std::string &line) { return command_of(line).rfind("M109 S200", 0) == 0; })};
+    const size_t custom{line_of(above, [](const std::string &line) { return command_of(line) == "M104 S230 T1"; })};
+    REQUIRE(custom < above.lines.size());
+    CHECK(wait < custom);
+    CHECK(temperatures_where(extrusions_of(gcode, true), [](const Extruded &e) { return e.z > 4.1; }) ==
+          std::set<int>{230});
 }
