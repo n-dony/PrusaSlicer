@@ -162,6 +162,18 @@ TEST_CASE("Route keys are print options", "[Routes][Config]")
     }
 }
 
+TEST_CASE("Route keys have a label, a tooltip and their category", "[Routes][Config]")
+{
+    for (const std::string &key : route_keys()) {
+        INFO(key);
+        const ConfigOptionDef *def{print_config_def.get(key)};
+        REQUIRE(def != nullptr);
+        CHECK_FALSE(def->label.empty());
+        CHECK_FALSE(def->tooltip.empty());
+        CHECK(def->category == "Layers and Perimeters");
+    }
+}
+
 TEST_CASE("Route keys appear in the G-code footer", "[Routes][Config]")
 {
     require_route_keys();
