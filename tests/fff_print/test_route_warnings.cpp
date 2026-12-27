@@ -250,6 +250,17 @@ TEST_CASE("Routes warnings: what is past the limits of a move is told with the w
             (own ? "These lines are printed on their own." : "These walls are printed as usual.")));
         CHECK_FALSE(has(of_hidden, "seam move limit"));
         CHECK(lines_of(of_hidden) == lines_of(before) + 1);
+
+        // At a painted seam it is the step off the outer line, and the wall has no path.
+        report.beyond_hidden = {};
+        report.beyond_at_paint = {2, 1.2, 3.01};
+        const std::string of_paint{warning_text("part", report, settings)};
+        INFO(of_paint);
+        CHECK(has(of_paint, "\nOn 2 layer(s), first at height 1.2 mm, the change off the outer perimeter behind the "
+            "painted seam would have to move by up to 3.1 mm, more than 'Continuous route: hidden step limit' allows. "
+            "These walls have no unbroken path."));
+        CHECK_FALSE(has(of_paint, "inner perimeters would"));
+        CHECK(lines_of(of_paint) == lines_of(before) + 1);
     }
 }
 

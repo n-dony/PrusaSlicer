@@ -324,6 +324,10 @@ std::string warning_text(const std::string &object_name, const Report &report, c
              "%3% mm, more than 'Continuous route: hidden step limit' allows.") + " " +
             (prints_half_heights(settings.route) ? _u8L("These lines are printed on their own.") :
                                                    _u8L("These walls are printed as usual.")));
+    beyond(report.beyond_at_paint,
+        _u8L("On %1% layer(s), first at height %2% mm, the change off the outer perimeter behind the painted seam "
+             "would have to move by up to %3% mm, more than 'Continuous route: hidden step limit' allows. These walls "
+             "have no unbroken path."));
     if (report.painted_layers > 0)
         lines += "\n" + Slic3r::format(_u8L("On %1% layer(s), first at height %2% mm, the path cannot change "
                                             "perimeter at the painted seam, which stays where it was painted."),

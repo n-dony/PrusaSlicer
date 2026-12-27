@@ -33,6 +33,7 @@
 #include "libslic3r/Print.hpp"
 #include "libslic3r/Tesselate.hpp"
 #include "libslic3r/TriangleMesh.hpp"
+#include "libslic3r/TriangleSelector.hpp"
 #include "libslic3r/libslic3r.h"
 #include "route_fixtures.hpp"
 #include "test_data.hpp"
@@ -121,6 +122,7 @@ void check_nothing_beyond(const Beyond &beyond)
 {
     CHECK(beyond.seam == 0.);
     CHECK(beyond.hidden == 0.);
+    CHECK(beyond.at_paint == 0.);
 }
 
 bool same(const HalfHeightSteps &a, const HalfHeightSteps &b)
@@ -343,9 +345,11 @@ TEST_CASE("Routes limits: a late step off the outer line past the hidden limit m
     CHECK(beyond.seam == moved->moved.seam);
     CHECK(beyond.hidden == 0.);
 
-    // A painted seam does not move: it is the limit which stops the path, and not the paint.
+    // A painted seam does not move: it is the limit which stops the path, and not the paint. It is told on its own,
+    // as the wall has no path.
     CHECK_FALSE(steps_with(loops, seam, {Unlimited, way / 2.}, beyond, {1, true}, &painted).has_value());
-    CHECK(beyond.hidden == way);
+    CHECK(beyond.at_paint == way);
+    CHECK(beyond.hidden == 0.);
     CHECK(beyond.seam == 0.);
     CHECK_FALSE(painted);
     CHECK(steps_with(loops, seam, {Unlimited, way + 0.1}, beyond, {1, true}, &painted).has_value());
@@ -390,6 +394,71 @@ TEST_CASE("Routes limits: the step onto the second outer line of a thin wall has
     CHECK_FALSE(steps_with(carried, seam, {Unlimited, 5.}, beyond, {4, false, true}).has_value());
     CHECK(beyond.hidden == follows->upper[1]);
     CHECK(beyond.seam == 0.);
+}
+
+TEST_CASE("Routes limits: on a thin wall the hole's seam counts what the outer seam carries it along", "[Routes][Limits]")
+{
+    const double seam{at_x(0.)};
+    Beyond beyond;
+    const Asked thin{3, false, true};
+    const std::vector<LoopLine> plain{plate({{}, {}, {}}, true)};
+    const std::optional<HalfHeightSteps> normal{steps_with(plain, seam, {}, beyond, thin)};
+    REQUIRE(normal.has_value());
+    const Built usual{built_from(*normal, true)};
+    // Read from the path alone: how far the step onto the hole's line is from its place.
+    const auto hole_way = [&usual](const HalfHeightSteps &steps) {
+        const auto join{inner_steps(built_from(steps, true), 3)}, at{inner_steps(usual, 3)};
+        REQUIRE(join.size() == 1);
+        REQUIRE(at.size() == 1);
+        return join.front().second - at.front().second;
+    };
+
+    // The line between leaves the outer one around the seam: the seam moves forwards. The hole's line leaves it
+    // where the step onto it is then.
+    const std::vector<LoopLine> both{plate({{}, {{-12., 4., 3.}}, {{8., 18., 3.}}}, true)};
+    const std::optional<HalfHeightSteps> free{steps_with(both, seam, {}, beyond, thin)};
+    REQUIRE(free.has_value());
+    check_nothing_beyond(beyond);
+    const double seam_way{start_of_outer_lap(built_from(*free, true), both.back(), 2) -
+        start_of_outer_lap(usual, plain.back(), 2)};
+    const double whole{hole_way(*free)};
+    REQUIRE(seam_way > 5.);
+    REQUIRE(free->moved.hole > 5.);
+    // The dents make the lines a little longer than the plain ones, and so their steps.
+    CHECK(whole == Approx(free->moved.seam + free->moved.hole).margin(0.2));
+
+    // Each of the two is inside this limit, their sum is not.
+    const double each{std::max(free->moved.seam, free->moved.hole) + 0.1};
+    REQUIRE(whole > each + 2.);
+    CHECK_FALSE(steps_with(both, seam, {each}, beyond, thin).has_value());
+    CHECK(beyond.seam == Approx(whole).margin(0.2));
+    CHECK(beyond.hidden == 0.);
+    // The way which is told is enough.
+    const std::optional<HalfHeightSteps> enough{steps_with(both, seam, {beyond.seam}, beyond, thin)};
+    REQUIRE(enough.has_value());
+    CHECK(same(*enough, *free));
+
+    // The outer line has a fin of 5 mm behind the seam, which the line beside it does not follow: 10 mm of a way
+    // along the outer line which are no way for the hole. The seam moves backwards, over the fin, and is not taken
+    // off the hole's step: the hole's seam would end past the limit.
+    const std::vector<LoopLine> back{plate({{{-4.5, -4., -5.}}, {{0., 20., 3.}}, {{-8., 30., 6.}}}, true)};
+    const double behind_fin{seam + 10.};
+    const std::optional<HalfHeightSteps> taken{steps_with(back, behind_fin, {}, beyond, thin)};
+    REQUIRE(taken.has_value());
+    REQUIRE(taken->seam < behind_fin - 10.);
+    std::size_t found{0};
+    for (const double limit : {taken->moved.seam + 0.1, taken->moved.seam + 3., taken->hole}) {
+        INFO("limit " << limit);
+        const std::optional<HalfHeightSteps> inside{steps_with(back, behind_fin, {limit}, beyond, thin)};
+        if (!inside) {
+            CHECK(beyond.seam == taken->hole);
+            continue;
+        }
+        ++found;
+        CHECK(inside->moved.seam <= limit);
+        CHECK(std::abs(hole_way(*inside)) <= limit);
+    }
+    CHECK(found > 0);
 }
 
 namespace {
@@ -1188,4 +1257,57 @@ TEST_CASE("Routes limits: a height range with a limit changes its layers only", 
     }
     check_counted(only_report(planned.planner, &object_of(*limited)).beyond_seam, 1, 0.8,
         report_of(*free).moved_seam.mm, true);
+}
+
+TEST_CASE("Routes limits: a late step past the hidden limit behind a painted seam is told on its own",
+    "[Routes][Limits][Gcode]")
+{
+    // A fin of 1 mm on the rear side, 3 mm behind a seam painted on a strip of facets of its own.
+    const TriangleMesh mesh{prism({{-10., -10.}, {10., -10.}, {10., 10.}, {3.2, 10.}, {2.8, 10.}, {0.45, 10.},
+        {0.45, 11.}, {0., 11.05}, {-0.45, 11.}, {-0.45, 10.}, {-10., 10.}})};
+    for (const std::string &generator : Generators) {
+        INFO(generator);
+        const auto report_with = [&](const Items &more) {
+            Model model;
+            ModelObject *object{model.add_object()};
+            object->name = "fin.stl";
+            ModelVolume *volume{object->add_volume(TriangleMesh{mesh})};
+            object->add_instance();
+            TriangleSelector selector{volume->mesh()};
+            const indexed_triangle_set &its{volume->mesh().its};
+            for (std::size_t i = 0; i < its.indices.size(); ++i) {
+                const Vec3f middle{(its.vertices[its.indices[i][0]] + its.vertices[its.indices[i][1]] +
+                                       its.vertices[its.indices[i][2]]) / 3.f};
+                // The mesh of a volume is centred: y from -10.525.
+                const Vec3d at{middle.cast<double>() + volume->get_offset()};
+                if (std::abs(at.x() - 3.) < 0.19 && std::abs(at.y() - 10.) < 0.01)
+                    selector.set_facet(int(i), TriangleStateType::ENFORCER);
+            }
+            REQUIRE(volume->seam_facets.set(selector));
+            Items items{{"perimeter_generator", generator}, {"continuous_route", "half_height"},
+                {"seam_position", "aligned"}};
+            items.insert(items.end(), more.begin(), more.end());
+            Print print;
+            Test::init_print(std::vector<TriangleMesh>{}, print, model, config_with(items));
+            print.process();
+            const Planned planned{print};
+            return std::pair{only_report(planned.planner, print.objects().front()),
+                print.objects().front()->layers().size() - 1};
+        };
+
+        const auto [free, layers]{report_with({})};
+        CHECK(free.routed_layers == layers);
+        check_none(free.moved_seam);
+        check_none(free.beyond_at_paint);
+        REQUIRE(free.moved_inner.layers == layers);
+        const double needed{free.moved_inner.mm};
+        REQUIRE(needed > 1.);
+
+        const auto [report, again]{report_with({{"continuous_route_max_step_move", mm(needed / 2.)}})};
+        CHECK(report.routed_layers == 0);
+        CHECK(report.painted_layers == 0);
+        check_none(report.beyond_seam);
+        check_none(report.beyond_hidden);
+        check_counted(report.beyond_at_paint, again, 0.4, needed, true);
+    }
 }
