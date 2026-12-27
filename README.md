@@ -12,20 +12,18 @@ The fork has three goals:
 
 ## What this branch adds
 
-This branch is **PrusaSlicer 3.0.0-alpha14 + the first-generation fork features**. The newer features (new combine engine, combine-aware cooling, high-definition outer wall, bridge scope and crosshatch, rotating seam, opposite-side inner seams) are in the **2.9.7 branch** ([`master`](https://github.com/n-dony/PrusaSlicer/tree/master)) and are being ported here. See "Not in this branch yet" below.
+This branch is **PrusaSlicer 3.0.0-beta1 + the first-generation fork features**. The newer features (new combine engine, combine-aware cooling, high-definition outer wall, bridge scope and crosshatch, rotating seam, opposite-side inner seams) are in the **2.9.8 branch** ([`master`](https://github.com/n-dony/PrusaSlicer/tree/master)) and are being ported here. See "Not in this branch yet" below.
 
 Where to find things: print settings, category **Walls & perimeters**, group **Walls quality**, unless noted.
 
 | Feature | What it does | Why you want it | Where / option names |
 |---|---|---|---|
-| First / second internal perimeter roles | The first and second internal perimeters are distinct extrusion roles, each with its own speed and acceleration (and temperature offset, see below). | Tune the walls just behind the visible surface separately from deep inner walls. | Speed and acceleration settings: `first_internal_perimeter_speed`, `second_internal_perimeter_speed`, `first_internal_perimeter_acceleration`, `second_internal_perimeter_acceleration` |
+| First / second internal perimeter roles | The first and second internal perimeters are distinct extrusion roles, each with its own speed and acceleration (and temperature offset, see below). A speed is in mm/s or a percentage of the perimeter speed (default 100%). | Tune the walls just behind the visible surface separately from deep inner walls. | Speed and acceleration settings: `first_internal_perimeter_speed`, `second_internal_perimeter_speed`, `first_internal_perimeter_acceleration`, `second_internal_perimeter_acceleration` |
 | Perimeter order | Reverse the order of internal perimeters from a chosen depth. Optionally swap the first internal perimeter with the external one, so the external wall is laid first and the first internal perimeter is printed after it. | Control which wall is printed against which, for surface finish and dimensional accuracy. | `reverse_internal_perimeters` ("Reverse internal perimeters"), `reverse_internal_perimeters_at` ("Reverse internal perimeters at", default 2), `swap_first_int_w_ext_perimeter` ("Swap first internal with external perimeter") |
 | Combine perimeters across layers | Print the first internal perimeter and the deeper internal perimeters every N layers, as thicker walls. The external wall is never combined. | Fewer, thicker internal walls print much faster; the visible wall stays at full resolution. | Category **Infill**, group **Infill combination**: `first_internal_perimeter_every_layers`, `second_internal_perimeter_every_layers` (1 = off) |
 | Per-role temperature offsets | 12 independent offsets of +-50 C, one per role (external, first/second internal, perimeter, overhang perimeter, infill, solid infill, top solid infill, bridge, gap fill, support material, ironing). | Hotter for bridges and slow outer walls, cooler for fast infill, in the same layer. | Category **Temperature offsets**: `enable_temperature_offsets`, `temperature_offset_layers`, `*_temperature_offset` (e.g. `bridge_temperature_offset`) |
-| Two-pass bridges (first version) | A bridge is laid in two half-height passes: a foundation, then the final pass. A simple on/off here. *Experimental.* | Cleaner, better-supported bridges on thick layers. | `two_pass_bridge` ("Two-pass bridge"; becomes the multi-choice `two_pass_bridge_scope` in master), `bridge_anchor_length` |
-| High definition print | A checkbox that forces a quality-oriented bundle: at least 3 perimeters, first internal perimeter swapped, first/second internal perimeters and infill combined every 2 layers, scarf seam on contours. | One checkbox for a quality-oriented setup. | `high_def_print` ("High definition print") |
-
-**Caution with `high_def_print`.** While it is ticked it re-applies those values, so the settings it forces are overwritten whenever it runs. Untick it before tuning the individual options. In master it is replaced by a one-shot button.
+| Two-pass bridges (first version) | Bridge infill is laid in two half-height passes: a foundation, then the final pass. A simple on/off here. *Experimental.* | Cleaner, better-supported bridges on thick layers. | `two_pass_bridge` ("Two-pass bridge"; the multi-choice `two_pass_bridge_scope` in master), `bridge_anchor_length` (here it lengthens all bridge infill lines; in master it only anchors the two-pass bridge perimeters) |
+| High definition print | **Does nothing in this branch.** The checkbox is shown and saved, but the code that applied its values is not part of the 3.0 build. | | `high_def_print` ("High definition print") |
 
 ### Perimeter order, explained
 
@@ -55,7 +53,7 @@ Combined layers change the print time of a layer. This branch has no combine-awa
 
 ## Not in this branch yet
 
-These exist in the 2.9.7 branch only, and need a per-feature port to v3:
+These exist in the 2.9.8 branch only, and need a per-feature port to v3:
 
 * new combine engine (per-loop matching, automatic depth, several methods) and combine-aware cooling
 * high-definition outer wall (`external_perimeter_sublayers`) and sub-pass seams
@@ -78,12 +76,12 @@ The fork lives at <https://github.com/n-dony/PrusaSlicer>.
 
 | Branch | Contents |
 |---|---|
-| `master` | PrusaSlicer 2.9.7 + all fork features (the most complete set) |
-| `port/v3-fork-features-onto-alpha14` | PrusaSlicer 3.0.0-alpha14 + the ported first-generation features (this branch) |
+| `master` | PrusaSlicer 2.9.8 + all fork features (the most complete set) |
+| `port/v3-fork-features-onto-beta1` | PrusaSlicer 3.0.0-beta1 + the ported first-generation features (this branch) |
 
 **Build.** See the upstream [build documentation](doc/Build.md) for dependencies and steps.
 
-**Gentoo.** Live ebuilds are available in the overlay: `media-gfx/prusaslicer-2.9999` (2.9.7 branch) and `media-gfx/prusaslicer-3.9999` (v3 branch).
+**Gentoo.** Live ebuilds are available in the overlay: `media-gfx/prusaslicer-2.9999` (2.9.8 branch) and `media-gfx/prusaslicer-3.9999` (v3 branch).
 
 ## Status and honesty
 
