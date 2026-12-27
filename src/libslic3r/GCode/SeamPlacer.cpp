@@ -1017,21 +1017,16 @@ boost::variant<Point, Scarf::Scarf> Placer::stored_seam(
     // Special case.
     // If there are only two perimeters and the current perimeter is hole (clockwise).
     const Polygon loop_polygon{Geometry::to_polygon(loop)};
-    const LoopWallRole wall_role{loop_wall_role(loop)};
     const SeamPerimeterChoice &closest_seam{choose_closest_seam(seams_on_perimeters, loop_polygon)};
 
     const int perimeter_count{get_perimeter_count(layer)};
     const bool has_2_or_3_perimeters{perimeter_count == 2 || perimeter_count == 3};
-    // The 2-or-3 special case exists for the degenerate ring case, where the outer and
-    // hole bounding boxes nest and bbox matching is unreliable. It feeds the non-hole
-    // seam entry to every external loop (the contour and the hole's external loop, so
-    // their seams line up), decided from the loop itself (base wall role), never from
-    // the matching. Inner and Unknown loops keep their own matching: feeding them that
-    // entry would locate the seam on foreign geometry.
+    // As upstream, every loop of a thin ring takes the seam of the outer contour, so that the walls start
+    // next to each other. This only places the seam: whether a loop gets a scarf is still decided from the
+    // loop itself in finalize_seam_position.
     if (has_2_or_3_perimeters &&
         seams_on_perimeters.size() == 2 &&
-        seams_on_perimeters[0].perimeter.is_hole != seams_on_perimeters[1].perimeter.is_hole &&
-        wall_role == LoopWallRole::Outer) {
+        seams_on_perimeters[0].perimeter.is_hole != seams_on_perimeters[1].perimeter.is_hole) {
         const SeamPerimeterChoice &non_hole_seam{
             seams_on_perimeters[0].perimeter.is_hole ? seams_on_perimeters[1] :
                                                        seams_on_perimeters[0]};

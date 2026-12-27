@@ -24,6 +24,7 @@ add_executable(${_TEST_NAME}_tests
     test_seam_rotating.cpp
     test_seam_random.cpp
     test_seam_scarf.cpp
+    test_seam_rings.cpp
     seam_offset_fixtures.hpp
     test_seam_offset.cpp
     test_seam_offset_combined.cpp
