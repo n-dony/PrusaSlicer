@@ -1115,29 +1115,33 @@ TEST_CASE("Routes join: the seam is not moved for the infill where other lines a
                 const auto on{slice_mesh(config_with(joined(route, generator, true, items)), mesh())};
                 const auto without{external_joints(off->gcode)}, with{external_joints(on->gcode)};
                 const auto way_off{travels(off->gcode)}, way_on{travels(on->gcode)};
+                // The sparse infill is combined over two layers, so some layers have none.
                 double sum_off{0.}, sum_on{0.};
+                std::size_t with_infill{0}, moved{0};
                 for (std::size_t layer = 1; layer < layers_of(*on); ++layer) {
                     INFO("layer " << layer);
-                    sum_off += way_off.at(int(layer));
-                    sum_on += way_on.at(int(layer));
-                    CHECK(with.at(int(layer)) == without.at(int(layer)));
-                }
-                CHECK(sum_on <= sum_off + 1.);
-                // The warning is for the layers with infill, of which there are some without: the sparse one is
-                // combined over two layers.
-                std::size_t with_infill{0};
-                for (std::size_t layer = 1; layer < layers_of(*on); ++layer) {
                     const Layer &of{*on->print.objects().front()->layers()[layer]};
-                    const bool any{std::any_of(of.lslices_ex.begin(), of.lslices_ex.end(), [&of](const LayerSlice &slice) {
+                    const bool infill{std::any_of(of.lslices_ex.begin(), of.lslices_ex.end(), [&of](const LayerSlice &slice) {
                         return std::any_of(slice.islands.begin(), slice.islands.end(), [&of](const LayerIsland &island) {
                             return !Order::infill_starts(of, island, Point{0, 0}).empty();
                         });
                     })};
-                    with_infill += any;
+                    with_infill += infill;
+                    sum_off += way_off.at(int(layer));
+                    sum_on += way_on.at(int(layer));
+                    // Without infill a seam moves for the travel alone, and only where that gets shorter.
+                    if (infill) {
+                        CHECK(with.at(int(layer)) == without.at(int(layer)));
+                    } else if (with.at(int(layer)) != without.at(int(layer))) {
+                        ++moved;
+                        CHECK(way_on.at(int(layer)) < way_off.at(int(layer)) - 0.5);
+                    }
                 }
+                CHECK(sum_on <= sum_off + 1.);
                 const Planned planned{on->print};
                 const Report &report{only_report(planned.planner, on->print.objects().front())};
-                CHECK(report.join_moved.layers == 0);
+                // The warning is for the layers with infill.
+                CHECK(report.join_moved.layers == moved);
                 CHECK(with_infill >= 3);
                 CHECK(with_infill < layers_of(*on) - 1);
                 CHECK(report.join_apart.layers == with_infill);
