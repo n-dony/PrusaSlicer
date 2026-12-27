@@ -104,13 +104,15 @@ CustomTemperatures custom_temperatures(const std::string &gcode, const GCodeFlav
         if (!(letter == 'M' && (number == 104 || number == 109 || (reprap && number == 568))) &&
             !(reprap && letter == 'G' && number == 10))
             continue;
+        // RepRapFirmware names the tool of its own two commands with P.
+        const char tool{letter == 'M' && (number == 104 || number == 109) ? 'T' : 'P'};
         bool temperature{false};
         std::optional<unsigned int> named;
         for (const char *c = end; *c != 0; ++c) {
             const char parameter{upper(*c)};
             if (parameter == 'S' || parameter == 'R')
                 temperature = true;
-            else if (parameter == (reprap ? 'P' : 'T'))
+            else if (parameter == tool)
                 named = unsigned(std::atoi(c + 1));
         }
         if (temperature)

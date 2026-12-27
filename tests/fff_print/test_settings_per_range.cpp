@@ -20,6 +20,7 @@
 #include "libslic3r/CustomGCode.hpp"
 #include "libslic3r/ExtrusionEntity.hpp"
 #include "libslic3r/ExtrusionEntityCollection.hpp"
+#include "libslic3r/GCode/TemperatureSettings.hpp"
 #include "libslic3r/Format/3mf.hpp"
 #include "libslic3r/Layer.hpp"
 #include "libslic3r/LayerRegion.hpp"
@@ -2605,4 +2606,38 @@ TEST_CASE("Range temperature: the warning of a flavor without a waiting command 
     const std::vector<std::string> warnings{export_warnings(sliced->print)};
     REQUIRE(warnings.size() == 1);
     CHECK(Test::contains(warnings.front(), "the temperature sent before stays"));
+}
+
+TEST_CASE("Range temperature: which nozzles custom G-code may set", "[RangeSettings][Temperature]")
+{
+    struct Case
+    {
+        GCodeFlavor            flavor;
+        std::string            gcode;
+        bool                   current;
+        std::set<unsigned int> named;
+    };
+    const Case example = GENERATE(values<Case>({
+        {gcfMarlinFirmware, "", false, {}},
+        {gcfMarlinFirmware, "M104 S200", true, {}},
+        {gcfMarlinFirmware, "m109 r200", true, {}},
+        {gcfMarlinFirmware, "M104 T1 S200", false, {1}},
+        {gcfMarlinFirmware, "N10 M104 S200*5", true, {}},
+        {gcfMarlinFirmware, "T1\nM104 S200", false, {1}},
+        {gcfMarlinFirmware, "M104 S200 ; T1", true, {}},
+        {gcfMarlinFirmware, "M104\nM117 M104 S200\n;M109 S200\nM140 S60\nG92 E0\nG10 S1", false, {}},
+        {gcfKlipper, "SET_HEATER_TEMPERATURE HEATER=extruder TARGET=200", true, {}},
+        {gcfKlipper, "SET_HEATER_TEMPERATURE HEATER=extruder1 TARGET=200", false, {1}},
+        {gcfKlipper, "PRINT_STATS", true, {}},
+        {gcfRepRapFirmware, "G10 P1 S200", false, {1}},
+        {gcfRepRapFirmware, "M568 P2 R150", false, {2}},
+        {gcfRepRapFirmware, "G10\nG10 P1 X5 Y0\nM568 P1 A2", false, {}},
+        {gcfRepRapFirmware, "M104 S200 T1", false, {1}},
+        {gcfRepRapFirmware, "M109 S200 T1", false, {1}},
+        {gcfRepRapFirmware, "M98 P\"heat.g\"", true, {}},
+    }));
+    CAPTURE(int(example.flavor), example.gcode);
+    const GCode::CustomTemperatures sets{GCode::custom_temperatures(example.gcode, example.flavor)};
+    CHECK(sets.current == example.current);
+    CHECK(sets.named == example.named);
 }
