@@ -82,11 +82,15 @@ static bool is_improper_category(const std::string& category, const int extruder
 //            SettingsFactory
 //-------------------------------------
 
+// The entry of FREQ_SETTINGS_BUNDLE_FFF which only the menu of a height range has.
+static const std::string RANGE_ONLY_SETTINGS{L("Continuous route")};
+
 // pt_FFF
 static SettingsFactory::Bundle FREQ_SETTINGS_BUNDLE_FFF =
 {
     { L("Layers and Perimeters"), { "layer_height" , "perimeters", "top_solid_layers", "bottom_solid_layers" } },
     { L("Infill")               , { "fill_density", "fill_pattern" } },
+    { L("Continuous route")     , { "continuous_route", "continuous_route_small_loops" } }, // not a category
     { L("Support material")     , { "support_material", "support_material_auto", "support_material_threshold",
                                     "support_material_pattern", "support_material_interface_pattern", "support_material_buildplate_only",
                                     "support_material_spacing" } },
@@ -98,6 +102,14 @@ static SettingsFactory::Bundle FREQ_SETTINGS_BUNDLE_SLA =
 {
     { L("Pad and Support")      , { "supports_enable", "pad_enable" } }
 };
+
+SettingsFactory::Bundle SettingsFactory::frequent_settings(const PrinterTechnology technology, const bool for_range)
+{
+    Bundle bundle{technology == ptFFF ? FREQ_SETTINGS_BUNDLE_FFF : FREQ_SETTINGS_BUNDLE_SLA};
+    if (!for_range)
+        bundle.erase(RANGE_ONLY_SETTINGS);
+    return bundle;
+}
 
 std::vector<std::string> SettingsFactory::get_options(const bool is_part)
 {
@@ -160,6 +172,7 @@ std::map<std::string, std::string> SettingsFactory::CATEGORY_ICON =
     // ptFFF
     { L("Layers and Perimeters"), "layers"      },
     { L("Infill")               , "infill"      },
+    { L("Continuous route")     , "layers"      }, // of the menu of a height range
     { L("Ironing")              , "ironing"     },
     { L("Fuzzy Skin")           , "fuzzy_skin"  },
     { L("Support material")     , "support"     },
@@ -408,10 +421,10 @@ static wxMenu* create_settings_popupmenu(wxMenu* parent_menu, const bool is_obje
     return menu;
 }
 
-static void create_freq_settings_popupmenu(wxMenu* menu, const bool is_object_settings, wxDataViewItem item)
+static void create_freq_settings_popupmenu(wxMenu* menu, const bool is_object_settings, const bool for_range, wxDataViewItem item)
 {
     // Add default settings bundles
-    const SettingsFactory::Bundle& bundle = printer_technology() == ptFFF ? FREQ_SETTINGS_BUNDLE_FFF : FREQ_SETTINGS_BUNDLE_SLA;
+    const SettingsFactory::Bundle bundle = SettingsFactory::frequent_settings(printer_technology(), for_range);
 
     const int extruders_cnt = extruders_count();
 
@@ -764,7 +777,7 @@ wxMenuItem* MenuFactory::append_menu_item_settings(wxMenu* menu_)
     const bool is_object_settings = !(item_type& itVolume || item_type & itLayer);
 
     // Add frequently settings
-    create_freq_settings_popupmenu(menu, is_object_settings, item);
+    create_freq_settings_popupmenu(menu, is_object_settings, item_type & itLayer, item);
 
     if (mode == comAdvanced)
         return nullptr;
