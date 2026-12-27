@@ -1634,7 +1634,7 @@ Outcome plan_wall(
     // STEP-07: the path starts where the nozzle arrives. The seam and the end stay; if that cannot be built, the
     // plain form is.
     if (join != nullptr && join->arrival && menu == ContinuousRoute::HalfHeight && !found->no_offset &&
-        found->path.built && beside_line(found->lines.front(), *join->arrival)) {
+        found->path.built) {
         const Vec2d &arrival{*join->arrival};
         Request request{found->request};
         request.lands = nearest_on(found->lines.back(), nearest_on(found->lines.front(), arrival).first).second -

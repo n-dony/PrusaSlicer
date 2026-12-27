@@ -56,9 +56,6 @@ struct JoinChoice
 // moves by `max_seam_move` mm at most, infinity: any way.
 // Without a start, on a layer without infill, the path of a wall starts where the nozzle arrives; without that too
 // there is nothing to join.
-// Whether `point` is beside the line: at most JoinReach spacings of it off.
-bool beside_line(const LoopLine &line, const Vec2d &point);
-
 JoinChoice choose_join(const std::vector<JoinWall> &walls, const Points &starts, double max_seam_move);
 
 // Whether any place of the loop from arc `from` to arc `to`, taken round the loop, is blocked.

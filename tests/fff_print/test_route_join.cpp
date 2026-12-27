@@ -568,10 +568,11 @@ TEST_CASE("Routes join: with a short start the travel is that from the arrival t
         CHECK(choice.joins.front().lands == lands);
         CHECK(choice.joins.front().travel == Approx(travel).margin(0.3));
     }
-    // Off the wall by more than the reach there is no short start: the nozzle travels anyway.
+    // Off the wall by more than the reach of an infill start too: the start is still the shorter way.
     wall.arrival = on_line(seam + 20., 2.);
     const JoinChoice off{choose_join({wall}, {start_at(30.)}, AnyMove)};
-    CHECK_FALSE(off.joins.front().lands);
+    CHECK(off.joins.front().lands);
+    CHECK(off.joins.front().travel == Approx(2.).margin(0.3));
 }
 
 TEST_CASE("Routes join: equally good starts give the same one in any order", "[Routes][Join]")
@@ -659,6 +660,27 @@ std::map<int, double> travels(const std::string &gcode)
         before = line;
     }
     return result;
+}
+
+// A cone which widens upwards, from z 0 to `height`.
+TriangleMesh widening(const double bottom, const double top, const double height, const int sides = 180)
+{
+    indexed_triangle_set its;
+    for (const auto &[radius, z] : {std::pair{bottom, 0.}, std::pair{top, height}})
+        for (int i = 0; i < sides; ++i)
+            its.vertices.emplace_back(float(radius * std::cos(2. * M_PI * i / sides)),
+                float(radius * std::sin(2. * M_PI * i / sides)), float(z));
+    const int below{2 * sides}, above{2 * sides + 1};
+    its.vertices.emplace_back(0.f, 0.f, 0.f);
+    its.vertices.emplace_back(0.f, 0.f, float(height));
+    for (int i = 0; i < sides; ++i) {
+        const int j{(i + 1) % sides};
+        its.indices.emplace_back(i, j, sides + j);
+        its.indices.emplace_back(i, sides + j, sides + i);
+        its.indices.emplace_back(below, j, i);
+        its.indices.emplace_back(above, sides + i, sides + j);
+    }
+    return TriangleMesh{its};
 }
 
 // A square with a square hole, the hole's side half of that of the square.
@@ -1303,6 +1325,28 @@ TEST_CASE("Routes join: the walls start where the last layer ended", "[Routes][J
                     const Report &report{only_report(planned.planner, on->print.objects().front())};
                     CHECK(report.join_short > 0);
                 }
+}
+
+TEST_CASE("Routes join: the walls start near the nozzle also where the infill ends some way off",
+    "[Routes][Join]")
+{
+    // A widening cone has a ring of solid infill between the wall and the sparse infill.
+    for (const std::string &generator : generators) {
+        INFO(generator);
+        const Items items{{"fill_pattern", "rectilinear"}, {"bottom_solid_layers", "3"}};
+        const auto on{slice_mesh(config_with(joined("half_height", generator, true, items)), widening(10., 14., 4.))};
+        const auto ways{ways_in(on->gcode)};
+        std::size_t far{0};
+        for (std::size_t layer = 2; layer < layers_of(*on); ++layer) {
+            INFO("layer " << layer);
+            REQUIRE(ways.count(int(layer)) == 1);
+            far += ways.at(int(layer)) >= 2.;
+        }
+        // Further off only where the nozzle arrives at a place of the innermost line at which no path can start.
+        const Planned planned{on->print};
+        CHECK(far <= only_report(planned.planner, on->print.objects().front()).join_clamped);
+        CHECK(far <= 2);
+    }
 }
 
 TEST_CASE("Routes join: without one known way from the layer below the walls start as planned", "[Routes][Join]")

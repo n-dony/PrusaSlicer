@@ -72,11 +72,6 @@ bool stretch_blocked(const LoopLine &line, const double from, const double to,
     return false;
 }
 
-bool beside_line(const LoopLine &line, const Vec2d &point)
-{
-    return nearest(line, point).distance <= JoinReach * spacing_of(line);
-}
-
 JoinChoice choose_join(const std::vector<JoinWall> &walls, const Points &starts, const double max_seam_move)
 {
     // The order of preference, the better one first. The place of the start decides between equals, so that the
@@ -89,15 +84,12 @@ JoinChoice choose_join(const std::vector<JoinWall> &walls, const Points &starts,
     for (const JoinWall &wall : walls) {
         const double length{wall.external.arc.back()};
         const double reach{JoinReach * spacing_of(wall.innermost)};
-        // STEP-07: the place of the innermost line at which the nozzle arrives, if it is on it, and its arc on the
-        // external.
+        // STEP-07: the place of the innermost line nearest to where the nozzle arrives, and its arc on the external.
         std::optional<Vec2d> arrives_at;
         double arrival_arc{0.};
         if (wall.short_start && wall.arrival) {
-            if (const Nearest on{nearest(wall.innermost, *wall.arrival)}; on.distance <= reach) {
-                arrives_at = on.point;
-                arrival_arc = nearest(wall.external, on.point).arc;
-            }
+            arrives_at = nearest(wall.innermost, *wall.arrival).point;
+            arrival_arc = nearest(wall.external, *arrives_at).arc;
         }
         // The seam `seam` on the external, for the path which is to end at start `i`, or to start where the nozzle
         // arrives.
