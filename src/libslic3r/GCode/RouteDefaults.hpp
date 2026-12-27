@@ -116,6 +116,8 @@ constexpr double CrossingDescentSteepness = 6.;
 constexpr double CrossingBackLag = 0.56;
 // Share of extra plastic on the stretches of the joint.
 constexpr double CrossingReserve = 0.035;
+// mm: how much nearer than the clearance a lowered move of the crossing order may come to the outer line (rounding).
+constexpr double CrossingClearanceTolerance = 0.005;
 // The step in which the start of the step off the hole's line is searched.
 constexpr double CrossingSearchStep = 0.05;
 // The shortest of the three lines is at least this long, more than a link and the joint.

@@ -4,6 +4,7 @@
 #include <catch2/catch_test_macros.hpp>
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstddef>
 #include <limits>
@@ -2333,4 +2334,138 @@ TEST_CASE("Crossing order: the internal, the outer line, the hole's line and the
     // The link from the outer line to the hole's passes over the internal: at it all three loops and both pairs.
     CHECK(most_joined_loops(plan, request) == 3);
     CHECK(most_joined_pairs(plan, request) == 2);
+}
+
+// ---- What the shape of a wall refuses the crossing order for (DESIGN-05) ----
+
+namespace {
+
+// A square of this half side with corners of this radius (0: sharp), counter-clockwise from the middle of its lower
+// side, with a vertex at each of `at` along that side.
+std::vector<Vec2d> rounded_square(const double half, const double radius, const std::vector<double> &at = {})
+{
+    std::vector<Vec2d> points{{0., -half}};
+    for (const double x : at)
+        if (x > 0. && x < half - radius)
+            points.emplace_back(x, -half);
+    const std::array<Vec2d, 4> centres{Vec2d{half - radius, -half + radius}, Vec2d{half - radius, half - radius},
+        Vec2d{-half + radius, half - radius}, Vec2d{-half + radius, -half + radius}};
+    const int count{std::max(1, int(std::ceil(radius * PI / 2. / 0.25)))};
+    for (std::size_t corner = 0; corner < 4; ++corner)
+        if (radius > 0.)
+            for (int i = 0; i <= count; ++i) {
+                const double angle{PI / 2. * (double(corner) - 1. + double(i) / count)};
+                points.push_back(centres[corner] + radius * Vec2d{std::cos(angle), std::sin(angle)});
+            }
+        else
+            points.push_back(centres[corner]);
+    for (const double x : at)
+        if (x < 0. && x > -half + radius)
+            points.emplace_back(x, -half);
+    points.push_back(points.front());
+    return points;
+}
+
+// A thin wall round a square hole whose edge has corners of this radius, its outer line's side this long: the hole's
+// line, the internal and the outer line, spacing() apart.
+std::vector<LoopLine> thin_square(const double side, const double edge_radius = 0.)
+{
+    std::vector<LoopLine> loops;
+    for (std::size_t line = 0; line < 3; ++line) {
+        const double radius{edge_radius > 0. ? edge_radius + (double(line) + 0.5) * spacing() : 0.};
+        const std::vector<Vec2d> points{rounded_square(side / 2. - double(2 - line) * spacing(), radius)};
+        loops.push_back(make_loop_line(points, std::vector<ExtrusionAttributes>(points.size() - 1,
+            attributes(line == 1 ? ExtrusionRole::Perimeter : ExtrusionRole::ExternalPerimeter))));
+    }
+    return loops;
+}
+
+// Why the wall with the seam `x` mm from the middle of its lower side does not take the crossing order.
+struct Judged
+{
+    std::optional<CrossingUnfit> unfit;
+    std::optional<Built> built;
+};
+
+Judged judged(const std::vector<LoopLine> &loops, const double x, const bool hangs = false)
+{
+    Request request{thin_request_of(loops, HoleSeam::Alternate)};
+    const std::optional<CrossingSpan> span{crossing_span(crossing_wall(spacing(), spacing(), spacing()), request.shape, 0.15)};
+    REQUIRE(span.has_value());
+    const CrossingPlan planned{half_height_crossing(request, *span)};
+    if (!planned.plan)
+        return {planned.unfit, std::nullopt};
+    const double seam{x >= 0. ? x : loops.back().arc.back() + x};
+    if (const std::optional<CrossingUnfit> unfit{crossing_unfit(loops, *span, request.shape, seam, hangs)})
+        return {unfit, std::nullopt};
+    std::optional<Built> built{build(loops, *planned.plan, request.shape, seam)};
+    REQUIRE(built.has_value());
+    return {crossing_unfit(loops, *span, request.shape, seam, hangs, &*built), std::move(built)};
+}
+
+} // namespace
+
+TEST_CASE("Crossing order: corners, short holes and lines apart keep the hole last", "[Routes][HalfHeight][CrossingOrder]")
+{
+    // A square of 60 mm: a seam 6 mm behind a corner leaves all the room, one 15 mm before a corner does not.
+    CHECK_FALSE(judged(thin_square(60.), -30. + 6.).unfit.has_value());
+    CHECK(judged(thin_square(60.), 30. - 15.).unfit == CrossingUnfit::Corner);
+    CHECK(judged(thin_square(20.), 0.).unfit == CrossingUnfit::Corner);
+    // Rounded corners of the hole's edge: a sharp one of 1 mm, a bend of 8 mm.
+    CHECK(judged(thin_square(60., 1.), 10.).unfit == CrossingUnfit::Corner);
+    const Judged bend{judged(thin_square(60., 8.), 10.)};
+    CHECK_FALSE(bend.unfit.has_value());
+    REQUIRE(bend.built.has_value());
+    // No partner jumps back: along the internal the path only goes on.
+    {
+        const std::vector<LoopLine> loops{thin_square(60., 8.)};
+        const std::vector<Vec2d> &internal{loops[1].points};
+        const double lap{loops[1].arc.back()};
+        const auto arc_of = [&](const Vec2d &point) {
+            double nearest{1e18}, arc{0.};
+            for (std::size_t i = 1; i < internal.size(); ++i) {
+                const Vec2d along{internal[i] - internal[i - 1]};
+                const double u{std::clamp((point - internal[i - 1]).dot(along) / along.squaredNorm(), 0., 1.)};
+                if (const double distance{(point - internal[i - 1] - u * along).norm()}; distance < nearest) {
+                    nearest = distance;
+                    arc = loops[1].arc[i - 1] + u * along.norm();
+                }
+            }
+            return arc;
+        };
+        double worst{0.};
+        for (std::size_t i = 1; i < bend.built->samples.size(); ++i) {
+            double step{arc_of(bend.built->samples[i].point) - arc_of(bend.built->samples[i - 1].point)};
+            step -= lap * std::round(step / lap);
+            worst = std::min(worst, step);
+        }
+        CHECK(worst > -0.01);
+    }
+
+    // A hole of 4 mm radius is too short.
+    CHECK(judged(thin_ring(2. * PI * (4. + spacing() / 2.)), 0.).unfit == CrossingUnfit::ShortHole);
+
+    // A hole's line 1 mm further from the internal than lines lie.
+    std::vector<LoopLine> apart{thin_square(60.)};
+    const std::vector<Vec2d> moved{rounded_square(30. - 2. * spacing() - 1., 0.)};
+    apart.front() = make_loop_line(moved, std::vector<ExtrusionAttributes>(moved.size() - 1,
+        attributes(ExtrusionRole::ExternalPerimeter)));
+    CHECK(judged(apart, -20.).unfit == CrossingUnfit::NoPath);
+
+    // A part of the outer line twice as wide, where the first piece goes down beside it.
+    std::vector<LoopLine> wide{thin_square(60.)};
+    const std::vector<Vec2d> outer{rounded_square(30., 0., {-12., 0.})};
+    std::vector<ExtrusionAttributes> along(outer.size() - 1, attributes(ExtrusionRole::ExternalPerimeter));
+    for (std::size_t i = 1; i < outer.size(); ++i)
+        if (std::abs(outer[i].y() + 30.) < 1e-9 && std::abs(outer[i - 1].y() + 30.) < 1e-9) {
+            const double middle{(outer[i].x() + outer[i - 1].x()) / 2.};
+            if (middle > -12. && middle < 0.)
+                along[i - 1] = {ExtrusionRole::ExternalPerimeter,
+                    ExtrusionFlow{float(LayerHeight) * 0.867f, 0.9f, float(LayerHeight)}};
+        }
+    wide.back() = make_loop_line(outer, along);
+    CHECK(judged(wide, -20.).unfit == CrossingUnfit::TooLow);
+
+    // The caller says the hole's line or the internal hangs out.
+    CHECK(judged(thin_square(60.), -20., true).unfit == CrossingUnfit::HangsOut);
 }

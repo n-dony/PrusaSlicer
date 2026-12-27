@@ -1374,8 +1374,10 @@ bool is_buildable(const Plan &plan, const std::size_t loops)
     return plan.end >= at && (!halves || level == Level::Upper || on_hole);
 }
 
-// The crossing order of a thin wall (CrossingSpan): the places of its three lines beside each other. s: mm along the
-// internal from where the outer line's second passage begins. Lines: 0 the hole's, 1 the internal, 2 the outer one.
+// The crossing order of a thin wall (CrossingSpan): the places of its three lines beside each other (DESIGN-04).
+// s: mm along the internal from where the outer line's second passage begins. Lines: 0 the hole's, 1 the internal,
+// 2 the outer one. Beside stations every LinkStep along the internal are the nearest places of the other two,
+// searched forwards only, so that none jumps back.
 class Partners
 {
 public:
@@ -1385,6 +1387,19 @@ public:
         m_start[2] = outer_arc;
         m_start[1] = rings[1].nearest(rings[2].point(outer_arc));
         m_start[0] = rings[0].nearest(rings[1].point(m_start[1]));
+        const int count{std::max(1, int(std::ceil(this->lap() / LinkStep - ArcTolerance)))};
+        m_step = this->lap() / count;
+        for (const std::size_t line : {std::size_t{0}, std::size_t{2}}) {
+            const Ring &ring{rings[line]};
+            std::vector<double> &ways{m_ways[line]};
+            ways.assign(count + 1, 0.);
+            for (int i = 1; i < count; ++i) {
+                const Vec2d station{rings[1].point(m_start[1] + i * m_step)};
+                const double on{ring.wrap(ring.nearest(station) - m_start[line] - ways[i - 1])};
+                ways[i] = std::min(ring.length(), ways[i - 1] + (on > ring.length() / 2. ? 0. : on));
+            }
+            ways[count] = ring.length();
+        }
     }
 
     // One lap of the wall, in s.
@@ -1393,16 +1408,28 @@ public:
     // mm of line `line` from its place at s = 0 to its place at s.
     double way(const std::size_t line, const double s) const
     {
-        const double laps{std::floor(s / this->lap() + 0.5)};
-        return laps * m_rings[line].length() + (s - laps * this->lap());
+        if (line == 1)
+            return s;
+        const std::vector<double> &ways{m_ways[line]};
+        const double laps{std::floor(s / this->lap())};
+        const double at{(s - laps * this->lap()) / m_step};
+        const std::size_t i{std::min(std::size_t(at), ways.size() - 2)};
+        return laps * m_rings[line].length() + ways[i] + (at - double(i)) * (ways[i + 1] - ways[i]);
     }
 
     // The inverse: s at the place `way` mm along line `line` from its place at s = 0.
     double along(const std::size_t line, const double way) const
     {
-        const double length{m_rings[line].length()};
-        const double laps{std::floor(way / length + 0.5)};
-        return laps * this->lap() + (way - laps * length);
+        if (line == 1)
+            return way;
+        const std::vector<double> &ways{m_ways[line]};
+        const double laps{std::floor(way / m_rings[line].length())};
+        const double rest{way - laps * m_rings[line].length()};
+        const std::size_t next{std::clamp<std::size_t>(
+            std::lower_bound(ways.begin(), ways.end(), rest) - ways.begin(), 1, ways.size() - 1)};
+        const double span{ways[next] - ways[next - 1]};
+        const double share{span > 0. ? (rest - ways[next - 1]) / span : 0.};
+        return laps * this->lap() + (double(next - 1) + share) * m_step;
     }
 
     double arc_at(const std::size_t line, const double way) const { return m_start[line] + way; }
@@ -1411,7 +1438,28 @@ public:
 private:
     const std::vector<Ring> &m_rings;
     std::array<double, 3> m_start{};
+    std::array<std::vector<double>, 3> m_ways; // of the hole's and the outer line, at each station
+    double m_step{0.};
 };
+
+// The plastic of a piece of a step from s = `begin` to `end`: of each line, what is meant for it per mm, times the mm
+// of that line.
+template<typename Shares>
+double plastic_on_lines(const Partners &partners, const double begin, const double end, const Shares &shares)
+{
+    // mm: the step of the sum.
+    constexpr double Step{0.02};
+    const int count{std::max(1, int(std::ceil((end - begin) / Step - ArcTolerance)))};
+    const double step{(end - begin) / count};
+    double sum{0.};
+    for (int i = 0; i < count; ++i) {
+        const double from{begin + i * step};
+        const std::array<double, 3> meant{shares(from + step / 2.)};
+        for (std::size_t line = 0; line < meant.size(); ++line)
+            sum += meant[line] * (partners.way(line, from + step) - partners.way(line, from));
+    }
+    return sum;
+}
 
 // The ends of the pieces of a stretch from `begin` to `end`: at those of `first`, at those of `others` which leave
 // them MinLinkStep of room, and between two of these in even pieces of at most `step`.
@@ -1494,8 +1542,9 @@ double follow_crossing(Points &points, const std::vector<Ring> &rings, const Pla
     };
     // What of the outer line's second passage is left to lay at s, of the hole's fade over its own start, and the
     // thread of the first piece.
+    // In mm of the outer line, as the scarf lays its fade.
     const auto outer_fade = [&](const double s) {
-        return section(2, s) / 2. * std::clamp(1. - (s - e) / ramp, 0., 1.);
+        return section(2, s) / 2. * std::clamp(1. - (partners.way(2, s) - e) / ramp, 0., 1.);
     };
     const auto hole_fade = [&](const double s) {
         return section(0, s) / 2. * std::clamp(1. - (s - e - span.d1) / ramp, 0., 1.);
@@ -1624,9 +1673,9 @@ double follow_crossing(Points &points, const std::vector<Ring> &rings, const Pla
                 middle < span.d0 ? onto : down, std::pair<std::size_t, std::size_t>{2, 0});
         },
         [&](const double a, const double b) {
-            return integral(a, b, [&](const double s) {
+            return plastic_on_lines(partners, a, b, [&](const double s) {
                 const First at{first(s)};
-                return reserve * (at.internal + at.hole + at.outer);
+                return std::array<double, 3>{reserve * at.hole, reserve * at.internal, reserve * at.outer};
             });
         });
 
@@ -1697,8 +1746,9 @@ double follow_crossing(Points &points, const std::vector<Ring> &rings, const Pla
                     bend, std::pair<std::size_t, std::size_t>{0, 1});
             },
             [&](const double a, const double b) {
-                return integral(a, b, [&](const double s) {
-                    return reserve * (hole_fade(s) + section(1, s) / 2. * sigmoid((s - span.x0) / k3, steepness));
+                return plastic_on_lines(partners, a, b, [&](const double s) {
+                    return std::array<double, 3>{reserve * hole_fade(s),
+                        reserve * section(1, s) / 2. * sigmoid((s - span.x0) / k3, steepness), 0.};
                 });
             });
     }
@@ -1760,6 +1810,18 @@ double follow_crossing(Points &points, const std::vector<Ring> &rings, const Pla
             });
     }
     return tightest;
+}
+
+// The loops of a wall prepared for the builder, each but the reference external with the corners beside those of it.
+std::vector<Ring> rings_of(const std::vector<LoopLine> &loops)
+{
+    const Ring external{loops.back()};
+    std::vector<Ring> rings;
+    rings.reserve(loops.size());
+    for (std::size_t i = 0; i + 1 < loops.size(); ++i)
+        rings.emplace_back(loops[i], &external);
+    rings.push_back(external);
+    return rings;
 }
 
 } // namespace
@@ -2007,6 +2069,61 @@ StepFinder::External StepFinder::external_fits(const double seam, const double l
                       .has_value()};
 }
 
+std::optional<CrossingUnfit> crossing_unfit(const std::vector<LoopLine> &loops, const CrossingSpan &span,
+    const Shape &shape, const double reference_t0, const bool hangs, const Built *built)
+{
+    if (!is_usable(loops) || loops.size() != 3)
+        return CrossingUnfit::NotOneInternal;
+    const std::vector<Ring> rings{rings_of(loops)};
+    const Partners partners{rings, rings[2].wrap(reference_t0)};
+    const auto attributes = [&](const std::size_t line, const double s) -> const ExtrusionAttributes & {
+        return rings[line].attributes(partners.arc(line, s));
+    };
+    const double from{-shape.link}, to{span.x1 + 1.};
+
+    // The nozzle goes down only far enough from the outer line (lines of varying width).
+    for (double s = span.xs; s < span.d0; s += LinkStep) {
+        const double internal{spacing(attributes(1, s))};
+        const double gap{clearance(span.flat, attributes(2, s).width) - spacing(attributes(2, s)) / 2.};
+        if (gap - internal / 2. > (internal + spacing(attributes(0, s))) / 2.)
+            return CrossingUnfit::NoPlace;
+    }
+    // The lines lie beside each other all over the joint.
+    for (double s = from; s < to; s += LinkStep)
+        for (const std::size_t line : {std::size_t{0}, std::size_t{2}}) {
+            const double apart{(rings[line].point(partners.arc(line, s)) - rings[1].point(partners.arc(1, s))).norm()};
+            const double wanted{(spacing(attributes(line, s)) + spacing(attributes(1, s))) / 2.};
+            if (apart < MinLinkSpacing * wanted || apart > MaxLinkSpacing * wanted)
+                return CrossingUnfit::NoPath;
+        }
+    // No corner of the model on them; one at the seam itself the order with the hole last has to take too.
+    for (const auto &[begin, end] : {std::pair{from, -CornerReach}, std::pair{CornerReach, to}})
+        for (std::size_t line = 0; line < rings.size(); ++line) {
+            const double way{partners.way(line, end) - partners.way(line, begin)};
+            if (rings[line].has_corner_within(partners.arc(line, begin) + way / 2., way / 2.))
+                return CrossingUnfit::Corner;
+        }
+    if (hangs)
+        return CrossingUnfit::HangsOut;
+
+    // Behind the outer line's ramp every lowered move keeps the clearance to that line.
+    if (built != nullptr) {
+        const Ring &outer{rings[2]};
+        bool full{false};
+        for (const Sample &sample : built->samples) {
+            if (sample.z > 1. - ClimbTolerance) {
+                full = true;
+            } else if (full) {
+                const double arc{outer.nearest(sample.point)};
+                if ((outer.point(arc) - sample.point).norm() <
+                    clearance(span.flat, outer.attributes(arc).width) - CrossingClearanceTolerance)
+                    return CrossingUnfit::TooLow;
+            }
+        }
+    }
+    return std::nullopt;
+}
+
 std::optional<Built> build(
     const std::vector<LoopLine> &loops, const Plan &plan, const Shape &shape, const double reference_t0,
     Refusal *refusal, const std::vector<double> &lengths, std::size_t *failed_link
@@ -2014,12 +2131,7 @@ std::optional<Built> build(
 {
     if (!is_usable(loops) || !is_buildable(plan, loops.size()) || !(shape.link > 0.))
         return std::nullopt;
-    const Ring external{loops.back()};
-    std::vector<Ring> rings;
-    rings.reserve(loops.size());
-    for (std::size_t i = 0; i + 1 < loops.size(); ++i)
-        rings.emplace_back(loops[i], &external);
-    rings.push_back(external);
+    std::vector<Ring> rings{rings_of(loops)};
     const double length{rings.back().length()};
     const bool halves{plan.first_level != Level::Full};
     // Whether the path ends on the line onto which it steps off the external.

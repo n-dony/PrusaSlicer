@@ -159,6 +159,12 @@ std::optional<Built> build(
     Refusal *refusal = nullptr, const std::vector<double> &lengths = {}, std::size_t *failed_link = nullptr
 );
 
+// The crossing order of a thin wall (CrossingSpan): why the shape of the wall does not take it, as far as it shows:
+// NoPlace, NoPath, Corner, HangsOut (`hangs`: the hole's line or the internal hangs out by more than half), and with
+// `built`, the path of build(), TooLow. Nothing: it takes it. `reference_t0` as for build().
+std::optional<CrossingUnfit> crossing_unfit(const std::vector<LoopLine> &loops, const CrossingSpan &span,
+    const Shape &shape, double reference_t0, bool hangs, const Built *built = nullptr);
+
 // STEP-46: whether the steps of a Half height wall, or of any wall, can be made at a place, with the trace() and
 // the anchoring of build(), which stays the judge. `loops` are those of build(), the last one the external. Of
 // those in front of the last `all_round` the direction is that of the loop outside them at the place of a step
