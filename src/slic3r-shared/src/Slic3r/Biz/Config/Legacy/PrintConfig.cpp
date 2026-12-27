@@ -775,10 +775,9 @@ void PrintConfigDef::init_fff_params()
     def = this->add("bridge_anchor_length", coFloat);
     def->label = L("Bridge anchor length");
     def->category = L("Speed");
-    def->tooltip = L("[Experimental] Extend bridge infill endpoints by this length into the adjacent "
-                     "perimeter to improve adhesion at bridge start/end points. The bridge "
-                     "overprints the perimeter by this amount; set to 0 to disable."
-                     " Not clipped against model boundaries — keep small near narrow perimeters.");
+    def->tooltip = L("How far the two-pass bridge perimeter passes reach into the neighboring perimeter. "
+                     "Bridge infill is never lengthened by it. This version does not print two-pass "
+                     "bridge perimeters, so the setting has no effect.");
     def->sidetext = L("mm");
     def->min = 0;
     def->mode = comAdvanced;

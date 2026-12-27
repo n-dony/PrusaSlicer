@@ -5272,7 +5272,9 @@ void fdm_config_init_fn(ConfigDefinitions& defs)
     def->option_group = ConfigItemDef::OptionGroup::Print_WallsPerimeters_WallsQuality;
     def->category = ConfigItemDef::Category::Print_WallsPerimeters;
     def->gui_type = ConfigItemDef::GUIType::textfield;
-    def->tooltip = L("Length of bridge anchoring into the perimeter.");
+    def->tooltip = L("How far the two-pass bridge perimeter passes reach into the neighboring perimeter. "
+                     "Bridge infill is never lengthened by it. This version does not print two-pass "
+                     "bridge perimeters, so the setting has no effect.");
     def->units = {L("mm")};
     def->min = 0;
     def->init_fn = init_with(0.);

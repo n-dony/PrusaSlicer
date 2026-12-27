@@ -1,4 +1,5 @@
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/generators/catch_generators.hpp>
 
 #include <map>
 #include <numeric>
@@ -874,4 +875,30 @@ TEST_CASE("Fork: two_pass_bridge of the print settings splits the bridge", "[Per
     config.print.items.opt("two_pass_bridge").set(false);
     const std::string one_pass = Slic3r::Test::slice({ Slic3r::Test::TestMesh::bridge }, config);
     CHECK(one_pass.find("bridge foundation pass Z drop") == std::string::npos);
+}
+
+// The anchor length belongs to the bridge perimeter passes, bridge infill never uses it.
+TEST_CASE("Fork: bridge_anchor_length does not lengthen the bridge infill", "[Perimeters]")
+{
+    const bool two_pass = GENERATE(false, true);
+    CAPTURE(two_pass);
+    const auto slice = [two_pass](const double anchor_length) {
+        TestConfig config;
+        config.print.items.opt("skirts").set(0);
+        config.print.items.opt("two_pass_bridge").set(two_pass);
+        config.print.items.opt("bridge_anchor_length").set(anchor_length);
+        return Slic3r::Test::slice({ Slic3r::Test::TestMesh::bridge }, config);
+    };
+    const auto moves = [](const std::string& gcode) {
+        std::istringstream stream{gcode};
+        std::vector<std::string> result;
+        for (std::string line; std::getline(stream, line);)
+            if (line.starts_with("G1 "))
+                result.emplace_back(line);
+        return result;
+    };
+
+    const std::string without = slice(0.);
+    REQUIRE(without.find(";TYPE:Bridge infill") != std::string::npos);
+    CHECK(moves(slice(3.)) == moves(without));
 }
