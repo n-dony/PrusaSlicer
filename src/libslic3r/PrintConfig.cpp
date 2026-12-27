@@ -3587,6 +3587,22 @@ void PrintConfigDef::init_fff_params()
     def->mode = comAdvanced;
     def->set_default_value(new ConfigOptionEnum<RouteSmallLoops>(RouteSmallLoops::After));
 
+    def = this->add("continuous_route_max_seam_move", coFloat);
+    def->label = L("Continuous route: seam move limit");
+    def->category = L("Layers and Perimeters");
+    def->sidetext = L("mm");
+    def->min = 0;
+    def->mode = comAdvanced;
+    def->set_default_value(new ConfigOptionFloat(0));
+
+    def = this->add("continuous_route_max_step_move", coFloat);
+    def->label = L("Continuous route: hidden step limit");
+    def->category = L("Layers and Perimeters");
+    def->sidetext = L("mm");
+    def->min = 0;
+    def->mode = comAdvanced;
+    def->set_default_value(new ConfigOptionFloat(0));
+
     def = this->add("continuous_route_protection", coEnum);
     def->label = L("Continuous route: joint protection");
     def->category = L("Layers and Perimeters");
@@ -6731,6 +6747,10 @@ std::string validate(const FullPrintConfig &cfg)
     if (cfg.continuous_route_steepness.value < GCode::Routes::MinSigmoidSteepness ||
         cfg.continuous_route_steepness.value > GCode::Routes::MaxSigmoidSteepness)
         return "Invalid value for --continuous-route-steepness: 6 to 20";
+    if (!(cfg.continuous_route_max_seam_move.value >= 0))
+        return "Invalid value for --continuous-route-max-seam-move: 0 or more";
+    if (!(cfg.continuous_route_max_step_move.value >= 0))
+        return "Invalid value for --continuous-route-max-step-move: 0 or more";
 
     // --skirt-height
     if (cfg.skirt_height < 0)

@@ -236,7 +236,7 @@ void check_same_perimeters(const Sliced &sliced, const Sliced &reference)
 
 // ---- STEP-48 ----
 
-TEST_CASE("Routes choice: choice_from() reads each of the seven values", "[Routes][Choice]")
+TEST_CASE("Routes choice: choice_from() reads each value", "[Routes][Choice]")
 {
     const auto choice_with = [](const Items &items) {
         DynamicPrintConfig config{DynamicPrintConfig::full_print_config()};
@@ -252,7 +252,8 @@ TEST_CASE("Routes choice: choice_from() reads each of the seven values", "[Route
     const WallChoice all{choice_with({{"continuous_route", "one_crossing"}, {"continuous_route_protection", "strict"},
         {"continuous_route_link_length", "7.5"}, {"continuous_route_overlap", "60%"},
         {"continuous_route_ramp_length", "4"}, {"continuous_route_crossing_taper", "40%"},
-        {"continuous_route_steepness", "8"}})};
+        {"continuous_route_steepness", "8"}, {"continuous_route_max_seam_move", "12.5"},
+        {"continuous_route_max_step_move", "30"}})};
     CHECK(all.route == ContinuousRoute::OneCrossing);
     CHECK(all.protection == RouteProtection::Strict);
     CHECK(all.link == Approx(7.5));
@@ -260,12 +261,18 @@ TEST_CASE("Routes choice: choice_from() reads each of the seven values", "[Route
     CHECK(all.ramp == Approx(4.));
     CHECK(all.taper_percent == Approx(40.));
     CHECK(all.steepness == Approx(8.));
+    CHECK(all.limits.seam == Approx(12.5));
+    CHECK(all.limits.hidden == Approx(30.));
+    // 0: no limit.
+    CHECK(defaults.limits.seam == std::numeric_limits<double>::infinity());
+    CHECK(defaults.limits.hidden == std::numeric_limits<double>::infinity());
 
     // Each of them alone makes a difference.
     for (const auto &[key, value] : Items{{"continuous_route", "half_height"}, {"continuous_route_protection", "strict"},
              {"continuous_route_link_length", "7.5"}, {"continuous_route_overlap", "60%"},
              {"continuous_route_ramp_length", "4"}, {"continuous_route_crossing_taper", "40%"},
-             {"continuous_route_steepness", "8"}}) {
+             {"continuous_route_steepness", "8"}, {"continuous_route_max_seam_move", "12.5"},
+             {"continuous_route_max_step_move", "30"}}) {
         INFO(key);
         CHECK_FALSE(choice_with({{key, value}}) == defaults);
     }
@@ -570,17 +577,21 @@ TEST_CASE("Routes choice: range, object, part and modifier values are kept in a 
     Test::init_print({make_cube(10., 10., 4.)}, print, model, config);
     ModelObject &object{*model.objects.front()};
     set_all(object.config, {{"continuous_route", "half_height"}, {"continuous_route_link_length", "7"},
-        {"continuous_route_small_loops", "u_turn"}});
+        {"continuous_route_small_loops", "u_turn"}, {"continuous_route_max_seam_move", "11"},
+        {"continuous_route_max_step_move", "21"}});
     add_range(object, 1., 2., {{"continuous_route", "half_loops"}, {"continuous_route_steepness", "8"},
-        {"continuous_route_small_loops", "halves"}});
+        {"continuous_route_small_loops", "halves"}, {"continuous_route_max_seam_move", "12"},
+            {"continuous_route_max_step_move", "22"}});
     TriangleMesh part{make_cube(5., 5., 4.)};
     part.translate(12.f, 0.f, 0.f);
     set_all(object.add_volume(std::move(part), ModelVolumeType::MODEL_PART)->config,
         {{"continuous_route", "one_crossing"}, {"continuous_route_overlap", "60%"},
-            {"continuous_route_small_loops", "crossing"}});
+            {"continuous_route_small_loops", "crossing"}, {"continuous_route_max_seam_move", "13"},
+            {"continuous_route_max_step_move", "23"}});
     add_modifier(object, 0., {{"continuous_route", "off"}, {"continuous_route_protection", "strict"},
         {"continuous_route_ramp_length", "4"}, {"continuous_route_crossing_taper", "40%"},
-        {"continuous_route_small_loops", "crossing_half"}});
+        {"continuous_route_small_loops", "crossing_half"}, {"continuous_route_max_seam_move", "14"},
+        {"continuous_route_max_step_move", "24"}});
 
     const boost::filesystem::path file{
         boost::filesystem::temp_directory_path() / boost::filesystem::unique_path("routes-%%%%-%%%%.3mf")};
@@ -603,17 +614,21 @@ TEST_CASE("Routes choice: range, object, part and modifier values are kept in a 
         }
     };
     check(back.config, {{"continuous_route", "half_height"}, {"continuous_route_link_length", "7"},
-        {"continuous_route_small_loops", "u_turn"}});
+        {"continuous_route_small_loops", "u_turn"}, {"continuous_route_max_seam_move", "11"},
+        {"continuous_route_max_step_move", "21"}});
     REQUIRE(back.layer_config_ranges.size() == 1);
     check(back.layer_config_ranges.begin()->second,
         {{"continuous_route", "half_loops"}, {"continuous_route_steepness", "8"},
-            {"continuous_route_small_loops", "halves"}});
+            {"continuous_route_small_loops", "halves"}, {"continuous_route_max_seam_move", "12"},
+            {"continuous_route_max_step_move", "22"}});
     REQUIRE(back.volumes.size() == 3);
     check(back.volumes[1]->config, {{"continuous_route", "one_crossing"}, {"continuous_route_overlap", "60%"},
-        {"continuous_route_small_loops", "crossing"}});
+        {"continuous_route_small_loops", "crossing"}, {"continuous_route_max_seam_move", "13"},
+            {"continuous_route_max_step_move", "23"}});
     check(back.volumes[2]->config, {{"continuous_route", "off"}, {"continuous_route_protection", "strict"},
         {"continuous_route_ramp_length", "4"}, {"continuous_route_crossing_taper", "40%"},
-        {"continuous_route_small_loops", "crossing_half"}});
+        {"continuous_route_small_loops", "crossing_half"}, {"continuous_route_max_seam_move", "14"},
+        {"continuous_route_max_step_move", "24"}});
 }
 
 // ---- STEP-50: a warning for each route ----
