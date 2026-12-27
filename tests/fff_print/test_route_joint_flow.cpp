@@ -19,11 +19,14 @@
 #include <oneapi/tbb/parallel_for.h>
 
 #include "libslic3r/Flow.hpp"
+#include "libslic3r/GCode/RouteClearance.hpp"
+#include "libslic3r/GCode/RouteDefaults.hpp"
 #include "libslic3r/GCode/RouteGeometry.hpp"
 #include "libslic3r/GCode/RouteHalfHeight.hpp"
 #include "libslic3r/GCode/RouteOneCrossing.hpp"
 #include "libslic3r/libslic3r.h"
 #include "route_bead.hpp"
+#include "route_crossings.hpp"
 
 using namespace Slic3r;
 using namespace Slic3r::GCode::Routes;
@@ -78,9 +81,8 @@ struct Sliced
 // Where the path of a short start begins: mm along the lower side from the seam, or an end of where it may.
 enum class Lands { Before, First, Last };
 
-// The route of the wall, or nothing if it cannot be planned or built.
-std::optional<Sliced> slice(const WallOf &wall_of, const Joint &joint, const std::optional<Lands> lands = {},
-    const std::optional<std::pair<double, double>> read_over = {})
+// The wall of a square: its loops, innermost first, and its lines for the bead models.
+std::pair<std::vector<LoopLine>, BeadWall> square_wall(const WallOf &wall_of)
 {
     BeadWall wall{{}, LayerHeight, 0., 0.};
     std::vector<LoopLine> loops(wall_of.spacings.size());
@@ -100,6 +102,26 @@ std::optional<Sliced> slice(const WallOf &wall_of, const Joint &joint, const std
             make_loop_line(square, std::vector<ExtrusionAttributes>(square.size() - 1, attributes));
         wall.lines.push_back({-HalfSide + inset, spacing});
     }
+    return {std::move(loops), std::move(wall)};
+}
+
+// The moves of a path for the bead models.
+std::vector<BeadMove> moves_of(const std::vector<Sample> &samples)
+{
+    std::vector<BeadMove> moves;
+    for (std::size_t i = 1; i < samples.size(); ++i) {
+        const Sample &from{samples[i - 1]}, &to{samples[i]};
+        moves.push_back({from.point.x(), from.point.y(), from.z * LayerHeight, to.point.x(), to.point.y(),
+            to.z * LayerHeight, to.section});
+    }
+    return moves;
+}
+
+// The route of the wall, or nothing if it cannot be planned or built.
+std::optional<Sliced> slice(const WallOf &wall_of, const Joint &joint, const std::optional<Lands> lands = {},
+    const std::optional<std::pair<double, double>> read_over = {})
+{
+    auto [loops, wall]{square_wall(wall_of)};
     Request request{{}, 0., {joint.link, 0.75, joint.ramp, 0., joint.steepness, joint.flow}};
     for (const LoopLine &loop : loops)
         request.lengths.push_back(loop.arc.back());
@@ -155,13 +177,7 @@ std::optional<Readings> read(const WallOf &wall_of, const Joint &joint, const st
     const std::optional<Sliced> sliced{slice(wall_of, joint, lands, read_over)};
     if (!sliced)
         return std::nullopt;
-    const std::vector<Sample> &samples{sliced->built.samples};
-    std::vector<BeadMove> moves;
-    for (std::size_t i = 1; i < samples.size(); ++i) {
-        const Sample &from{samples[i - 1]}, &to{samples[i]};
-        moves.push_back({from.point.x(), from.point.y(), from.z * LayerHeight, to.point.x(), to.point.y(),
-            to.z * LayerHeight, to.section});
-    }
+    const std::vector<BeadMove> moves{moves_of(sliced->built.samples)};
     return Readings{plan_model(moves, sliced->wall), older_model(moves, sliced->wall)};
 }
 
@@ -713,4 +729,503 @@ TEST_CASE("Half height: only an end bead on a face stops short of a thread and i
     const std::optional<Built> built{build(hanging->loops, hanging->plan, {5., 0.75, 3., 0., 12.}, 0.)};
     REQUIRE(built.has_value());
     CHECK(!built->retreat.empty());
+}
+
+// ---- The crossing order of a thin wall of three lines (docs/superpowers/plans/2026-12-27-thin-wall-crossing-order) ----
+
+namespace {
+
+const WallOf Wide55{"thin .45/.55/.45", {0.45, 0.55, 0.45}, true};
+const std::vector<WallOf> CrossingWalls{Pot, Thin3, ThinMid, ThinBroad, Wide55};
+
+// mm of the seam behind the lower left corner of the square, and the x of the seam: on the lower side x = SeamX + s.
+constexpr double SeamBehindCorner{10.};
+constexpr double SeamX{SeamBehindCorner - HalfSide};
+
+struct Crossing
+{
+    Sliced sliced;
+    Request request;
+    CrossingSpan span;
+    double seam; // arc on the outer line
+    // Sections (mm2) and spacings (mm) of the hole's line, the internal and the outer line.
+    double section[3], spacing[3];
+    double min_flow;
+
+    // y of a point of the lower side, from the middle of the internal, positive towards the hole.
+    double across(const Vec2d &point) const { return point.y() - (sliced.wall.lines[1].centre); }
+};
+
+// A thin wall of the square in the crossing order, as build() lays it from the plan of half_height_crossing().
+std::optional<Crossing> crossing_slice(const WallOf &wall_of, const Joint &joint, const double min_flow = 0.15)
+{
+    auto [loops, wall]{square_wall(wall_of)};
+    Request request{{}, 0., {joint.link, 0.75, joint.ramp, 0., joint.steepness, joint.flow}};
+    for (const LoopLine &loop : loops)
+        request.lengths.push_back(loop.arc.back());
+    request.thin = ThinWall{};
+    CrossingWall crossing{};
+    Crossing result{{}, request, {}, 0., {}, {}, min_flow};
+    for (std::size_t i = 0; i < 3; ++i) {
+        const ExtrusionAttributes &attributes{loops[i].attributes.front()};
+        result.section[i] = attributes.mm3_per_mm;
+        result.spacing[i] = Flow::rounded_rectangle_extrusion_spacing(attributes.width, attributes.height);
+    }
+    crossing = {result.section[2], result.section[1], result.section[0], result.spacing[2], result.spacing[1],
+        result.spacing[0], loops[2].attributes.front().width, LayerHeight, NozzleFlatDiameter};
+    const std::optional<CrossingSpan> span{crossing_span(crossing, request.shape, min_flow)};
+    if (!span)
+        return std::nullopt;
+    const CrossingPlan planned{half_height_crossing(request, *span)};
+    if (!planned.plan)
+        return std::nullopt;
+    // The outer line starts in the middle of its lower side and goes towards +x.
+    result.seam = loops.back().arc.back() + SeamX;
+    std::optional<Built> built{build(loops, *planned.plan, request.shape, result.seam)};
+    if (!built)
+        return std::nullopt;
+    wall.from = SeamX - 8.;
+    wall.to = SeamX + span->x1 + 5.;
+    result.sliced = Sliced{std::move(loops), std::move(wall), *planned.plan, std::move(*built)};
+    result.span = *span;
+    return result;
+}
+
+// The first piece of the internal, from the outer line over to the hole's, is in the path: what every test below is about.
+bool has_first_piece(const Built &built)
+{
+    return std::any_of(built.samples.begin(), built.samples.end(), [](const Sample &sample) {
+        return sample.between && *sample.between == std::pair<std::size_t, std::size_t>{2, 0};
+    });
+}
+
+struct CrossingCase
+{
+    WallOf wall;
+    Joint joint;
+    double min_flow{0.15};
+};
+
+struct CrossingReading
+{
+    std::optional<Readings> readings;
+    bool first_piece{false};
+};
+
+std::vector<CrossingReading> read_crossings(const std::vector<CrossingCase> &cases)
+{
+    std::vector<CrossingReading> result(cases.size());
+    tbb::parallel_for(std::size_t(0), cases.size(), [&](const std::size_t i) {
+        const std::optional<Crossing> crossing{crossing_slice(cases[i].wall, cases[i].joint, cases[i].min_flow)};
+        if (!crossing)
+            return;
+        result[i].first_piece = has_first_piece(crossing->sliced.built);
+        const std::vector<BeadMove> moves{moves_of(crossing->sliced.built.samples)};
+        result[i].readings = Readings{plan_model(moves, crossing->sliced.wall), older_model(moves, crossing->sliced.wall)};
+    });
+    return result;
+}
+
+std::string crossing_name(const CrossingCase &tested)
+{
+    char name[160];
+    std::snprintf(name, sizeof(name), "%s, link %g, ramp %g, steepness %g, joint flow %g", tested.wall.name,
+        tested.joint.link, tested.joint.ramp, tested.joint.steepness, tested.min_flow);
+    return name;
+}
+
+// The lowest fill of any line, half layer and model, and where it is.
+std::string lowest_fill(const Readings &readings, double &lowest)
+{
+    lowest = 1.;
+    std::string where;
+    for (const bool plan : {true, false}) {
+        const BeadReading &reading{plan ? readings.plan : readings.older};
+        for (std::size_t line = 0; line < reading.fill.size(); ++line)
+            for (const bool upper : {false, true}) {
+                const double fill{upper ? reading.fill[line].upper : reading.fill[line].lower};
+                if (fill < lowest) {
+                    lowest = fill;
+                    where = std::string{plan ? "plan" : "older"} + " model, line " +
+                        std::string{line == 0 ? "E" : line == 1 ? "I" : "H"} + (upper ? " upper" : " lower");
+                }
+            }
+    }
+    return where;
+}
+
+std::string percent(const double share)
+{
+    char text[16];
+    std::snprintf(text, sizeof(text), "%.2f %%", 100. * share);
+    return text;
+}
+
+} // namespace
+
+TEST_CASE("Crossing order: every line of a straight wall is filled at the joint", "[Routes][JointFlow][CrossingOrder]")
+{
+    std::vector<CrossingCase> cases;
+    for (const WallOf &wall : CrossingWalls)
+        cases.push_back({wall, {}});
+    const std::vector<CrossingReading> readings{read_crossings(cases)};
+    for (std::size_t i = 0; i < cases.size(); ++i) {
+        INFO(crossing_name(cases[i]));
+        REQUIRE(readings[i].readings.has_value());
+        REQUIRE(readings[i].first_piece);
+        double lowest{0.};
+        const std::string where{lowest_fill(*readings[i].readings, lowest)};
+        WARN(cases[i].wall.name << ": lowest fill " << percent(lowest) << " (" << where << ")");
+        for (const bool plan : {true, false}) {
+            INFO((plan ? "plan model" : "older model"));
+            const BeadReading &reading{plan ? readings[i].readings->plan : readings[i].readings->older};
+            REQUIRE(reading.fill.size() == 3);
+            for (std::size_t line = 0; line < reading.fill.size(); ++line) {
+                INFO("line " << line << " from the outer one");
+                CHECK(reading.fill[line].lower >= 0.99);
+                CHECK(reading.fill[line].upper >= 0.99);
+            }
+        }
+    }
+}
+
+TEST_CASE("Crossing order: the faces stay even", "[Routes][JointFlow][CrossingOrder]")
+{
+    std::vector<CrossingCase> cases;
+    for (const WallOf &wall : CrossingWalls)
+        cases.push_back({wall, {}});
+    const std::vector<CrossingReading> readings{read_crossings(cases)};
+    for (std::size_t i = 0; i < cases.size(); ++i) {
+        INFO(crossing_name(cases[i]));
+        REQUIRE(readings[i].readings.has_value());
+        REQUIRE(readings[i].first_piece);
+        const double bump{std::string_view{cases[i].wall.name} == ThinBroad.name ? 0.07 : 0.04};
+        for (const bool plan : {true, false}) {
+            INFO((plan ? "plan model" : "older model"));
+            const BeadReading &reading{plan ? readings[i].readings->plan : readings[i].readings->older};
+            WARN(cases[i].wall.name << ", " << (plan ? "plan" : "older") << ": outer face bump " << reading.low.bump
+                                    << ", dent " << reading.low.dent << "; hole face bump " << reading.high.bump
+                                    << ", dent " << reading.high.dent);
+            for (const BeadReading::Face &face : {reading.low, reading.high}) {
+                CHECK(face.bump <= bump + 1e-9);
+                CHECK(face.dent <= 0.015);
+            }
+        }
+    }
+}
+
+namespace {
+
+// A segment of a path in the wall's own coordinates: s mm along the internal from the seam, y mm from its middle
+// towards the hole.
+struct Step
+{
+    double s0, s1, y0, y1, z0, z1;
+    double per_wall; // mm2 per mm of s
+    double section;  // mm2, of the piece itself
+    std::optional<std::pair<std::size_t, std::size_t>> between;
+};
+
+// What a segment lays on each line, in mm2 per mm of s.
+struct Laid
+{
+    double from, to; // s
+    double on_e, on_i, on_h;
+};
+
+// The lines of a wall from the outer one inwards: the DESIGN-03 numbers a reading needs.
+struct WallLines
+{
+    double a_e, a_i, a_h; // mm2
+    double s_e, s_i, s_h; // mm
+    CrossingSpan span;
+};
+
+// What a bead of section q at y and height z lays on the hole's strip, of what it lays at all (DESIGN-03): it spreads
+// evenly to both sides, on the internal's strip into the upper half, on the hole's into the layer.
+double share_on_hole(const WallLines &lines, const double q, const double y, const double z)
+{
+    const double c{lines.s_i / 2.};
+    const auto on = [&](const double w) {
+        return std::pair{std::max(0., std::min(y + w, c) - std::max(y - w, -c)) * std::max(0., z - 0.5) * LayerHeight,
+            std::max(0., std::min(y + w, c + lines.s_h) - std::max(y - w, c)) * z * LayerHeight};
+    };
+    double low{0.}, high{1.2};
+    for (int i = 0; i < 40; ++i) {
+        const double w{(low + high) / 2.};
+        const auto [on_i, on_h]{on(w)};
+        (on_i + on_h < q ? low : high) = w;
+    }
+    const auto [on_i, on_h]{on(high)};
+    return on_i + on_h > 0. ? on_h / (on_i + on_h) : 0.;
+}
+
+// What the segments of a path lay on the lines (DESIGN-04: the outer line's fade on it, the thread on the internal
+// until it starts down, the rest of the first piece as a spreading bead says).
+std::vector<Laid> laid_of(const std::vector<Step> &steps, const WallLines &lines)
+{
+    const double reserve{1. + CrossingReserve};
+    std::vector<Laid> result;
+    for (const Step &step : steps) {
+        const double s{(step.s0 + step.s1) / 2.}, y{(step.y0 + step.y1) / 2.}, z{(step.z0 + step.z1) / 2.};
+        Laid laid{std::min(step.s0, step.s1), std::max(step.s0, step.s1), 0., 0., 0.};
+        if (step.between && *step.between == std::pair<std::size_t, std::size_t>{2, 0}) {
+            if (s < lines.span.d0)
+                // The fade of the second passage is the outer line's, the rest is the thread.
+                laid.on_e = std::min(step.per_wall,
+                    reserve * lines.a_e / 2. * std::clamp(1. - (s - lines.span.fade_lag) / 3., 0., 1.));
+            const double rest{step.per_wall - laid.on_e};
+            laid.on_h = rest;
+            if (s < lines.span.d1) {
+                // Over the whole segment: the share sets in where the bead first reaches the hole's strip.
+                constexpr int Parts{10};
+                double share{0.};
+                for (int part = 0; part < Parts; ++part) {
+                    const double u{(part + 0.5) / Parts};
+                    share += share_on_hole(lines, rest / reserve, step.y0 + u * (step.y1 - step.y0),
+                        step.z0 + u * (step.z1 - step.z0)) / Parts;
+                }
+                laid.on_h = rest * share;
+            }
+            laid.on_i = rest - laid.on_h;
+        } else if (y < -lines.s_i / 2.)
+            laid.on_e = step.per_wall;
+        else if (y > lines.s_i / 2.)
+            laid.on_h = step.per_wall;
+        else
+            laid.on_i = step.per_wall;
+        result.push_back(laid);
+    }
+    return result;
+}
+
+// The segments of the lower side of the square, where the seam of the crossing tests lies.
+std::vector<Step> steps_of(const Crossing &crossing)
+{
+    std::vector<Step> steps;
+    const std::vector<Sample> &samples{crossing.sliced.built.samples};
+    for (std::size_t i = 1; i < samples.size(); ++i) {
+        const Sample &from{samples[i - 1]}, &to{samples[i]};
+        const double y0{crossing.across(from.point)}, y1{crossing.across(to.point)};
+        const double dx{to.point.x() - from.point.x()};
+        if (std::abs(y0) > 1.5 || std::abs(y1) > 1.5 || std::abs(dx) < 1e-6)
+            continue;
+        steps.push_back({from.point.x() - SeamX, to.point.x() - SeamX, y0, y1, from.z, to.z,
+            to.section * (to.point - from.point).norm() / std::abs(dx), to.section, to.between});
+    }
+    return steps;
+}
+
+WallLines lines_of(const Crossing &crossing)
+{
+    return {crossing.section[2], crossing.section[1], crossing.section[0], crossing.spacing[2], crossing.spacing[1],
+        crossing.spacing[0], crossing.span};
+}
+
+} // namespace
+
+TEST_CASE("Crossing order: the outer and the hole's line get all their plastic and no thin piece",
+    "[Routes][JointFlow][CrossingOrder]")
+{
+    for (const WallOf &wall : CrossingWalls) {
+        INFO(wall.name);
+        const std::optional<Crossing> crossing{crossing_slice(wall, {})};
+        REQUIRE(crossing.has_value());
+        REQUIRE(has_first_piece(crossing->sliced.built));
+        const CrossingSpan &span{crossing->span};
+        const WallLines lines{lines_of(*crossing)};
+        const std::vector<Step> steps{steps_of(*crossing)};
+
+        // No piece on a face is thinner than the thread.
+        std::size_t on_faces{0};
+        for (const Step &step : steps) {
+            const double s{(step.s0 + step.s1) / 2.}, y{(step.y0 + step.y1) / 2.};
+            if (s > -5. && s < span.x1 + 5. && std::abs(y) > lines.s_i / 2. + 0.01) {
+                INFO("s " << s << ", y " << y);
+                CHECK(step.section >= (crossing->min_flow - 0.001) * lines.a_h);
+                ++on_faces;
+            }
+        }
+        REQUIRE(on_faces > 100);
+
+        // Per mm of wall, over the length of one piece of a step.
+        constexpr double Window{LinkStep};
+        const std::vector<Laid> laid{laid_of(steps, lines)};
+        double worst_e{1e9}, worst_h{1e9}, at_e{0.}, at_h{0.};
+        for (double s = 0.; s < span.x1 + 5.; s += 0.02) {
+            double on_e{0.}, on_h{0.};
+            for (const Laid &segment : laid) {
+                const double overlap{std::min(segment.to, s + Window) - std::max(segment.from, s)};
+                if (overlap > 0.) {
+                    on_e += segment.on_e * overlap / Window;
+                    on_h += segment.on_h * overlap / Window;
+                }
+            }
+            if (on_e / lines.a_e < worst_e)
+                std::tie(worst_e, at_e) = std::pair{on_e / lines.a_e, s};
+            if (on_h / lines.a_h < worst_h)
+                std::tie(worst_h, at_h) = std::pair{on_h / lines.a_h, s};
+        }
+        INFO("outer line " << worst_e << " at s " << at_e << ", hole's line " << worst_h << " at s " << at_h);
+        CHECK(worst_e >= 1. - 0.001);
+        CHECK(worst_h >= 1. - 0.001);
+    }
+}
+
+TEST_CASE("Crossing order: the nozzle goes below the top only far enough from the outer line",
+    "[Routes][JointFlow][CrossingOrder]")
+{
+    for (const WallOf &wall : CrossingWalls) {
+        INFO(wall.name);
+        const std::optional<Crossing> crossing{crossing_slice(wall, {})};
+        REQUIRE(crossing.has_value());
+        const Built &built{crossing->sliced.built};
+        // The outer line's centre.
+        const std::vector<Vec2d> &outer{crossing->sliced.loops[2].points};
+        const double width{crossing->sliced.loops[2].attributes.front().width};
+        const auto distance = [&outer](const Vec2d &point) {
+            double nearest{1e9};
+            for (std::size_t i = 1; i < outer.size(); ++i) {
+                const Vec2d along{outer[i] - outer[i - 1]};
+                const double u{std::clamp((point - outer[i - 1]).dot(along) / along.squaredNorm(), 0., 1.)};
+                nearest = std::min(nearest, (outer[i - 1] + u * along - point).norm());
+            }
+            return nearest;
+        };
+        // After the outer line: the samples behind the top of its ramp.
+        const auto top{std::find_if(built.samples.begin(), built.samples.end(),
+            [](const Sample &sample) { return sample.z > 1. - 1e-9; })};
+        REQUIRE(top != built.samples.end());
+        double first_low{-1.}, nearest{1e9};
+        std::size_t low{0};
+        for (auto sample{top}; sample != built.samples.end(); ++sample)
+            if (sample->z < 1. - 1e-9) {
+                if (first_low < 0.)
+                    first_low = sample->point.x() - SeamX;
+                nearest = std::min(nearest, distance(sample->point));
+                ++low;
+            }
+        REQUIRE(low > 10);
+        CHECK(nearest >= clearance(NozzleFlatDiameter, width) - 0.005);
+        CHECK(first_low >= crossing->span.d0 - 1e-6);
+    }
+}
+
+TEST_CASE("Crossing order: the internal, the outer line, the hole's line and the internal, both ends inside",
+    "[Routes][JointFlow][CrossingOrder]")
+{
+    for (const WallOf &wall : CrossingWalls) {
+        INFO(wall.name);
+        const std::optional<Crossing> crossing{crossing_slice(wall, {})};
+        REQUIRE(crossing.has_value());
+        const std::vector<Sample> &samples{crossing->sliced.built.samples};
+        std::vector<std::size_t> visits;
+        for (std::size_t i = 1; i < samples.size(); ++i)
+            if (visits.empty() || visits.back() != samples[i].loop)
+                visits.push_back(samples[i].loop);
+        CHECK(visits == std::vector<std::size_t>{1, 2, 0, 1});
+        // Start and end lie on or beside the internal, inside its strip.
+        const double half{crossing->spacing[1] / 2.};
+        for (const Vec2d &point : {samples.front().point, samples.back().point}) {
+            CHECK(std::abs(crossing->across(point)) <= half + 1e-6);
+            CHECK(std::abs(point.x() - SeamX) < crossing->span.x1 + 1.);
+        }
+        CHECK(samples[1].loop == 1);
+        CHECK(samples.back().loop == 1);
+        CHECK(crossing->sliced.built.retreat.empty());
+    }
+}
+
+TEST_CASE("Crossing order: the path never turns back", "[Routes][JointFlow][CrossingOrder]")
+{
+    for (const WallOf &wall : CrossingWalls) {
+        INFO(wall.name);
+        const std::optional<Crossing> crossing{crossing_slice(wall, {})};
+        REQUIRE(crossing.has_value());
+        REQUIRE(has_first_piece(crossing->sliced.built));
+        const std::vector<Sample> &samples{crossing->sliced.built.samples};
+        const auto at_corner = [](const Vec2d &point) {
+            return std::abs(std::abs(point.x()) - HalfSide) < 2. && std::abs(std::abs(point.y()) - HalfSide) < 2.;
+        };
+        std::size_t back{0}, turns{0};
+        for (std::size_t i = 1; i < samples.size(); ++i) {
+            const Vec2d step{samples[i].point - samples[i - 1].point};
+            if (step.norm() < 1e-6 || at_corner(samples[i].point))
+                continue;
+            // Counter-clockwise round the middle.
+            back += cross2(samples[i - 1].point, step) < -1e-9;
+            if (i + 1 < samples.size()) {
+                const Vec2d next{samples[i + 1].point - samples[i].point};
+                if (next.norm() > 1e-6)
+                    turns += std::abs(std::atan2(cross2(step, next), step.dot(next))) > CornerAngle;
+            }
+        }
+        CHECK(back == 0);
+        CHECK(turns == 0);
+    }
+}
+
+TEST_CASE("Crossing order: one crossing at one height, inside the internal's strip",
+    "[Routes][JointFlow][CrossingOrder]")
+{
+    for (const WallOf &wall : CrossingWalls) {
+        INFO(wall.name);
+        const std::optional<Crossing> crossing{crossing_slice(wall, {})};
+        REQUIRE(crossing.has_value());
+        REQUIRE(has_first_piece(crossing->sliced.built));
+        const std::vector<Sample> &samples{crossing->sliced.built.samples};
+        std::vector<std::pair<Vec2d, double>> path;
+        for (const Sample &sample : samples)
+            path.emplace_back(sample.point, sample.z);
+        CHECK(crossings_at_one_height(path, 0.03, square_radius) == 1);
+        // Where it is: segments of the lower side which cross at one height.
+        std::vector<std::size_t> side;
+        for (std::size_t i = 1; i < samples.size(); ++i)
+            if (std::abs(crossing->across(samples[i].point)) < 1.5 && std::abs(crossing->across(samples[i - 1].point)) < 1.5)
+                side.push_back(i);
+        std::vector<Vec2d> found;
+        for (std::size_t a = 0; a < side.size(); ++a)
+            for (std::size_t b = a + 1; b < side.size(); ++b) {
+                const std::size_t i{side[a]}, j{side[b]};
+                if (j <= i + 1)
+                    continue;
+                const Vec2d p{samples[i - 1].point}, r{samples[i].point - p};
+                const Vec2d q{samples[j - 1].point}, t{samples[j].point - q};
+                const double denominator{cross2(r, t)};
+                if (std::abs(denominator) < 1e-12)
+                    continue;
+                const double u{cross2(q - p, t) / denominator}, v{cross2(q - p, r) / denominator};
+                if (u <= 1e-6 || u >= 1. - 1e-6 || v <= 1e-6 || v >= 1. - 1e-6)
+                    continue;
+                const double z_i{samples[i - 1].z + u * (samples[i].z - samples[i - 1].z)};
+                const double z_j{samples[j - 1].z + v * (samples[j].z - samples[j - 1].z)};
+                if (std::abs(z_i - z_j) < 1e-3)
+                    found.push_back(p + u * r);
+            }
+        REQUIRE(found.size() == 1);
+        CHECK(std::abs(crossing->across(found.front())) < crossing->spacing[1] / 2.);
+        const double s{found.front().x() - SeamX};
+        CHECK(s > crossing->span.xs);
+        CHECK(s < crossing->span.d0);
+    }
+}
+
+TEST_CASE("Crossing order: other settings keep the lines filled to 98 %", "[Routes][JointFlow][CrossingOrder]")
+{
+    std::vector<CrossingCase> cases;
+    for (const WallOf &wall : CrossingWalls) {
+        for (const Joint &joint : {Joint{4.}, Joint{6.}, Joint{5., 2.}, Joint{5., 5.}, Joint{5., 3., 6.}})
+            cases.push_back({wall, joint});
+        cases.push_back({wall, {}, 0.10});
+    }
+    const std::vector<CrossingReading> readings{read_crossings(cases)};
+    for (std::size_t i = 0; i < cases.size(); ++i) {
+        INFO(crossing_name(cases[i]));
+        REQUIRE(readings[i].readings.has_value());
+        REQUIRE(readings[i].first_piece);
+        double lowest{0.};
+        const std::string where{lowest_fill(*readings[i].readings, lowest)};
+        WARN(crossing_name(cases[i]) << ": lowest fill " << percent(lowest) << " (" << where << ")");
+        CHECK(lowest >= 0.98);
+    }
 }
