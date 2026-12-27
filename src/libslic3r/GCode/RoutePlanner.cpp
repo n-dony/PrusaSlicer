@@ -12,6 +12,7 @@
 #include <unordered_set>
 #include <utility>
 
+#include <boost/log/trivial.hpp>
 #include <boost/variant.hpp>
 #include <tbb/blocked_range.h>
 #include <tbb/parallel_for.h>
@@ -68,7 +69,9 @@ struct WallJoin
     const ExtrusionEntityCollection *lines; // the island's
     const ExtrusionLoop *external;          // of the join wall
     ContinuousRoute route;
-    std::vector<JoinTry> tries; // the best first
+    std::vector<JoinTry> tries; // the best first; none: the seam stays
+    // STEP-07: where the nozzle arrives, if nothing else of the island is printed before this wall.
+    std::optional<Vec2d> arrival{};
 };
 
 // Why an island has no join.
@@ -123,6 +126,7 @@ struct Findings
     // The join at the infill start, as Report::join_moved and the following.
     std::optional<double> join_moved, join_beyond;
     bool join_painted{}, join_unfit{}, join_far{}, join_apart{};
+    std::size_t join_short{}, join_clamped{};
     bool covered{};  // as Report::covered_layers
     bool other_extruder{}; // as Report::other_extruder_layers
     bool overhang{};       // as Report::overhang_layers
@@ -1538,7 +1542,7 @@ Outcome plan_wall(
     // The join at the infill start: the first of its places at which the path is built as meant.
     std::optional<Attempt> found;
     const JoinTry *joined{nullptr};
-    if (join != nullptr) {
+    if (join != nullptr && !join->tries.empty()) {
         // Along the line of the path's tip, the way from the tip to where it is meant to be. The seam moves by that:
         // on a straight stretch both are the same way.
         const auto miss = [](const Attempt &of, const JoinTry &way) {
@@ -1590,6 +1594,32 @@ Outcome plan_wall(
     }
     if (!found)
         found = attempt(seam.point, 0.);
+    // STEP-07: the path starts where the nozzle arrives. The seam and the end stay; if that cannot be built, the
+    // plain form is.
+    if (join != nullptr && join->arrival && menu == ContinuousRoute::HalfHeight && !found->no_offset &&
+        found->path.built && beside_line(found->lines.front(), *join->arrival)) {
+        const Vec2d &arrival{*join->arrival};
+        Request request{found->request};
+        request.lands = nearest_on(found->lines.back(), nearest_on(found->lines.front(), arrival).first).second -
+            found->seam_arc;
+        Plan plan{*found->path.planned.plan};
+        land(plan, request);
+        if (plan.lands) {
+            Refusal refusal{};
+            std::optional<Built> built{
+                build(found->lines, plan, request.shape, found->seam_arc, &refusal, request.lengths)};
+            const double plain{(found->path.built->samples.front().point - arrival).norm()};
+            if (built && (built->samples.front().point - arrival).norm() < plain - ShortGain) {
+                ++findings.join_short;
+                const double off{(nearest_on(found->lines.front(), arrival).first - arrival).norm()};
+                if ((built->samples.front().point - arrival).norm() > off + ShortGain)
+                    ++findings.join_clamped;
+                found->path.built = std::move(built);
+                found->path.planned.plan = std::move(plan);
+                found->request = std::move(request);
+            }
+        }
+    }
     if (found->no_offset) {
         findings.reasons.insert(Reason::NoOffset);
         return Outcome::Refused;
@@ -1694,6 +1724,7 @@ struct WallSite
     JoinWall wall;     // its arrival is set when the layers are gone through
     Vec2d first, last; // the tips of its path with the seam of the seam setting, roughly
     bool may_join;     // the setting asks for it and no painted seam forbids it
+    bool asked;        // the setting asks for it
 };
 
 struct IslandSite
@@ -1705,6 +1736,8 @@ struct IslandSite
     std::vector<WallSite> walls;
     std::vector<ExtrusionOrder::InfillStart> starts; // none: no infill, or the infill is printed first
     bool painted{false}; // a wall may not join for its painted seam
+    // STEP-07: the island prints the one path of one wall and no other line.
+    bool single{false};
 };
 
 struct LayerSites
@@ -1764,6 +1797,10 @@ LayerSites sites_of(
                 WallSearch search{find_walls(*lines, layer.height)};
                 extend_at_seam(search, *lines, layer.height, seam_of, shape.link, shape.ramp, thin_loops(),
                     choice.limits);
+                // Of the last wall which is taken: whether it is all the island's lines, and its lines.
+                bool whole{false};
+                std::vector<LoopLine> short_lines;
+                std::size_t short_all_round{0};
                 for (Wall &wall : search.walls) {
                     if (wall.two_externals || wall.loops.size() < 2 ||
                         std::any_of(wall.loops.begin(), wall.loops.end(), [&](const ExtrusionLoop *loop) {
@@ -1777,8 +1814,13 @@ LayerSites sites_of(
                     WallSite of{wall.loops.back(),
                         {number, loop_line(*wall.loops.back(), seam.clockwise),
                             loop_line(*wall.loops.front(), seam.clockwise), 0., shape.ramp + shape.link, shape.link},
-                        {}, {}, choice.join_at_infill && !seam.painted};
+                        {}, {}, choice.join_at_infill && !seam.painted, choice.join_at_infill};
                     of.wall.seam = arc_near(of.wall.external, seam.point);
+                    whole = wall.loops.size() == lines->entities.size();
+                    short_lines.clear();
+                    for (const ExtrusionLoop *loop : wall.loops)
+                        short_lines.push_back(loop_line(*loop, seam.clockwise));
+                    short_all_round = wall.all_round;
                     const auto tip_at = [&of](const double arc) {
                         return nearest_on(of.wall.innermost, point_at_arc(of.wall.external, arc)).first;
                     };
@@ -1786,6 +1828,17 @@ LayerSites sites_of(
                     of.last = tip_at(of.wall.seam + of.wall.behind);
                     site.painted = site.painted || (choice.join_at_infill && seam.painted);
                     site.walls.push_back(std::move(of));
+                }
+                site.single = site.walls.size() == 1 && island.perimeters.size() == 1 && whole;
+                // STEP-07: where a short form of the one path may start, from its seam on.
+                if (site.single && choice.route == ContinuousRoute::HalfHeight && choice.join_at_infill) {
+                    JoinWall &wall{site.walls.front().wall};
+                    Request request{link_lengths(short_lines, short_all_round, wall.seam, shape.link, shape.ramp)
+                                        .lengths,
+                        0., shape};
+                    if (const PlanResult planned{half_height(request)}; planned.plan)
+                        if (const std::optional<Landing> room{landing_of(*planned.plan, request)})
+                            wall.short_start = {room->from, room->to};
                 }
                 break;
             }
@@ -1845,6 +1898,12 @@ std::optional<Vec2d> join_island(
     std::optional<Vec2d> arrival{position};
     if (arrival && infill_first)
         arrival = after_infill(layer, *site.island, *arrival);
+    // STEP-07: the walls start where the nozzle arrives, whether or not their seam is moved.
+    const std::optional<Vec2d> starts_at{site.single && site.walls.front().asked ? arrival : std::nullopt};
+    const auto start_only = [&]() {
+        if (starts_at)
+            joins.walls.push_back({site.lines, site.walls.front().external, site.route, {}, starts_at});
+    };
 
     std::vector<JoinWall> walls;
     for (std::size_t i = 0; i < site.walls.size(); ++i) {
@@ -1872,6 +1931,7 @@ std::optional<Vec2d> join_island(
         return infill_first ? tip : after_infill(layer, *site.island, tip);
     };
     if (choice.joins.empty()) {
+        start_only();
         if (choice.needed > 0.)
             joins.none.push_back({site.route, choice.needed, false});
         else if (walls.empty() && site.painted)
@@ -1881,7 +1941,7 @@ std::optional<Vec2d> join_island(
 
     const Join &best{choice.joins.front()};
     const WallSite &of{site.walls[best.wall]};
-    WallJoin join{site.lines, of.external, site.route, {}};
+    WallJoin join{site.lines, of.external, site.route, {}, starts_at};
     const JoinWall &chosen{*std::find_if(walls.begin(), walls.end(),
         [&best](const JoinWall &wall) { return wall.index == best.wall; })};
     for (const Join &other : choice.joins) {
@@ -2119,7 +2179,7 @@ LayerResult plan_layer_with(
                 [&](const ExtrusionLoop &external) {
                     SeamStart seam{seam_start(layer, region, external, seam_placer, prefer_clockwise_movements)};
                     // The lines which are beside each other are those where the join is.
-                    if (const WallJoin *join{join_on(&external)})
+                    if (const WallJoin *join{join_on(&external)}; join != nullptr && !join->tries.empty())
                         seam.point = join->tries.front().seam;
                     return seam;
                 },
@@ -2218,7 +2278,8 @@ LayerResult plan_layer(
         if (routed_lines(plain) > routed_lines(result)) {
             result = std::move(plain);
             for (const WallJoin &join : joins.walls)
-                result.findings[join.route].join_unfit = true;
+                if (!join.tries.empty())
+                    result.findings[join.route].join_unfit = true;
         }
     }
     for (const NoJoin &none : joins.none) {
@@ -2294,6 +2355,8 @@ void add_layer(Report &report, const Findings &found, const Layer &layer, const 
     count_layer(report.join_unfit, found.join_unfit);
     count_layer(report.join_far, found.join_far);
     count_layer(report.join_apart, found.join_apart);
+    report.join_short += found.join_short;
+    report.join_clamped += found.join_clamped;
     if (found.painted && report.painted_layers++ == 0)
         report.painted_z = z;
     if (found.covered && report.covered_layers++ == 0)
@@ -2395,6 +2458,11 @@ void Planner::init(
             std::move(results[i].routes.begin(), results[i].routes.end(), std::back_inserter(m_routes));
             m_route_layers.resize(m_routes.size(), {object, i});
         }
+        for (const auto &[route, report] : m_reports[object])
+            if (report.join_short > 0)
+                BOOST_LOG_TRIVIAL(debug) << "Continuous route join: " << report.join_short
+                                         << " walls start where the nozzle arrives, " << report.join_clamped
+                                         << " of them at the nearest place which may";
     }
 
     if (change_route_for_test)

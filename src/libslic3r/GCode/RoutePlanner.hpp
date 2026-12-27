@@ -115,6 +115,9 @@ struct Report
         double z{};
     };
     LayersOf join_painted, join_unfit, join_far, join_apart;
+    // STEP-07: walls which start where the nozzle arrives, and of them those for which that place is outside where a
+    // short start may be, so that they start at the nearest place which may.
+    std::size_t join_short{}, join_clamped{};
     // The same of steps which had no place within their limit (MoveLimits), with the farthest way one would have
     // needed: those of a wall which has no path for it, and of inner perimeters which are in none. at_paint: walls
     // without a path as the step off the external behind a painted seam is past the hidden limit.

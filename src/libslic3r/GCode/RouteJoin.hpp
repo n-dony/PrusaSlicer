@@ -3,6 +3,7 @@
 
 #include <cstddef>
 #include <optional>
+#include <utility>
 #include <vector>
 
 #include "libslic3r/GCode/RouteGeometry.hpp"
@@ -23,6 +24,9 @@ struct JoinWall
     // Where the nozzle comes from to this wall's path, if that is known, and what it travels before it gets there.
     std::optional<Vec2d> arrival{};
     double before{0.};
+    // STEP-07: where the path may start in place of `ahead` before its seam, if it has a short form (Landing), in mm
+    // on the external from the seam on.
+    std::optional<std::pair<double, double>> short_start{};
 };
 
 struct Join
@@ -33,6 +37,7 @@ struct Join
     double moved;                     // signed way from the seam of the setting, the shorter way round, mm
     bool beside;                      // the start is beside the innermost line
     double travel;                    // from the arrival to the path's first tip, with `before`; 0 if not known
+    bool lands{false};                // the travel is that to a short start
 };
 
 struct JoinChoice
@@ -47,6 +52,9 @@ struct JoinChoice
 // moves by `max_seam_move` mm at most, infinity: any way.
 // Without a start, on a layer without infill, the path of a wall starts where the nozzle arrives; without that too
 // there is nothing to join.
+// Whether `point` is beside the line: at most JoinReach spacings of it off.
+bool beside_line(const LoopLine &line, const Vec2d &point);
+
 JoinChoice choose_join(const std::vector<JoinWall> &walls, const Points &starts, double max_seam_move);
 
 // The place of the loop at arc `arc`, taken round the loop.

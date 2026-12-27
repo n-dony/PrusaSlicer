@@ -12,9 +12,12 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <tuple>
 #include <unordered_map>
 #include <utility>
 #include <vector>
+
+#include <oneapi/tbb/global_control.h>
 
 #include "libslic3r/GCode/ExtrusionOrder.hpp"
 #include "libslic3r/GCode/RouteJoin.hpp"
@@ -540,6 +543,37 @@ TEST_CASE("Routes join: without infill the path starts where the nozzle arrives"
     CHECK(beyond.needed > 4.);
 }
 
+TEST_CASE("Routes join: with a short start the travel is that from the arrival to where the path may start",
+    "[Routes][Join]")
+{
+    // A path which may start from 8 mm to 40 mm behind its seam, along a wall of 62.8 mm.
+    JoinWall wall{contour_wall(0.)};
+    wall.short_start = {8., 40.};
+    const auto start_at = [](const double arc) { return scaled_at(10. - 2. * Spacing - 0.4, arc / 10.); };
+    const auto on_line = [](const double arc, const double off) {
+        const double angle{arc / 10.};
+        return Vec2d{(10. - 2. * Spacing - off) * Vec2d{std::cos(angle), std::sin(angle)}};
+    };
+    // One infill start, so the seam is given: Behind before it.
+    const double seam{30. - Behind};
+    for (const auto &[arrival, travel, lands] : {std::tuple{seam + 20., 0.3, true},
+             // Before the first place the path may start at, and behind the last one.
+             std::tuple{seam + 4., 3.64, true}, std::tuple{seam + 42., 1.83, true},
+             // Where the plain path starts anyway.
+             std::tuple{seam - Ahead, 0.3, false}}) {
+        INFO("arrival " << arrival);
+        wall.arrival = on_line(arrival, travel == 0.3 ? 0.3 : 0.);
+        const JoinChoice choice{choose_join({wall}, {start_at(30.)}, AnyMove)};
+        REQUIRE(choice.joins.size() == 1);
+        CHECK(choice.joins.front().lands == lands);
+        CHECK(choice.joins.front().travel == Approx(travel).margin(0.3));
+    }
+    // Off the wall by more than the reach there is no short start: the nozzle travels anyway.
+    wall.arrival = on_line(seam + 20., 2.);
+    const JoinChoice off{choose_join({wall}, {start_at(30.)}, AnyMove)};
+    CHECK_FALSE(off.joins.front().lands);
+}
+
 TEST_CASE("Routes join: equally good starts give the same one in any order", "[Routes][Join]")
 {
     // Two starts which ask for a move of the same length, one forwards and one backwards.
@@ -832,13 +866,13 @@ TEST_CASE("Routes join: the seam moves no further than the seam move limit", "[R
             {"continuous_route_max_seam_move", std::to_string(limit)}};
         const auto on{slice_mesh(config_with(joined(route, "classic", true, limited)), cylinder_of())};
         const auto with{arrivals(on->gcode)};
-        const auto walls{walls_of_layers(on->gcode)}, unmoved{walls_of_layers(off->gcode)};
         std::size_t stayed{0}, went{0};
         for (std::size_t layer = 1; layer < layers_of(*on); ++layer) {
             INFO("layer " << layer << ", limit " << limit);
             const double move{moved_round(with.at(int(layer)).front(), without.at(int(layer)).front(), centre, 9.775)};
             CHECK(move < limit + 0.3);
-            if (walls.at(int(layer)) == unmoved.at(int(layer)))
+            // The path ends where it did: the seam stayed. Where it starts may follow the nozzle all the same.
+            if (move < 0.3)
                 ++stayed;
             else
                 ++went;
@@ -860,7 +894,18 @@ TEST_CASE("Routes join: a painted seam stays", "[Routes][Join]")
         INFO(route);
         const auto off{painted(joined(route, "classic", false), cylinder_of(), {0., -10.}, {0.6, 0.4})};
         const auto on{painted(joined(route, "classic", true), cylinder_of(), {0., -10.}, {0.6, 0.4})};
-        CHECK(walls_of_layers(on->gcode) == walls_of_layers(off->gcode));
+        // The external as without the setting; of Half height the path may start where the nozzle arrives.
+        const auto externals = [](const std::string &gcode) {
+            std::map<int, std::vector<std::string>> result{walls_of_layers(gcode)};
+            for (auto &[layer, moves] : result)
+                moves.erase(std::remove_if(moves.begin(), moves.end(),
+                                [](const std::string &move) { return move.find("External") == std::string::npos; }),
+                    moves.end());
+            return result;
+        };
+        CHECK(externals(on->gcode) == externals(off->gcode));
+        if (route == "half_height_half_loops")
+            CHECK(walls_of_layers(on->gcode) == walls_of_layers(off->gcode));
         const Planned planned{on->print};
         const Report &report{only_report(planned.planner, on->print.objects().front())};
         CHECK(report.join_painted.layers == layers_of(*on) - 1);
@@ -1000,3 +1045,75 @@ TEST_CASE("Routes join: the setting of a height range holds in its layers only",
     }
     CHECK(inside == 10);
 }
+
+TEST_CASE("Routes join: the walls start where the last layer ended", "[Routes][Join]")
+{
+    // Infill which turns from layer to layer ends at many places round the wall.
+    for (const std::string &generator : generators)
+        for (const std::string pattern : {"rectilinear", "grid"})
+            for (const bool round : {false, true})
+                for (const std::string every : {"1", "2"}) {
+                    INFO(generator << ", " << pattern << ", " << (round ? "cylinder" : "box") << ", infill every "
+                                   << every);
+                    const Items items{{"fill_pattern", pattern}, {"infill_every_layers", every}};
+                    const auto on{slice_mesh(config_with(joined("half_height", generator, true, items)),
+                        round ? cylinder_of() : box(20., 20.))};
+                    const auto ways{ways_in(on->gcode)};
+                    const auto arrived{arrivals(on->gcode)};
+                    double longest{0.};
+                    for (std::size_t layer = 2; layer < layers_of(*on); ++layer) {
+                        INFO("layer " << layer);
+                        REQUIRE(ways.count(int(layer)) == 1);
+                        CHECK(ways.at(int(layer)) < 0.9);
+                        longest = std::max(longest, ways.at(int(layer)));
+                        // The infill still starts where the walls end.
+                        if (arrived.count(int(layer)) != 0)
+                            CHECK(arrived.at(int(layer)).front().gap() < 0.9);
+                    }
+                    const Planned planned{on->print};
+                    const Report &report{only_report(planned.planner, on->print.objects().front())};
+                    CHECK(report.join_short > 0);
+                }
+}
+
+TEST_CASE("Routes join: without one known way from the layer below the walls start as planned", "[Routes][Join]")
+{
+    const auto short_starts = [](const Sliced &sliced) {
+        const Planned planned{sliced.print};
+        return only_report(planned.planner, sliced.print.objects().front()).join_short;
+    };
+    const Items turning{{"fill_pattern", "rectilinear"}};
+    const auto with = [&turning](Items more, const std::string &route = "half_height") {
+        Items items{turning};
+        items.insert(items.end(), more.begin(), more.end());
+        return config_with(joined(route, "classic", true, items));
+    };
+    SECTION("two perimeters") { CHECK(short_starts(*slice_mesh(with({{"perimeters", "2"}}), box(20., 20.))) == 0); }
+    SECTION("half loops") {
+        CHECK(short_starts(*slice_mesh(with({}, "half_height_half_loops"), box(20., 20.))) == 0);
+    }
+    SECTION("a skirt") {
+        const auto sliced{slice_mesh(with({{"skirts", "1"}, {"skirt_height", "100"}}), box(20., 20.))};
+        CHECK(short_starts(*sliced) == 0);
+    }
+    SECTION("two copies") {
+        CHECK(short_starts(*processed(joined("half_height", "classic", true, turning), box(20., 20.), {}, 2)) == 0);
+    }
+    SECTION("two copies printed one after the other") {
+        Items items{turning};
+        items.emplace_back("complete_objects", "1");
+        CHECK(short_starts(*processed(joined("half_height", "classic", true, items), box(8., 8.), {}, 2)) > 0);
+    }
+    SECTION("one") { CHECK(short_starts(*slice_mesh(with({}), box(20., 20.))) > 0); }
+}
+
+TEST_CASE("Routes join: one thread and many give the same G-code", "[Routes][Join]")
+{
+    const Items items{{"fill_pattern", "rectilinear"}, {"infill_every_layers", "2"}};
+    const DynamicPrintConfig config{config_with(joined("half_height", "arachne", true, items))};
+    const auto many{slice_mesh(config, cylinder_of(10., 4.))};
+    const tbb::global_control one{tbb::global_control::max_allowed_parallelism, 1};
+    const auto single{slice_mesh(config, cylinder_of(10., 4.))};
+    CHECK(body_of(single->gcode) == body_of(many->gcode));
+}
+

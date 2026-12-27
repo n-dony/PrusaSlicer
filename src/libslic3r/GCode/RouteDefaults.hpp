@@ -64,6 +64,8 @@ constexpr double JoinReach{1.5};
 // across this share of JointPlaceLag late. Found with the bead model of the short start: with 0 or with all of it a
 // line is below 99 % there.
 constexpr double LoneLinkLag{0.5};
+// STEP-07, mm: a path takes the short form where that starts at least this much nearer to the nozzle.
+constexpr double ShortGain{0.1};
 // The end of a path on a face (audit 2026-12-27-049). Half height ends on the hole's external of a thin wall: its end
 // bead narrowed there to a thread of 1 % on the face itself, with the retraction on it. Where an end bead lies on a face,
 // it lays no less than this share of the line, up to where the narrowing bead would have FaceEndStop of it left (stopping

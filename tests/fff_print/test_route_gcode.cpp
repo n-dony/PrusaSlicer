@@ -1761,6 +1761,24 @@ TEST_CASE("Routes G-code: Half height beside finished material", "[Routes][Gcode
         CHECK(std::stod(warning.substr(at + words.size())) == Approx(height).margin(0.012));
         CHECK(mentions(warning, " mm higher than the nozzle. The gap is reckoned from 'Nozzle flat diameter'."));
     }
+    SECTION("one object after the other, joined at the infill start: no lowered move more") {
+        const Items alone{with(rear, {{"complete_objects", "1"}, {"fill_density", "20%"},
+            {"solid_infill_below_area", "0"}, {"fill_pattern", "rectilinear"}})};
+        const auto sliced{[&](const bool join) {
+            return slice_placed(configured(with(alone, {{"continuous_route_join_at_infill", join ? "1" : "0"}})),
+                {cylinder(), cylinder()}, {{{100., 100.35}}, {{100., 80.}}});
+        }};
+        const auto off{sliced(false)}, on{sliced(true)};
+        const Planned without{off->print}, with_join{on->print};
+        for (std::size_t i = 0; i < 2; ++i) {
+            INFO("object " << i);
+            const Report &plain{report_of(without, *off, i)}, &joined{report_of(with_join, *on, i)};
+            if (route == "half_height")
+                CHECK(joined.join_short > 0);
+            CHECK(joined.too_close_layers <= plain.too_close_layers);
+        }
+        CHECK(height_beside_lowered(*on) <= height_beside_lowered(*off) + ZTolerance);
+    }
     SECTION("two objects, the other one normal and with thinner layers") {
         const auto sliced{slice_placed(configured(rear), {cylinder(), cylinder()},
             {{{100., 80.}}, {{100., 100.35}}}, [](Model &model) {
