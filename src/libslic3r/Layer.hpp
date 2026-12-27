@@ -194,6 +194,9 @@ public:
     ExPolygons 				lslices;
     std::vector<size_t>     lslice_indices_sorted_by_print_order;
     LayerSlices             lslices_ex;
+    // The order in which the islands are printed: lslice_indices_sorted_by_print_order, except for an object with
+    // continuous routes, where level islands are settled from left to right.
+    std::vector<size_t>     print_order() const;
 
     size_t                  region_count() const { return m_regions.size(); }
     const LayerRegion*      get_region(int idx) const { return m_regions[idx]; }

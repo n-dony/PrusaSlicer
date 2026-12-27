@@ -28,6 +28,7 @@
 #include "BoundingBox.hpp"
 #include "libslic3r/ExtrusionEntity.hpp"
 #include "libslic3r/ExtrusionEntityCollection.hpp"
+#include "libslic3r/GCode/RouteChoice.hpp"
 #include "libslic3r/LayerRegion.hpp"
 #include "libslic3r/PerimeterGenerator.hpp"
 #include "libslic3r/PrintConfig.hpp"
@@ -79,30 +80,38 @@ double SupportLayer::object_config_z() const
 }
 
 // The union leaves islands whose lowest points are level in the order in which their outlines came in, and that
-// is the order in which the threads which cut the mesh happened to finish. The islands are printed in an order
-// which follows theirs, so those which are level are put from left to right.
-static void order_level_islands(ExPolygons &islands)
+// is the order in which the threads which cut the mesh happened to finish. The chain of the islands follows that
+// order. With continuous routes the level islands are taken from left to right, so that the same plate gives the
+// same print in every run. Without them the order is that of upstream.
+std::vector<size_t> Layer::print_order() const
 {
+    if (!GCode::Routes::any_route(*this->object()))
+        return this->lslice_indices_sorted_by_print_order;
     std::vector<BoundingBox> boxes;
     std::map<coord_t, std::vector<size_t>> levels;
-    for (size_t i = 0; i < islands.size(); ++i) {
-        boxes.emplace_back(get_extents(islands[i].contour));
+    for (size_t i = 0; i < this->lslices.size(); ++i) {
+        boxes.emplace_back(get_extents(this->lslices[i].contour));
         levels[boxes.back().min.y()].push_back(i);
     }
+    // The islands, those of a level put from left to right within their places.
+    std::vector<size_t> by_place(this->lslices.size());
+    std::iota(by_place.begin(), by_place.end(), size_t(0));
     for (const auto &[y, at] : levels) {
-        if (at.size() < 2)
-            continue;
         std::vector<size_t> sorted{at};
         std::stable_sort(sorted.begin(), sorted.end(), [&boxes](const size_t a, const size_t b) {
             return std::make_tuple(boxes[a].min.x(), boxes[a].max.x(), boxes[a].max.y()) <
                 std::make_tuple(boxes[b].min.x(), boxes[b].max.x(), boxes[b].max.y());
         });
-        ExPolygons level;
-        for (const size_t i : sorted)
-            level.emplace_back(std::move(islands[i]));
         for (size_t k = 0; k < at.size(); ++k)
-            islands[at[k]] = std::move(level[k]);
+            by_place[at[k]] = sorted[k];
     }
+    Points first_points;
+    for (const size_t i : by_place)
+        first_points.push_back(this->lslices[i].contour.first_point());
+    std::vector<size_t> order{chain_points(first_points)};
+    for (size_t &i : order)
+        i = by_place[i];
+    return order;
 }
 
 void Layer::make_slices()
@@ -119,8 +128,7 @@ void Layer::make_slices()
             slices = union_safety_offset_ex(slices_p);
         }
         // lslices are sorted by topological order from outside to inside from the clipper union used above
-        order_level_islands(slices);
-        this->lslices = std::move(slices);
+        this->lslices = slices;
     }
 
     this->lslice_indices_sorted_by_print_order = chain_expolygons(this->lslices);

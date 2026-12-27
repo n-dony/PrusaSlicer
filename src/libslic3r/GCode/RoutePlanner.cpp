@@ -2040,7 +2040,7 @@ std::vector<LayerJoins> choose_joins(
             position.reset();
         const Layer &layer{*object.layers()[i]};
         std::vector<const LayerIsland *> islands;
-        for (const std::size_t slice : layer.lslice_indices_sorted_by_print_order)
+        for (const std::size_t slice : layer.print_order())
             for (const LayerIsland &island : layer.lslices_ex[slice].islands)
                 islands.push_back(&island);
         // With several islands their order is only known at the export.

@@ -495,7 +495,7 @@ std::vector<SliceExtrusions> get_slices_extrusions(
     std::vector<SliceExtrusions> result;
     PrintedOrders printed;
 
-    for (size_t idx : layer.lslice_indices_sorted_by_print_order) {
+    for (size_t idx : layer.print_order()) {
         const LayerSlice &lslice = layer.lslices_ex[idx];
         std::vector<IslandExtrusions> island_extrusions{extract_island_extrusions(
             lslice, print, layer, should_pick_extrusion, smooth_path, offset, extruder_id, previous_position, routes,

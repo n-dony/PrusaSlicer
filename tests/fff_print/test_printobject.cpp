@@ -90,7 +90,8 @@ SCENARIO("PrintObject: object layer heights", "[PrintObject]") {
     }
 }
 
-TEST_CASE("PrintObject: islands level with each other are ordered alike whatever order they came in", "[PrintObject]")
+TEST_CASE("PrintObject: islands level with each other stay as upstream has them with continuous routes off",
+    "[PrintObject]")
 {
     // Two boxes of one object side by side, their lowest sides level.
     const auto box_at = [](const float x) {
@@ -106,7 +107,40 @@ TEST_CASE("PrintObject: islands level with each other are ordered alike whatever
         init_and_process_print({mesh}, print, DynamicPrintConfig::full_print_config());
         for (const Layer *layer : print.objects().front()->layers()) {
             REQUIRE(layer->lslices.size() == 2);
-            CHECK(get_extents(layer->lslices[0]).min.x() < get_extents(layer->lslices[1]).min.x());
+            // The islands are in the order of the slices they are made of, as in upstream.
+            const Surfaces &surfaces{layer->regions().front()->slices().surfaces};
+            REQUIRE(surfaces.size() == 2);
+            for (std::size_t i = 0; i < 2; ++i)
+                CHECK(layer->lslices[i].contour.points == surfaces[i].expolygon.contour.points);
         }
     }
+}
+
+TEST_CASE("PrintObject: islands level with each other are printed in one order with continuous routes on",
+    "[PrintObject]")
+{
+    // Two boxes of one object side by side, their lowest sides level, given in both orders.
+    const auto box_at = [](const float x) {
+        TriangleMesh mesh{make_cube(10., 10., 1.)};
+        mesh.translate(x, 0.f, 0.f);
+        return mesh;
+    };
+    std::vector<std::vector<coord_t>> printed;
+    for (const bool left_first : {true, false}) {
+        INFO("left first " << left_first);
+        TriangleMesh mesh{box_at(left_first ? 0.f : 20.f)};
+        mesh.merge(box_at(left_first ? 20.f : 0.f));
+        DynamicPrintConfig config{DynamicPrintConfig::full_print_config()};
+        config.set_deserialize_strict({{"continuous_route", "half_height"}});
+        Print print;
+        init_and_process_print({mesh}, print, config);
+        printed.emplace_back();
+        for (const Layer *layer : print.objects().front()->layers()) {
+            const std::vector<std::size_t> order{layer->print_order()};
+            REQUIRE(order.size() == 2);
+            for (const std::size_t i : order)
+                printed.back().push_back(get_extents(layer->lslices[i].contour).min.x());
+        }
+    }
+    CHECK(printed.front() == printed.back());
 }
