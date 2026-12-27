@@ -78,6 +78,33 @@ double SupportLayer::object_config_z() const
     return this->print_z - 0.5 * this->height - this->object()->slicing_parameters().object_print_z_min;
 }
 
+// The union leaves islands whose lowest points are level in the order in which their outlines came in, and that
+// is the order in which the threads which cut the mesh happened to finish. The islands are printed in an order
+// which follows theirs, so those which are level are put from left to right.
+static void order_level_islands(ExPolygons &islands)
+{
+    std::vector<BoundingBox> boxes;
+    std::map<coord_t, std::vector<size_t>> levels;
+    for (size_t i = 0; i < islands.size(); ++i) {
+        boxes.emplace_back(get_extents(islands[i].contour));
+        levels[boxes.back().min.y()].push_back(i);
+    }
+    for (const auto &[y, at] : levels) {
+        if (at.size() < 2)
+            continue;
+        std::vector<size_t> sorted{at};
+        std::stable_sort(sorted.begin(), sorted.end(), [&boxes](const size_t a, const size_t b) {
+            return std::make_tuple(boxes[a].min.x(), boxes[a].max.x(), boxes[a].max.y()) <
+                std::make_tuple(boxes[b].min.x(), boxes[b].max.x(), boxes[b].max.y());
+        });
+        ExPolygons level;
+        for (const size_t i : sorted)
+            level.emplace_back(std::move(islands[i]));
+        for (size_t k = 0; k < at.size(); ++k)
+            islands[at[k]] = std::move(level[k]);
+    }
+}
+
 void Layer::make_slices()
 {
     {
@@ -92,7 +119,8 @@ void Layer::make_slices()
             slices = union_safety_offset_ex(slices_p);
         }
         // lslices are sorted by topological order from outside to inside from the clipper union used above
-        this->lslices = slices;
+        order_level_islands(slices);
+        this->lslices = std::move(slices);
     }
 
     this->lslice_indices_sorted_by_print_order = chain_expolygons(this->lslices);

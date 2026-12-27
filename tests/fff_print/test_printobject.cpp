@@ -89,3 +89,24 @@ SCENARIO("PrintObject: object layer heights", "[PrintObject]") {
 #endif
     }
 }
+
+TEST_CASE("PrintObject: islands level with each other are ordered alike whatever order they came in", "[PrintObject]")
+{
+    // Two boxes of one object side by side, their lowest sides level.
+    const auto box_at = [](const float x) {
+        TriangleMesh mesh{make_cube(10., 10., 1.)};
+        mesh.translate(x, 0.f, 0.f);
+        return mesh;
+    };
+    for (const bool left_first : {true, false}) {
+        INFO("left first " << left_first);
+        TriangleMesh mesh{box_at(left_first ? 0.f : 20.f)};
+        mesh.merge(box_at(left_first ? 20.f : 0.f));
+        Print print;
+        init_and_process_print({mesh}, print, DynamicPrintConfig::full_print_config());
+        for (const Layer *layer : print.objects().front()->layers()) {
+            REQUIRE(layer->lslices.size() == 2);
+            CHECK(get_extents(layer->lslices[0]).min.x() < get_extents(layer->lslices[1]).min.x());
+        }
+    }
+}
