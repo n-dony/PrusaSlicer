@@ -215,6 +215,44 @@ TEST_CASE("Routes warnings: with half loops in Half height a corner does not mea
     CHECK(has(text_of(Reason::NoRoom, settings), some_walls));
 }
 
+// The way is rounded up: with what it says as the limit, the step may be moved.
+TEST_CASE("Routes warnings: what is past the limits of a move is told with the way it needs", "[Routes][Warnings]")
+{
+    const std::string seam{"On 3 layer(s), first at height 0.4 mm, the seam would have to move by up to 10.3 mm, more "
+                           "than 'Continuous route: seam move limit' allows. These walls have no unbroken path."};
+    const std::string hidden{"On 2 layer(s), first at height 1.2 mm, a change between inner perimeters would have to "
+                             "move by up to 32.0 mm, more than 'Continuous route: hidden step limit' allows. "};
+    for (const auto &[route, own] : {std::pair{ContinuousRoute::HalfHeight, true},
+             std::pair{ContinuousRoute::HalfHeightHalfLoops, true}, std::pair{ContinuousRoute::HalfLoops, false},
+             std::pair{ContinuousRoute::OneCrossing, false}}) {
+        INFO(int(route));
+        const WarningSettings settings{settings_of(route)};
+        Report report;
+        report.routed_layers = 9;
+        report.other_side_layers = 1;
+        const std::string before{warning_text("part", report, settings)};
+        CHECK_FALSE(has(before, "limit"));
+
+        report.beyond_seam = {3, 0.4, 10.21};
+        const std::string of_seam{warning_text("part", report, settings)};
+        INFO(of_seam);
+        CHECK(has(of_seam, "\n" + seam));
+        CHECK_FALSE(has(of_seam, "hidden step limit"));
+        // The lines which were there stay as they were.
+        CHECK(lines_of(of_seam) == lines_of(before) + 1);
+        CHECK(has(of_seam, before));
+
+        report.beyond_seam = {};
+        report.beyond_hidden = {2, 1.2, 32.};
+        const std::string of_hidden{warning_text("part", report, settings)};
+        INFO(of_hidden);
+        CHECK(has(of_hidden, "\n" + hidden +
+            (own ? "These lines are printed on their own." : "These walls are printed as usual.")));
+        CHECK_FALSE(has(of_hidden, "seam move limit"));
+        CHECK(lines_of(of_hidden) == lines_of(before) + 1);
+    }
+}
+
 TEST_CASE("Routes warnings: a path given up beside another one is told", "[Routes][Warnings]")
 {
     Report report;
