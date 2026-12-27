@@ -12,6 +12,7 @@
 #include <algorithm>
 #include <cmath>
 #include <string>
+#include <string_view>
 #include <vector>
 #include <cassert>
 #include <cstddef>
@@ -33,6 +34,10 @@ class GCodeG1Formatter;
 class PressureEqualizer
 {
 public:
+    // Written by GCodeGenerator before a line which upstream does not write. Consumed here: the next line takes
+    // no place in the look-back window.
+    static constexpr std::string_view UNCOUNTED_LINE_TAG{";_UNCOUNTED_LINE"};
+
     PressureEqualizer() = delete;
     explicit PressureEqualizer(const Slic3r::GCodeConfig &config);
     ~PressureEqualizer() = default;
@@ -183,6 +188,9 @@ private:
 
         bool        adjustable_flow       = false;
 
+        // False for a line which upstream does not have, see UNCOUNTED_LINE_TAG.
+        bool        counted               = true;
+
         void        update_end_position(const float *position_end, const bool *position_provided_original);
         void        update_end_position(const float *position_start, const float *position_end, float t, const bool *position_provided_original);
     };
@@ -199,6 +207,9 @@ private:
     // For debugging purposes. Index of the G-code line processed.
     size_t                          line_idx;
 #endif
+
+    // Set by UNCOUNTED_LINE_TAG for the line which follows it.
+    bool                            m_next_line_uncounted = false;
 
     bool process_line(const char *line, const char *line_end, GCodeLine &buf);
     void output_gcode_line(size_t line_idx);

@@ -153,6 +153,13 @@ enum class GCodeExtrusionRole : uint8_t {
 GCodeExtrusionRole extrusion_role_to_gcode_extrusion_role(ExtrusionRole role);
 
 std::string gcode_extrusion_role_to_string(GCodeExtrusionRole role);
+
+// The role as upstream has it: it knows one inner perimeter role, where this code has three.
+inline GCodeExtrusionRole as_upstream_role(const GCodeExtrusionRole role)
+{
+    return role == GCodeExtrusionRole::FirstInternalPerimeter || role == GCodeExtrusionRole::SecondInternalPerimeter ?
+        GCodeExtrusionRole::Perimeter : role;
+}
 GCodeExtrusionRole string_to_gcode_extrusion_role(const std::string_view role);
 
 }

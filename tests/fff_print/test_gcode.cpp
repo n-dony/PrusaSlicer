@@ -5,9 +5,11 @@
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/catch_approx.hpp>
 
+#include <cstdio>
 #include <memory>
 #include <regex>
 #include <fstream>
+#include <sstream>
 
 #include "libslic3r/GCode.hpp"
 #include "libslic3r/GCode/PressureEqualizer.hpp"
@@ -383,4 +385,70 @@ TEST_CASE("Fork: the pressure equalizer treats all inner walls as one role", "[G
 
     const std::string upstream = print(GCodeExtrusionRole::Perimeter, GCodeExtrusionRole::Perimeter);
     CHECK(print(GCodeExtrusionRole::FirstInternalPerimeter, GCodeExtrusionRole::SecondInternalPerimeter) == upstream);
+}
+
+namespace {
+// One run of short fast moves of an inner wall which ends slow, long enough that the equalizer's window of 128
+// lines decides where the flow starts to fall. `change` is what the generator writes at its middle, where a path
+// of the next inner wall starts.
+std::string inner_wall_run(const std::string &change)
+{
+    std::string gcode = ";_EXTRUSION_ROLE:" + std::to_string(int(GCodeExtrusionRole::FirstInternalPerimeter)) + "\n";
+    gcode += "G1 F3000;_EXTRUDE_SET_SPEED;_INTERNAL_PERIMETER1\n";
+    double x = 0.;
+    auto   move = [&gcode, &x]() {
+        char line[64];
+        snprintf(line, sizeof(line), "G1 X%.1f Y0 E0.02\n", x += 0.5);
+        gcode += line;
+    };
+    for (int i = 0; i < 200; ++ i) {
+        if (i == 150)
+            gcode += ";_EXTRUDE_END\n" + change + "G1 F3000;_EXTRUDE_SET_SPEED\n";
+        move();
+    }
+    gcode += ";_EXTRUDE_END\nG1 F600;_EXTRUDE_SET_SPEED\n";
+    for (int i = 0; i < 10; ++ i)
+        move();
+    return gcode + ";_EXTRUDE_END\n";
+}
+
+std::string equalize_text(const std::string &gcode)
+{
+    GCodeConfig config;
+    config.apply(FullPrintConfig::defaults(), true);
+    config.use_relative_e_distances.value = true;
+    config.max_volumetric_extrusion_rate_slope_positive.value = 1.;
+    config.max_volumetric_extrusion_rate_slope_negative.value = 1.;
+    PressureEqualizer equalizer(config);
+    equalizer.process_layer(LayerResult{gcode, 0});
+    return equalizer.process_layer(LayerResult::make_nop_layer_result()).gcode;
+}
+
+std::string without_type_lines(const std::string &gcode)
+{
+    std::string        out, line;
+    std::istringstream in(gcode);
+    while (std::getline(in, line))
+        if (line.rfind(";TYPE:", 0) != 0)
+            out += line + "\n";
+    return out;
+}
+} // namespace
+
+TEST_CASE("Fork: the names of the inner walls change nothing in the pressure equalizer", "[GCode]")
+{
+    // Upstream writes nothing where one inner wall follows another. The fork writes the role tag and the name
+    // of the new wall, after a tag which says that upstream has no such line.
+    const std::string fork_change =
+        ";_EXTRUSION_ROLE:" + std::to_string(int(GCodeExtrusionRole::SecondInternalPerimeter)) + "\n" +
+        std::string(PressureEqualizer::UNCOUNTED_LINE_TAG) + "\n;TYPE:Second internal perimeter\n";
+    const std::string input    = inner_wall_run("");
+    const std::string upstream = equalize_text(input);
+    const std::string fork     = equalize_text(inner_wall_run(fork_change));
+
+    // The equalizer is at work: it slows the fast moves before the slow ones down.
+    REQUIRE(upstream != input);
+    CHECK(fork.find(PressureEqualizer::UNCOUNTED_LINE_TAG) == std::string::npos);
+    CHECK(fork.find(";TYPE:Second internal perimeter") != std::string::npos);
+    CHECK(without_type_lines(fork) == upstream);
 }

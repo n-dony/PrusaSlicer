@@ -4454,6 +4454,11 @@ std::string GCodeGenerator::_extrude(
     assert(is_decimal_separator_point());
 
     if (GCodeExtrusionRole role = extrusion_role_to_gcode_extrusion_role(path_attr.role); role != m_last_processor_extrusion_role) {
+        // Upstream writes no line where one inner wall follows another, and the pressure equalizer counts lines.
+        if (m_enable_extrusion_role_markers && as_upstream_role(role) == as_upstream_role(m_last_processor_extrusion_role)) {
+            gcode += PressureEqualizer::UNCOUNTED_LINE_TAG;
+            gcode += "\n";
+        }
         m_last_processor_extrusion_role = role;
         char buf[64];
         sprintf(buf, ";%s%s\n", GCodeProcessor::reserved_tag(GCodeProcessor::ETags::Role).c_str(), gcode_extrusion_role_to_string(m_last_processor_extrusion_role).c_str());

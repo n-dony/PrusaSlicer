@@ -156,8 +156,11 @@ void PressureEqualizer::process_layer(const std::string &gcode)
             const std::ptrdiff_t current_line_idx = std::distance(m_gcode_lines.cbegin(), current_line_it);
 
             // Feed pressure equalizer past lines, going back to max_look_back_limit (or start of segment).
-            const size_t start_idx = size_t(std::max<std::ptrdiff_t>(current_extrusion_begin_idx, current_line_idx - max_look_back_limit));
-            adjust_volumetric_rate(start_idx, size_t(current_line_idx));
+            // Lines which upstream does not have take no place in the window.
+            std::ptrdiff_t start_idx = current_line_idx;
+            for (int lines = 0; start_idx > current_extrusion_begin_idx && lines < max_look_back_limit;)
+                lines += m_gcode_lines[--start_idx].counted;
+            adjust_volumetric_rate(size_t(start_idx), size_t(current_line_idx));
         }
 
         // Current extrusion is all done processing so advance beyond it for the next loop.
@@ -270,16 +273,20 @@ bool PressureEqualizer::process_line(const char *line, const char *line_end, GCo
 {
     const size_t len = line_end - line;
     const std::string str_line(line, line_end);
+    if (str_line == UNCOUNTED_LINE_TAG) {
+        m_next_line_uncounted = true;
+        return false;
+    }
     if (strncmp(line, EXTRUSION_ROLE_TAG.data(), EXTRUSION_ROLE_TAG.length()) == 0) {
         line += EXTRUSION_ROLE_TAG.length();
-        int role = atoi(line);
-        m_current_extrusion_role = GCodeExtrusionRole(role);
         // All inner walls are one role here, as upstream: the equalizer keeps state per role. The depth of
         // the wall travels in its ";_INTERNAL_PERIMETER<depth>" tag.
-        if (m_current_extrusion_role == GCodeExtrusionRole::FirstInternalPerimeter ||
-            m_current_extrusion_role == GCodeExtrusionRole::SecondInternalPerimeter)
-            m_current_extrusion_role = GCodeExtrusionRole::Perimeter;
-        m_current_perimeter_index.reset();
+        const GCodeExtrusionRole role = as_upstream_role(GCodeExtrusionRole(atoi(line)));
+        // A tag from one inner wall to another is no change here, and upstream writes none.
+        if (role != m_current_extrusion_role) {
+            m_current_extrusion_role = role;
+            m_current_perimeter_index.reset();
+        }
 
 #ifdef PRESSURE_EQUALIZER_DEBUG
         ++line_idx;
@@ -288,6 +295,8 @@ bool PressureEqualizer::process_line(const char *line, const char *line_end, GCo
     }
 
     // Set the type, copy the line to the buffer.
+    buf.counted = ! m_next_line_uncounted;
+    m_next_line_uncounted = false;
     buf.type = GCODELINETYPE_OTHER;
     buf.modified = false;
     if (buf.raw.size() < len + 1)
