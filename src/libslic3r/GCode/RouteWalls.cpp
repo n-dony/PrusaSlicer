@@ -434,12 +434,17 @@ struct Slides
 // before the seam to the seam, and from behind the ramp a link on. `lower` and `upper` are those places of the
 // two halves. STEP-46, with `sliding`: somewhere along the line. `onto_external`: the line is the external, so
 // that the two steps are the joint at its seam, which moves as one; off it the path may step later by up to a
-// link, and the seam moves only otherwise, and not if it is painted.
+// link, and the seam moves only otherwise, and not if it is painted. `gone`: how far the steps before these have
+// moved, which carry them along. Nothing is returned for steps further than `limits` in all: `past` says how far.
 std::optional<Slides> steps_onto(
     const OnLine &lower, const OnLine &upper, const LoopData &candidate, const double link, const double ramp,
-    const bool sliding, const bool onto_external, const bool painted
+    const bool sliding, const bool onto_external, const bool painted, const Slides &gone, const MoveLimits &limits,
+    Beyond &past
 )
 {
+    past = {};
+    // The places here are found to one StepZoneSample. half_height_steps() is exact.
+    const auto allowed = [](const double way, const double limit) { return way <= limit + StepZoneSample; };
     const std::pair<double, double> before{-link - StepZoneMargin, StepZoneMargin};
     const std::pair<double, double> behind{ramp - StepZoneMargin, ramp + link + StepZoneMargin};
     if (!sliding) {
@@ -456,16 +461,23 @@ std::optional<Slides> steps_onto(
     const double lap{lower.track.length()};
     if (onto_external) {
         if (below.all(before.first, before.second))
-            if (const std::optional<double> later{below.way(behind.first, behind.second, 1, link)})
-                return Slides{0., *later};
+            if (const std::optional<double> later{below.way(behind.first, behind.second, 1, link)}) {
+                if (allowed(*later, limits.hidden))
+                    return Slides{0., *later};
+                past.hidden = *later;
+            }
         if (painted)
             return std::nullopt;
         // Both zones move together.
         for (int i = 1; i * StepZoneSample <= lap / 2.; ++i)
             for (const double way : {i * StepZoneSample, -i * StepZoneSample})
                 if (below.all(before.first + way, before.second + way) &&
-                    below.all(behind.first + way, behind.second + way))
-                    return Slides{way, way};
+                    below.all(behind.first + way, behind.second + way)) {
+                    if (allowed(std::abs(way), limits.seam))
+                        return Slides{way, way};
+                    past = {std::abs(way), 0.};
+                    return std::nullopt;
+                }
         return std::nullopt;
     }
     const Along above{upper, candidate};
@@ -473,6 +485,11 @@ std::optional<Slides> steps_onto(
     const std::optional<double> on{above.way(behind.first, behind.second, 1, upper.track.length())};
     if (!back || !on)
         return std::nullopt;
+    const double farthest{std::max(std::abs(gone.lower + *back), std::abs(gone.upper + *on))};
+    if (!allowed(farthest, limits.hidden)) {
+        past.hidden = farthest;
+        return std::nullopt;
+    }
     return Slides{*back, *on};
 }
 
@@ -584,7 +601,8 @@ void extend_at_seam(
     const std::function<SeamStart(const ExtrusionLoop &)> &seam_of_external,
     const double link,
     const double ramp,
-    const std::unordered_set<const ExtrusionLoop *> &taken
+    const std::unordered_set<const ExtrusionLoop *> &taken,
+    const MoveLimits &limits
 )
 {
     std::vector<LoopData> loops;
@@ -638,6 +656,7 @@ void extend_at_seam(
             OnLine above{place};
 
             const std::size_t before{chain.size()};
+            Slides gone; // of the steps between inner lines, and the late one off the external
             while (true) {
                 const auto index{chain.front()->paths.front().attributes().perimeter_index};
                 if (!index)
@@ -645,14 +664,19 @@ void extend_at_seam(
                 LoopData &current{*data_of(chain.front())};
                 LoopData *next{nullptr};
                 Slides slides;
+                std::optional<OutOfReach> nearest;
                 std::pair<double, double> best{std::numeric_limits<double>::max(), 0.};
                 for (LoopData &candidate : loops) {
                     if (candidate.used || candidate.external || candidate.issue || candidate.samples.empty() ||
                         candidate.loop->paths.front().attributes().perimeter_index != *index + 1 ||
                         !is_near(current, candidate))
                         continue;
+                    Beyond past;
                     const std::optional<Slides> steps{steps_onto(place, above, candidate, link, ramp, sliding,
-                        chain.size() == 1, seam.painted)};
+                        chain.size() == 1, seam.painted, gone, limits, past)};
+                    const auto way = [](const Beyond &of) { return std::max(of.seam, of.hidden); };
+                    if (!steps && way(past) > 0. && (!nearest || way(past) < way(nearest->beyond)))
+                        nearest = OutOfReach{candidate.loop, external.loop, past};
                     if (!steps)
                         continue;
                     // Of equal ones the nearest to the seam.
@@ -664,9 +688,17 @@ void extend_at_seam(
                         slides = *steps;
                     }
                 }
-                if (next == nullptr)
+                if (next == nullptr) {
+                    if (nearest)
+                        search.out_of_reach.push_back(*nearest);
                     break;
+                }
                 next->used = true;
+                // A moved seam takes the places of the other steps with it.
+                if (chain.size() == 1)
+                    gone = {0., slides.lower == 0. ? slides.upper : 0.};
+                else
+                    gone = {gone.lower + slides.lower, gone.upper + slides.upper};
                 chain.insert(chain.begin(), next->loop);
                 place = inwards({place.track, place.on(slides.lower), place.forwards}, *next);
                 above = inwards({above.track, above.on(slides.upper), above.forwards}, *next);
@@ -688,6 +720,8 @@ void extend_at_seam(
     for (Wall &wall : search.walls)
         if (!wall.two_externals)
             wall.inner_left_out = inner_left_out(wall, loops);
+    search.out_of_reach.erase(std::remove_if(search.out_of_reach.begin(), search.out_of_reach.end(),
+        [&data_of](const OutOfReach &note) { return data_of(note.line)->used; }), search.out_of_reach.end());
 }
 
 std::vector<const ExtrusionEntity *> lines_to_halve(
