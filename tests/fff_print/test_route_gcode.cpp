@@ -468,43 +468,109 @@ TEST_CASE("Routes G-code: the cooling slowdown reaches the layer time of a norma
                 }
 }
 
-TEST_CASE("Routes G-code: a mild cooling slowdown keeps the roles apart", "[Routes][Gcode]")
+TEST_CASE("Routes G-code: the cooling slowdown slows the lines of a route as a normal print does", "[Routes][Gcode]")
 {
+    // Every layer takes about 9 s before. Travels take less in a route, so the speeds differ a little.
     for (const std::string logic : {"uniform_cooling", "consistent_surface", "proportional"})
-        for (const std::string &route : all_routes)
-            for (const bool equalizer : {false, true})
-                for (const std::string below : {"12", "600"}) {
-                    INFO(logic << ", " << route << ", equalizer " << equalizer << ", below " << below);
-                    Items items{with(distinct, {{"continuous_route", route}, {"cooling_slowdown_logic", logic},
-                        {"fan_below_layer_time", "10"}, {"min_print_speed", "10"}, {"default_acceleration", "0"},
-                        {"machine_max_acceleration_extruding", "0"}, {"machine_max_jerk_z", "0"}})};
-                    if (equalizer)
-                        items = with(items, {{"max_volumetric_extrusion_rate_slope_positive", "50"},
-                            {"max_volumetric_extrusion_rate_slope_negative", "50"}, {"use_relative_e_distances", "1"},
-                            {"layer_gcode", "G92 E0"}});
-                    const auto cooled{slice(config_with(with(items, {{"cooling", "1"}, {"slowdown_below_layer_time", below}})), 20.)};
-                    const auto roles{by_role(parse(cooled->gcode))};
-                    const double external{roles.at("External perimeter").highest()};
-                    const double first{roles.at("First internal perimeter").highest()};
-                    const double second{roles.at("Second internal perimeter").highest()};
-                    INFO("external " << external << ", first " << first << ", second " << second);
-                    CHECK(external <= 30.);
-                    CHECK(first <= 50.);
-                    CHECK(second <= 70.);
-                    // Every layer takes about 9 s before. A mild slowdown leaves the lines apart, one which nothing
-                    // satisfies takes them all to the lowest speed, as in a normal print.
-                    if (below == "600") {
-                        CHECK(external == Approx(10.).margin(0.1));
-                        CHECK(first == Approx(10.).margin(0.1));
-                        CHECK(second == Approx(10.).margin(0.1));
-                    } else {
-                        CHECK(first > 1.3 * external);
-                        if (logic == "uniform_cooling" && !equalizer)
-                            CHECK(second > 1.2 * first);
-                        CHECK(std::set<double>{external, first, second}.size() == 3);
-                    }
-                    CHECK(cooled->gcode.find(";_") == std::string::npos);
+        for (const std::string below : {"12", "20", "600"}) {
+            const Items items{with(distinct, {{"cooling_slowdown_logic", logic}, {"cooling", "1"},
+                {"slowdown_below_layer_time", below}, {"fan_below_layer_time", "10"}, {"min_print_speed", "10"},
+                {"default_acceleration", "0"}, {"machine_max_acceleration_extruding", "0"},
+                {"machine_max_jerk_z", "0"}})};
+            const auto normal{by_role(parse(slice(config_with(with(items, {{"continuous_route", "off"}})), 20.)->gcode))};
+            for (const std::string &route : all_routes) {
+                const auto sliced{slice(config_with(with(items, {{"continuous_route", route}})), 20.)};
+                const auto routed{by_role(parse(sliced->gcode))};
+                // Half height prints the second internal line twice: its layers take longer, so they need less slowdown.
+                const bool longer{route.rfind("half_height", 0) == 0};
+                for (const auto &[type, of_normal] : normal) {
+                    INFO(logic << ", below " << below << ", " << route << ", " << type);
+                    CHECK(routed.at(type).highest() > 0.88 * of_normal.highest() - 1.);
+                    if (!longer || below == "600")
+                        CHECK(routed.at(type).highest() < 1.12 * of_normal.highest() + 1.);
                 }
+                // The lines faster than the external come first: it keeps its speed.
+                if (below == "12")
+                    CHECK(routed.at("External perimeter").highest() == 30.);
+                CHECK(sliced->gcode.find(";_") == std::string::npos);
+            }
+        }
+}
+
+TEST_CASE("Routes G-code: the end of the slowed inner lines runs at its own speed over the transition distance",
+          "[Routes][Gcode]")
+{
+    // Of each layer above the first: the moves of the second internal line, with their speed in mm/s, and the width tags.
+    struct Move { double length, speed; };
+    struct OfLayer { std::vector<Move> moves; double length{0.}, e{0.}; std::vector<std::string> widths; };
+    const auto layers_of = [](const std::string &gcode) {
+        std::map<int, OfLayer> result;
+        const std::vector<GcodeLine> lines{parse(gcode)};
+        for (std::size_t i = 1; i < lines.size(); ++i) {
+            if (lines[i].layer < 1)
+                continue;
+            OfLayer &layer{result[lines[i].layer]};
+            if (lines[i].text.rfind(";WIDTH:", 0) == 0)
+                layer.widths.push_back(lines[i].text);
+            if (!is_wall(lines[i]))
+                continue;
+            layer.e += lines[i].e;
+            if (lines[i].type == "Second internal perimeter") {
+                layer.moves.push_back({std::hypot(lines[i].x - lines[i - 1].x, lines[i].y - lines[i - 1].y), lines[i].f / 60.});
+                layer.length += layer.moves.back().length;
+            }
+        }
+        return result;
+    };
+    const auto speed_at = [](const OfLayer &layer, const double at) {
+        double length{0.};
+        for (const Move &move : layer.moves)
+            if ((length += move.length) >= at)
+                return move.speed;
+        return layer.moves.back().speed;
+    };
+    std::vector<std::string> routes{all_routes};
+    routes.push_back("off");
+    // The slowdown takes the second internal line below its speed, or everything to the lowest speed.
+    for (const std::string below : {"16", "600"})
+        for (const std::string relative : {"0", "1"})
+            for (const std::string &route : routes) {
+                const auto sliced = [&](const std::string &distance, const std::string &cooling) {
+                    return layers_of(slice(config_with(with(distinct, {{"continuous_route", route}, {"cooling", cooling},
+                        {"cooling_slowdown_logic", "consistent_surface"}, {"slowdown_below_layer_time", below},
+                        {"fan_below_layer_time", "10"}, {"min_print_speed", "10"}, {"default_acceleration", "0"},
+                        {"machine_max_acceleration_extruding", "0"}, {"machine_max_jerk_z", "0"},
+                        {"use_relative_e_distances", relative}, {"layer_gcode", relative == "1" ? "G92 E0" : ""},
+                        {"cooling_perimeter_transition_distance", distance}})), 20.)->gcode);
+                };
+                const auto free{sliced("0", "0")}, none{sliced("0", "1")};
+                for (const std::string distance : {"1", "3", "10"}) {
+                    const auto with_distance{sliced(distance, "1")};
+                    REQUIRE(with_distance.size() == none.size());
+                    for (const auto &[index, layer] : with_distance) {
+                        INFO(route << ", below " << below << ", relative E " << relative << ", " << distance
+                             << " mm, layer " << index);
+                        REQUIRE(layer.length == Approx(free.at(index).length).margin(0.02));
+                        CHECK(layer.widths == none.at(index).widths);
+                        CHECK(layer.e == Approx(none.at(index).e).epsilon(1e-4));
+                        std::size_t slow{0}, fast{0};
+                        for (double from_end = 0.1; from_end < layer.length; from_end += 0.2) {
+                            const double at{layer.length - from_end}, own{speed_at(free.at(index), at)};
+                            // Not at a point, where the lengths of the prints differ by the rounding.
+                            if (std::abs(from_end - std::stod(distance)) < 0.05 ||
+                                own != speed_at(free.at(index), at - 0.03) || own != speed_at(free.at(index), at + 0.03))
+                                continue;
+                            const double speed{speed_at(layer, at)};
+                            if (from_end < std::stod(distance))
+                                slow += std::abs(speed - own) > 0.1;
+                            else
+                                fast += own > 60. && speed > 50.;
+                        }
+                        CHECK(slow == 0);
+                        CHECK(fast == 0);
+                    }
+                }
+            }
 }
 
 TEST_CASE("Routes G-code: a wall is one unbroken extrusion", "[Routes][Gcode]")

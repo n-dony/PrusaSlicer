@@ -320,10 +320,6 @@ bool PressureEqualizer::process_line(const char *line, const char *line_end, GCo
     assert(!found_extrude_set_speed_tag || !found_extrude_end_tag);
 
     if (found_extrude_set_speed_tag)
-        m_current_cooling_share = GCode::Routes::cooling_share_from(str_line);
-    buf.cooling_share = m_current_cooling_share;
-
-    if (found_extrude_set_speed_tag)
         this->opened_extrude_set_speed_block = true;
     else if (found_extrude_end_tag)
         this->opened_extrude_set_speed_block = false;
@@ -865,7 +861,6 @@ void PressureEqualizer::push_line_to_output(const size_t line_idx, float new_fee
     } else if (is_tagged_internal_perimeter(line.extrusion_role) && line.perimeter_index.has_value()) {
         feedrate_formatter.emit_string(std::string(INTERNAL_PERIMETER_TAG.data(), INTERNAL_PERIMETER_TAG.length()) + std::to_string(*line.perimeter_index));
     }
-    feedrate_formatter.emit_string(GCode::Routes::cooling_share_tag(line.cooling_share));
 
     push_to_output(feedrate_formatter);
 

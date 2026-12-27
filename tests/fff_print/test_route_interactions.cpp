@@ -800,9 +800,21 @@ TEST_CASE("Routes interactions: a route is slowed only at its links and ramp aft
                     for (int layer = 1; layer < out.layers(); ++layer)
                         if (runs_on(out, layer) == 1) {
                             INFO("layer " << layer);
-                            const double f{out.lines[out.walls.at({layer, 0}).front().first].f};
-                            CHECK(f < 30. * 60.);
-                            CHECK(f >= 5. * 60. - 0.5);
+                            const Run &run{out.walls.at({layer, 0}).front()};
+                            std::map<std::string, double> fastest;
+                            for (std::size_t i = run.first; i <= run.last; ++i)
+                                if (RT::is_wall(out.lines[i])) {
+                                    CHECK(out.lines[i].f >= 5. * 60. - 0.5);
+                                    double &f{fastest[out.lines[i].type]};
+                                    f = std::max(f, out.lines[i].f);
+                                }
+                            // The logics which slow the second internal line first may leave the two outer lines.
+                            if (const auto second{fastest.find("Second internal perimeter")}; second != fastest.end()) {
+                                CHECK(second->second < 30. * 60.);
+                                CHECK(fastest.at("First internal perimeter") <= 35. * 60. + 0.5);
+                                CHECK(fastest.at("External perimeter") <= 30. * 60. + 0.5);
+                            } else
+                                CHECK(fastest.begin()->second < 30. * 60.);
                         }
                     CHECK_FALSE(out.has(";_"));
                     if (combined && !c.part->thin)

@@ -70,6 +70,11 @@ inline DynamicPrintConfig config_with(const Items &items)
         {"second_internal_perimeter_temperature_offset", "10"},
         {"gcode_comments", "1"},
     })};
+    // full_print_config() holds lists of enums as ConfigOptionEnums<T>, which reads any name as the first value. The
+    // slicer itself has ConfigOptionEnumsGeneric there.
+    for (const std::string &key : config.keys())
+        if (config.option(key)->type() == coEnums)
+            config.set_key_value(key, print_config_def.get(key)->create_default_option());
     for (const auto &[key, value] : items)
         config.set_deserialize_strict(key, value);
     return config;
