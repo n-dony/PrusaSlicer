@@ -374,6 +374,9 @@ public:
     // The settings of height_range_object_keys() which the height range at that height sets itself; none where
     // there is no range.
     const std::vector<std::string>& range_keys_at(double object_z) const;
+    // The settings of height_range_object_keys() which the object sets itself. What the export may read instead
+    // of the ModelObject's config, which apply() replaces while an export still runs.
+    const std::vector<std::string>& set_keys() const { return m_set_keys; }
     // Whether the object settings of some height of the object fulfil `condition`. For what must be known of
     // the whole object before it has layers.
     template<class Condition> bool any_config(Condition &&condition) const {
@@ -381,7 +384,7 @@ public:
             return condition(m_config);
         return std::any_of(m_range_configs.begin(), m_range_configs.end(), [this, &condition](const RangeConfig &range) {
             // A range which begins above the object holds nowhere.
-            return range.z_range.first < unscaled<double>(this->height()) && condition(range.config);
+            return range.z_range.first < this->printed_height() && condition(range.config);
         });
     }
 
@@ -486,6 +489,9 @@ private:
     const RangeConfig*      range_at(double object_z) const;
     // From 0 upwards without gaps, as the region settings are cut. Empty if the object has no height range.
     std::vector<RangeConfig>                m_range_configs;
+    std::vector<std::string>                m_set_keys;
+    // The height the layers reach, mm: that of the model with the Z shrinkage compensation.
+    double                                  printed_height() const;
     // Translation in Z + Rotation + Scaling / Mirroring.
     Transform3d                             m_trafo = Transform3d::Identity();
     // Slic3r::Point objects in scaled G-code coordinates

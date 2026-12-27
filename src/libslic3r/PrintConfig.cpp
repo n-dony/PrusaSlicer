@@ -3819,7 +3819,9 @@ void PrintConfigDef::init_fff_params()
     def->category = L("Layers and Perimeters");
     def->tooltip = L("How combined (merged) perimeter sub-layers count as seam layers.\n"
                      "Group: a whole combine group counts as one seam layer.\n"
-                     "Loop: every loop counts as its own seam layer.");
+                     "Loop: every loop counts as its own seam layer.\n"
+                     "With 'Loop', a height range which changes the number of sub-layers or this setting also moves "
+                     "the seam of every layer above it.");
     def->set_enum<SeamRotationSublayers>({
         { "group",      L("Combine group") },
         { "loop",       L("Loop") }

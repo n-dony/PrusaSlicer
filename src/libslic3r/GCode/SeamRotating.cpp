@@ -275,6 +275,8 @@ std::vector<std::vector<std::optional<std::size_t>>> layer_pass_seam_indices(
     const auto &layers = print_object.layers();
     std::vector<std::vector<std::optional<std::size_t>>> result;
     result.reserve(layers.size());
+    // One count from the bottom of the object. With 'Loop' the passes of a layer depend on the height ranges, so a
+    // range which changes their number, or the mode, moves the seams of all layers above it too.
     std::size_t counter{0};
     for (std::size_t i{0}; i < layers.size(); ++i) {
         const Layer *layer{layers[i]};

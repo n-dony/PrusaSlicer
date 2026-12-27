@@ -185,7 +185,6 @@ void add_temperature_warnings(std::vector<std::string> &result, const Print &pri
     const auto heights_text = [](const double z) { return Slic3r::format("%1$.2f", z); };
 
     for (const PrintObject *object : print.objects()) {
-        const std::vector<std::string> object_keys{object->model_object()->config.keys()};
         std::vector<unsigned int> extruders{
             FullSpectrum::expand_virtual_extruders_0based(object->object_extruders(), print.virtual_extruders())};
         if (object->has_support_material())
@@ -202,7 +201,7 @@ void add_temperature_warnings(std::vector<std::string> &result, const Print &pri
         std::map<const PrintObjectConfig *, std::pair<Heights, bool>> ranges;
         for (const Layer *layer : offset_layers(*object)) {
             const TemperatureSettings settings{TemperatureSettings::from_config(layer->object_config())};
-            if (sets_an_unused_offset(*layer, object_keys))
+            if (sets_an_unused_offset(*layer, object->set_keys()))
                 unused.add(*layer);
             if (!settings.enabled || !settings.any_offset())
                 continue;
@@ -300,7 +299,7 @@ void add_temperature_warnings(std::vector<std::string> &result, const Print &pri
             continue;
         // Named are the objects which set a temperature setting of their own.
         const std::vector<const Layer *> layers{offset_layers(*object)};
-        if (!sets_temperature(object->model_object()->config.keys()) &&
+        if (!sets_temperature(object->set_keys()) &&
             std::none_of(layers.begin(), layers.end(),
                 [](const Layer *layer) { return sets_temperature(layer->range_keys()); }))
             continue;
@@ -354,7 +353,7 @@ std::vector<std::string> settings_warnings(const Print &print,
     for (const PrintObject *object : print.objects()) {
         if (object->config().seam_position.value == spRotating)
             continue;
-        const bool on_object{sets_rotation(object->model_object()->config.keys())};
+        const bool on_object{sets_rotation(object->set_keys())};
         const auto asks = [on_object](const Layer &layer) { return on_object || sets_rotation(layer.range_keys()); };
         if (const auto [layers, first]{count_layers(*object, 0, asks)}; layers > 0)
             add(result, *object, Slic3r::format(_u8L("Seam rotation: the numbers set for the object or a height range "

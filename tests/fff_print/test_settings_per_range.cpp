@@ -1082,6 +1082,9 @@ TEST_CASE("Range settings: external sub-passes of the rotating seam in a height 
     REQUIRE(differing_layers(loop, group, 3.4, 5.) > 0);
     check_same_layers(ranged, group, 0.2, 3.);
     CHECK(differing_layers(ranged, group, 3.4, 5.) > 0);
+    // In 'Loop' mode every external pass counts, so the range shifts the count of all layers above it: unlike
+    // those below, they are not as without the range.
+    CHECK(differing_layers(ranged, group, 5.4, 8.) > 0);
 }
 
 TEST_CASE("Range settings: a height range with the inherited seam values changes no G-code",
@@ -2145,5 +2148,65 @@ TEST_CASE("Range temperature: a changed value of a height range only exports aga
         CHECK(sliced->apply() == PrintBase::APPLY_STATUS_UNCHANGED);
         range.erase(key);
         exports_again();
+    }
+}
+
+// ---- Review 046 ----
+
+// Finding 01: which settings an object sets itself is not a value, but the warnings ask for it.
+TEST_CASE("Range settings: an object setting added or removed with the inherited value exports again",
+          "[RangeSettings][Seams][Temperature]")
+{
+    const std::string key = GENERATE("seam_rotation_count", "external_perimeter_temperature_offset");
+    CAPTURE(key);
+    const std::string value{key == "seam_rotation_count" ? "4" : "-5"};
+    auto sliced = place_cube({{"seam_position", "aligned"}, {"seam_rotation_count", "4"},
+                              {"external_perimeter_temperature_offset", "-5"}});
+    CHECK(export_warnings(sliced->print).empty());
+    const auto exports_again = [&sliced](const size_t warnings) {
+        // Not to be exported again where nothing was invalidated.
+        REQUIRE(sliced->apply() == PrintBase::APPLY_STATUS_INVALIDATED);
+        CHECK_FALSE(sliced->print.is_step_done(psGCodeExport));
+        CHECK(sliced->print.is_step_done(psSkirtBrim));
+        CHECK(sliced->print_object().is_step_done(posSlice));
+        CHECK(sliced->print_object().is_step_done(posPerimeters));
+        CHECK(sliced->print_object().is_step_done(posInfill));
+        CHECK(export_warnings(sliced->print).size() == warnings);
+        CHECK(sliced->apply() == PrintBase::APPLY_STATUS_UNCHANGED);
+    };
+    sliced->object().config.set_deserialize_strict(key, value);
+    exports_again(1);
+    sliced->object().config.erase(key);
+    exports_again(0);
+}
+
+// Finding 02: with Z shrinkage compensation the layers reach above the height of the model.
+TEST_CASE("Range settings: a height range in the height which shrinkage compensation adds is checked",
+          "[RangeSettings]")
+{
+    const std::string shrinkage = GENERATE("0", "2");
+    CAPTURE(shrinkage);
+    const Items items{with(sublayer_print, {{"filament_shrinkage_compensation_z", shrinkage + "%"}})};
+
+    SECTION("a refusal") {
+        auto sliced = place(make_cube(20., 20., 6.), with(items, {{"perimeter_generator", "classic"}}));
+        set_range(*sliced, 6., 9., {{"external_perimeter_sublayers", "2"}});
+        sliced->apply();
+        const std::string error{sliced->print.validate()};
+        INFO(error);
+        CHECK(Test::contains(error, "External perimeter sub-layers") == (shrinkage == "2"));
+    }
+    SECTION("a changed minimum layer height slices again") {
+        auto sliced = place(make_cube(20., 20., 6.), items);
+        set_range(*sliced, 6., 9., {{"external_perimeter_sublayers", "2"}});
+        sliced->apply();
+        // apply() takes the compensation from the extruders of the objects it has: the ones which the new range
+        // made get it with the next call.
+        sliced->apply();
+        sliced->print.process();
+        REQUIRE((sliced->print_object().layers().back()->slice_z > 6.) == (shrinkage == "2"));
+        sliced->config.set_deserialize_strict("min_layer_height", "0.15");
+        sliced->apply();
+        CHECK(sliced->print_object().is_step_done(posSlice) == (shrinkage == "0"));
     }
 }

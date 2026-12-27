@@ -1772,8 +1772,29 @@ bool Print::is_shared_print_object_step_valid_unguarded(SpanOfConstPtrs<PrintObj
     return std::any_of(print_objects.begin(), print_objects.end(), [print_object_step](auto po){ return po->is_step_done_unguarded(print_object_step); });
 }
 
+double PrintObject::printed_height() const
+{
+    return unscaled<double>(this->height()) * this->print()->shrinkage_compensation().z();
+}
+
 PrintBase::ApplyStatus PrintObject::update_range_configs()
 {
+    PrintBase::ApplyStatus status{PrintBase::APPLY_STATUS_UNCHANGED};
+    // Which settings the object and a range set themselves changes no G-code where the values stay, but the
+    // warnings of the export ask for it. Invalidating first stops an export which reads them.
+    const auto export_again = [this, &status]() {
+        status = std::max(status, m_print->invalidate_step(psGCodeExport) ?
+            PrintBase::APPLY_STATUS_INVALIDATED : PrintBase::APPLY_STATUS_CHANGED);
+    };
+    std::vector<std::string> object_keys;
+    for (const std::string &key : height_range_object_keys())
+        if (this->model_object()->config.has(key))
+            object_keys.push_back(key);
+    if (object_keys != m_set_keys) {
+        export_again();
+        m_set_keys = std::move(object_keys);
+    }
+
     std::vector<RangeConfig> entries;
     if (const t_layer_config_ranges &ranges = this->model_object()->layer_config_ranges; ! ranges.empty())
         for (const LayerRanges::LayerRange &range : LayerRanges(ranges)) {
@@ -1790,7 +1811,7 @@ PrintBase::ApplyStatus PrintObject::update_range_configs()
     // A new object: nothing was made with other entries.
     if (m_range_configs.empty()) {
         m_range_configs = std::move(entries);
-        return PrintBase::APPLY_STATUS_UNCHANGED;
+        return status;
     }
 
     // Ranges which are added, removed or moved make apply() create the object anew, except for a move within the
@@ -1799,19 +1820,15 @@ PrintBase::ApplyStatus PrintObject::update_range_configs()
             [](const RangeConfig &l, const RangeConfig &r) { return l.z_range == r.z_range; })) {
         const bool invalidated{this->invalidate_all_steps()};
         m_range_configs = std::move(entries);
-        return invalidated ? PrintBase::APPLY_STATUS_INVALIDATED : PrintBase::APPLY_STATUS_CHANGED;
+        return std::max(status, invalidated ? PrintBase::APPLY_STATUS_INVALIDATED : PrintBase::APPLY_STATUS_CHANGED);
     }
 
     // Write in place: the steps keep references to the entries.
-    PrintBase::ApplyStatus status{PrintBase::APPLY_STATUS_UNCHANGED};
     for (size_t i = 0; i < entries.size(); ++ i) {
         PrintObjectConfig       &old_config = m_range_configs[i].config;
         const PrintObjectConfig &new_config = entries[i].config;
-        // Which settings a range sets itself changes no G-code where the values stay, but the warnings of the
-        // export ask for it.
         if (entries[i].set_keys != m_range_configs[i].set_keys) {
-            status = std::max(status, m_print->invalidate_step(psGCodeExport) ?
-                PrintBase::APPLY_STATUS_INVALIDATED : PrintBase::APPLY_STATUS_CHANGED);
+            export_again();
             m_range_configs[i].set_keys = entries[i].set_keys;
         }
         const t_config_option_keys diff = old_config.diff(new_config);
