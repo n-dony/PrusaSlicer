@@ -8,8 +8,12 @@
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <initializer_list>
 #include <limits>
+#include <map>
+#include <memory>
 #include <optional>
+#include <string>
 #include <utility>
 #include <vector>
 
@@ -23,7 +27,15 @@
 #include "libslic3r/GCode/RouteSteps.hpp"
 #include "libslic3r/GCode/RouteTopology.hpp"
 #include "libslic3r/GCode/RouteWalls.hpp"
+#include "libslic3r/Layer.hpp"
+#include "libslic3r/LayerRegion.hpp"
+#include "libslic3r/Line.hpp"
+#include "libslic3r/Print.hpp"
+#include "libslic3r/Tesselate.hpp"
+#include "libslic3r/TriangleMesh.hpp"
 #include "libslic3r/libslic3r.h"
+#include "route_fixtures.hpp"
+#include "test_data.hpp"
 
 using namespace Slic3r;
 using namespace Slic3r::GCode::Routes;
@@ -673,4 +685,507 @@ TEST_CASE("Routes limits: a line past the limit by less than the error of the es
     CHECK(walls_with(island, seam_at, {limit}).walls.size() == 1);
     CHECK(steps_with(loops, at_x(0.), {limit}, beyond).has_value());
     CHECK(walls_with(island, seam_at, {estimate - StepZoneSample - 0.1}).walls.empty());
+}
+
+// ---- In a print ----
+
+namespace {
+
+using namespace RouteTest;
+
+// prism() and rubbing_moves() are those of test_route_halves.cpp.
+// Upright bodies over an outline.
+TriangleMesh prism(const ExPolygon &shape, const double height)
+{
+    indexed_triangle_set its;
+    for (const double z : {0., height}) {
+        const std::vector<Vec3d> vertices{triangulate_expolygon_3d(shape, z, z > 0. ? NORMALS_UP : NORMALS_DOWN)};
+        for (std::size_t i = 0; i + 2 < vertices.size(); i += 3) {
+            const int first{int(its.vertices.size())};
+            for (std::size_t k = 0; k < 3; ++k)
+                its.vertices.emplace_back(vertices[i + k].cast<float>());
+            its.indices.emplace_back(first, first + 1, first + 2);
+        }
+    }
+    its_merge(its, wall_strip(shape.contour, 0., height));
+    for (const Polygon &hole : shape.holes)
+        its_merge(its, wall_strip(hole, 0., height));
+    its_merge_vertices(its);
+    return TriangleMesh{its};
+}
+
+TriangleMesh prism(const std::initializer_list<Vec2d> &outline, const double height = 1.)
+{
+    ExPolygon shape;
+    for (const Vec2d &point : outline)
+        shape.contour.points.emplace_back(Point::new_scale(point.x(), point.y()));
+    return prism(shape, height);
+}
+
+// The lowered extrusions of a print which pass something of their layer that already stands higher than they do,
+// closer than the radius of the flat of the nozzle (1 mm across) and half the width of that bead. Only what
+// earlier unbroken extrusions laid counts: a path climbs its own ramp. `counts`: whether what starts there counts.
+std::size_t rubbing_moves(
+    const std::string &gcode, const std::function<bool(const Vec2d &)> &counts = [](const Vec2d &) { return true; })
+{
+    struct Bead
+    {
+        Linef line;
+        double top, half_width;
+        std::size_t run;
+    };
+    std::vector<Bead> laid; // on this layer
+    double layer_z{0.}, width{0.};
+    std::size_t run{0}, result{0};
+    bool open{false};
+    GcodeLine before;
+    for (const GcodeLine &line : parse(gcode)) {
+        if (line.text.rfind(";Z:", 0) == 0) {
+            layer_z = std::stod(line.text.substr(3));
+            laid.clear();
+        } else if (line.text.rfind(";WIDTH:", 0) == 0) {
+            width = std::stod(line.text.substr(7));
+        }
+        if (line.kind == MoveKind::Extrusion) {
+            if (!open)
+                ++run;
+            open = true;
+            const Vec2d from{before.x, before.y}, to{line.x, line.y};
+            const double low{std::min(before.z, line.z)};
+            if (low < layer_z - 0.001) {
+                const int samples{std::max(1, int(std::ceil((to - from).norm() / 0.2)))};
+                bool rubs{false};
+                for (int i = 0; i <= samples && !rubs; ++i) {
+                    const Vec2d point{from + (to - from) * (double(i) / samples)};
+                    rubs = std::any_of(laid.begin(), laid.end(), [&](const Bead &bead) {
+                        const double reach{.5 + bead.half_width - 0.001};
+                        return bead.run != run && bead.top > low + 0.001 &&
+                            line_alg::distance_to_squared(bead.line, point) < reach * reach;
+                    });
+                }
+                result += rubs;
+            }
+            if (counts(from))
+                laid.push_back({{from, to}, std::max(before.z, line.z), width / 2., run});
+        } else if (line.kind == MoveKind::Travel || line.kind == MoveKind::Retraction) {
+            open = false;
+        }
+        before = line;
+    }
+    return result;
+}
+
+
+const std::vector<std::string> Generators{"classic", "arachne"};
+
+// 1 mm high, the seam at the rear, relative E so that layers can be compared.
+std::unique_ptr<Sliced> printed(
+    const std::string &generator, const std::string &route, const TriangleMesh &mesh, const Items &more = {})
+{
+    Items items{{"perimeter_generator", generator}, {"continuous_route", route}, {"seam_position", "rear"},
+        {"use_relative_e_distances", "1"}, {"layer_gcode", "G92 E0"}, {"gcode_resolution", "0"}};
+    items.insert(items.end(), more.begin(), more.end());
+    return slice_mesh(config_with(items), mesh);
+}
+
+std::string mm(const double value) { return std::to_string(value); }
+
+const PrintObject &object_of(const Sliced &sliced) { return *sliced.print.objects().front(); }
+
+std::size_t layers_of(const Sliced &sliced) { return object_of(sliced).layers().size() - 1; } // of a route
+
+Report report_of(const Sliced &sliced)
+{
+    const Planned planned{sliced.print};
+    return only_report(planned.planner, &object_of(sliced));
+}
+
+// A square with a fin on its rear side, on whose top the seam is. The first internal does not go into the fin.
+TriangleMesh fin_body()
+{
+    return prism({{-10., -10.}, {10., -10.}, {10., 10.}, {0.45, 10.}, {0.45, 15.}, {0., 15.05}, {-0.45, 15.},
+        {-0.45, 10.}, {-10., 10.}});
+}
+
+// The seam is in a notch, on a corner where no joint fits.
+TriangleMesh notch_body()
+{
+    return prism({{-10., -10.}, {10., -10.}, {10., 10.}, {0.6, 10.}, {0., 8.}, {-0.6, 10.}, {-10., 10.}});
+}
+
+// The seam is on a small bump, between whose corners no step fits.
+TriangleMesh bump_body()
+{
+    return prism({{-10., -10.}, {10., -10.}, {10., 10.}, {0.8, 10.}, {0.8, 11.5}, {0., 11.55}, {-0.8, 11.5},
+        {-0.8, 10.}, {-10., 10.}});
+}
+
+// A round body with the seam at the rear and a tab half a lap from there, at the offset.
+TriangleMesh tab_body()
+{
+    ExPolygon shape;
+    for (const Vec2d &point : {Vec2d{-1.4, -11.9}, Vec2d{-1.4, -14.}, Vec2d{1.4, -14.}, Vec2d{1.4, -11.9}})
+        shape.contour.points.emplace_back(Point::new_scale(point.x(), point.y()));
+    for (int angle = -81; angle <= 261; angle += 3)
+        shape.contour.points.emplace_back(
+            Point::new_scale(12. * std::cos(angle * PI / 180.), 12. * std::sin(angle * PI / 180.)));
+    return prism(shape, 1.);
+}
+
+// A bar at the rear with the seam in it, which goes on into a square at one end. The second internal is in the
+// square only.
+TriangleMesh neck_body()
+{
+    return prism({{8., -20.}, {28., -20.}, {28., 0.6}, {8., 1.}, {0.2, 1.}, {0., 1.02}, {-0.2, 1.}, {-8., 1.},
+        {-8., -0.8}, {8., -0.8}});
+}
+
+// A thin ring whose hole has a small dent 8 mm to either side of the seam, where the step onto its line would be.
+TriangleMesh dented_ring()
+{
+    ExPolygon shape;
+    Polygon hole;
+    for (int angle = 0; angle < 360; ++angle) {
+        const Vec2d along{std::cos(angle * PI / 180.), std::sin(angle * PI / 180.)};
+        const double off{std::abs(angle - 90.) * PI / 180. * 12.};
+        const double radius{off >= 8. && off <= 9. ? 10.1 : 10.3};
+        if (angle % 2 == 0)
+            shape.contour.points.emplace_back(Point::new_scale(12. * along.x(), 12. * along.y()));
+        hole.points.emplace_back(Point::new_scale(radius * along.x(), radius * along.y()));
+    }
+    hole.make_clockwise();
+    shape.holes = {hole};
+    return prism(shape, 1.);
+}
+
+// The lines of a layer with one island, in mm of the object.
+std::vector<const ExtrusionLoop *> loops_of(const Sliced &sliced, const std::size_t layer, const bool external)
+{
+    std::vector<const ExtrusionLoop *> result;
+    for (const LayerRegion *region : object_of(sliced).layers()[layer]->regions())
+        for (const ExtrusionEntity *island : region->perimeters().entities)
+            for (const ExtrusionEntity *line : dynamic_cast<const ExtrusionEntityCollection &>(*island).entities)
+                if (const auto *loop{dynamic_cast<const ExtrusionLoop *>(line)};
+                    loop != nullptr && loop->paths.front().role().is_external() == external)
+                    result.push_back(loop);
+    return result;
+}
+
+struct OnLoop
+{
+    double distance, arc;
+};
+OnLoop on_loop(const ExtrusionLoop &loop, const Vec2d &point)
+{
+    const Points points{loop.as_polyline().points};
+    OnLoop result{1e9, 0.};
+    double arc{0.};
+    for (std::size_t i = 1; i < points.size(); ++i) {
+        const Vec2d from{unscaled(points[i - 1])}, along{unscaled(points[i]) - from};
+        const double u{std::clamp((point - from).dot(along) / along.squaredNorm(), 0., 1.)};
+        if (const double distance{(from + along * u - point).norm()}; distance < result.distance)
+            result = {distance, arc + u * along.norm()};
+        arc += along.norm();
+    }
+    return result;
+}
+
+// Where the G-code of a layer starts on this line: the first extrusion which runs along it, as an arc of it. After a
+// change of perimeter that is up to about 1 mm early, as the S-curve comes in flat.
+double start_on(const Sliced &sliced, const std::size_t layer, const ExtrusionLoop &loop)
+{
+    const Vec2d shift{unscaled(object_of(sliced).instances().front().shift)};
+    GcodeLine before;
+    for (const GcodeLine &line : parse(sliced.gcode)) {
+        if (line.layer == int(layer) && is_wall(line)) {
+            const OnLoop from{on_loop(loop, Vec2d{before.x, before.y} - shift)};
+            const OnLoop to{on_loop(loop, Vec2d{line.x, line.y} - shift)};
+            if (from.distance < 0.02 && to.distance < 0.02)
+                return from.arc;
+        }
+        before = line;
+    }
+    FAIL("nothing runs along this line");
+    return 0.;
+}
+
+// How far the G-code of a layer starts on its external from where it does with the route off.
+double seam_way(const Sliced &sliced, const Sliced &off, const std::size_t layer)
+{
+    const ExtrusionLoop &external{*loops_of(off, layer, true).front()};
+    return apart(start_on(sliced, layer, external), start_on(off, layer, external), unscaled(external.length()));
+}
+
+// The farthest way, along the outer one of the two lines, from the seam to a change between the innermost line of the
+// path and the next one, read from the G-code. Without anything in its way it is within a link and the ramp.
+double inner_way(const Sliced &sliced, const Sliced &off, const std::size_t layer, const Route &route)
+{
+    const Vec2d shift{unscaled(object_of(sliced).instances().front().shift)};
+    const ExtrusionLoop &inner{*route.members.front()}, &outer{*route.members[1]};
+    const ExtrusionLoop &external{*loops_of(off, layer, true).front()};
+    // The seam, on the line which is stepped onto.
+    double arc{start_on(off, layer, external)};
+    const Points points{external.as_polyline().points};
+    Vec2d seam{unscaled(points.front())};
+    for (std::size_t i = 1; i < points.size(); ++i) {
+        const Vec2d along{unscaled(points[i]) - unscaled(points[i - 1])};
+        if (arc <= along.norm()) {
+            seam = unscaled(points[i - 1]) + along.normalized() * arc;
+            break;
+        }
+        arc -= along.norm();
+    }
+    const double at_seam{on_loop(outer, seam).arc}, lap{unscaled(outer.length())};
+    // Where the path leaves one of the two lines and is on the other one next.
+    double farthest{0.};
+    int on{-1};
+    Vec2d last{Vec2d::Zero()};
+    for (const GcodeLine &line : parse(sliced.gcode)) {
+        if (line.layer != int(layer) || !is_wall(line))
+            continue;
+        const Vec2d point{Vec2d{line.x, line.y} - shift};
+        const int now{on_loop(inner, point).distance < 0.02 ? 0 : on_loop(outer, point).distance < 0.02 ? 1 : -1};
+        if (now < 0)
+            continue;
+        if (on >= 0 && now != on)
+            farthest = std::max(farthest, apart(on_loop(outer, (last + point) / 2.).arc, at_seam, lap));
+        on = now;
+        last = point;
+    }
+    return farthest;
+}
+
+std::map<int, double> plastic_by_layer(const std::string &gcode)
+{
+    std::map<int, double> result;
+    for (const GcodeLine &line : parse(gcode))
+        if (is_wall(line))
+            result[line.layer] += line.e;
+    return result;
+}
+
+// Every line once in all, and no lowered nozzle beside what is finished.
+void check_printed(const Sliced &sliced, const Sliced &off)
+{
+    CHECK(rubbing_moves(sliced.gcode) == 0);
+    const std::map<int, double> of{plastic_by_layer(sliced.gcode)}, expected{plastic_by_layer(off.gcode)};
+    REQUIRE(of.size() == expected.size());
+    for (const auto &[layer, plastic] : expected) {
+        INFO("layer " << layer);
+        // The links of Half loops and One crossing leave up to 1.6 % out at the notch, with or without a limit.
+        CHECK(of.at(layer) == Approx(plastic).epsilon(0.02));
+    }
+}
+
+// `estimated`: the wall was not claimed at all, so that the way is that of extend_at_seam(), which is up to 1.5 mm
+// too long, never too short.
+void check_counted(const Report::MovedSteps &steps, const std::size_t layers, const double z, const double way,
+    const bool estimated)
+{
+    CHECK(steps.layers == layers);
+    CHECK(steps.z == Approx(z));
+    CHECK(steps.mm > way - 0.01);
+    CHECK(steps.mm < way + (estimated ? 1.5 : 0.01));
+}
+
+void check_none(const Report::MovedSteps &steps) { CHECK(steps.layers == 0); }
+
+} // namespace
+
+TEST_CASE("Routes limits: a wall whose seam would move too far has no path", "[Routes][Limits][Gcode]")
+{
+    for (const std::string &generator : Generators)
+        for (const std::string route : {"half_loops", "one_crossing", "half_height", "half_height_half_loops"})
+            {
+                // Only Half height takes the line which does not go into the fin.
+                const bool fin{route == "half_height"};
+                INFO(generator << ", " << route);
+                const TriangleMesh mesh{
+                    fin ? fin_body() : route == "half_height_half_loops" ? bump_body() : notch_body()};
+                const auto off{printed(generator, "off", mesh)};
+                const auto free{printed(generator, route, mesh)};
+                const Report without{report_of(*free)};
+                const std::size_t layers{layers_of(*free)};
+                REQUIRE(without.moved_seam.layers == layers);
+                const double needed{without.moved_seam.mm};
+                REQUIRE(needed > (fin ? 5. : 0.9));
+                check_none(without.beyond_seam);
+                check_none(without.beyond_hidden);
+                CHECK(seam_way(*free, *off, 1) > needed / 2.);
+                CHECK(seam_way(*free, *off, 1) < needed + 1.5); // a link comes in flat
+                check_printed(*free, *off);
+
+                const double limit{fin ? 5. : needed / 2.};
+                const auto limited{printed(generator, route, mesh, {{"continuous_route_max_seam_move", mm(limit)}})};
+                const Report report{report_of(*limited)};
+                CHECK(report.routed_layers == 0);
+                check_none(report.moved_seam);
+                check_counted(report.beyond_seam, layers, 0.4, needed, fin);
+                check_none(report.beyond_hidden);
+                check_printed(*limited, *off);
+                for (std::size_t layer = 1; layer <= layers; ++layer)
+                    CHECK(seam_way(*limited, *off, layer) < 0.05);
+                // As without a place for any other reason.
+                if (route == "half_loops" || route == "one_crossing")
+                    CHECK(wall_moves(parse(limited->gcode)) == wall_moves(parse(off->gcode)));
+
+                // Above every move, and that of the other steps: nothing changes.
+                for (const Items &items : {Items{{"continuous_route_max_seam_move", mm(needed + 1.)}},
+                         Items{{"continuous_route_max_seam_move", "0"}, {"continuous_route_max_step_move", "500"}}})
+                    CHECK(body_of(printed(generator, route, mesh, items)->gcode) == body_of(free->gcode));
+            }
+}
+
+TEST_CASE("Routes limits: a crossing which would move too far leaves its wall without a path", "[Routes][Limits][Gcode]")
+{
+    for (const std::string &generator : Generators)
+        for (const std::string route : {"half_loops", "one_crossing", "half_height_half_loops"}) {
+            INFO(generator << ", " << route);
+            const auto off{printed(generator, "off", tab_body())};
+            const auto free{printed(generator, route, tab_body())};
+            const Report without{report_of(*free)};
+            const std::size_t layers{layers_of(*free)};
+            REQUIRE(without.moved_inner.layers == layers);
+            REQUIRE(without.moved_seam.layers == 0);
+            const double needed{without.moved_inner.mm};
+            REQUIRE(needed > 1.);
+
+            const auto limited{
+                printed(generator, route, tab_body(), {{"continuous_route_max_step_move", mm(needed / 2.)}})};
+            const Report report{report_of(*limited)};
+            CHECK(report.routed_layers == 0);
+            check_none(report.moved_inner);
+            // Of the first layer the lines are a little different.
+            CHECK(report.beyond_hidden.layers == layers);
+            CHECK(report.beyond_hidden.mm == Approx(needed).margin(0.6));
+            check_none(report.beyond_seam);
+            check_printed(*limited, *off);
+            if (route != "half_height_half_loops")
+                CHECK(wall_moves(parse(limited->gcode)) == wall_moves(parse(off->gcode)));
+
+            for (const Items &items : {Items{{"continuous_route_max_step_move", mm(needed + 1.)}},
+                     Items{{"continuous_route_max_seam_move", "0.1"}}})
+                CHECK(body_of(printed(generator, route, tab_body(), items)->gcode) == body_of(free->gcode));
+        }
+}
+
+TEST_CASE("Routes limits: in Half height only the line whose step would move too far leaves the path",
+          "[Routes][Limits][Gcode]")
+{
+    for (const std::string &generator : Generators) {
+        INFO(generator);
+        const auto off{printed(generator, "off", neck_body())};
+        const auto free{printed(generator, "half_height", neck_body())};
+        const Planned planned{free->print};
+        const Report without{only_report(planned.planner, &object_of(*free))};
+        const std::size_t layers{layers_of(*free)};
+        REQUIRE(without.moved_inner.layers == layers);
+        REQUIRE(without.moved_seam.layers == 0);
+        const double needed{without.moved_inner.mm};
+        REQUIRE(needed > 5.);
+        for (std::size_t layer = 1; layer <= layers; ++layer) {
+            const Route *route{route_of(free->print, planned.planner, layer)};
+            REQUIRE(route != nullptr);
+            REQUIRE(route->members.size() == 3);
+            CHECK(inner_way(*free, *off, layer, *route) > 5.);
+        }
+
+        const auto limited{printed(generator, "half_height", neck_body(), {{"continuous_route_max_step_move", "4"}})};
+        const Planned with_limit{limited->print};
+        const Report report{only_report(with_limit.planner, &object_of(*limited))};
+        CHECK(report.routed_layers == layers);
+        check_none(report.moved_inner);
+        CHECK(report.beyond_hidden.layers == layers);
+        CHECK(report.beyond_hidden.z == Approx(0.4));
+        CHECK(report.beyond_hidden.mm > 4.);
+        CHECK(report.beyond_hidden.mm < needed + 1.5); // an estimate
+        check_none(report.beyond_seam);
+        CHECK(report.separate_layers == layers);
+        check_printed(*limited, *off);
+        for (std::size_t layer = 1; layer <= layers; ++layer) {
+            const Route *route{route_of(limited->print, with_limit.planner, layer)};
+            REQUIRE(route != nullptr);
+            CHECK(route->members.size() == 2);
+            CHECK(seam_way(*limited, *off, layer) == Approx(seam_way(*free, *off, layer)).margin(0.1));
+        }
+
+        for (const Items &items : {Items{{"continuous_route_max_step_move", mm(needed + 1.)}},
+                 Items{{"continuous_route_max_seam_move", "0.1"}}})
+            CHECK(body_of(printed(generator, "half_height", neck_body(), items)->gcode) == body_of(free->gcode));
+    }
+}
+
+TEST_CASE("Routes limits: a thin wall past its limit is counted and taken from one side", "[Routes][Limits][Gcode]")
+{
+    constexpr double limit{1.};
+    const Items same{{"seam_rotation_hole_offset", "same"}};
+    Items items{same};
+    items.emplace_back("continuous_route_max_seam_move", mm(limit));
+    const auto externals_in = [](const Route &route) {
+        return std::count_if(route.members.begin(), route.members.end(),
+            [](const ExtrusionLoop *loop) { return loop->paths.front().role().is_external(); });
+    };
+    for (const std::string &generator : Generators) {
+        INFO(generator);
+        const auto off{printed(generator, "off", dented_ring(), same)};
+        const auto free{printed(generator, "half_height", dented_ring(), same)};
+        const auto limited{printed(generator, "half_height", dented_ring(), items)};
+        const Planned of_free{free->print}, of_limited{limited->print};
+        std::size_t stopped{0};
+        for (std::size_t layer = 1; layer <= layers_of(*free); ++layer) {
+            INFO("layer " << layer);
+            const Route *before{route_of(free->print, of_free.planner, layer)};
+            const Route *route{route_of(limited->print, of_limited.planner, layer)};
+            REQUIRE(before != nullptr);
+            REQUIRE(externals_in(*before) == 2);
+            if (before->moved.hole <= limit)
+                continue;
+            ++stopped;
+            REQUIRE(route != nullptr);
+            CHECK(externals_in(*route) == 1);
+            CHECK(route->members.back()->paths.front().role().is_external());
+        }
+        REQUIRE(stopped > 0);
+        const Report without{only_report(of_free.planner, &object_of(*free))};
+        const Report report{only_report(of_limited.planner, &object_of(*limited))};
+        CHECK(report.beyond_seam.layers == stopped);
+        CHECK(report.beyond_seam.mm == Approx(without.moved_hole.mm).margin(0.01));
+        CHECK(report.other_side_layers == stopped);
+        CHECK(report.moved_hole.mm <= limit);
+        check_printed(*limited, *off);
+    }
+}
+
+TEST_CASE("Routes limits: a height range with a limit changes its layers only", "[Routes][Limits][Gcode]")
+{
+    const auto printed_with = [](const Items &of_range) {
+        auto sliced{std::make_unique<Sliced>()};
+        sliced->config = config_with({{"perimeter_generator", "classic"}, {"continuous_route", "half_height"},
+            {"seam_position", "rear"}, {"use_relative_e_distances", "1"}, {"layer_gcode", "G92 E0"}});
+        Test::init_print({fin_body()}, sliced->print, sliced->model, sliced->config);
+        ModelConfig &range{sliced->model.objects.front()->layer_config_ranges[{0.6, 0.8}]};
+        range.set_deserialize_strict("layer_height", "0.2");
+        for (const auto &[key, value] : of_range)
+            range.set_deserialize_strict(key, value);
+        sliced->print.apply(sliced->model, sliced->config);
+        sliced->gcode = Test::gcode(sliced->print);
+        return sliced;
+    };
+    const auto free{printed_with({})}, limited{printed_with({{"continuous_route_max_seam_move", "5"}})};
+    const Planned planned{limited->print};
+    REQUIRE(layers_of(*limited) == 4);
+    const auto of_layer = [](const Sliced &sliced, const int layer) {
+        std::vector<GcodeLine> lines{parse(sliced.gcode)};
+        lines.erase(std::remove_if(lines.begin(), lines.end(),
+            [layer](const GcodeLine &line) { return line.layer != layer; }), lines.end());
+        return wall_moves(lines);
+    };
+    for (int layer = 1; layer <= 4; ++layer) {
+        INFO("layer " << layer);
+        const bool in_range{layer == 3};
+        CHECK((route_of(limited->print, planned.planner, layer) == nullptr) == in_range);
+        CHECK((of_layer(*limited, layer) == of_layer(*free, layer)) == !in_range);
+    }
+    check_counted(only_report(planned.planner, &object_of(*limited)).beyond_seam, 1, 0.8,
+        report_of(*free).moved_seam.mm, true);
 }
