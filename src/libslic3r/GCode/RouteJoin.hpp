@@ -8,38 +8,51 @@
 #include "libslic3r/GCode/RouteGeometry.hpp"
 #include "libslic3r/Point.hpp"
 
-// Continuous routes, both Half heights: which wall of an island ends at the start of its infill, and where its seam
-// goes for that. No Print and no settings here.
+// Continuous routes, both Half heights: which wall of an island ends at the start of its infill, or starts where the
+// nozzle arrives, and where its seam goes for that. No Print and no settings here.
 namespace Slic3r::GCode::Routes {
 
 // A wall which may take the join of its island.
 struct JoinWall
 {
     std::size_t index;
-    bool contour;
     LoopLine external, innermost; // turned as printed
     double seam;                  // where the seam setting puts it: arc on the external, mm
     double behind;                // the path's last tip lies that far behind its seam, mm
+    double ahead{0.};             // the path's first tip lies that far before its seam, mm
+    // Where the nozzle comes from to this wall's path, if that is known, and what it travels before it gets there.
+    std::optional<Vec2d> arrival{};
+    double before{0.};
 };
 
 struct Join
 {
-    std::size_t wall, start; // JoinWall::index and the index of the start
-    double seam;             // the new seam, arc on the external, mm
-    double moved;            // signed way from the seam of the setting, the shorter way round, mm
-    bool beside;             // the start is beside the innermost line
+    std::size_t wall;                 // JoinWall::index
+    std::optional<std::size_t> start; // in the starts; none on a layer without infill
+    double seam;                      // the new seam, arc on the external, mm
+    double moved;                     // signed way from the seam of the setting, the shorter way round, mm
+    bool beside;                      // the start is beside the innermost line
+    double travel;                    // from the arrival to the path's first tip, with `before`; 0 if not known
 };
 
 struct JoinChoice
 {
-    std::optional<Join> join;
-    double needed{0.}; // where the limit refused every start: the least move which one would need, mm
+    std::vector<Join> joins; // those which the limit allows, the best first
+    double needed{0.};       // where it allows none: the least move which one would need, mm
 };
 
-// The wall and the start of the infill (mm in the object, scaled) for which the path of that wall ends there. A
-// seam moves by `max_seam_move` mm at most, infinity: any way. Of those which it allows: a start beside the wall
-// before one further off, the contour before a hole, then the least move.
+// The wall and the start of the infill (mm in the object, scaled) for which the path of that wall ends there, the
+// smoothest first: a start beside the wall before one further off, then the least travel to the path's first tip,
+// then the start nearest to where the nozzle arrives, and where that is not known the least move of the seam. A seam
+// moves by `max_seam_move` mm at most, infinity: any way.
+// Without a start, on a layer without infill, the path of a wall starts where the nozzle arrives; without that too
+// there is nothing to join.
 JoinChoice choose_join(const std::vector<JoinWall> &walls, const Points &starts, double max_seam_move);
+
+// The place of the loop at arc `arc`, taken round the loop.
+Vec2d point_at_arc(const LoopLine &line, double arc);
+// The arc of the place of the loop nearest to `point`.
+double arc_near(const LoopLine &line, const Vec2d &point);
 
 } // namespace Slic3r::GCode::Routes
 

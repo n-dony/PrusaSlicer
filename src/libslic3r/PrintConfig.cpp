@@ -3541,7 +3541,8 @@ void PrintConfigDef::init_fff_params()
                      "Where a change of perimeter does not fit at its place, at a corner or a tight place or, in Half "
                      "height, because the two perimeters are not side by side there, it is made at the nearest place "
                      "where it does, for that layer only. The seam of the outer perimeter moves only if there is no "
-                     "other way, and a painted seam never. A warning reports every move. No setting is changed.\n"
+                     "other way or if 'Continuous route: join where the infill starts' is on, and a painted seam "
+                     "never. A warning reports every move made for a path. No setting is changed.\n"
                      "Both print the internal perimeters twice, so it takes much longer to print. "
                      "The nozzle goes below the layer height, so check your 'Nozzle flat diameter' first. On a printer "
                      "with several nozzles fixed on one head, the idle nozzle is lowered too and nothing checks that "
@@ -3619,7 +3620,8 @@ void PrintConfigDef::init_fff_params()
     def->category = L("Layers and Perimeters");
     def->tooltip = L("How far the visible seam may be moved for a path. 0 = no limit. A wall which would need more has "
                      "no path there, and a warning says so. A painted seam is never moved. In Half height a hidden step "
-                     "limit below the link length can make the seam move more often.");
+                     "limit below the link length can make the seam move more often. It also holds for 'Continuous "
+                     "route: join where the infill starts': where that would need more, the seam stays.");
     def->sidetext = L("mm");
     def->min = 0;
     def->mode = comAdvanced;
@@ -3655,10 +3657,13 @@ void PrintConfigDef::init_fff_params()
     def = this->add("continuous_route_join_at_infill", coBool);
     def->label = L("Continuous route: join where the infill starts");
     def->category = L("Layers and Perimeters");
-    def->tooltip = L("Both Half heights only. The place where the walls start, step and end, the visible seam included, "
-                     "follows the infill: the path ends where this layer's infill starts, so the nozzle need not travel "
-                     "between them. The seam setting then holds only for layers without infill and for the other walls "
-                     "of a part with holes. The seam moves by no more than 'Continuous route: seam move limit' allows, "
+    def->tooltip = L("Both Half heights only. The place where the walls start, step and end, the seam of the outer "
+                     "perimeter included, follows the nozzle: the path ends where this layer's infill starts, at the "
+                     "start nearest to where the walls arrive, and on a layer without infill the walls start where the "
+                     "last layer ended. Where that is not known (more than one part on a layer, several objects or "
+                     "copies, support, a skirt, ironing), the infill start nearest to your seam is taken, and a layer "
+                     "without infill keeps your seam. With holes one wall of a part joins; a thin wall with two visible "
+                     "sides keeps your seam. The seam moves by no more than 'Continuous route: seam move limit' allows, "
                      "and a painted seam never moves.");
     def->mode = comAdvanced;
     def->set_default_value(new ConfigOptionBool(false));

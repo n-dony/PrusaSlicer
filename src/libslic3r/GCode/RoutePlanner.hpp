@@ -103,6 +103,18 @@ struct Report
         double z{}, mm{};
     };
     MovedSteps moved_inner, moved_seam, moved_hole;
+    // The join at the infill start (RouteJoin): the layers on which a wall joins there, and the farthest way its seam
+    // moved from where the seam setting puts it, mm; the layers on which the seam move limit refused every start, with
+    // the farthest way one would have needed; those on which the join stays at a painted seam, on which the path does
+    // not fit at the start, on which no start is beside the wall, and on which other lines come between the path and
+    // the infill, or another wall has to come last.
+    MovedSteps join_moved, join_beyond;
+    struct LayersOf
+    {
+        std::size_t layers{};
+        double z{};
+    };
+    LayersOf join_painted, join_unfit, join_far, join_apart;
     // The same of steps which had no place within their limit (MoveLimits), with the farthest way one would have
     // needed: those of a wall which has no path for it, and of inner perimeters which are in none. at_paint: walls
     // without a path as the step off the external behind a painted seam is past the hidden limit.

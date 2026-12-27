@@ -19,6 +19,8 @@
 #include "libslic3r/GCode/ExtrusionOrder.hpp"
 #include "libslic3r/GCode/RouteJoin.hpp"
 #include "libslic3r/Model.hpp"
+#include "libslic3r/Tesselate.hpp"
+#include "libslic3r/TriangleSelector.hpp"
 #include "route_fixtures.hpp"
 
 using namespace RouteTest;
@@ -348,7 +350,7 @@ TEST_CASE("Routes join: the start of the infill holds in each copy", "[Routes][J
 
 namespace {
 
-constexpr double Spacing{0.42}, Behind{8.};
+constexpr double Spacing{0.42}, Behind{8.}, Ahead{5.};
 const double AnyMove{std::numeric_limits<double>::infinity()};
 
 // A round line about the origin, its arc 0 at angle 0, turned as asked.
@@ -370,7 +372,7 @@ LoopLine ring(const double radius, const bool clockwise = false, const Vec2d &ce
 // A wall of three lines: the external of radius 10 and the innermost two spacings inside it.
 JoinWall contour_wall(const double seam, const bool clockwise = false, const std::size_t index = 0)
 {
-    return {index, true, ring(10., clockwise), ring(10. - 2. * Spacing, clockwise), seam, Behind};
+    return {index, ring(10., clockwise), ring(10. - 2. * Spacing, clockwise), seam, Behind, Ahead};
 }
 
 Point scaled_at(const double radius, const double angle, const Vec2d &centre = {0., 0.})
@@ -399,12 +401,15 @@ TEST_CASE("Routes join: the seam goes before the infill start by ramp and link",
         // Just inside the innermost line.
         const Point start{scaled_at(10. - 2. * Spacing - 0.4, angle)};
         const JoinChoice choice{choose_join({contour_wall(5., clockwise)}, {start}, AnyMove)};
-        REQUIRE(choice.join);
-        CHECK(choice.join->beside);
+        REQUIRE(choice.joins.size() == 1);
+        const Join &join{choice.joins.front()};
+        CHECK(join.beside);
+        CHECK(join.start == 0);
+        CHECK(join.travel == 0.);
         const double on_external{wrapped((clockwise ? -angle : angle) * 10., length)};
-        CHECK(choice.join->seam == Approx(wrapped(on_external - Behind, length)).margin(0.05));
-        CHECK(wrapped(5. + choice.join->moved, length) == Approx(choice.join->seam).margin(1e-6));
-        CHECK(std::abs(choice.join->moved) <= length / 2. + 1e-6);
+        CHECK(join.seam == Approx(wrapped(on_external - Behind, length)).margin(0.05));
+        CHECK(wrapped(5. + join.moved, length) == Approx(join.seam).margin(1e-6));
+        CHECK(std::abs(join.moved) <= length / 2. + 1e-6);
     }
 }
 
@@ -415,13 +420,13 @@ TEST_CASE("Routes join: the seam moves no further than the limit", "[Routes][Joi
     const double wanted{20. - Behind};
     const JoinWall wall{contour_wall(wanted - 3.)};
     const JoinChoice inside{choose_join({wall}, {start}, 3.1)};
-    REQUIRE(inside.join);
-    CHECK(inside.join->moved == Approx(3.).margin(0.05));
+    REQUIRE(inside.joins.size() == 1);
+    CHECK(inside.joins.front().moved == Approx(3.).margin(0.05));
     const JoinChoice outside{choose_join({wall}, {start}, 2.9)};
-    CHECK_FALSE(outside.join);
+    CHECK(outside.joins.empty());
     CHECK(outside.needed == Approx(3.).margin(0.05));
-    CHECK(choose_join({wall}, {start}, AnyMove).join);
-    CHECK_FALSE(choose_join({wall}, {}, AnyMove).join);
+    CHECK(choose_join({wall}, {start}, AnyMove).joins.size() == 1);
+    CHECK(choose_join({wall}, {}, AnyMove).joins.empty());
 }
 
 TEST_CASE("Routes join: the way of the seam is the shorter one round the loop", "[Routes][Join]")
@@ -430,36 +435,109 @@ TEST_CASE("Routes join: the way of the seam is the shorter one round the loop", 
     // A start which asks for a seam 1 mm before the end of the loop.
     const Point start{scaled_at(10. - 2. * Spacing - 0.4, (Behind - 1.) / 10.)};
     const JoinChoice choice{choose_join({contour_wall(1.)}, {start}, AnyMove)};
-    REQUIRE(choice.join);
-    CHECK(choice.join->seam == Approx(length - 1.).margin(0.05));
-    CHECK(choice.join->moved == Approx(-2.).margin(0.05));
+    REQUIRE(choice.joins.size() == 1);
+    CHECK(choice.joins.front().seam == Approx(length - 1.).margin(0.05));
+    CHECK(choice.joins.front().moved == Approx(-2.).margin(0.05));
 }
 
-TEST_CASE("Routes join: a start beside a wall goes first, then the contour", "[Routes][Join]")
+TEST_CASE("Routes join: a start beside a wall goes first, then the least move where no arrival is known",
+    "[Routes][Join]")
 {
     const Vec2d elsewhere{30., 0.};
     // A hole of three lines: its innermost line is the outer one of them.
-    const JoinWall hole{1, false, ring(4., true, elsewhere), ring(4. + 2. * Spacing, true, elsewhere), 0., Behind};
+    const double hole_length{ring(4., true, elsewhere).arc.back()};
     const Point beside_contour{scaled_at(10. - 2. * Spacing - 0.4, 0.5)};
     const Point beside_hole{scaled_at(4. + 2. * Spacing + 0.4, 0.5, elsewhere)};
     const Point far_off{scaled_at(1., 0.)};
+    // The seam setting puts the hole's seam 1 mm from where its start asks for it, the contour's much further.
+    const double hole_wanted{wrapped(-0.5 * 4. - Behind, hole_length)};
+    const JoinWall hole{1, ring(4., true, elsewhere), ring(4. + 2. * Spacing, true, elsewhere),
+        wrapped(hole_wanted + 1., hole_length), Behind, Ahead};
+    const JoinWall contour{contour_wall(wrapped(5. - Behind + 9., round_of(10.)))};
 
-    const JoinChoice both{choose_join({contour_wall(0.), hole}, {beside_hole, beside_contour}, AnyMove)};
-    REQUIRE(both.join);
-    CHECK(both.join->wall == 0);
-    CHECK(both.join->start == 1);
-    CHECK(both.join->beside);
+    const JoinChoice both{choose_join({contour, hole}, {beside_hole, beside_contour}, AnyMove)};
+    REQUIRE_FALSE(both.joins.empty());
+    CHECK(both.joins.front().wall == 1);
+    CHECK(both.joins.front().start == 0);
+    CHECK(both.joins.front().beside);
+    CHECK(std::abs(both.joins.front().moved) == Approx(1.).margin(0.05));
 
-    const JoinChoice only_hole{choose_join({contour_wall(0.), hole}, {far_off, beside_hole}, AnyMove)};
-    REQUIRE(only_hole.join);
-    CHECK(only_hole.join->wall == 1);
-    CHECK(only_hole.join->start == 1);
-    CHECK(only_hole.join->beside);
+    const JoinChoice only_hole{choose_join({contour, hole}, {far_off, beside_hole}, AnyMove)};
+    REQUIRE_FALSE(only_hole.joins.empty());
+    CHECK(only_hole.joins.front().wall == 1);
+    CHECK(only_hole.joins.front().start == 1);
+    CHECK(only_hole.joins.front().beside);
 
-    const JoinChoice none{choose_join({contour_wall(0.), hole}, {far_off}, AnyMove)};
-    REQUIRE(none.join);
-    CHECK(none.join->wall == 0);
-    CHECK_FALSE(none.join->beside);
+    const JoinChoice none{choose_join({contour, hole}, {far_off}, AnyMove)};
+    REQUIRE_FALSE(none.joins.empty());
+    CHECK_FALSE(none.joins.front().beside);
+}
+
+TEST_CASE("Routes join: the start which gives the least travel to the walls is taken", "[Routes][Join]")
+{
+    const double length{round_of(10.)};
+    const JoinWall plain{contour_wall(0.)};
+    const auto start_at = [](const double arc) { return scaled_at(10. - 2. * Spacing - 0.4, arc / 10.); };
+    // The path of a seam 'Behind' before a start begins 'Ahead' before that seam.
+    const auto tip_for = [](const double start_arc) {
+        const double angle{(start_arc - Behind - Ahead) / 10.};
+        return Vec2d{(10. - 2. * Spacing) * Vec2d{std::cos(angle), std::sin(angle)}};
+    };
+    const Points starts{start_at(10.), start_at(25.), start_at(45.)};
+    for (std::size_t wanted = 0; wanted < starts.size(); ++wanted) {
+        INFO("start " << wanted);
+        JoinWall wall{plain};
+        wall.arrival = tip_for(wanted == 0 ? 10. : (wanted == 1 ? 25. : 45.));
+        const JoinChoice choice{choose_join({wall}, starts, AnyMove)};
+        REQUIRE(choice.joins.size() == 3);
+        CHECK(choice.joins.front().start == wanted);
+        CHECK(choice.joins.front().travel == Approx(0.).margin(0.05));
+        CHECK(choice.joins[1].travel > 5.);
+        CHECK(choice.joins[1].travel <= choice.joins[2].travel);
+        // What is travelled before counts for the wall.
+        wall.before = 2.;
+        CHECK(choose_join({wall}, starts, AnyMove).joins.front().travel == Approx(2.).margin(0.05));
+    }
+    // With the limit the next best is taken: the seam of start 2 is 37 mm on, or 26 mm back.
+    JoinWall wall{plain};
+    wall.arrival = tip_for(45.);
+    const JoinChoice limited{choose_join({wall}, starts, 20.)};
+    REQUIRE_FALSE(limited.joins.empty());
+    CHECK(limited.joins.front().start != 2);
+    CHECK(std::abs(limited.joins.front().moved) <= 20.);
+    REQUIRE(length > 60.);
+}
+
+TEST_CASE("Routes join: without infill the path starts where the nozzle arrives", "[Routes][Join]")
+{
+    const double length{round_of(10.)};
+    for (const bool clockwise : {false, true}) {
+        INFO("clockwise " << clockwise);
+        JoinWall wall{contour_wall(0., clockwise)};
+        const double angle{2.};
+        wall.arrival = Vec2d{(10. - 2. * Spacing - 0.3) * Vec2d{std::cos(angle), std::sin(angle)}};
+        const JoinChoice choice{choose_join({wall}, {}, AnyMove)};
+        REQUIRE(choice.joins.size() == 1);
+        const Join &join{choice.joins.front()};
+        CHECK_FALSE(join.start);
+        CHECK(join.beside);
+        CHECK(join.travel == Approx(0.3).margin(0.05));
+        const double on_external{wrapped((clockwise ? -angle : angle) * 10., length)};
+        CHECK(join.seam == Approx(wrapped(on_external + Ahead, length)).margin(0.05));
+    }
+    // The nearer of two walls.
+    const Vec2d elsewhere{30., 0.};
+    JoinWall near{contour_wall(0.)};
+    JoinWall far{1, ring(4., true, elsewhere), ring(4. + 2. * Spacing, true, elsewhere), 0., Behind, Ahead};
+    near.arrival = far.arrival = Vec2d{8., 0.};
+    const JoinChoice choice{choose_join({far, near}, {}, AnyMove)};
+    REQUIRE_FALSE(choice.joins.empty());
+    CHECK(choice.joins.front().wall == 0);
+    // Beyond the limit: nothing, and the least move.
+    near.arrival = Vec2d{-9., 0.};
+    const JoinChoice beyond{choose_join({near}, {}, 4.)};
+    CHECK(beyond.joins.empty());
+    CHECK(beyond.needed > 4.);
 }
 
 TEST_CASE("Routes join: equally good starts give the same one in any order", "[Routes][Join]")
@@ -471,11 +549,454 @@ TEST_CASE("Routes join: equally good starts give the same one in any order", "[R
     const Points first{ahead, behind_it}, second{behind_it, ahead};
     const JoinWall a{contour_wall(seam)}, b{contour_wall(seam, false, 1)};
     const JoinChoice one{choose_join({a, b}, first, AnyMove)}, other{choose_join({b, a}, second, AnyMove)};
-    REQUIRE(one.join);
-    REQUIRE(other.join);
-    CHECK(std::abs(one.join->moved) == Approx(2.).margin(0.05));
-    CHECK(one.join->wall == 0);
-    CHECK(other.join->wall == 0);
-    CHECK(first[one.join->start] == second[other.join->start]);
-    CHECK(one.join->seam == Approx(other.join->seam).margin(1e-6));
+    REQUIRE(one.joins.size() == 4);
+    REQUIRE(other.joins.size() == 4);
+    CHECK(std::abs(one.joins.front().moved) == Approx(2.).margin(0.05));
+    CHECK(one.joins.front().wall == 0);
+    CHECK(other.joins.front().wall == 0);
+    CHECK(first[*one.joins.front().start] == second[*other.joins.front().start]);
+    CHECK(one.joins.front().seam == Approx(other.joins.front().seam).margin(1e-6));
+}
+
+// ---- The planner: the join moves to the infill start ----
+
+namespace {
+
+const std::vector<std::string> half_heights{"half_height", "half_height_half_loops"};
+
+// Three perimeters, sparse infill and the seam at the rear, joined at the infill start or not.
+Items joined(const std::string &route, const std::string &generator, const bool join, const Items &more = {})
+{
+    Items items{{"perimeter_generator", generator}, {"continuous_route", route}, {"fill_density", "20%"},
+        {"solid_infill_below_area", "0"}, {"seam_position", "rear"}, {"retract_before_travel", "1.5"},
+        {"retract_length", "0.8"}, {"use_relative_e_distances", "1"}, {"layer_gcode", "G92 E0"},
+        {"continuous_route_join_at_infill", join ? "1" : "0"}};
+    items.insert(items.end(), more.begin(), more.end());
+    return items;
+}
+
+TriangleMesh cylinder_of(const double radius = 10., const double height = 2.) { return make_cylinder(radius, height); }
+
+// A square with a square hole, the hole's side half of that of the square.
+TriangleMesh framed()
+{
+    ExPolygon shape;
+    for (const Vec2d &point : {Vec2d{0., 0.}, {24., 0.}, {24., 24.}, {0., 24.}})
+        shape.contour.points.emplace_back(Point::new_scale(point.x(), point.y()));
+    Polygon hole;
+    for (const Vec2d &point : {Vec2d{6., 6.}, {6., 18.}, {18., 18.}, {18., 6.}})
+        hole.points.emplace_back(Point::new_scale(point.x(), point.y()));
+    shape.holes.push_back(hole);
+    indexed_triangle_set its;
+    for (const double z : {0., 2.}) {
+        const std::vector<Vec3d> vertices{triangulate_expolygon_3d(shape, z, z > 0. ? NORMALS_UP : NORMALS_DOWN)};
+        for (std::size_t i = 0; i + 2 < vertices.size(); i += 3) {
+            const int first{int(its.vertices.size())};
+            for (std::size_t k = 0; k < 3; ++k)
+                its.vertices.emplace_back(vertices[i + k].cast<float>());
+            its.indices.emplace_back(first, first + 1, first + 2);
+        }
+    }
+    its_merge(its, wall_strip(shape.contour, 0., 2.));
+    for (const Polygon &of_hole : shape.holes)
+        its_merge(its, wall_strip(of_hole, 0., 2.));
+    its_merge_vertices(its);
+    return TriangleMesh{its};
+}
+
+// From the last wall extrusion to the first fill extrusion which follows it.
+struct Arrival
+{
+    Vec2d tip, from; // where the walls end and the infill starts
+    bool retracted{false};
+    double gap() const { return (from - tip).norm(); }
+};
+
+std::map<int, std::vector<Arrival>> arrivals(const std::string &gcode)
+{
+    std::map<int, std::vector<Arrival>> result;
+    std::optional<Arrival> waiting;
+    int layer{-1};
+    GcodeLine before;
+    for (const GcodeLine &line : parse(gcode)) {
+        if (line.layer != layer)
+            waiting.reset();
+        layer = line.layer;
+        if (is_wall(line)) {
+            waiting = Arrival{{line.x, line.y}, {}, false};
+        } else if (waiting) {
+            waiting->retracted = waiting->retracted || line.e < 0. || line.text.rfind("G10", 0) == 0;
+            if (is_fill(line)) {
+                waiting->from = {before.x, before.y};
+                result[layer].push_back(*waiting);
+                waiting.reset();
+            }
+        }
+        before = line;
+    }
+    return result;
+}
+
+double mean_gap(const std::map<int, std::vector<Arrival>> &of)
+{
+    double sum{0.};
+    std::size_t count{0};
+    for (const auto &[layer, list] : of)
+        if (layer > 0)
+            for (const Arrival &arrival : list) {
+                sum += arrival.gap();
+                ++count;
+            }
+    return count == 0 ? 0. : sum / count;
+}
+
+// The wall moves of each layer.
+std::map<int, std::vector<std::string>> walls_of_layers(const std::string &gcode)
+{
+    std::map<int, std::vector<std::string>> result;
+    for (const GcodeLine &line : parse(gcode))
+        if (is_wall(line))
+            result[line.layer].push_back(std::to_string(line.x) + " " + std::to_string(line.y) + " " +
+                std::to_string(line.z) + " " + std::to_string(line.e) + " " + line.type);
+    return result;
+}
+
+// Of each layer, the way from the last extrusion of the layer below it to its first wall.
+std::map<int, double> ways_in(const std::string &gcode)
+{
+    std::map<int, double> result;
+    std::optional<Vec2d> last;
+    int layer{-1};
+    bool first{false};
+    GcodeLine before;
+    for (const GcodeLine &line : parse(gcode)) {
+        if (line.layer != layer)
+            first = true;
+        layer = line.layer;
+        if (line.e > 0. && (is_wall(line) || is_fill(line))) {
+            if (first && is_wall(line) && last)
+                result[layer] = (Vec2d{before.x, before.y} - *last).norm();
+            first = false;
+            last = Vec2d{line.x, line.y};
+        }
+        before = line;
+    }
+    return result;
+}
+
+// The paths of the islands of a layer.
+std::vector<const Route *> paths_of_layer(const Sliced &sliced, const Planner &planner, const std::size_t layer)
+{
+    std::vector<const Route *> result;
+    for (const LayerRegion *region : sliced.print.objects().front()->layers()[layer]->regions())
+        for (const ExtrusionEntity *entity : region->perimeters().entities)
+            if (const auto *island{dynamic_cast<const ExtrusionEntityCollection *>(entity)})
+                for (const ExtrusionEntity *line : island->entities)
+                    if (const Route *route{planner.find(line)};
+                        route != nullptr && std::find(result.begin(), result.end(), route) == result.end())
+                        result.push_back(route);
+    return result;
+}
+
+std::vector<std::string> path_points(const Route &route)
+{
+    std::vector<std::string> result;
+    for (const GCode::SmoothPathElement &element : route.path)
+        for (const Geometry::ArcWelder::Segment &segment : element.path)
+            result.push_back(std::to_string(segment.point.x()) + " " + std::to_string(segment.point.y()));
+    return result;
+}
+
+// The seam of the outer line moved as far as the last tip did: its way round a cylinder of this radius, mm along the
+// outer line.
+double moved_round(const Arrival &on, const Arrival &off, const Vec2d &centre, const double radius)
+{
+    const Vec2d a{on.tip - centre}, b{off.tip - centre};
+    return std::abs(std::atan2(a.x() * b.y() - a.y() * b.x(), a.dot(b))) * radius;
+}
+
+// Sliced with an enforcer on the side facets whose middle lies within `around` of `seam`, in x and in y.
+std::unique_ptr<Sliced> painted(const Items &items, TriangleMesh mesh, const Vec2d &seam, const Vec2d &around)
+{
+    auto sliced{std::make_unique<Sliced>()};
+    sliced->config = config_with(items);
+    ModelObject *object{sliced->model.add_object()};
+    object->name = "part.stl";
+    ModelVolume *volume{object->add_volume(std::move(mesh))};
+    object->add_instance();
+    TriangleSelector selector{volume->mesh()};
+    const indexed_triangle_set &its{volume->mesh().its};
+    std::size_t count{0};
+    for (std::size_t i = 0; i < its.indices.size(); ++i) {
+        const Vec3f &a{its.vertices[its.indices[i][0]]};
+        const Vec3f &b{its.vertices[its.indices[i][1]]};
+        const Vec3f &c{its.vertices[its.indices[i][2]]};
+        // The volume has centred its mesh.
+        const Vec2d middle{(volume->get_matrix() * ((a + b + c) / 3.f).cast<double>()).head<2>()};
+        if (std::abs((b - a).cross(c - a).normalized().z()) > .5f ||
+            ((middle - seam).cwiseAbs() - around).maxCoeff() > 0.)
+            continue;
+        selector.set_facet(int(i), TriangleStateType::ENFORCER);
+        ++count;
+    }
+    REQUIRE(count > 0);
+    REQUIRE(volume->seam_facets.set(selector));
+    Test::init_print(std::vector<TriangleMesh>{}, sliced->print, sliced->model, sliced->config);
+    sliced->gcode = Test::gcode(sliced->print);
+    return sliced;
+}
+
+// The routes of every layer above the first are there, each of them.
+std::size_t layers_of(const Sliced &sliced) { return sliced.print.objects().front()->layers().size(); }
+
+} // namespace
+
+TEST_CASE("Routes join: the path ends where the infill starts", "[Routes][Join]")
+{
+    for (const std::string &route : half_heights)
+        for (const std::string &generator : generators)
+            for (const std::string pattern : {"grid", "rectilinear"})
+                for (const bool round : {false, true}) {
+                    INFO(route << ", " << generator << ", " << pattern << ", " << (round ? "cylinder" : "box"));
+                    const Items items{{"fill_pattern", pattern}};
+                    const auto mesh = [round]() { return round ? cylinder_of() : box(20., 20.); };
+                    const auto off{slice_mesh(config_with(joined(route, generator, false, items)), mesh())};
+                    const auto on{slice_mesh(config_with(joined(route, generator, true, items)), mesh())};
+                    const auto without{arrivals(off->gcode)}, with{arrivals(on->gcode)};
+                    // There is a way to shorten.
+                    REQUIRE(mean_gap(without) > 1.4);
+                    const Planned planned{on->print};
+                    for (std::size_t layer = 1; layer < layers_of(*on); ++layer) {
+                        INFO("layer " << layer);
+                        REQUIRE(paths_of_layer(*on, planned.planner, layer).size() == 1);
+                        REQUIRE(with.count(int(layer)) == 1);
+                        REQUIRE(with.at(int(layer)).size() == 1);
+                        const Arrival &arrival{with.at(int(layer)).front()};
+                        CHECK(arrival.gap() < (route == "half_height" ? 0.9 : 1.3));
+                        CHECK_FALSE(arrival.retracted);
+                    }
+                    const Report &report{only_report(planned.planner, on->print.objects().front())};
+                    CHECK(report.join_moved.layers == layers_of(*on) - 1);
+                    CHECK(report.join_moved.mm > 0.);
+                    CHECK(report.join_beyond.layers == 0);
+                    CHECK(report.join_far.layers == 0);
+                    CHECK(report.join_unfit.layers == 0);
+                }
+}
+
+TEST_CASE("Routes join: without the setting or a Half height nothing moves", "[Routes][Join]")
+{
+    for (const std::string route : {"half_loops", "one_crossing", "off"}) {
+        INFO(route);
+        const auto off{slice_mesh(config_with(joined(route, "classic", false)), cylinder_of())};
+        const auto on{slice_mesh(config_with(joined(route, "classic", true)), cylinder_of())};
+        CHECK(body_of(on->gcode) == body_of(off->gcode));
+    }
+}
+
+TEST_CASE("Routes join: each path lays the same plastic as without the join", "[Routes][Join]")
+{
+    for (const std::string &route : half_heights) {
+        INFO(route);
+        const auto off{slice_mesh(config_with(joined(route, "classic", false)), box(20., 20.))};
+        const auto on{slice_mesh(config_with(joined(route, "classic", true)), box(20., 20.))};
+        const Planned without{off->print}, with{on->print};
+        for (std::size_t layer = 1; layer < layers_of(*on); ++layer) {
+            INFO("layer " << layer);
+            const auto a{paths_of_layer(*off, without.planner, layer)}, b{paths_of_layer(*on, with.planner, layer)};
+            REQUIRE(a.size() == 1);
+            REQUIRE(b.size() == 1);
+            CHECK(volume_of(*b.front()) == Approx(volume_of(*a.front())).epsilon(0.001));
+            CHECK(b.front()->members.size() == a.front()->members.size());
+        }
+    }
+}
+
+TEST_CASE("Routes join: the seam moves no further than the seam move limit", "[Routes][Join]")
+{
+    const Vec2d centre{100., 100.};
+    for (const std::string &route : half_heights) {
+        INFO(route);
+        const Items items{{"fill_pattern", "rectilinear"}};
+        const auto off{slice_mesh(config_with(joined(route, "classic", false, items)), cylinder_of())};
+        const auto any{slice_mesh(config_with(joined(route, "classic", true, items)), cylinder_of())};
+        const auto without{arrivals(off->gcode)};
+        double farthest{0.};
+        for (const auto &[layer, list] : arrivals(any->gcode))
+            if (layer > 0)
+                farthest = std::max(farthest, moved_round(list.front(), without.at(layer).front(), centre, 9.775));
+        // Less than some layers move without a limit; on some layers there is a start within it, on others none.
+        const double limit{8.};
+        REQUIRE(farthest > limit + 3.);
+        const Items limited{{"fill_pattern", "rectilinear"},
+            {"continuous_route_max_seam_move", std::to_string(limit)}};
+        const auto on{slice_mesh(config_with(joined(route, "classic", true, limited)), cylinder_of())};
+        const auto with{arrivals(on->gcode)};
+        const auto walls{walls_of_layers(on->gcode)}, unmoved{walls_of_layers(off->gcode)};
+        std::size_t stayed{0}, went{0};
+        for (std::size_t layer = 1; layer < layers_of(*on); ++layer) {
+            INFO("layer " << layer << ", limit " << limit);
+            const double move{moved_round(with.at(int(layer)).front(), without.at(int(layer)).front(), centre, 9.775)};
+            CHECK(move < limit + 0.3);
+            if (walls.at(int(layer)) == unmoved.at(int(layer)))
+                ++stayed;
+            else
+                ++went;
+        }
+        CHECK(stayed > 0);
+        CHECK(went > 0);
+        const Planned planned{on->print};
+        const Report &report{only_report(planned.planner, on->print.objects().front())};
+        CHECK(report.join_beyond.layers == stayed);
+        CHECK(report.join_beyond.mm > limit);
+        CHECK(report.join_moved.layers == went);
+        CHECK(report.join_moved.mm <= limit + 0.01);
+    }
+}
+
+TEST_CASE("Routes join: a painted seam stays", "[Routes][Join]")
+{
+    for (const std::string &route : half_heights) {
+        INFO(route);
+        const auto off{painted(joined(route, "classic", false), cylinder_of(), {0., -10.}, {0.6, 0.4})};
+        const auto on{painted(joined(route, "classic", true), cylinder_of(), {0., -10.}, {0.6, 0.4})};
+        CHECK(walls_of_layers(on->gcode) == walls_of_layers(off->gcode));
+        const Planned planned{on->print};
+        const Report &report{only_report(planned.planner, on->print.objects().front())};
+        CHECK(report.join_painted.layers == layers_of(*on) - 1);
+        CHECK(report.join_moved.layers == 0);
+    }
+}
+
+TEST_CASE("Routes join: of a part with a hole one wall ends at the infill, the other keeps its seam", "[Routes][Join]")
+{
+    for (const std::string &route : half_heights)
+        for (const std::string &generator : generators) {
+            INFO(route << ", " << generator);
+            const auto off{slice_mesh(config_with(joined(route, generator, false)), framed())};
+            const auto on{slice_mesh(config_with(joined(route, generator, true)), framed())};
+            const Planned without{off->print}, with{on->print};
+            const auto arrived{arrivals(on->gcode)};
+            for (std::size_t layer = 1; layer < layers_of(*on); ++layer) {
+                INFO("layer " << layer);
+                const auto a{paths_of_layer(*off, without.planner, layer)}, b{paths_of_layer(*on, with.planner, layer)};
+                REQUIRE(a.size() == 2);
+                REQUIRE(b.size() == 2);
+                std::size_t same{0};
+                for (const Route *route_a : a)
+                    for (const Route *route_b : b)
+                        same += path_points(*route_a) == path_points(*route_b);
+                CHECK(same == 1);
+                REQUIRE(arrived.count(int(layer)) == 1);
+                CHECK(arrived.at(int(layer)).front().gap() < (route == "half_height" ? 0.9 : 1.3));
+                CHECK_FALSE(arrived.at(int(layer)).front().retracted);
+            }
+        }
+}
+
+TEST_CASE("Routes join: with the contour painted the hole's wall takes the join", "[Routes][Join]")
+{
+    const auto off{painted(joined("half_height", "classic", false), framed(), {12., 0.}, {5., 0.4})};
+    const auto on{painted(joined("half_height", "classic", true), framed(), {12., 0.}, {5., 0.4})};
+    const auto arrived{arrivals(on->gcode)};
+    const Planned planned{on->print};
+    for (std::size_t layer = 1; layer < layers_of(*on); ++layer) {
+        INFO("layer " << layer);
+        REQUIRE(arrived.count(int(layer)) == 1);
+        CHECK(arrived.at(int(layer)).front().gap() < 0.9);
+    }
+    const Report &report{only_report(planned.planner, on->print.objects().front())};
+    CHECK(report.join_painted.layers == 0);
+    CHECK(report.join_moved.layers == layers_of(*on) - 1);
+    CHECK(walls_of_layers(on->gcode) != walls_of_layers(off->gcode));
+}
+
+TEST_CASE("Routes join: each of two parts of a layer ends at its own infill", "[Routes][Join]")
+{
+    const auto two = []() {
+        TriangleMesh mesh{box(16., 16.)};
+        TriangleMesh other{box(12., 20.)};
+        other.translate(30.f, 0.f, 0.f);
+        mesh.merge(other);
+        return mesh;
+    };
+    const auto on{slice_mesh(config_with(joined("half_height", "classic", true)), two())};
+    const auto arrived{arrivals(on->gcode)};
+    for (std::size_t layer = 1; layer < layers_of(*on); ++layer) {
+        INFO("layer " << layer);
+        REQUIRE(arrived.count(int(layer)) == 1);
+        REQUIRE(arrived.at(int(layer)).size() == 2);
+        for (const Arrival &arrival : arrived.at(int(layer))) {
+            CHECK(arrival.gap() < 0.9);
+            CHECK_FALSE(arrival.retracted);
+        }
+    }
+}
+
+TEST_CASE("Routes join: the join follows a fill with a fixed order", "[Routes][Join]")
+{
+    const Items items{{"top_solid_layers", "1"}, {"top_fill_pattern", "monotoniclines"}};
+    const auto off{slice_mesh(config_with(joined("half_height", "classic", false, items)), box(20., 20.))};
+    const auto on{slice_mesh(config_with(joined("half_height", "classic", true, items)), box(20., 20.))};
+    const int top{int(layers_of(*on)) - 1};
+    const auto arrived{arrivals(on->gcode)};
+    REQUIRE(arrived.count(top) == 1);
+    CHECK(arrived.at(top).front().gap() < 0.9);
+    CHECK_FALSE(arrived.at(top).front().retracted);
+    CHECK(fills_of(on->gcode, top)->moves == fills_of(off->gcode, top)->moves);
+}
+
+TEST_CASE("Routes join: a layer without infill starts where the last layer ended", "[Routes][Join]")
+{
+    const Items items{{"infill_every_layers", "2"}};
+    const auto off{slice_mesh(config_with(joined("half_height", "classic", false, items)), cylinder_of())};
+    const auto on{slice_mesh(config_with(joined("half_height", "classic", true, items)), cylinder_of())};
+    const auto arrived{arrivals(on->gcode)};
+    const auto ways{ways_in(on->gcode)}, unjoined{ways_in(off->gcode)};
+    std::size_t without_infill{0}, with_infill{0};
+    double saved{0.};
+    // The last layer of the layers before the first one with a path ends where the export takes it.
+    for (std::size_t layer = 2; layer < layers_of(*on); ++layer) {
+        INFO("layer " << layer);
+        if (arrived.count(int(layer)) == 0) {
+            REQUIRE(ways.count(int(layer)) == 1);
+            CHECK(ways.at(int(layer)) < 0.9);
+            saved += unjoined.at(int(layer)) - ways.at(int(layer));
+            ++without_infill;
+        } else {
+            CHECK(arrived.at(int(layer)).front().gap() < 0.9);
+            ++with_infill;
+        }
+    }
+    CHECK(without_infill >= 3);
+    CHECK(with_infill >= 3);
+    // There was a way to shorten.
+    CHECK(saved > 3. * without_infill);
+}
+
+TEST_CASE("Routes join: the setting of a height range holds in its layers only", "[Routes][Join]")
+{
+    const auto ranged{processed(joined("half_height", "classic", false), cylinder_of(10., 4.),
+        [](ModelObject &object) {
+            ModelConfig &range{object.layer_config_ranges[{1., 3.}]};
+            range.set_deserialize_strict("layer_height", "0.2");
+            range.set_deserialize_strict("continuous_route_join_at_infill", "1");
+        })};
+    ranged->gcode = Test::gcode(ranged->print);
+    const auto off{slice_mesh(config_with(joined("half_height", "classic", false)), cylinder_of(10., 4.))};
+    const auto walls{walls_of_layers(ranged->gcode)}, unmoved{walls_of_layers(off->gcode)};
+    const auto arrived{arrivals(ranged->gcode)};
+    std::size_t inside{0};
+    const PrintObject &object{*ranged->print.objects().front()};
+    for (std::size_t layer = 1; layer < object.layers().size(); ++layer) {
+        INFO("layer " << layer);
+        const double z{object.layers()[layer]->slice_z};
+        if (z >= 1. && z < 3.) {
+            CHECK(arrived.at(int(layer)).front().gap() < 0.9);
+            ++inside;
+        } else {
+            CHECK(walls.at(int(layer)) == unmoved.at(int(layer)));
+        }
+    }
+    CHECK(inside == 10);
 }

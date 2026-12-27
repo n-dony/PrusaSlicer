@@ -4,6 +4,7 @@
 #include <cmath>
 #include <limits>
 #include <tuple>
+#include <utility>
 
 #include "libslic3r/Flow.hpp"
 #include "libslic3r/GCode/RouteDefaults.hpp"
@@ -46,37 +47,72 @@ double spacing_of(const LoopLine &line)
 
 } // namespace
 
+Vec2d point_at_arc(const LoopLine &line, const double arc)
+{
+    const double length{line.arc.back()};
+    double at{std::fmod(arc, length)};
+    at += at < 0. ? length : 0.;
+    const auto after{std::upper_bound(line.arc.begin() + 1, line.arc.end() - 1, at)};
+    const std::size_t i{std::size_t(after - line.arc.begin()) - 1};
+    const double way{line.arc[i + 1] - line.arc[i]};
+    return line.points[i] + (line.points[i + 1] - line.points[i]) * (way > 0. ? (at - line.arc[i]) / way : 0.);
+}
+
+double arc_near(const LoopLine &line, const Vec2d &point) { return nearest(line, point).arc; }
+
 JoinChoice choose_join(const std::vector<JoinWall> &walls, const Points &starts, const double max_seam_move)
 {
     // The order of preference, the better one first. The place of the start decides between equals, so that the
     // order of the lists does not.
-    using Rank = std::tuple<bool, bool, long long, std::size_t, coord_t, coord_t>;
+    using Rank = std::tuple<bool, long long, long long, std::size_t, coord_t, coord_t>;
 
-    JoinChoice result;
-    Rank best{};
+    std::vector<std::pair<Rank, Join>> ranked;
     double least{std::numeric_limits<double>::infinity()};
     for (const JoinWall &wall : walls) {
         const double length{wall.external.arc.back()};
         const double reach{JoinReach * spacing_of(wall.innermost)};
-        for (std::size_t i = 0; i < starts.size(); ++i) {
-            const Nearest beside_it{nearest(wall.innermost, unscaled(starts[i]))};
-            double seam{std::fmod(nearest(wall.external, beside_it.point).arc - wall.behind, length)};
+        // The seam `seam` on the external, for the path which is to end at start `i`, or to start where the nozzle
+        // arrives.
+        const auto take = [&](double seam, const std::optional<std::size_t> i, const bool beside) {
+            seam = std::fmod(seam, length);
             seam += seam < 0. ? length : 0.;
             double moved{std::fmod(seam - wall.seam, length)};
             moved += moved > length / 2. ? -length : (moved < -length / 2. ? length : 0.);
             least = std::min(least, std::abs(moved));
             if (std::abs(moved) > max_seam_move)
-                continue;
-            const bool beside{beside_it.distance <= reach};
-            const Rank rank{!beside, !wall.contour, std::llround(std::abs(moved) * 1e6), wall.index, starts[i].x(),
-                starts[i].y()};
-            if (!result.join || rank < best) {
-                best = rank;
-                result.join = Join{wall.index, i, seam, moved, beside};
+                return;
+            double travel{0.}, second{std::abs(moved)};
+            if (wall.arrival) {
+                const Vec2d on_external{point_at_arc(wall.external, seam - wall.ahead)};
+                const Vec2d tip{nearest(wall.innermost, on_external).point};
+                travel = wall.before + (tip - *wall.arrival).norm();
+                if (i)
+                    second = (unscaled(starts[*i]) - *wall.arrival).norm();
             }
+            const Point start{i ? starts[*i] : Point{0, 0}};
+            ranked.push_back({{!beside, std::llround(travel * 1e3), std::llround(second * 1e3), wall.index, start.x(),
+                                  start.y()},
+                {wall.index, i, seam, moved, beside, travel}});
+        };
+        if (starts.empty()) {
+            if (wall.arrival) {
+                const Vec2d tip{nearest(wall.innermost, *wall.arrival).point};
+                take(nearest(wall.external, tip).arc + wall.ahead, std::nullopt, true);
+            }
+            continue;
+        }
+        for (std::size_t i = 0; i < starts.size(); ++i) {
+            const Nearest beside_it{nearest(wall.innermost, unscaled(starts[i]))};
+            take(nearest(wall.external, beside_it.point).arc - wall.behind, i, beside_it.distance <= reach);
         }
     }
-    if (!result.join && std::isfinite(least))
+    std::sort(ranked.begin(), ranked.end(),
+        [](const std::pair<Rank, Join> &a, const std::pair<Rank, Join> &b) { return a.first < b.first; });
+
+    JoinChoice result;
+    for (const auto &[rank, join] : ranked)
+        result.joins.push_back(join);
+    if (result.joins.empty() && std::isfinite(least))
         result.needed = least;
     return result;
 }

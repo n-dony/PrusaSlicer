@@ -49,6 +49,9 @@ WallChoice choice_from(const PrintRegionConfig &config);
 bool any_route(const PrintObject &object);
 bool any_half_height(const PrintObject &object);
 
+// Whether a region of the object asks for the join at the infill start.
+bool any_join(const PrintObject &object);
+
 // Perimeters of several regions can be made together and are then stored in one of them, the holder. This is
 // the region whose slices hold the greatest length of `lines`; under RegionLengthTie of difference the later
 // region, which is the modifier. `holder` if the layer has one region with slices, if all have equal values,
