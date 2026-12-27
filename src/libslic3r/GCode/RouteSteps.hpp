@@ -24,9 +24,10 @@ struct Moved
 
 // How far a step would have to go which has no place within its limit: the whole way from its normal place, the
 // farthest of each kind, mm; 0: none. seam: the step onto the external, and that onto the hole's of a thin wall.
+// at_paint: the late step off the external behind a painted seam, past the hidden limit; the wall then has no path.
 struct Beyond
 {
-    double seam{0.}, hidden{0.};
+    double seam{0.}, hidden{0.}, at_paint{0.};
 };
 
 struct HalfHeightSteps
@@ -60,8 +61,8 @@ struct BadPlace
 // `hole_painted`: wall coordinate of a seam painted on the hole, taken if its step has to move anyway.
 // `limits`: a step whose nearest place is further from its normal one than this has none. Those between inner lines
 // and the late step off the external count as hidden; the step onto the hole's external as a seam, with the way by
-// which the steps before it carry it along, but at a painted seam it has no limit. `beyond`, if given, is set to
-// what had no place for its limit.
+// which the steps before it and a seam moved forwards carry it along, but at a painted seam it has no limit.
+// `beyond`, if given, is set to what had no place for its limit.
 std::optional<HalfHeightSteps> half_height_steps(
     const std::vector<LoopLine> &lines,
     std::size_t all_round,

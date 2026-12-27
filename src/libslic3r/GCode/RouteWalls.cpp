@@ -464,7 +464,7 @@ std::optional<Slides> steps_onto(
             if (const std::optional<double> later{below.way(behind.first, behind.second, 1, link)}) {
                 if (allowed(*later, limits.hidden))
                     return Slides{0., *later};
-                past.hidden = *later;
+                (painted ? past.at_paint : past.hidden) = *later;
             }
         if (painted)
             return std::nullopt;
@@ -674,7 +674,7 @@ void extend_at_seam(
                     Beyond past;
                     const std::optional<Slides> steps{steps_onto(place, above, candidate, link, ramp, sliding,
                         chain.size() == 1, seam.painted, gone, limits, past)};
-                    const auto way = [](const Beyond &of) { return std::max(of.seam, of.hidden); };
+                    const auto way = [](const Beyond &of) { return std::max({of.seam, of.hidden, of.at_paint}); };
                     if (!steps && way(past) > 0. && (!nearest || way(past) < way(nearest->beyond)))
                         nearest = OutOfReach{candidate.loop, external.loop, past};
                     if (!steps)

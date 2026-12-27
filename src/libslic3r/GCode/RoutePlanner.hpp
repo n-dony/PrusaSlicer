@@ -97,8 +97,9 @@ struct Report
     };
     MovedSteps moved_inner, moved_seam, moved_hole;
     // The same of steps which had no place within their limit (MoveLimits), with the farthest way one would have
-    // needed: those of a wall which has no path for it, and of inner perimeters which are in none.
-    MovedSteps beyond_seam, beyond_hidden;
+    // needed: those of a wall which has no path for it, and of inner perimeters which are in none. at_paint: walls
+    // without a path as the step off the external behind a painted seam is past the hidden limit.
+    MovedSteps beyond_seam, beyond_hidden, beyond_at_paint;
     // Layers on which a painted seam stopped a path: the step onto the external does not fit there.
     std::size_t painted_layers{};
     double painted_z{};

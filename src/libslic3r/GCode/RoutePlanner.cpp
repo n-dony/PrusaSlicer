@@ -68,7 +68,7 @@ struct Findings
     // STEP-46: what was moved on the layer, and whether a painted seam stopped a path.
     Moved moved;
     bool painted{};
-    Beyond beyond; // as Report::beyond_seam and beyond_hidden
+    Beyond beyond; // as Report::beyond_seam, beyond_hidden and beyond_at_paint
     bool covered{};  // as Report::covered_layers
     bool other_extruder{}; // as Report::other_extruder_layers
     bool overhang{};       // as Report::overhang_layers
@@ -103,6 +103,7 @@ void add_beyond(Beyond &to, const Beyond &beyond)
 {
     to.seam = std::max(to.seam, beyond.seam);
     to.hidden = std::max(to.hidden, beyond.hidden);
+    to.at_paint = std::max(to.at_paint, beyond.at_paint);
 }
 
 // Puts the path of a route into elements.
@@ -1257,7 +1258,8 @@ Path half_height_path(
         }
         if (thin || count <= 2)
             return path;
-        left_out = std::max(left_out, moves.beyond.hidden);
+        // Should the wall have a path without the line, the way behind a painted seam is one of a line left out.
+        left_out = std::max({left_out, moves.beyond.hidden, moves.beyond.at_paint});
         wall.loops.erase(wall.loops.begin());
         lines.erase(lines.begin());
     }
@@ -1530,7 +1532,7 @@ LayerResult plan_layer(
         Beyond beyond;
         const Outcome outcome{plan_wall(wall, islands[island], layer, seam_placer, prefer_clockwise_movements,
             lowered, report_no_path, result, beyond)};
-        if (outcome == Outcome::Refused || beyond.seam > 0. || beyond.hidden > 0.)
+        if (outcome == Outcome::Refused || beyond.seam > 0. || beyond.hidden > 0. || beyond.at_paint > 0.)
             judged.insert(wall.loops.back());
         if (outcome == Outcome::Routed)
             routes_of[island].push_back(routes);
@@ -1730,6 +1732,7 @@ void add_layer(Report &report, const Findings &found, const Layer &layer, const 
     count_moved(report.moved_hole, found.moved.hole);
     count_moved(report.beyond_seam, found.beyond.seam);
     count_moved(report.beyond_hidden, found.beyond.hidden);
+    count_moved(report.beyond_at_paint, found.beyond.at_paint);
     if (found.painted && report.painted_layers++ == 0)
         report.painted_z = z;
     if (found.covered && report.covered_layers++ == 0)

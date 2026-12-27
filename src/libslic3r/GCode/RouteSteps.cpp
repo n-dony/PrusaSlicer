@@ -153,7 +153,7 @@ std::optional<HalfHeightSteps> half_height_steps(
             late = *waits;
         } else if (seam_painted) {
             // Without the limit the seam could stay where it is painted.
-            past.hidden = refused;
+            past.at_paint = refused;
             painted = painted || refused == 0.;
             return std::nullopt;
         } else {
@@ -240,8 +240,10 @@ std::optional<HalfHeightSteps> half_height_steps(
         std::optional<double> on{nearest_way(fits, 1, lap)};
         if (!on)
             return std::nullopt;
-        // What was moved before it carries it along.
-        const std::optional<double> allowed{within(room_within(limits.seam, upper_way), *on, fits, 1, lap)};
+        // What was moved before it carries it along, the seam of the external included. A seam moved backwards is
+        // not taken off: its way is one on the external, which may hold what the lines inside do not follow.
+        const double carried{std::max(move, 0.) + upper_way};
+        const std::optional<double> allowed{within(room_within(limits.seam, carried), *on, fits, 1, lap)};
         bool at_paint{false};
         if ((*on != 0. || !allowed) && hole_painted) {
             const double way{std::fmod(finder.place(1, seam + *hole_painted) - base + 2. * lap, lap)};
@@ -251,7 +253,7 @@ std::optional<HalfHeightSteps> half_height_steps(
         }
         if (!at_paint) {
             if (!allowed) {
-                past = {upper_way + *on, 0.};
+                past = {carried + *on, 0.};
                 return std::nullopt;
             }
             on = allowed;
