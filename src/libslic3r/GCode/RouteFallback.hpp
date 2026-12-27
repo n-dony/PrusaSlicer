@@ -47,6 +47,13 @@ std::optional<Reason> reason_of(
 // threads, for different layers.
 std::optional<Reason> wall_refusal(const Wall &wall, const Layer &layer, const WallChoice &choice);
 
+// STEP-13. Whether this outer line hangs out by more than half: its centre line is outside the layer below for more
+// than MaxOverhangLength in one stretch.
+bool hangs_past_half(const ExtrusionEntity &line, const Layer &layer);
+// STEP-13. Whether this inner line, closed or open, rests fully on the layer below, but for stretches of up to
+// MaxOverhangLength: what the inner lines of a wall with such an outer line have to do.
+bool rests_fully(const ExtrusionEntity &line, const Layer &layer);
+
 // Whether an outer line of this wall hangs over: dynamic overhang speed would slow it by OverhangSlowdownTolerance
 // of its own speed or more, or dynamic fan raise its fan, for more than MaxOverhangLength in one stretch.
 // False with both options off. `region` is that of its island. For a warning only.

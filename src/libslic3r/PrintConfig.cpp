@@ -3617,8 +3617,9 @@ void PrintConfigDef::init_fff_params()
     def->category = L("Layers and Perimeters");
     def->tooltip = L("How much of the outer line's width may lie past the layer below: 75 % here is 25 % overlap in the "
                      "overhang speeds. Above it the wall is printed normally. Where the outer line hangs out by more "
-                     "than half, the inner lines must rest fully on the layer below. Bridges are always printed "
-                     "normally. Both Half heights only: in Half loops and One crossing it is 50 %.");
+                     "than half, the inner lines must rest fully on the layer below; one which does not and is not "
+                     "in the path is printed whole, after the paths. Bridges are always printed normally. Both Half "
+                     "heights only: in Half loops and One crossing it is 50 %.");
     def->sidetext = L("%");
     def->min = GCode::Routes::MinMaxOverhangPercent;
     def->max = 100;

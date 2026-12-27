@@ -16,11 +16,13 @@
 #include <string>
 #include <vector>
 
+#include "libslic3r/AABBTreeLines.hpp"
 #include "libslic3r/GCode.hpp"
 #include "libslic3r/GCode/RouteWalls.hpp"
 #include "libslic3r/GCode/RouteOrder.hpp"
 #include "libslic3r/GCode/RoutePlanner.hpp"
 #include "libslic3r/GCode/RouteWarnings.hpp"
+#include "libslic3r/Line.hpp"
 #include "libslic3r/Tesselate.hpp"
 #include "libslic3r/TriangleSelector.hpp"
 #include "route_fixtures.hpp"
@@ -1733,4 +1735,151 @@ TEST_CASE("Routes halves: no scarf starts low beside a wall which gave up its pa
         CHECK(beside == 1);
     }
     CHECK(rubbing_moves(sliced->gcode, [](const Vec2d &from) { return (from - Vec2d{100., 101.}).norm() > 11.4; }) == 0);
+}
+
+namespace {
+
+// Two squares joined by a neck of 2.1 mm, which the third loop does not pass, the right one shallower: the rear seam
+// is on the left one. From 1 mm of height on the right one is `wider` on its right. In the last layer below that
+// step a slot of `size` mm lies `slot` mm from the least corner of the part.
+std::unique_ptr<Sliced> neck_over_a_slot(const DynamicPrintConfig &config, const double wider, const Vec2d &slot,
+    const Vec2d &size)
+{
+    const auto half = [](const double right) {
+        return prism({{-23., -10.}, {-3., -10.}, {-3., -1.05}, {3., -1.05}, {3., -10.}, {right, -10.}, {right, 8.},
+            {3., 8.}, {3., 1.05}, {-3., 1.05}, {-3., 10.}, {-23., 10.}});
+    };
+    TriangleMesh mesh{half(23.)};
+    TriangleMesh upper{half(23. + wider)};
+    upper.translate(0.f, 0.f, 1.f);
+    mesh.merge(upper);
+
+    auto sliced{std::make_unique<Sliced>()};
+    sliced->config = config;
+    Test::init_print({mesh}, sliced->print, sliced->model, sliced->config);
+    ModelObject &object{*sliced->model.objects.front()};
+    const Vec3d least{object.raw_mesh_bounding_box().min};
+    TriangleMesh cut{make_cube(size.x(), size.y(), 0.2)};
+    cut.translate(float(least.x() + slot.x()), float(least.y() + slot.y()), float(least.z() + 0.8));
+    object.add_volume(std::move(cut), ModelVolumeType::NEGATIVE_VOLUME);
+    sliced->print.apply(sliced->model, sliced->config);
+    sliced->gcode = Test::gcode(sliced->print);
+    return sliced;
+}
+
+// mm of a line of which the centre is farther than `allowed` times its width outside the layer below; below 0: less
+// far inside than that.
+double off_the_layer_below(const Layer &layer, const ExtrusionEntity &line, const double allowed)
+{
+    const AABBTreeLines::LinesDistancer<Linef> below{to_unscaled_linesf(layer.lower_layer->lslices)};
+    double result{0.};
+    for (const ExtrusionPath *path : paths_of(line))
+        for (const Line &segment : path->polyline.lines()) {
+            const Vec2d from{unscaled(segment.a)}, along{unscaled(segment.b) - from};
+            const int steps{std::max(1, int(std::ceil(along.norm() / 0.2)))};
+            for (int step = 0; step < steps; ++step)
+                if (below.distance_from_lines<true>(Vec2d{from + along * ((step + .5) / steps)}) >
+                    allowed * path->width())
+                    result += along.norm() / steps;
+        }
+    return result;
+}
+
+// mm of the extrusions of one layer which run along this line: below the height of the layer, and at it.
+std::pair<double, double> printed_along(const Sliced &sliced, const int layer, const ExtrusionEntity &line)
+{
+    const Vec2d shift{unscaled(sliced.print.objects().front()->instances().front().shift)};
+    Linesf of_line;
+    for (const ExtrusionPath *path : paths_of(line))
+        for (const Line &segment : path->polyline.lines())
+            of_line.emplace_back(unscaled(segment.a) + shift, unscaled(segment.b) + shift);
+    const AABBTreeLines::LinesDistancer<Linef> distancer{std::move(of_line)};
+
+    std::pair<double, double> result{0., 0.};
+    double layer_z{0.};
+    GcodeLine before;
+    for (const GcodeLine &move : parse(sliced.gcode)) {
+        if (move.text.rfind(";Z:", 0) == 0)
+            layer_z = std::stod(move.text.substr(3));
+        if (move.layer == layer && move.kind == MoveKind::Extrusion) {
+            const Vec2d from{before.x, before.y}, along{Vec2d{move.x, move.y} - from};
+            const int steps{std::max(1, int(std::ceil(along.norm() / 0.05)))};
+            for (int step = 0; step < steps; ++step) {
+                const double at{(step + .5) / steps};
+                if (std::abs(distancer.distance_from_lines<false>(Vec2d{from + along * at})) < 0.1)
+                    (before.z + (move.z - before.z) * at < layer_z - 0.001 ? result.first : result.second) +=
+                        along.norm() / steps;
+            }
+        }
+        before = move;
+    }
+    return result;
+}
+
+} // namespace
+
+// STEP-13. Where an outer line hangs out by more than half the inner lines of its wall must rest fully on the layer
+// below. One which does not and is in no path is not laid in halves, its lower half over air.
+TEST_CASE("Routes halves: beside a hanging outer line no inner line is laid low over air", "[Routes][Halves]")
+{
+    constexpr int layer{5}; // the first above the step
+    struct Case
+    {
+        const char *what;
+        Vec2d slot, size;
+    };
+    for (const Case &asked : {
+             // The third loop beside the seam: the path would take it, and leaves it out as it does not rest.
+             Case{"left out of the path", {0.88, 3.}, {0.4, 6.}},
+             // The third loop of the other square: no path is asked about it.
+             Case{"never asked", {31., 0.88}, {6., 0.4}}})
+        for (const std::string generator : {"classic", "arachne"})
+            for (const std::string route : {"half_height", "half_height_half_loops"}) {
+                INFO(asked.what << ", " << generator << ", " << route);
+                const DynamicPrintConfig config{half_height(
+                    {{"continuous_route", route}, {"perimeter_generator", generator}, {"seam_position", "rear"}})};
+                // The third loops of a slice over the slot and of one which rests.
+                const auto third_loops = [](const Sliced &sliced) {
+                    std::pair<std::vector<const ExtrusionEntity *>, std::vector<const ExtrusionEntity *>> result;
+                    const Layer &of_object{*sliced.print.objects().front()->layers()[layer]};
+                    for (const ExtrusionEntity *line : island_of(sliced.print, layer).entities)
+                        if (index_of(*line) == 2)
+                            (off_the_layer_below(of_object, *line, -.5) > 1. ? result.first : result.second)
+                                .push_back(line);
+                    return result;
+                };
+                const auto hangs = [](const Sliced &sliced) {
+                    const Layer &of_object{*sliced.print.objects().front()->layers()[layer]};
+                    const auto &lines{island_of(sliced.print, layer).entities};
+                    return std::any_of(lines.begin(), lines.end(), [&of_object](const ExtrusionEntity *line) {
+                        return index_of(*line) == 0 && off_the_layer_below(of_object, *line, 0.) > 1.;
+                    });
+                };
+
+                const auto sliced{neck_over_a_slot(config, 0.29, asked.slot, asked.size)};
+                REQUIRE(hangs(*sliced));
+                const auto [over, resting]{third_loops(*sliced)};
+                REQUIRE(over.size() == 1);
+                REQUIRE_FALSE(resting.empty()); // Arachne has a second piece in the neck
+                const Planned planned{sliced->print};
+                REQUIRE(route_of(sliced->print, planned.planner, layer) != nullptr);
+                CHECK(planned.planner.find(over.front()) == nullptr);
+                CHECK_FALSE(planned.planner.in_halves(over.front()));
+                const auto [low, full]{printed_along(*sliced, layer, *over.front())};
+                CHECK(low < 0.2); // Arachne's piece along the neck ends on it
+                CHECK(full == Approx(unscaled(over.front()->length())).epsilon(0.02));
+                // Those which rest are printed as before: in the path, or in halves beside it.
+                for (const ExtrusionEntity *line : resting)
+                    CHECK((planned.planner.find(line) != nullptr || planned.planner.in_halves(line)));
+                CHECK(rubbing_moves(sliced->gcode) == 0);
+
+                // Where no outer line hangs out nothing of this changes.
+                const auto level{neck_over_a_slot(config, 0., asked.slot, asked.size)};
+                REQUIRE_FALSE(hangs(*level));
+                const auto [over_level, resting_level]{third_loops(*level)};
+                REQUIRE(over_level.size() == 1);
+                const Planned as_before{level->print};
+                CHECK((as_before.planner.find(over_level.front()) != nullptr ||
+                       as_before.planner.in_halves(over_level.front())));
+            }
 }

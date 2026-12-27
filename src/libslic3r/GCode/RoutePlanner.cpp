@@ -900,9 +900,29 @@ void order_group(
         }
     }
 
+    // STEP-13. Where an outer line of a wall hangs out by more than half, the inner lines must rest fully on the
+    // layer below. One which does not and is beside that wall would lie over air with its lower half. These are the
+    // lines of such walls, with or without their path; of a wall taken from one side the other outer line is in
+    // `hole_last`.
+    const auto hangs = [&layer](const ExtrusionEntity *line) {
+        return is_outer_line(*line) && hangs_past_half(*line, layer);
+    };
+    std::vector<const ExtrusionEntity *> hanging;
+    for (const std::size_t i : of_group)
+        if (const Route &route{result.routes[i]}; std::any_of(route.members.begin(), route.members.end(), hangs)) {
+            append(hanging, route.members);
+            append(hanging, route.joined);
+        }
+    std::copy_if(hole_last.begin(), hole_last.end(), std::back_inserter(hanging), hangs);
+    const auto low_over_air = [&](const ExtrusionEntity *line) {
+        return !hanging.empty() && !rests_fully(*line, layer) &&
+            !lines_beside({line}, hanging, layer.height).empty();
+    };
+
     // STEP-47, the one place which decides how a line in no path is printed: a filler, which is a small loop, as
     // its setting says (STEP-51), in halves or once at the end; else one with a path beside it in halves; any other
-    // once after the paths. A filler which was to be joined and could not be is printed once at the end.
+    // once after the paths. None is laid in halves where that is low over air (STEP-13): it is printed once after
+    // the paths. A filler which was to be joined and could not be is printed once at the end.
     std::vector<const ExtrusionEntity *> once, fillers;
     for (const OrderedIsland *island : islands) {
         std::vector<const ExtrusionEntity *> in_no_path;
@@ -915,12 +935,15 @@ void order_group(
                 if (std::find(inner_given_up.begin(), inner_given_up.end(), line) != inner_given_up.end())
                     in_no_path.push_back(line);
         for (const ExtrusionEntity *line : in_no_path) {
-            if (checks.unjoined == UnjoinedLines::IfNeeded && is_filler(*line))
-                (small_loops_of(layer, *island->holder, *line) == RouteSmallLoops::Halves ? halved : fillers)
-                    .push_back(line);
-            else if (checks.unjoined == UnjoinedLines::AllInHalves ||
-                (checks.unjoined == UnjoinedLines::IfNeeded && !lines_beside({line}, routed, layer.height).empty()))
+            const bool filler{checks.unjoined == UnjoinedLines::IfNeeded && is_filler(*line)};
+            const bool halves{filler ?
+                    small_loops_of(layer, *island->holder, *line) == RouteSmallLoops::Halves :
+                    checks.unjoined == UnjoinedLines::AllInHalves || (checks.unjoined == UnjoinedLines::IfNeeded &&
+                        !lines_beside({line}, routed, layer.height).empty())};
+            if (halves && !low_over_air(line))
                 halved.push_back(line);
+            else if (filler && !halves)
+                fillers.push_back(line);
             else
                 once.push_back(line);
         }

@@ -67,47 +67,48 @@ bool has_fuzzy_skin(const std::vector<const ExtrusionLoop *> &externals, const L
     return false;
 }
 
-// D13: for more than MaxOverhangLength in one stretch the centre line of a line is farther outside the layer below
-// than `allowed` times the width of its path there; below 0: it is less far inside than that.
-bool leaves_layer_below(const std::vector<const ExtrusionLoop *> &lines, const Layer &layer, const double allowed)
+// D13: for more than MaxOverhangLength in one stretch the centre line of a line, closed or open, is farther outside
+// the layer below than `allowed` times the width of its path there; below 0: it is less far inside than that.
+bool leaves_layer_below(const ExtrusionEntity &line, const Layer &layer, const double allowed)
 {
-    if (layer.lower_layer == nullptr)
+    const std::vector<const ExtrusionPath *> paths{paths_of(line)};
+    if (layer.lower_layer == nullptr || paths.empty())
         return false;
-    for (const ExtrusionLoop *loop : lines) {
-        // Only the islands of the layer below that reach the line, or are near enough beside it: a plate can have
-        // very many.
-        float widest{0.f};
-        for (const ExtrusionPath &path : loop->paths)
-            widest = std::max(widest, path.width());
-        BoundingBox box{get_extents(loop->as_polyline().points)};
-        box.offset(scaled<double>(std::max(allowed, 0.) * widest));
-        ExPolygons near;
-        for (std::size_t i = 0; i < layer.lower_layer->lslices.size(); ++i)
-            if (layer.lower_layer->lslices_ex[i].bbox.overlap(box))
-                near.push_back(layer.lower_layer->lslices[i]);
-        if (near.empty()) {
-            if (unscaled(loop->length()) > MaxOverhangLength)
-                return true;
-            continue;
-        }
-        const AABBTreeLines::LinesDistancer<Linef> below{to_unscaled_linesf(near)};
-        std::vector<std::pair<double, bool>> pieces;
-        for (const ExtrusionPath &path : loop->paths) {
-            const double farthest{allowed * path.width() + EPSILON};
-            for (const Line &line : path.polyline.lines()) {
-                const Vec2d from{unscaled(line.a)};
-                const Vec2d along{unscaled(line.b) - from};
-                const int steps{std::max(1, int(std::ceil(along.norm() / SupportSampleStep)))};
-                for (int step = 0; step < steps; ++step)
-                    // Negative is inside.
-                    pieces.emplace_back(along.norm() / steps,
-                        below.distance_from_lines<true>(Vec2d{from + along * ((step + .5) / steps)}) > farthest);
-            }
-        }
-        if (longest_marked_stretch(pieces) > MaxOverhangLength)
-            return true;
+    // Only the islands of the layer below that reach the line, or are near enough beside it: a plate can have
+    // very many.
+    float widest{0.f};
+    BoundingBox box;
+    double length{0.};
+    for (const ExtrusionPath *path : paths) {
+        widest = std::max(widest, path->width());
+        box.merge(get_extents(path->polyline.points));
+        length += unscaled(path->length());
     }
-    return false;
+    box.offset(scaled<double>(std::max(allowed, 0.) * widest));
+    ExPolygons near;
+    for (std::size_t i = 0; i < layer.lower_layer->lslices.size(); ++i)
+        if (layer.lower_layer->lslices_ex[i].bbox.overlap(box))
+            near.push_back(layer.lower_layer->lslices[i]);
+    if (near.empty())
+        return length > MaxOverhangLength;
+    const AABBTreeLines::LinesDistancer<Linef> below{to_unscaled_linesf(near)};
+    std::vector<std::pair<double, bool>> pieces;
+    for (const ExtrusionPath *path : paths) {
+        const double farthest{allowed * path->width() + EPSILON};
+        for (const Line &segment : path->polyline.lines()) {
+            const Vec2d from{unscaled(segment.a)};
+            const Vec2d along{unscaled(segment.b) - from};
+            const int steps{std::max(1, int(std::ceil(along.norm() / SupportSampleStep)))};
+            for (int step = 0; step < steps; ++step)
+                // Negative is inside.
+                pieces.emplace_back(along.norm() / steps,
+                    below.distance_from_lines<true>(Vec2d{from + along * ((step + .5) / steps)}) > farthest);
+        }
+    }
+    // The end of an open line does not go on at its start.
+    if (paths.front()->first_point() != paths.back()->last_point())
+        pieces.emplace_back(0., false);
+    return longest_marked_stretch(pieces) > MaxOverhangLength;
 }
 
 // The lines of a wall with a visible face: the reference external and, in a thin wall, the hole's.
@@ -272,12 +273,28 @@ std::optional<Reason> wall_refusal(const Wall &wall, const Layer &layer, const W
     const std::vector<const ExtrusionLoop *> internals{internals_of(wall)};
     const double share{prints_half_heights(choice.route) && !internals.empty() ?
             choice.max_overhang_percent / 100. : .5};
-    if (leaves_layer_below(externals, layer, share - .5))
+    if (std::any_of(externals.begin(), externals.end(), [&](const ExtrusionLoop *loop) {
+            return leaves_layer_below(*loop, layer, share - .5);
+        }))
         return Reason::Overhang;
     // Where an outer line hangs out by more than half, the inner lines rest fully on the layer below.
-    if (share > .5 && leaves_layer_below(externals, layer, 0.) && leaves_layer_below(internals, layer, -.5))
+    if (share > .5 &&
+        std::any_of(externals.begin(), externals.end(),
+            [&layer](const ExtrusionLoop *loop) { return hangs_past_half(*loop, layer); }) &&
+        !std::all_of(internals.begin(), internals.end(),
+            [&layer](const ExtrusionLoop *loop) { return rests_fully(*loop, layer); }))
         return Reason::Overhang;
     return std::nullopt;
+}
+
+bool hangs_past_half(const ExtrusionEntity &line, const Layer &layer)
+{
+    return leaves_layer_below(line, layer, 0.);
+}
+
+bool rests_fully(const ExtrusionEntity &line, const Layer &layer)
+{
+    return !leaves_layer_below(line, layer, -.5);
 }
 
 bool outer_line_hangs_over(const Wall &wall, const Layer &layer, const PrintRegion &region)
