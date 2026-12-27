@@ -35,6 +35,7 @@
 #include "libslic3r/GCode/RetractWhenCrossingPerimeters.hpp"
 #include "libslic3r/GCode/SmoothPath.hpp"
 #include "libslic3r/GCode/SpiralVase.hpp"
+#include "libslic3r/GCode/TemperatureSettings.hpp"
 #include "libslic3r/GCode/ToolOrdering.hpp"
 #include "libslic3r/GCode/Wipe.hpp"
 #include "libslic3r/GCode/WipeTowerIntegration.hpp"
@@ -528,11 +529,25 @@ private:
         // std::nullopt == "the current nozzle temperature was set by something other than this
         // system, so we cannot compare against it"; the next extrusion then always re-emits.
         std::optional<int> last_set_temperature;
+        // What is known of the offset of a nozzle. The offset settings differ from object to object and from
+        // height to height, so a nozzle may be left at an offset where none is to act.
+        struct Nozzle {
+            // Away: the last temperature sent to it was not its base temperature. Returned: its base temperature
+            // was sent early, at the start of a layer, and is still to be waited for.
+            enum class State { Clear, Away, Returned };
+            State state{State::Clear};
+            // Away or Returned: whether the settings which sent the offset wait for temperatures.
+            bool wait{false};
+        };
+        // By the number of the extruder; one nozzle with single_extruder_multi_material. Not listed: Clear.
+        std::map<unsigned int, Nozzle> nozzles;
+        // The settings in force at the last extrusion.
+        std::optional<GCode::TemperatureSettings> settings_before;
         // Returns the offset in degrees C for the given role, or 0 if offsets are disabled, this is
         // the first layer, or (with temperature_offset_layers == SkipTopmost) this is the topmost
         // layer of the object.
         int get_temperature_offset(ExtrusionRole role,
-                            const PrintConfig& config,
+                            const PrintObjectConfig& config,
                             int layer_index,
                             bool is_topmost_layer) const;
         // Should a temperature command be emitted to reach target_temp?
@@ -544,11 +559,25 @@ private:
         }
         // Record a temperature commanded by this system or by any other part of the G-code export.
         void note_temperature_set(int temperature) { this->last_set_temperature = temperature; }
-        // The current nozzle temperature is no longer known to us (e.g. wipe tower toolchange).
+        // The current nozzle temperature is no longer known to us (e.g. wipe tower toolchange). The states of the
+        // nozzles stay: what was sent to them was sent.
         void invalidate() { this->last_set_temperature.reset(); }
     };
 
     RegionTemperatureManager            m_temperature_manager;
+    // Set at the start of the export: two heights of the print have different temperature offset settings.
+    bool                                m_temperature_settings_differ{false};
+
+    // The nozzle an extruder prints with: its own, or the only one with single_extruder_multi_material.
+    unsigned int nozzle_of(unsigned int extruder_id) const {
+        return m_config.single_extruder_multi_material ? 0 : extruder_id;
+    }
+    // The temperature command due before an extrusion of this role, from the offset settings in force (m_config).
+    // may_wait: false inside a continuous route, where the head would stand on the wall.
+    std::string set_region_temperature(ExtrusionRole role, bool may_wait);
+    // At the start of a layer on which no object or support layer has offsets on: the nozzles which were left
+    // at an offset go back, before the layer's custom G-code and the wipe tower.
+    std::string return_temperatures(const ObjectsLayerToPrint &layers);
     std::unique_ptr<GCodeFindReplace>   m_find_replace;
     std::unique_ptr<PressureEqualizer>  m_pressure_equalizer;
     std::unique_ptr<GCode::WipeTowerIntegration> m_wipe_tower;

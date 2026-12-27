@@ -7643,6 +7643,25 @@ const std::vector<std::string>& height_range_object_keys()
         "external_perimeter_sublayers",
         // GCodeGenerator, which hands it to the cooling buffer with each layer.
         "combined_layers_cooling",
+        // The temperature offsets: GCodeGenerator takes them of the layer it prints, the warnings and the routes
+        // ask the layer too.
+        "enable_temperature_offsets",
+        "temperature_offset_layers",
+        "temperature_change_threshold",
+        "temperature_wait_for_region_change",
+        "external_perimeter_temperature_offset",
+        "first_internal_perimeter_temperature_offset",
+        "second_internal_perimeter_temperature_offset",
+        "perimeter_temperature_offset",
+        "infill_temperature_offset",
+        "solid_infill_temperature_offset",
+        "top_solid_infill_temperature_offset",
+        "support_material_temperature_offset",
+        "support_material_interface_temperature_offset",
+        "bridge_temperature_offset",
+        "overhang_perimeter_temperature_offset",
+        "gap_fill_temperature_offset",
+        "ironing_temperature_offset",
         // The seams, which ask the layer of each loop: Seams::Placer, Seams::Offset::plan_object(),
         // Seams::Rotating, and the continuous routes.
         "staggered_inner_seams_mode",

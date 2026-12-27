@@ -31,6 +31,7 @@
 #include "libslic3r/GCode/RouteSteps.hpp"
 #include "libslic3r/GCode/RouteTopology.hpp"
 #include "libslic3r/GCode/RouteWalls.hpp"
+#include "libslic3r/GCode/TemperatureSettings.hpp"
 #include "libslic3r/GCode/SeamOffset.hpp"
 #include "libslic3r/GCode/SeamPlacer.hpp"
 #include "libslic3r/Layer.hpp"
@@ -1855,8 +1856,12 @@ void Planner::init(
             });
 
         for (std::size_t i = 1; i < results.size(); ++i) {
-            for (const auto &[route, findings] : results[i].findings)
+            for (const auto &[route, findings] : results[i].findings) {
                 add_layer(m_reports[object][route], findings, *layers[i], i);
+                if (findings.routed && config.autoemit_temperature_commands.value &&
+                    TemperatureSettings::from_config(layers[i]->object_config()).waits_between_perimeters())
+                    ++m_reports[object][route].temperature_wait_layers;
+            }
             m_halves.insert(results[i].halved.begin(), results[i].halved.end());
             m_unscarfed.insert(results[i].unscarfed.begin(), results[i].unscarfed.end());
             for (auto &[islands, order] : results[i].orders) {

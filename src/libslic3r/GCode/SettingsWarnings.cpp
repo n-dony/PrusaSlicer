@@ -1,10 +1,13 @@
 #include "SettingsWarnings.hpp"
 
 #include <algorithm>
+#include <map>
 #include <set>
 
 #include "libslic3r/ExtrusionEntity.hpp"
 #include "libslic3r/ExtrusionEntityCollection.hpp"
+#include "libslic3r/GCode/TemperatureSettings.hpp"
+#include "libslic3r/Feature/FullSpectrum/VirtualExtruder.hpp"
 #include "libslic3r/I18N.hpp"
 #include "libslic3r/Layer.hpp"
 #include "libslic3r/Model.hpp"
@@ -116,6 +119,200 @@ void add(std::vector<std::string> &result, const PrintObject &object, const std:
         result.push_back(std::move(warning));
 }
 
+// The print heights at which one temperature warning holds: an object and a support layer at one height are one.
+struct Heights
+{
+    std::vector<double> zs;
+
+    void add(const Layer &layer) { zs.push_back(layer.print_z); }
+    // Their number and the lowest.
+    std::pair<size_t, double> counted()
+    {
+        std::sort(zs.begin(), zs.end());
+        zs.erase(std::unique(zs.begin(), zs.end(), [](const double a, const double b) { return b - a < EPSILON; }),
+                 zs.end());
+        return {zs.size(), zs.empty() ? 0. : zs.front()};
+    }
+};
+
+// The object and support layers which may have offsets: all but the first of each kind.
+std::vector<const Layer *> offset_layers(const PrintObject &object)
+{
+    std::vector<const Layer *> result;
+    for (const Layer *layer : object.layers())
+        if (layer->id() != 0)
+            result.push_back(layer);
+    for (const SupportLayer *layer : object.support_layers())
+        if (layer->id() != 0)
+            result.push_back(layer);
+    return result;
+}
+
+bool contains(const std::vector<std::string> &keys, const std::string &key)
+{
+    return std::find(keys.begin(), keys.end(), key) != keys.end();
+}
+
+bool sets_temperature(const std::vector<std::string> &keys)
+{
+    return std::any_of(keys.begin(), keys.end(),
+        [](const std::string &key) { return key.find("temperature") != std::string::npos; });
+}
+
+// Whether an offset which the object or the height range of this layer sets is not used, as offsets are off.
+bool sets_an_unused_offset(const Layer &layer, const std::vector<std::string> &object_keys)
+{
+    const TemperatureSettings settings{TemperatureSettings::from_config(layer.object_config())};
+    if (settings.enabled)
+        return false;
+    const std::vector<std::string> &range_keys{layer.range_keys()};
+    // A height range which switches the offsets itself asks nothing of those of the object.
+    const bool of_object{!contains(range_keys, "enable_temperature_offsets")};
+    for (size_t i = 0; i < settings.offsets.size(); ++i) {
+        const std::string key{TemperatureSettings::offset_keys[i]};
+        if (settings.offsets[i] != 0 && (contains(range_keys, key) || (of_object && contains(object_keys, key))))
+            return true;
+    }
+    return false;
+}
+
+// Temperature offsets which a setting asks for and which are not sent, or not as expected (design 7.7).
+void add_temperature_warnings(std::vector<std::string> &result, const Print &print)
+{
+    const PrintConfig &config{print.config()};
+    const bool autoemit{config.autoemit_temperature_commands.value};
+    const bool no_waiting_command{config.gcode_flavor.value == gcfMakerWare || config.gcode_flavor.value == gcfSailfish};
+    const auto heights_text = [](const double z) { return Slic3r::format("%1$.2f", z); };
+
+    for (const PrintObject *object : print.objects()) {
+        const std::vector<std::string> object_keys{object->model_object()->config.keys()};
+        std::vector<unsigned int> extruders{
+            FullSpectrum::expand_virtual_extruders_0based(object->object_extruders(), print.virtual_extruders())};
+        if (object->has_support_material())
+            for (const int extruder : {object->config().support_material_extruder.value,
+                                       object->config().support_material_interface_extruder.value})
+                if (extruder > 0)
+                    extruders.push_back(extruder - 1);
+        sort_remove_duplicates(extruders);
+
+        Heights unused, not_emitted, not_waited;
+        std::map<unsigned int, Heights> uncontrolled;
+        // The layers of each height range which sets a temperature setting and has offsets on, and whether an
+        // offset acts on one of them.
+        std::map<const PrintObjectConfig *, std::pair<Heights, bool>> ranges;
+        for (const Layer *layer : offset_layers(*object)) {
+            const TemperatureSettings settings{TemperatureSettings::from_config(layer->object_config())};
+            if (sets_an_unused_offset(*layer, object_keys))
+                unused.add(*layer);
+            if (!settings.enabled || !settings.any_offset())
+                continue;
+            if (!autoemit) {
+                not_emitted.add(*layer);
+                continue;
+            }
+            if (settings.wait && no_waiting_command)
+                not_waited.add(*layer);
+            for (const unsigned int extruder : extruders)
+                if (config.temperature.get_at(extruder) == 0)
+                    uncontrolled[extruder].add(*layer);
+        }
+
+        const auto look_at_range = [&ranges, object](const Layer &layer, const bool topmost) {
+            if (!sets_temperature(layer.range_keys()))
+                return;
+            const TemperatureSettings settings{TemperatureSettings::from_config(layer.object_config())};
+            if (!settings.enabled || !settings.any_offset())
+                return;
+            auto &[heights, acts] = ranges[&layer.object_config()];
+            heights.add(layer);
+            acts = acts || (layer.id() != 0 &&
+                !(topmost && settings.layers == TemperatureOffsetLayers::SkipTopmost));
+        };
+        for (const Layer *layer : object->layers())
+            // The levels below the top of a layer with external perimeter sub-layers are not left out.
+            look_at_range(*layer, layer == object->layers().back() && layer->external_resolution() <= 1);
+        for (const SupportLayer *layer : object->support_layers())
+            look_at_range(*layer, false);
+
+        if (const auto [layers, first]{unused.counted()}; layers > 0)
+            add(result, *object, Slic3r::format(_u8L("Temperature offsets: the offsets set for the object or a height "
+                                                     "range have no effect on %1% layer(s), first at height %2% mm, "
+                                                     "until 'Enable temperature offsets' is on there."),
+                                                layers, heights_text(first)));
+        if (const auto [layers, first]{not_emitted.counted()}; layers > 0)
+            add(result, *object, Slic3r::format(_u8L("Temperature offsets: no offset is sent on %1% layer(s), first at "
+                                                     "height %2% mm, as 'Emit temperature commands automatically' is "
+                                                     "off."),
+                                                layers, heights_text(first)));
+        for (auto &[extruder, heights] : uncontrolled) {
+            const auto [layers, first]{heights.counted()};
+            add(result, *object, Slic3r::format(_u8L("Temperature offsets: extruder %1% gets no offset on %2% layer(s), "
+                                                     "first at height %3% mm, as its temperature for other layers is 0."),
+                                                extruder + 1, layers, heights_text(first)));
+        }
+        if (const auto [layers, first]{not_waited.counted()}; layers > 0)
+            add(result, *object, Slic3r::format(_u8L("'Wait for temperature on region change': this G-code flavor has no "
+                                                     "command which waits, so a temperature offset which is to be waited "
+                                                     "for is not sent on %1% layer(s), first at height %2% mm. Switch the "
+                                                     "wait off."),
+                                                layers, heights_text(first)));
+        for (auto &[entry, range] : ranges) {
+            if (range.second)
+                continue;
+            const auto [layers, first]{range.first.counted()};
+            add(result, *object, Slic3r::format(_u8L("Temperature offsets: those of a height range act on no layer, as it "
+                                                     "holds only the first layer or a layer which 'Skip topmost' leaves "
+                                                     "out (%1% layer(s), first at height %2% mm)."),
+                                                layers, heights_text(first)));
+        }
+    }
+
+    // Objects printed together share the nozzle of each layer.
+    if (config.complete_objects.value || !autoemit || print.objects().size() < 2)
+        return;
+    struct Placed
+    {
+        double              z;
+        std::array<int, 13> offsets;
+        const PrintObject  *object;
+    };
+    std::vector<Placed> placed;
+    for (const PrintObject *object : print.objects())
+        for (const Layer *layer : offset_layers(*object))
+            placed.push_back({layer->print_z,
+                TemperatureSettings::from_config(layer->object_config()).acting_offsets(), object});
+    std::sort(placed.begin(), placed.end(), [](const Placed &a, const Placed &b) { return a.z < b.z; });
+
+    std::map<const PrintObject *, Heights> mixed;
+    for (auto begin = placed.begin(); begin != placed.end();) {
+        const auto end = std::find_if(begin, placed.end(),
+            [z = begin->z](const Placed &other) { return other.z - z >= EPSILON; });
+        for (auto one = begin; one != end; ++one)
+            if (std::any_of(begin, end, [&one](const Placed &other) {
+                    return other.object != one->object && other.offsets != one->offsets;
+                }))
+                mixed[one->object].zs.push_back(one->z);
+        begin = end;
+    }
+    for (const PrintObject *object : print.objects()) {
+        const auto found{mixed.find(object)};
+        if (found == mixed.end())
+            continue;
+        // Named are the objects which set a temperature setting of their own.
+        const std::vector<const Layer *> layers{offset_layers(*object)};
+        if (!sets_temperature(object->model_object()->config.keys()) &&
+            std::none_of(layers.begin(), layers.end(),
+                [](const Layer *layer) { return sets_temperature(layer->range_keys()); }))
+            continue;
+        const auto [count, first]{found->second.counted()};
+        add(result, *object, Slic3r::format(_u8L("Temperature offsets: an object printed with this one has other "
+                                                 "offsets at the same height, so the nozzle changes temperature between "
+                                                 "them on %1% layer(s), first at height %2% mm. With 'Wait for "
+                                                 "temperature on region change' the head stands still each time."),
+                                            count, heights_text(first)));
+    }
+}
+
 } // namespace
 
 std::vector<std::string> settings_warnings(const Print &print,
@@ -165,6 +362,7 @@ std::vector<std::string> settings_warnings(const Print &print,
                                                      "'Seam position' is not 'Rotating'."),
                                                 layers, Slic3r::format("%1$.2f", first)));
     }
+    add_temperature_warnings(result, print);
     return result;
 }
 

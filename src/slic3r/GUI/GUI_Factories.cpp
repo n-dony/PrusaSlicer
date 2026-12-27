@@ -177,6 +177,8 @@ std::map<std::string, std::string> SettingsFactory::CATEGORY_ICON =
     { L("Fuzzy Skin")           , "fuzzy_skin"  },
     { L("Support material")     , "support"     },
     { L("Speed")                , "time"        },
+    { L("Temperature")          , "cog"         },
+    { L("Temperature offsets")  , "cog"         },
     { L("Extruders")            , "funnel"      },
     { L("Extrusion Width")      , "funnel"      },
     { L("Wipe options")         , "funnel"      },

@@ -74,6 +74,9 @@ struct Report
     // Layers and first z of each reason.
     std::map<Reason, std::pair<std::size_t, double>> normal;
     std::size_t routed_layers{};
+    // Of them: those on which the temperature of a perimeter role is to be waited for, which happens only before
+    // the route starts.
+    std::size_t temperature_wait_layers{};
     // Half height: layers with inner perimeters which are in no path, printed as lines of their own (STEP-41,
     // STEP-47), and the first z of them.
     std::size_t separate_layers{};

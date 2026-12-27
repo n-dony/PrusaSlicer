@@ -207,6 +207,8 @@ set(SLIC3R_SOURCES
     GCode/SeamRotating.hpp
     GCode/SettingsWarnings.cpp
     GCode/SettingsWarnings.hpp
+    GCode/TemperatureSettings.cpp
+    GCode/TemperatureSettings.hpp
     GCode/SeamOffset.cpp
     GCode/SeamOffset.hpp
     GCode/SeamOffsetPlan.cpp

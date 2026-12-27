@@ -2,7 +2,6 @@
 
 #include <algorithm>
 #include <cmath>
-#include <functional>
 #include <utility>
 
 #include "libslic3r/GCode/RouteChoice.hpp"
@@ -397,11 +396,11 @@ std::string warning_text(const std::string &object_name, const Report &report, c
         lines += "\n" + Slic3r::format(_u8L("Pressure equalizer is on: the speed is no longer steady inside the "
                                             "route on %1% layer(s)."),
                             report.routed_layers);
-    if (settings.temperature_wait && report.routed_layers > 0)
+    if (report.temperature_wait_layers > 0)
         lines += "\n" + Slic3r::format(_u8L("'Wait for temperature on region change' is on: a route waits before it starts, "
                                             "but not where it changes perimeter, as the head would stand on the wall "
                                             "(%1% layer(s))."),
-                            report.routed_layers);
+                            report.temperature_wait_layers);
     // How much is routed is no reason to warn by itself.
     if (close.empty() && lines.empty())
         return {};
@@ -422,13 +421,6 @@ std::vector<std::string> route_warnings(const Print &print, const Planner &plann
     const bool pressure_equalizer{config.max_volumetric_extrusion_rate_slope_positive.value > 0 ||
         config.max_volumetric_extrusion_rate_slope_negative.value > 0};
 
-    const std::vector<int> offsets{config.external_perimeter_temperature_offset.value,
-        config.first_internal_perimeter_temperature_offset.value,
-        config.second_internal_perimeter_temperature_offset.value};
-    const bool temperature_wait{config.temperature_wait_for_region_change.value &&
-        config.enable_temperature_offsets.value && config.autoemit_temperature_commands.value &&
-        std::adjacent_find(offsets.begin(), offsets.end(), std::not_equal_to<>{}) != offsets.end()};
-
     std::vector<std::string> result;
     for (const PrintObject *object : print.objects()) {
         if (!any_route(*object))
@@ -436,8 +428,7 @@ std::vector<std::string> route_warnings(const Print &print, const Planner &plann
         const auto add = [&](const ContinuousRoute route, const Report &report, const bool name_route) {
             std::string text{warning_text(object->model_object()->name, report,
                 {route, object->config().internal_seam_offset_holes.value, pressure_equalizer,
-                    config.spiral_vase.value, Planner::unjoined_lines, name_route,
-                    temperature_wait})};
+                    config.spiral_vase.value, Planner::unjoined_lines, name_route})};
             if (!text.empty())
                 result.push_back(std::move(text));
         };

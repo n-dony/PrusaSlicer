@@ -136,6 +136,15 @@ namespace Slic3r {
         return ok;
     }
 
+    // The temperature of a nozzle without offset. First layer temperature should be used when on the first layer
+    // (obviously) and when "other layers" is set to zero (which means it should not be used).
+    static int base_temperature(const FullPrintConfig &config, const unsigned int extruder_id, const bool first_layer)
+    {
+        return first_layer || config.temperature.get_at(extruder_id) == 0
+            ? config.first_layer_temperature.get_at(extruder_id)
+            : config.temperature.get_at(extruder_id);
+    }
+
     std::string OozePrevention::pre_toolchange(GCodeGenerator &gcodegen)
     {
         std::string gcode;
@@ -171,12 +180,8 @@ namespace Slic3r {
 
     int OozePrevention::_get_temp(const GCodeGenerator &gcodegen) const
     {
-        // First layer temperature should be used when on the first layer (obviously) and when
-        // "other layers" is set to zero (which means it should not be used).
-        return (gcodegen.layer() == nullptr || gcodegen.layer()->id() == 0
-             || gcodegen.config().temperature.get_at(gcodegen.writer().extruder()->id()) == 0)
-            ? gcodegen.config().first_layer_temperature.get_at(gcodegen.writer().extruder()->id())
-            : gcodegen.config().temperature.get_at(gcodegen.writer().extruder()->id());
+        return base_temperature(gcodegen.config(), gcodegen.writer().extruder()->id(),
+                                gcodegen.layer() == nullptr || gcodegen.layer()->id() == 0);
     }
 
     const std::vector<std::string> ColorPrintColors::Colors = { "#C0392B", "#E67E22", "#F1C40F", "#27AE60", "#1ABC9C", "#2980B9", "#9B59B6" };
@@ -185,7 +190,7 @@ namespace Slic3r {
 
 int GCodeGenerator::RegionTemperatureManager::get_temperature_offset(
     ExtrusionRole role,
-    const PrintConfig& config,
+    const PrintObjectConfig& config,
     int layer_index,
     bool is_topmost_layer) const
 {
@@ -1411,6 +1416,7 @@ void GCodeGenerator::_do_export(Print& print, GCodeOutputStream &file, Thumbnail
 
     // Enable ooze prevention if configured so.
     DoExport::init_ooze_prevention(print, m_ooze_prevention);
+    m_temperature_settings_differ = GCode::temperature_settings_differ(print);
 
     const std::string start_gcode = this->_process_start_gcode(print, initial_extruder_id);
 
@@ -2262,13 +2268,16 @@ void GCodeGenerator::_print_first_layer_extruder_temperatures(GCodeOutputStream 
         if (autoemit && temp_by_gcode >= 0 && temp_by_gcode < 1000)
             temp = temp_by_gcode;
         m_writer.set_temperature(temp, wait, first_printing_extruder_id);
+        m_temperature_manager.nozzles.erase(this->nozzle_of(first_printing_extruder_id));
     } else {
         // Custom G-code does not set the extruder temperature. Do it now.
         if (print.config().single_extruder_multi_material.value) {
             // Set temperature of the first printing extruder only.
             int temp = print.config().first_layer_temperature.get_at(first_printing_extruder_id);
-            if (temp > 0)
+            if (temp > 0) {
                 file.write(m_writer.set_temperature(temp, wait, first_printing_extruder_id));
+                m_temperature_manager.nozzles.erase(this->nozzle_of(first_printing_extruder_id));
+            }
         } else {
             // Set temperatures of all the printing extruders.
             for (unsigned int tool_id : print.extruders()) {
@@ -2281,8 +2290,10 @@ void GCodeGenerator::_print_first_layer_extruder_temperatures(GCodeOutputStream 
                         temp = print.config().idle_temperature.get_at(tool_id);
                 }
 
-                if (temp > 0)
+                if (temp > 0) {
                     file.write(m_writer.set_temperature(temp, wait, tool_id));
+                    m_temperature_manager.nozzles.erase(this->nozzle_of(tool_id));
+                }
             }
         }
     }
@@ -2822,8 +2833,10 @@ std::string GCodeGenerator::second_layer_transition(const Print &print, unsigned
                 continue;
         }
         int temperature = print.config().temperature.get_at(extruder.id());
-        if (temperature > 0 && (temperature != print.config().first_layer_temperature.get_at(extruder.id())))
+        if (temperature > 0 && (temperature != print.config().first_layer_temperature.get_at(extruder.id()))) {
             gcode += m_writer.set_temperature(temperature, false, extruder.id());
+            m_temperature_manager.nozzles.erase(this->nozzle_of(extruder.id()));
+        }
     }
     // The nozzle of the current extruder is now at its steady-state temperature (either because
     // the command above was just emitted, or because it already equalled first_layer_temperature).
@@ -2927,7 +2940,7 @@ LayerResult GCodeGenerator::process_sub_level(
     // above the nominal level Z.
     const double print_z = std::max(level_z + m_config.z_offset.value, double(m_last_layer_z));
 
-    m_config.apply(object_layer->object()->config(), true);
+    m_config.apply(object_layer->object_config(), true);
     m_is_topmost_object_layer = false;
     m_enable_loop_clipping = true;
 
@@ -2994,6 +3007,8 @@ LayerResult GCodeGenerator::process_sub_level(
     m_last_layer_z = static_cast<float>(print_z);
     m_max_layer_z  = std::max(m_max_layer_z, m_last_layer_z);
     m_last_height = height;
+
+    gcode += this->return_temperatures(layers);
 
     // The before_layer_gcode and the custom G-code of the print_z are emitted by the first level only.
     const bool first_level = ! m_sub_levels_emitted;
@@ -3103,6 +3118,8 @@ LayerResult GCodeGenerator::process_sub_level(
                 continue;
             const ObjectLayerToPrint &layer_to_print = layers[instance.object_layer_to_print_id];
             this->initialize_instance(instance, layer_to_print, i == 0);
+            // No level below the top is the topmost layer of the object.
+            m_is_topmost_object_layer = false;
             m_object_layer_over_raft = layer_to_print.object_layer->id() > 0 &&
                 instance.print_object.slicing_parameters().raft_layers() == layer_to_print.object_layer->id();
             for (const SubPassExtrusions &sub_pass : sub_passes)
@@ -3184,7 +3201,7 @@ LayerResult GCodeGenerator::process_layer(
     const std::vector<InstanceToPrint> instances_to_print{sort_print_object_instances(layers, ordering, single_object_instance_idx)};
 
     // Initialize config with the 1st object to be printed at this layer.
-    m_config.apply(layer.object()->config(), true);
+    m_config.apply(layer.object_config(), true);
     // Same object/layer this config-apply already uses: is object_layer the last (topmost) layer
     // of its PrintObject? Feeds the temperature-offset system's "skip topmost layer" option.
     m_is_topmost_object_layer = (object_layer != nullptr) && !object_layer->object()->layers().empty()
@@ -3250,6 +3267,8 @@ LayerResult GCodeGenerator::process_layer(
     m_last_layer_z = static_cast<float>(print_z);
     m_max_layer_z  = std::max(m_max_layer_z, m_last_layer_z);
     m_last_height = height;
+
+    gcode += this->return_temperatures(layers);
 
     // Set new layer - this will change Z and force a retraction if retract_layer_change is enabled.
     if (!first_layer && !levels_emitted && ! print.config().before_layer_gcode.value.empty()) {
@@ -3461,7 +3480,12 @@ LayerResult GCodeGenerator::process_layer(
             if (!support_extrusions.empty()) {
                 m_layer = layer_to_print.support_layer;
                 m_object_layer_over_raft = false;
+                // A support layer has the height range of its own middle, which may not be that of the object
+                // layer printed with it.
+                m_config.apply(m_layer->object_config(), true);
                 gcode += this->extrude_support(support_extrusions);
+                if (layer_to_print.object_layer)
+                    m_config.apply(layer_to_print.object_layer->object_config(), true);
             }
 
             gcode += this->extrude_slices(
@@ -3525,8 +3549,13 @@ void GCodeGenerator::initialize_instance(
     const PrintObject &print_object = print_instance.print_object;
     const Print       &print        = *print_object.print();
 
-    m_config.apply(print_object.config(), true);
     m_layer = layer_to_print.layer();
+    m_config.apply(m_layer->object_config(), true);
+    // The topmost layer is left out object by object where the settings differ. Where they are the same all over
+    // the print, the first object of a layer decides for all, as before.
+    if (m_temperature_settings_differ)
+        m_is_topmost_object_layer = layer_to_print.object_layer != nullptr &&
+            layer_to_print.object_layer == print_object.layers().back();
     const Point &offset = print_object.instances()[print_instance.instance_id].shift;
     GCode::PrintObjectInstance next_instance = {&print_object, int(print_instance.instance_id)};
 
@@ -4364,28 +4393,14 @@ std::string GCodeGenerator::_extrude(
     ExtrusionAttributes line_attributes{path_attr};
     line_attributes.mm3_per_mm = line_mm3_per_mm;
 
-    if (m_config.enable_temperature_offsets && m_config.autoemit_temperature_commands && m_writer.extruder() && m_layer != nullptr && m_layer->id() != 0) {
-        const int offset = m_temperature_manager.get_temperature_offset(
-            emit_modifiers.route ? emit_modifiers.route->temperature_role : path_attr.role,
-            m_config, m_layer_index, m_is_topmost_object_layer);
-        // m_layer->id() != 0 ensures we skip the first layer of every object (including
-        // objects printed sequentially after the first), not just the global first layer.
-        // m_layer_index is a monotonic counter that is never reset between objects.
-        const int base_temp   = m_config.temperature.get_at(m_writer.extruder()->id());
-        // base_temp == 0 means temperature control is disabled for this extruder.
-        // Do not emit a spurious M104/M109 in that case.
-        if (base_temp > 0) {
-            const int target_temp = std::max(0, base_temp + offset);
-            if (m_temperature_manager.needs_temperature_change(target_temp, m_config.temperature_change_threshold.value)) {
-                // Inside a route nothing waits: the head would stand on the wall.
-                const bool wait = m_config.temperature_wait_for_region_change && (!emit_modifiers.route || emit_modifiers.route_start);
-                const std::string temp_gcode = m_writer.set_temperature(static_cast<unsigned int>(target_temp), wait);
-                if (!temp_gcode.empty()) {
-                    gcode += temp_gcode;
-                    m_temperature_manager.note_temperature_set(target_temp);
-                }
-            }
-        }
+    if (m_config.autoemit_temperature_commands && m_writer.extruder() && m_layer != nullptr) {
+        const ExtrusionRole role{emit_modifiers.route ? emit_modifiers.route->temperature_role : path_attr.role};
+        // The first layer of every object keeps its own temperature (also of objects printed one after the
+        // other). Its settings are still those of the extrusion before the next one.
+        if (m_layer->id() != 0)
+            gcode += this->set_region_temperature(role, !emit_modifiers.route || emit_modifiers.route_start);
+        else
+            m_temperature_manager.settings_before = GCode::TemperatureSettings::from_config(m_config);
     }
 
     if (lowered_start) {
@@ -4854,6 +4869,88 @@ std::string GCodeGenerator::retract_and_wipe(bool toolchange, bool reset_e)
     return gcode;
 }
 
+std::string GCodeGenerator::set_region_temperature(const ExtrusionRole role, const bool may_wait)
+{
+    using Nozzle = RegionTemperatureManager::Nozzle;
+    const GCode::TemperatureSettings settings{GCode::TemperatureSettings::from_config(m_config)};
+    // Where the settings in force are not those of the extrusion before, the exact temperature is sent, however
+    // small the difference.
+    const bool changed{m_temperature_manager.settings_before && *m_temperature_manager.settings_before != settings};
+    m_temperature_manager.settings_before = settings;
+
+    const unsigned int extruder_id{m_writer.extruder()->id()};
+    const int base{m_config.temperature.get_at(extruder_id)};
+    // base == 0 means temperature control is disabled for this extruder.
+    // Do not emit a spurious M104/M109 in that case.
+    if (base <= 0)
+        return {};
+    Nozzle &nozzle{m_temperature_manager.nozzles[this->nozzle_of(extruder_id)]};
+
+    if (settings.enabled) {
+        // m_layer_index is a monotonic counter that is never reset between objects.
+        const int target{std::max(0, base + m_temperature_manager.get_temperature_offset(
+            role, m_config, m_layer_index, m_is_topmost_object_layer))};
+        if (m_temperature_manager.needs_temperature_change(target, changed ? 0. : settings.threshold)) {
+            const std::string gcode{m_writer.set_temperature(target, settings.wait && may_wait)};
+            if (!gcode.empty()) {
+                m_temperature_manager.note_temperature_set(target);
+                nozzle = target != base ? Nozzle{Nozzle::State::Away, settings.wait} : Nozzle{};
+                return gcode;
+            }
+        }
+        if (nozzle.state == Nozzle::State::Returned)
+            nozzle = {};
+        return {};
+    }
+
+    // Offsets off: nothing but the return of a nozzle which was left at one, waited for as the settings which
+    // sent it there do.
+    if (nozzle.state == Nozzle::State::Clear || (nozzle.state == Nozzle::State::Returned && !may_wait))
+        return {};
+    std::string gcode;
+    if (nozzle.state == Nozzle::State::Returned || (nozzle.wait && may_wait))
+        gcode = m_writer.set_temperature(base, true);
+    // Not every firmware has a command which waits. A base which was sent early needs no second command there.
+    if (gcode.empty() && nozzle.state == Nozzle::State::Away)
+        gcode = m_writer.set_temperature(base, false);
+    m_temperature_manager.note_temperature_set(base);
+    nozzle = {};
+    return gcode;
+}
+
+std::string GCodeGenerator::return_temperatures(const ObjectsLayerToPrint &layers)
+{
+    using Nozzle = RegionTemperatureManager::Nozzle;
+    if (!m_config.autoemit_temperature_commands || m_writer.extruder() == nullptr ||
+        std::any_of(layers.begin(), layers.end(), [](const ObjectLayerToPrint &layer) {
+            return (layer.object_layer && layer.object_layer->object_config().enable_temperature_offsets) ||
+                (layer.support_layer && layer.support_layer->object_config().enable_temperature_offsets);
+        }))
+        return {};
+
+    std::string gcode;
+    const unsigned int current{m_writer.extruder()->id()};
+    // The first layer of an object, or of its raft. Its number does not tell: the support layers are numbered from
+    // the lowest one which there is.
+    const bool first_layer{std::all_of(layers.begin(), layers.end(), [](const ObjectLayerToPrint &layer_to_print) {
+        const Layer *layer{layer_to_print.layer()};
+        return layer == nullptr ||
+            layer->print_z < layer->object()->slicing_parameters().first_print_layer_height + EPSILON;
+    })};
+    for (auto &[id, nozzle] : m_temperature_manager.nozzles) {
+        if (nozzle.state != Nozzle::State::Away)
+            continue;
+        // A single nozzle takes the temperature of the filament which is in it.
+        const unsigned int extruder_id{m_config.single_extruder_multi_material ? current : id};
+        const int base{base_temperature(m_config, extruder_id, first_layer)};
+        gcode += m_writer.set_temperature(base, false, extruder_id);
+        if (id == this->nozzle_of(current))
+            m_temperature_manager.note_temperature_set(base);
+        nozzle.state = nozzle.wait && !first_layer ? Nozzle::State::Returned : Nozzle::State::Clear;
+    }
+    return gcode;
+}
+
 std::string GCodeGenerator::set_extruder(unsigned int extruder_id, double print_z)
 {
     if (!m_writer.need_toolchange(extruder_id))
@@ -4914,7 +5011,10 @@ std::string GCodeGenerator::set_extruder(unsigned int extruder_id, double print_
 
     // If ooze prevention is enabled, set current extruder to the standby temperature.
     if (m_ooze_prevention.enable && m_writer.extruder() != nullptr)
-        gcode += m_ooze_prevention.pre_toolchange(*this);
+        if (const std::string standby{m_ooze_prevention.pre_toolchange(*this)}; !standby.empty()) {
+            gcode += standby;
+            m_temperature_manager.nozzles.erase(this->nozzle_of(m_writer.extruder()->id()));
+        }
 
     const std::string& toolchange_gcode = m_config.toolchange_gcode.value;
     std::string toolchange_gcode_parsed;
@@ -4970,6 +5070,10 @@ std::string GCodeGenerator::set_extruder(unsigned int extruder_id, double print_
         // We know exactly what the nozzle was just set to, so the offset system can compare
         // against it instead of unconditionally re-emitting on the next extrusion.
         m_temperature_manager.note_temperature_set(temp);
+        // The nozzle left the offset without waiting: where one was asked for, it is still due.
+        auto &nozzle{m_temperature_manager.nozzles[this->nozzle_of(extruder_id)]};
+        nozzle.state = nozzle.state != RegionTemperatureManager::Nozzle::State::Clear && nozzle.wait ?
+            RegionTemperatureManager::Nozzle::State::Returned : RegionTemperatureManager::Nozzle::State::Clear;
     }
 
     this->placeholder_parser().set("current_extruder", extruder_id);
@@ -4990,7 +5094,10 @@ std::string GCodeGenerator::set_extruder(unsigned int extruder_id, double print_
     }
     // Set the new extruder to the operating temperature.
     if (m_ooze_prevention.enable) {
-        gcode += m_ooze_prevention.post_toolchange(*this);
+        if (const std::string operating{m_ooze_prevention.post_toolchange(*this)}; !operating.empty()) {
+            gcode += operating;
+            m_temperature_manager.nozzles.erase(this->nozzle_of(extruder_id));
+        }
         // Ooze prevention just commanded a standby/operating temperature of its own.
         m_temperature_manager.invalidate();
     }
