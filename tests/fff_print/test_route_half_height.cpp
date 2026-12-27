@@ -598,7 +598,7 @@ TEST_CASE("A Half height path writes its half beads as elements of half the heig
                 CHECK(z <= LayerHeight + 1e-6);
                 if (i == 0)
                     continue;
-                CHECK(element.path[i].e_fraction <= float(1.001 * (1. + JointReserve)));
+                CHECK(element.path[i].e_fraction <= float(1.001 * (1. + JointLastStepReserve)));
                 CHECK(element.path[i].e_fraction >= float(MinFlowFraction));
             }
         }
@@ -822,7 +822,7 @@ TEST_CASE("A Half height path of a thin wall prints both externals at full heigh
             double volume{0.};
             for (const GCode::SmoothPathElement &element : path)
                 for (std::size_t i = 1; i < element.path.size(); ++i) {
-                    CHECK(element.path[i].e_fraction <= float(1.001 * (1. + JointReserve)));
+                    CHECK(element.path[i].e_fraction <= float(1.001 * (1. + JointLastStepReserve)));
                     volume += unscaled((element.path[i].point - element.path[i - 1].point).cast<double>().norm()) *
                         element.path_attributes.mm3_per_mm * element.path[i].e_fraction;
                 }

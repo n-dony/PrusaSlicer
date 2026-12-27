@@ -2744,3 +2744,28 @@ TEST_CASE("Routes G-code: each link of the hole's join is as wide and high as th
     CHECK(on_hole > 10);
     CHECK(on_internal > 10);
 }
+
+TEST_CASE("Routes G-code: no move of a route passes the volumetric limit, the extra plastic included", "[Routes][Gcode]")
+{
+    constexpr double Limit{3.2}; // mm3/s, which the walls of the second cylinder reach
+    for (const std::string &route : all_routes) {
+        INFO(route);
+        // Fast enough for the limit to set the speed of half beads too.
+        const Items items{with(distinct, {{"max_volumetric_speed", "3.2"}, {"continuous_route", route},
+            {"external_perimeter_speed", "100"}, {"perimeter_speed", "100"}, {"first_internal_perimeter_speed", "100"},
+            {"second_internal_perimeter_speed", "100"}})};
+        const auto sliced{slice(config_with(items), 15.)};
+        const double filament{sliced->config.opt<ConfigOptionFloats>("filament_diameter")->get_at(0)};
+        std::size_t at_the_limit{0};
+        for (const Move &move : extrusions_of(sliced->gcode)) {
+            const double length{(move.to - move.from).norm()};
+            // Shorter moves say too little: E has five decimals.
+            if (move.layer < 1 || length < 0.5)
+                continue;
+            const double flow{move.e * PI * filament * filament / 4. / length * move.f / 60.};
+            CHECK(flow <= 1.005 * Limit);
+            at_the_limit += flow > 0.98 * Limit;
+        }
+        CHECK(at_the_limit > 0);
+    }
+}

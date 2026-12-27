@@ -3677,8 +3677,10 @@ void PrintConfigDef::init_fff_params()
     def->label = L("Continuous route: link length");
     def->category = L("Layers and Perimeters");
     def->tooltip = L("Length over which the path moves from one perimeter to the next. Short links make tighter bends, "
-                     "which are printed slower; the rest of the route keeps its speed. At least 1 mm. A wall without "
-                     "room for its links is printed normally. In a height range, add it there to change it.");
+                     "which are printed slower; the rest of the route keeps its speed. At least 1 mm. From 3 mm on, "
+                     "One crossing and both Half heights correct the flow beside their joints; with shorter links that "
+                     "correction is off, and small gaps and bulges stay there. A wall without room for its links is "
+                     "printed normally. In a height range, add it there to change it.");
     def->sidetext = L("mm");
     def->min = 1;
     def->mode = comAdvanced;

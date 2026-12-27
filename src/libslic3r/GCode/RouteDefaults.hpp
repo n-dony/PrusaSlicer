@@ -19,22 +19,43 @@ constexpr double DefaultOverlapPercent = 75.;
 constexpr double DefaultRampLength = 3.;
 // STEP-38, mm: the shortest ramp of a Half height that is accepted.
 constexpr double MinRampLength = 1.;
-// The flow at joints (audit 2026-12-27-044). Where the plastic lands a little ahead of the nozzle, or a bead is a little
-// narrow, a hairline gap stays beside a link and behind a ramp, and the surplus bulges out of the far face, though the
-// total is right. Chosen with bead models on straight walls, not printed yet. It acts on what lies beside a laid bead:
-// the parallel links, the links onto and off the external of a Half height, the end beads, the ramp and its fade.
-// Not on links which cross.
-// Such a link moves sideways later than its plastic changes over, at its middle by this many line spacings of path ...
+// The flow at joints (audits 2026-12-27-044 and -047). Where the plastic lands a little ahead of the nozzle, or a bead is
+// a little narrow, a hairline gap stays beside a link and behind a ramp, and the surplus bulges out of the far face,
+// though the total is right. Chosen with bead models on straight walls, not printed yet. It acts on what lies beside a
+// laid bead: the parallel links, the links onto and off the external of a Half height, the end beads, the ramp and its
+// fade. Not on links which cross.
+// Such a link moves sideways later than its plastic changes over, at its middle by this many line spacings of path: the
+// link onto the external, the step off it and the end bead ...
 constexpr double JointPlaceLag{0.5};
+// ... the parallel links between internals, and the one link onto the external of a hole, of which more would open a
+// gap on wide lines ...
+constexpr double JointParallelLag{0.4};
+constexpr double JointHoleLag{0.25};
 // ... but at most by this share of the link, so that its place still moves forwards.
 constexpr double JointMaxPlaceLag{0.2};
 // The fade over the ramp of a Half height ends this many spacings of the external past the end of the ramp.
 constexpr double JointFadeLag{0.8};
 // Extra plastic, as a share: on these links, the end beads, the ramp, its fade and where the ramp's lap passes over the
-// low link.
+// low link ...
 constexpr double JointReserve{0.02};
+// ... on the flat of the external just behind a ramp shorter than JointShortRamp mm, over MinRampBlock ...
+constexpr double JointBehindRampReserve{0.02};
+constexpr double JointShortRamp{3.};
+// ... and on the upper half which passes over the start bead, with a short or steep link: one whose length times
+// DefaultSigmoidSteepness / steepness is below JointShortTransition mm. Elsewhere the lines are full without the two,
+// and walls with many small routes would pass a normal print by more than 0.5 % of a layer.
+constexpr double JointOverStartReserve{0.02};
+constexpr double JointShortTransition{4.5};
+// Where the path ends on the line onto which it steps off the external (a wall of two lines, Half height + half loops),
+// nothing comes back beside that step but the end bead, and the line stays thinner there: the step off lags by less and
+// the end bead by more. With a short or steep link the external beside all of the step has more plastic too, and in a
+// wall of two lines the step off itself has.
+constexpr double JointLastStepLag{0.4};
+constexpr double JointLastStepBeadLag{1.};
+constexpr double JointLastStepReserve{0.05};
+constexpr double JointLastStepBehindReserve{0.03};
 // mm: a route with shorter links is built without any of this. On them it would push a face further out, or leave a
-// line less full, than without it. The three numbers at 0 build any route without it.
+// line less full, than without it. The shares and lags at 0 (JointMaxPlaceLag aside) build any route without it.
 constexpr double JointRuleMinLink{3.};
 // D4, percent: full flow at internal crossings. Awaiting owner; print P3 compares.
 constexpr double DefaultCrossingTaperPercent = 0.;

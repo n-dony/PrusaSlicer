@@ -142,7 +142,10 @@ LinkLengths link_lengths(
 // which lies as said here. Those moves, the start bead, the ramp, its fade and where its lap passes over the low link
 // have JointReserve more plastic. The fade over the ramp ends JointFadeLag spacings late, and what it has not laid where
 // the link off the external starts is laid by the first of that link (not of a late one). So ramp and fade add up to more
-// than one bead. tightest_bend is that of the path as it goes.
+// than one bead. With a short ramp the external has more plastic on the flat just behind it, and with a short or steep
+// link what the upper half passes over the start bead has more too. Where the path ends on the line onto which it steps
+// off the external, that step, the end bead and the external beside the step have numbers of their own. tightest_bend is
+// that of the path as it goes.
 // `lengths`: those of link_lengths(), the ones the plan was made from; empty: those of the loops.
 // STEP-46, Half height: a step with a slide is that far from the step beside it which is nearer the external. A
 // loop between two steps with different slides is passed twice over the difference; the two passes share the
