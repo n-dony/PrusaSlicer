@@ -232,6 +232,8 @@ set(SLIC3R_SOURCES
     GCode/RouteTopology.hpp
     GCode/RouteGeometry.cpp
     GCode/RouteGeometry.hpp
+    GCode/RouteJoin.cpp
+    GCode/RouteJoin.hpp
     GCode/RoutePlanner.cpp
     GCode/RoutePlanner.hpp
     GCode/RouteChoice.cpp

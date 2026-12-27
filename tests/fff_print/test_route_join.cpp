@@ -1,8 +1,11 @@
 // Continuous routes: the join at the infill start.
 
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/catch_approx.hpp>
 
 #include <algorithm>
+#include <cmath>
+#include <limits>
 #include <cstddef>
 #include <functional>
 #include <map>
@@ -14,10 +17,12 @@
 #include <vector>
 
 #include "libslic3r/GCode/ExtrusionOrder.hpp"
+#include "libslic3r/GCode/RouteJoin.hpp"
 #include "libslic3r/Model.hpp"
 #include "route_fixtures.hpp"
 
 using namespace RouteTest;
+using Catch::Approx;
 namespace Order = Slic3r::GCode::ExtrusionOrder;
 
 namespace {
@@ -337,4 +342,140 @@ TEST_CASE("Routes join: the start of the infill holds in each copy", "[Routes][J
         REQUIRE(printed);
         CHECK((printed->from - in_gcode(start.at, object, copy)).norm() < 0.01);
     }
+}
+
+// ---- The choice of the wall and of the infill start ----
+
+namespace {
+
+constexpr double Spacing{0.42}, Behind{8.};
+const double AnyMove{std::numeric_limits<double>::infinity()};
+
+// A round line about the origin, its arc 0 at angle 0, turned as asked.
+LoopLine ring(const double radius, const bool clockwise = false, const Vec2d &centre = {0., 0.})
+{
+    std::vector<Vec2d> points;
+    const int sides{720};
+    for (int i = 0; i < sides; ++i) {
+        const double angle{(clockwise ? -1. : 1.) * 2. * PI * i / sides};
+        points.push_back(centre + radius * Vec2d{std::cos(angle), std::sin(angle)});
+    }
+    points.push_back(points.front());
+    const double height{0.2};
+    const ExtrusionAttributes attributes{ExtrusionRole::Perimeter,
+        ExtrusionFlow{height * Spacing, float(Spacing + height * (1. - PI / 4.)), float(height)}};
+    return make_loop_line(points, std::vector<ExtrusionAttributes>(sides, attributes));
+}
+
+// A wall of three lines: the external of radius 10 and the innermost two spacings inside it.
+JoinWall contour_wall(const double seam, const bool clockwise = false, const std::size_t index = 0)
+{
+    return {index, true, ring(10., clockwise), ring(10. - 2. * Spacing, clockwise), seam, Behind};
+}
+
+Point scaled_at(const double radius, const double angle, const Vec2d &centre = {0., 0.})
+{
+    const Vec2d at{centre + radius * Vec2d{std::cos(angle), std::sin(angle)}};
+    return Point{scale_(at.x()), scale_(at.y())};
+}
+
+double round_of(const double radius) { return 2. * PI * radius; }
+
+double wrapped(double way, const double length)
+{
+    way = std::fmod(way, length);
+    return way < 0. ? way + length : way;
+}
+
+} // namespace
+
+TEST_CASE("Routes join: the seam goes before the infill start by ramp and link", "[Routes][Join]")
+{
+    const double length{contour_wall(0.).external.arc.back()};
+    REQUIRE(length == Approx(round_of(10.)).margin(0.01));
+    for (const bool clockwise : {false, true}) {
+        INFO("clockwise " << clockwise);
+        const double angle{2.};
+        // Just inside the innermost line.
+        const Point start{scaled_at(10. - 2. * Spacing - 0.4, angle)};
+        const JoinChoice choice{choose_join({contour_wall(5., clockwise)}, {start}, AnyMove)};
+        REQUIRE(choice.join);
+        CHECK(choice.join->beside);
+        const double on_external{wrapped((clockwise ? -angle : angle) * 10., length)};
+        CHECK(choice.join->seam == Approx(wrapped(on_external - Behind, length)).margin(0.05));
+        CHECK(wrapped(5. + choice.join->moved, length) == Approx(choice.join->seam).margin(1e-6));
+        CHECK(std::abs(choice.join->moved) <= length / 2. + 1e-6);
+    }
+}
+
+TEST_CASE("Routes join: the seam moves no further than the limit", "[Routes][Join]")
+{
+    // The start asks for a seam at Behind + 3 before the external's angle of the start; S is 3 mm short of it.
+    const Point start{scaled_at(10. - 2. * Spacing - 0.4, 2.)};
+    const double wanted{20. - Behind};
+    const JoinWall wall{contour_wall(wanted - 3.)};
+    const JoinChoice inside{choose_join({wall}, {start}, 3.1)};
+    REQUIRE(inside.join);
+    CHECK(inside.join->moved == Approx(3.).margin(0.05));
+    const JoinChoice outside{choose_join({wall}, {start}, 2.9)};
+    CHECK_FALSE(outside.join);
+    CHECK(outside.needed == Approx(3.).margin(0.05));
+    CHECK(choose_join({wall}, {start}, AnyMove).join);
+    CHECK_FALSE(choose_join({wall}, {}, AnyMove).join);
+}
+
+TEST_CASE("Routes join: the way of the seam is the shorter one round the loop", "[Routes][Join]")
+{
+    const double length{contour_wall(0.).external.arc.back()};
+    // A start which asks for a seam 1 mm before the end of the loop.
+    const Point start{scaled_at(10. - 2. * Spacing - 0.4, (Behind - 1.) / 10.)};
+    const JoinChoice choice{choose_join({contour_wall(1.)}, {start}, AnyMove)};
+    REQUIRE(choice.join);
+    CHECK(choice.join->seam == Approx(length - 1.).margin(0.05));
+    CHECK(choice.join->moved == Approx(-2.).margin(0.05));
+}
+
+TEST_CASE("Routes join: a start beside a wall goes first, then the contour", "[Routes][Join]")
+{
+    const Vec2d elsewhere{30., 0.};
+    // A hole of three lines: its innermost line is the outer one of them.
+    const JoinWall hole{1, false, ring(4., true, elsewhere), ring(4. + 2. * Spacing, true, elsewhere), 0., Behind};
+    const Point beside_contour{scaled_at(10. - 2. * Spacing - 0.4, 0.5)};
+    const Point beside_hole{scaled_at(4. + 2. * Spacing + 0.4, 0.5, elsewhere)};
+    const Point far_off{scaled_at(1., 0.)};
+
+    const JoinChoice both{choose_join({contour_wall(0.), hole}, {beside_hole, beside_contour}, AnyMove)};
+    REQUIRE(both.join);
+    CHECK(both.join->wall == 0);
+    CHECK(both.join->start == 1);
+    CHECK(both.join->beside);
+
+    const JoinChoice only_hole{choose_join({contour_wall(0.), hole}, {far_off, beside_hole}, AnyMove)};
+    REQUIRE(only_hole.join);
+    CHECK(only_hole.join->wall == 1);
+    CHECK(only_hole.join->start == 1);
+    CHECK(only_hole.join->beside);
+
+    const JoinChoice none{choose_join({contour_wall(0.), hole}, {far_off}, AnyMove)};
+    REQUIRE(none.join);
+    CHECK(none.join->wall == 0);
+    CHECK_FALSE(none.join->beside);
+}
+
+TEST_CASE("Routes join: equally good starts give the same one in any order", "[Routes][Join]")
+{
+    // Two starts which ask for a move of the same length, one forwards and one backwards.
+    const double seam{20.};
+    const Point ahead{scaled_at(10. - 2. * Spacing - 0.4, (seam + Behind + 2.) / 10.)};
+    const Point behind_it{scaled_at(10. - 2. * Spacing - 0.4, (seam + Behind - 2.) / 10.)};
+    const Points first{ahead, behind_it}, second{behind_it, ahead};
+    const JoinWall a{contour_wall(seam)}, b{contour_wall(seam, false, 1)};
+    const JoinChoice one{choose_join({a, b}, first, AnyMove)}, other{choose_join({b, a}, second, AnyMove)};
+    REQUIRE(one.join);
+    REQUIRE(other.join);
+    CHECK(std::abs(one.join->moved) == Approx(2.).margin(0.05));
+    CHECK(one.join->wall == 0);
+    CHECK(other.join->wall == 0);
+    CHECK(first[one.join->start] == second[other.join->start]);
+    CHECK(one.join->seam == Approx(other.join->seam).margin(1e-6));
 }

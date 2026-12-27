@@ -57,6 +57,9 @@ constexpr double JointLastStepBehindReserve{0.03};
 // mm: a route with shorter links is built without any of this. On them it would push a face further out, or leave a
 // line less full, than without it. The shares and lags at 0 (JointMaxPlaceLag aside) build any route without it.
 constexpr double JointRuleMinLink{3.};
+// The join at the infill start: a start of the infill is beside a wall if it is at most this many spacings of the
+// wall's innermost line from it. A judgement: further off the nozzle travels there.
+constexpr double JoinReach{1.5};
 // The end of a path on a face (audit 2026-12-27-049). Half height ends on the hole's external of a thin wall: its end
 // bead narrowed there to a thread of 1 % on the face itself, with the retraction on it. Where an end bead lies on a face,
 // it lays no less than this share of the line, up to where the narrowing bead would have FaceEndStop of it left (stopping
