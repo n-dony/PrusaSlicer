@@ -20,6 +20,7 @@
 #include <oneapi/tbb/global_control.h>
 
 #include "libslic3r/GCode/ExtrusionOrder.hpp"
+#include "libslic3r/GCode/RouteDefaults.hpp"
 #include "libslic3r/GCode/RouteJoin.hpp"
 #include "libslic3r/Model.hpp"
 #include "libslic3r/Tesselate.hpp"
@@ -680,6 +681,33 @@ TriangleMesh widening(const double bottom, const double top, const double height
         its.indices.emplace_back(below, j, i);
         its.indices.emplace_back(above, sides + i, sides + j);
     }
+    return TriangleMesh{its};
+}
+
+// A round tube from z 0 to `height`: a thin wall, both sides of which show.
+TriangleMesh tube(const double outer, const double inner, const double height, const int sides = 180)
+{
+    ExPolygon shape;
+    Polygon hole;
+    for (int i = 0; i < sides; ++i) {
+        const double angle{2. * M_PI * i / sides};
+        shape.contour.points.emplace_back(Point::new_scale(outer * std::cos(angle), outer * std::sin(angle)));
+        hole.points.emplace_back(Point::new_scale(inner * std::cos(-angle), inner * std::sin(-angle)));
+    }
+    shape.holes.push_back(hole);
+    indexed_triangle_set its;
+    for (const double z : {0., height}) {
+        const std::vector<Vec3d> vertices{triangulate_expolygon_3d(shape, z, z > 0. ? NORMALS_UP : NORMALS_DOWN)};
+        for (std::size_t i = 0; i + 2 < vertices.size(); i += 3) {
+            const int first{int(its.vertices.size())};
+            for (std::size_t k = 0; k < 3; ++k)
+                its.vertices.emplace_back(vertices[i + k].cast<float>());
+            its.indices.emplace_back(first, first + 1, first + 2);
+        }
+    }
+    its_merge(its, wall_strip(shape.contour, 0., height));
+    its_merge(its, wall_strip(shape.holes.front(), 0., height));
+    its_merge_vertices(its);
     return TriangleMesh{its};
 }
 
@@ -1358,6 +1386,80 @@ TEST_CASE("Routes join: the setting of a height range holds in its layers only",
         }
     }
     CHECK(inside == 10);
+}
+
+TEST_CASE("Routes join: a thin wall starts where the nozzle arrives", "[Routes][Join]")
+{
+    const auto mesh = []() { return tube(15., 13.3, 4.); };
+    for (const std::string &route : half_heights)
+        for (const std::string &generator : generators)
+            for (const std::string seam : {"rear", "rotating"}) {
+                INFO(route << ", " << generator << ", " << seam);
+                const Items items{{"seam_position", seam}};
+                const auto off{slice_mesh(config_with(joined(route, generator, false, items)), mesh())};
+                const auto on{slice_mesh(config_with(joined(route, generator, true, items)), mesh())};
+                const Planned without{off->print}, with{on->print};
+                const auto way_off{ways_in(off->gcode)}, way_on{ways_in(on->gcode)};
+                double saved{0.};
+                for (std::size_t layer = 2; layer < layers_of(*on); ++layer) {
+                    INFO("layer " << layer);
+                    REQUIRE(paths_of_layer(*on, with.planner, layer).size() == 1);
+                    CHECK(paths_of_layer(*on, with.planner, layer).front()->members.size() ==
+                        paths_of_layer(*off, without.planner, layer).front()->members.size());
+                    // From the last plastic of the layer below: its path ends off the face by 2.5 mm without any,
+                    // and the next one starts where the nozzle is then.
+                    CHECK(way_on.at(int(layer)) < FaceEndRetreat + 0.4);
+                    saved += way_off.at(int(layer)) - way_on.at(int(layer));
+                }
+                // There was a way to shorten.
+                CHECK(saved > 3. * (layers_of(*on) - 2));
+                const Report &report{only_report(with.planner, on->print.objects().front())};
+                CHECK(report.join_moved.layers > 0);
+                CHECK(report.join_apart.layers == 0);
+            }
+}
+
+TEST_CASE("Routes join: a thin wall keeps a painted seam, blockers and the move limit", "[Routes][Join]")
+{
+    const Vec2d centre{100., 100.};
+    const auto mesh = []() { return tube(15., 13.3, 4.); };
+    // The angle of a place round the tube.
+    const auto angle = [&centre](const Vec2d &of) { return std::atan2(of.y() - centre.y(), of.x() - centre.x()); };
+    SECTION("painted on the hole's side") {
+        const auto in_front{[](const Vec2d &middle) {
+            return middle.norm() < 14. && std::abs(std::remainder(std::atan2(middle.y(), middle.x()) + M_PI / 2., 2. * M_PI)) < 0.2;
+        }};
+        const auto off{painted_where(joined("half_height", "classic", false), mesh(), TriangleStateType::ENFORCER, in_front)};
+        const auto on{painted_where(joined("half_height", "classic", true), mesh(), TriangleStateType::ENFORCER, in_front)};
+        CHECK(external_joints(on->gcode) == external_joints(off->gcode));
+        const Planned planned{on->print};
+        CHECK(only_report(planned.planner, on->print.objects().front()).join_painted.layers > 0);
+    }
+    SECTION("blocked on the hole's side but at the rear") {
+        const auto blocked{[](const Vec2d &middle) {
+            return middle.norm() < 14. && std::abs(std::remainder(std::atan2(middle.y(), middle.x()) - M_PI / 2., 2. * M_PI)) > 1.2;
+        }};
+        const auto on{painted_where(joined("half_height", "classic", true), mesh(), TriangleStateType::BLOCKER, blocked)};
+        const auto off{painted_where(joined("half_height", "classic", false), mesh(), TriangleStateType::BLOCKER, blocked)};
+        const auto with{external_joints(on->gcode)}, without{external_joints(off->gcode)};
+        for (std::size_t layer = 2; layer < layers_of(*on); ++layer) {
+            INFO("layer " << layer);
+            if (with.at(int(layer)) != without.at(int(layer)))
+                for (const Vec2d &place : with.at(int(layer)))
+                    CHECK(std::abs(std::remainder(angle(place) - M_PI / 2., 2. * M_PI)) < 1.2 + 0.6 / 15.);
+        }
+        const Planned planned{on->print};
+        CHECK(only_report(planned.planner, on->print.objects().front()).join_blocked.layers > 0);
+    }
+    SECTION("the move limit") {
+        const Items limited{{"continuous_route_max_seam_move", "4"}};
+        const auto on{slice_mesh(config_with(joined("half_height", "classic", true, limited)), mesh())};
+        const Planned planned{on->print};
+        const Report &report{only_report(planned.planner, on->print.objects().front())};
+        CHECK(report.join_moved.mm <= 4.01);
+        CHECK(report.join_beyond.layers > 0);
+        CHECK(report.join_beyond.mm > 4.);
+    }
 }
 
 TEST_CASE("Routes join: the walls start where the last layer ended", "[Routes][Join]")

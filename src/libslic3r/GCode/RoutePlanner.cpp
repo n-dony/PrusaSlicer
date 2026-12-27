@@ -100,6 +100,7 @@ struct WallRecord
     JoinWall wall; // as the choice needs it; its arrival is set when the layers are gone through
     ContinuousRoute route;
     double limit;   // of the move of its seam
+    double seam;    // where its path has it, arc on the external, mm
     bool painted;   // a painted seam stays
     bool thin;      // with two visible sides
     bool all_lines; // the wall is all the lines of its island
@@ -1663,8 +1664,9 @@ Outcome plan_wall(
         WallRecord record{wall.loops.back(),
             {result.records.size(), external, found->lines.front(), nearest_on(external, seam.point).second, behind,
                 ahead},
-            menu, choice.limits.seam, seam.painted || (found->request.thin && found->request.thin->painted),
-            wall.two_externals, wall.loops.size() == island.entities.size()};
+            menu, choice.limits.seam, found->seam_arc,
+            seam.painted || (found->request.thin && found->request.thin->painted), wall.two_externals,
+            wall.loops.size() == island.entities.size()};
         if (paint)
             record.wall.forbidden = [line = external, paint, ahead, behind](const double at) {
                 return stretch_blocked(line, at - ahead, at + behind, paint);
@@ -1923,7 +1925,8 @@ std::optional<Vec2d> join_island(
     bool painted{false}, apart{false};
     for (std::size_t k = 0; k < paths.size(); ++k) {
         const WallRecord *record{paths[k].record};
-        if (record == nullptr || record->thin)
+        // A thin wall shows on both sides: it is joined only on a layer without infill, where the nozzle arrives.
+        if (record == nullptr || (record->thin && infill))
             continue;
         if (record->painted) {
             painted = true;
@@ -1956,6 +1959,13 @@ std::optional<Vec2d> join_island(
     const JoinChoice choice{walls.empty() ? JoinChoice{} :
         choose_join(walls, points, of.walls.front()->limit)};
 
+    // Where a path ends with its seam at `seam`: as far behind it as the plain path ends behind its own.
+    const auto end_at = [](const PrintedPath &path, const double seam) {
+        const WallRecord &record{*path.record};
+        const double behind{std::remainder(
+            arc_near(record.wall.external, path.last) - record.seam, record.wall.external.arc.back())};
+        return tip_of(record, seam + behind);
+    };
     const ContinuousRoute route{of.walls.empty() ? ContinuousRoute::Off : of.walls.front()->route};
     const auto left_at = [&](const std::optional<Vec2d> &tip) -> std::optional<Vec2d> {
         if (!tip)
@@ -2004,7 +2014,7 @@ std::optional<Vec2d> join_island(
         if (const auto run{ExtrusionOrder::infill_run(layer, *of.island, starts[*best.start])})
             return unscaled(run->last);
     if (can_be_last)
-        return left_at(tip_of(record, best.seam + record.wall.behind));
+        return left_at(end_at(paths[k], best.seam));
     return left_at(ends_with_path ? std::optional<Vec2d>{paths.back().last} : std::nullopt);
 }
 
@@ -2140,7 +2150,7 @@ LayerResult plan_layer_with(
     const auto plan = [&](const Wall &wall, const std::size_t island, const bool report_no_path) {
         const std::size_t routes{result.routes.size()};
         Beyond beyond;
-        const WallJoin *join{wall.two_externals ? nullptr : join_on(wall.loops.back())};
+        const WallJoin *join{join_on(wall.loops.back())};
         const Outcome outcome{plan_wall(wall, islands[island], layer, seam_placer, prefer_clockwise_movements,
             lowered, report_no_path, result, beyond, join)};
         if (outcome == Outcome::Refused || beyond.seam > 0. || beyond.hidden > 0. || beyond.at_paint > 0.)

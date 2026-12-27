@@ -349,11 +349,12 @@ std::string warning_text(const std::string &object_name, const Report &report, c
         _u8L("On %1% layer(s), first at height %2% mm, the path does not fit where the walls are to join the infill. "
              "The seam stays where the seam setting puts it."));
     counted(report.join_painted,
-        _u8L("On %1% layer(s), first at height %2% mm, the walls do not join the infill: the seam stays where it was "
-             "painted."));
+        _u8L("On %1% layer(s), first at height %2% mm, the walls do not join where the infill starts, or where the "
+             "nozzle arrives on a layer without infill: the seam stays where it was painted."));
     counted(report.join_blocked,
-        _u8L("On %1% layer(s), first at height %2% mm, the walls do not join the infill: every place which would is "
-             "painted as no place for a seam. The seam stays where the seam setting puts it."));
+        _u8L("On %1% layer(s), first at height %2% mm, the walls do not join where the infill starts, or where the "
+             "nozzle arrives on a layer without infill: every place which would is painted as no place for a seam. "
+             "The seam stays where the seam setting puts it."));
     counted(report.join_far,
         _u8L("On %1% layer(s), first at height %2% mm, no infill starts beside a wall: the nozzle travels to it."));
     counted(report.join_apart,
