@@ -340,7 +340,8 @@ void ConfigManipulation::toggle_print_fff_options(DynamicPrintConfig* config)
         const bool can_route = !config->opt_bool("spiral_vase");
         for (auto el : { "continuous_route", "continuous_route_small_loops", "continuous_route_protection",
                          "continuous_route_link_length", "continuous_route_overlap", "continuous_route_ramp_length",
-                         "continuous_route_crossing_taper", "continuous_route_steepness" })
+                         "continuous_route_crossing_taper", "continuous_route_steepness",
+                         "continuous_route_max_seam_move", "continuous_route_max_step_move" })
             toggle_field(el, can_route);
     }
     toggle_field("reverse_internal_perimeters_at", have_perimeters && config->opt_bool("reverse_internal_perimeters"));

@@ -1,6 +1,7 @@
 #include "RouteChoice.hpp"
 
 #include <algorithm>
+#include <limits>
 
 #include "libslic3r/ClipperUtils.hpp"
 #include "libslic3r/ExtrusionEntityCollection.hpp"
@@ -52,6 +53,10 @@ double length_in(const LayerRegion &region, const std::vector<const ExtrusionEnt
 
 WallChoice choice_from(const PrintRegionConfig &config)
 {
+    // 0 means that there is no limit.
+    const auto limit = [](const double value) {
+        return value == 0. ? std::numeric_limits<double>::infinity() : value;
+    };
     return {
         config.continuous_route.value,
         config.continuous_route_protection.value,
@@ -60,6 +65,7 @@ WallChoice choice_from(const PrintRegionConfig &config)
         config.continuous_route_ramp_length.value,
         config.continuous_route_crossing_taper.value,
         config.continuous_route_steepness.value,
+        {limit(config.continuous_route_max_seam_move.value), limit(config.continuous_route_max_step_move.value)},
     };
 }
 

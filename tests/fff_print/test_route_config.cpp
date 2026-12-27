@@ -33,6 +33,8 @@ const std::vector<std::pair<std::string, std::string>> route_defaults = {
     {"continuous_route_crossing_taper", "0%"},
     {"continuous_route_steepness", "12"},
     {"continuous_route_small_loops", "after"},
+    {"continuous_route_max_seam_move", "0"},
+    {"continuous_route_max_step_move", "0"},
 };
 
 // Key and a value that is not the default.
@@ -45,6 +47,8 @@ const std::vector<std::pair<std::string, std::string>> route_changes = {
     {"continuous_route_crossing_taper", "100%"},
     {"continuous_route_steepness", "8"},
     {"continuous_route_small_loops", "halves"},
+    {"continuous_route_max_seam_move", "12.5"},
+    {"continuous_route_max_step_move", "30"},
 };
 
 std::vector<std::string> route_keys()
@@ -181,6 +185,8 @@ TEST_CASE("Route values are validated", "[Routes][Config]")
         {"continuous_route_ramp_length", {"-1"}},
         {"continuous_route_crossing_taper", {"-1%", "101%"}},
         {"continuous_route_steepness", {"-1", "0", "5.9", "20.1"}},
+        {"continuous_route_max_seam_move", {"-1", "-0.01"}},
+        {"continuous_route_max_step_move", {"-1", "-0.01"}},
     };
     for (const auto &[key, values] : rejected)
         for (const std::string &value : values) {
@@ -197,6 +203,8 @@ TEST_CASE("Route values are validated", "[Routes][Config]")
         {"continuous_route_ramp_length", {"0.1", "3", "15"}},
         {"continuous_route_crossing_taper", {"0%", "50%", "100%"}},
         {"continuous_route_steepness", {"6", "12", "20"}},
+        {"continuous_route_max_seam_move", {"0", "0.5", "50", "1000"}},
+        {"continuous_route_max_step_move", {"0", "0.5", "50", "1000"}},
     };
     for (const auto &[key, values] : accepted)
         for (const std::string &value : values) {
@@ -439,6 +447,8 @@ TEST_CASE("The new route settings are checked per object before slicing", "[Rout
         {{"continuous_route_crossing_taper", "101%"}, "'Continuous route: crossing taper'"},
         {{"continuous_route_steepness", "30"}, "'Continuous route: curve steepness'"},
         {{"continuous_route_ramp_length", "0.5"}, "'Continuous route: ramp length'"},
+        {{"continuous_route_max_seam_move", "-1"}, "'Continuous route: seam move limit'"},
+        {{"continuous_route_max_step_move", "-1"}, "'Continuous route: hidden step limit'"},
         {{"internal_seam_offset", "-5"}, "'Internal seam offset'"},
     };
     for (const auto &[setting, label] : bad) {

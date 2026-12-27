@@ -123,6 +123,14 @@ constexpr double LateStepLinks = 1.;
 // need more has none. The plan sets no limit.
 constexpr double MaxSeamMove = std::numeric_limits<double>::infinity();
 
+// mm: the farthest a step of a path may move from its normal place. seam: that onto an outer perimeter, which is
+// visible; hidden: one between two inner perimeters.
+struct MoveLimits
+{
+    double seam{std::numeric_limits<double>::infinity()}, hidden{std::numeric_limits<double>::infinity()};
+    bool operator==(const MoveLimits &other) const { return seam == other.seam && hidden == other.hidden; }
+};
+
 // STEP-49, mm: regions of a layer hold equal lengths of a line within this; the later one, a modifier, wins
 // then. A region which holds less than this of the outer lines of a wall does not cover a part of it.
 constexpr double RegionLengthTie = 0.1;

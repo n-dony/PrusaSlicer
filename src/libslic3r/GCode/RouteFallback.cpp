@@ -146,6 +146,7 @@ bool steepness_is_bad(const WallChoice &choice)
 {
     return !(choice.steepness >= MinSigmoidSteepness && choice.steepness <= MaxSigmoidSteepness);
 }
+bool move_limit_is_bad(const double value) { return !(value > 0.); } // choice_from() has made infinity of 0
 
 } // namespace
 
@@ -173,6 +174,10 @@ std::string route_error(const Print &print, const PrintObject &object)
             return invalid(_u8L("Continuous route: curve steepness"), _u8L("6 to 20"));
         if (ramp_is_bad(choice))
             return invalid(_u8L("Continuous route: ramp length"), _u8L("at least 1 mm"));
+        if (move_limit_is_bad(choice.limits.seam))
+            return invalid(_u8L("Continuous route: seam move limit"), _u8L("0 or more"));
+        if (move_limit_is_bad(choice.limits.hidden))
+            return invalid(_u8L("Continuous route: hidden step limit"), _u8L("0 or more"));
     }
     if (!routed)
         return {};
@@ -204,7 +209,8 @@ std::vector<Reason> setting_refusals(const WallChoice &choice, const PrintRegion
 {
     std::vector<Reason> reasons;
     if (link_is_bad(choice) || percent_is_bad(choice.overlap_percent) || ramp_is_bad(choice) ||
-        percent_is_bad(choice.taper_percent) || steepness_is_bad(choice))
+        percent_is_bad(choice.taper_percent) || steepness_is_bad(choice) ||
+        move_limit_is_bad(choice.limits.seam) || move_limit_is_bad(choice.limits.hidden))
         reasons.push_back(Reason::BadValue);
     // Combined loops are missing on some layers and doubled on others. A group never crosses from one region
     // into another.

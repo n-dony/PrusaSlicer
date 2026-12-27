@@ -243,6 +243,36 @@ TEST_CASE("Routes fallback: what the whole object is refused for", "[Routes][Fal
     CHECK(reasons({{"fuzzy_skin", "external"}}).empty());
 }
 
+TEST_CASE("Routes fallback: a move limit below 0 in a height range stops slicing and refuses its walls",
+          "[Routes][Fallback]")
+{
+    for (const auto &[key, label] : Items{{"continuous_route_max_seam_move", "'Continuous route: seam move limit'"},
+             {"continuous_route_max_step_move", "'Continuous route: hidden step limit'"}}) {
+        for (const std::string value : {"-1", "0", "10"}) {
+            INFO(key << " = " << value);
+            Sliced sliced;
+            sliced.config = config_with({});
+            Test::init_print({make_cylinder(10., 4.)}, sliced.print, sliced.model, sliced.config);
+            ModelConfig &range{sliced.model.objects.front()->layer_config_ranges[{1., 3.}]};
+            range.set_deserialize_strict("layer_height", "0.2");
+            range.set_deserialize_strict(key, value);
+            sliced.print.apply(sliced.model, sliced.config);
+            const std::string error{sliced.print.validate()};
+            INFO(error);
+            CHECK(Test::contains(error, label) == (value == "-1"));
+            CHECK(error.empty() == (value != "-1"));
+
+            // Were it sliced all the same, as by a program which does not ask, the range has no route.
+            const PrintObject &object{object_of(sliced)};
+            std::size_t refused{0};
+            for (const PrintRegion &region : object.all_regions())
+                refused += setting_refusals(choice_from(region.config()), region, object) ==
+                    std::vector<Reason>{Reason::BadValue};
+            CHECK(refused == (value == "-1" ? 1 : 0));
+        }
+    }
+}
+
 TEST_CASE("Routes fallback: fuzzy skin refuses the walls that have it", "[Routes][Fallback]")
 {
     check_all_refused(*process({{"fuzzy_skin", "external"}, {"fuzzy_skin_thickness", "0.05"}},

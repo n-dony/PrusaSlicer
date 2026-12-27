@@ -55,6 +55,7 @@ add_executable(${_TEST_NAME}_tests
     test_route_halves.cpp
     test_route_choice.cpp
     test_route_pickup.cpp
+    test_route_limits.cpp
 	test_gcodefindreplace.cpp
 	test_gcodewriter.cpp
 	test_cancel_object.cpp

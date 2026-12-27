@@ -885,6 +885,8 @@ PRINT_CONFIG_CLASS_DEFINE(
     ((ConfigOptionPercent,              continuous_route_crossing_taper))
     ((ConfigOptionFloat,                continuous_route_steepness))
     ((ConfigOptionEnum<RouteSmallLoops>, continuous_route_small_loops))
+    ((ConfigOptionFloat,                continuous_route_max_seam_move))
+    ((ConfigOptionFloat,                continuous_route_max_step_move))
     ((ConfigOptionBool,                 extra_perimeters))
     ((ConfigOptionBool,                 extra_perimeters_on_overhangs))
     ((ConfigOptionFloat,                fill_angle))
