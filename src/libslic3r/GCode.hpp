@@ -108,12 +108,14 @@ struct LayerResult {
 // CoolingBuffer flush decision for the layers sharing one print_z (object_layers: the object layers among them).
 // is_sub_layer: the layer is buffered as a combine sub-layer (CoolingBuffer evaluates it together with the group top).
 // flush:        the CoolingBuffer is flushed after this layer (it is a group top of some role, an uncombined layer,
-//               a raft layer or the last layer).
+//               a layer of a group which is cooled apart, a raft layer or the last layer).
+// filament:     cooling_combine_logic of the filament, for the layers whose settings leave the choice to it.
 struct CombineFlushDecision {
     bool is_sub_layer { false };
     bool flush        { false };
 };
-CombineFlushDecision combine_flush_decision(const std::vector<const Layer*> &object_layers, bool has_object_layer, bool raft_layer, bool last_layer);
+CombineFlushDecision combine_flush_decision(const std::vector<const Layer*> &object_layers, bool has_object_layer, bool raft_layer, bool last_layer,
+                                            CoolingCombineLogicType filament = CoolingCombineLogicType::GroupTime);
 
 namespace GCode {
 struct PrintObjectInstance

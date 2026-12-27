@@ -432,6 +432,7 @@ CONFIG_OPTION_ENUM_DEFINE_STATIC_MAPS(CoolingSlowdownLogicType)
 static const t_config_enum_values s_keys_map_CoolingCombineLogicType {
     { "group_time",         int(CoolingCombineLogicType::GroupTime)       },
     { "top_layer_ceiling",  int(CoolingCombineLogicType::TopLayerCeiling) },
+    { "each_layer",         int(CoolingCombineLogicType::EachLayer)       },
 };
 CONFIG_OPTION_ENUM_DEFINE_STATIC_MAPS(CoolingCombineLogicType)
 
@@ -439,6 +440,7 @@ static const t_config_enum_values s_keys_map_CombinedLayersCooling {
     { "filament",           int(CombinedLayersCooling::Filament)        },
     { "group_time",         int(CombinedLayersCooling::GroupTime)       },
     { "top_layer_ceiling",  int(CombinedLayersCooling::TopLayerCeiling) },
+    { "each_layer",         int(CombinedLayersCooling::EachLayer)       },
 };
 CONFIG_OPTION_ENUM_DEFINE_STATIC_MAPS(CombinedLayersCooling)
 
@@ -1110,13 +1112,15 @@ void PrintConfigDef::init_fff_params()
 
     def = this->add("cooling_combine_logic", coEnums);
     def->label = L("Cooling of combined layers");
-    def->tooltip = L("How minimum layer time is enforced on layers merged by combine perimeters / combine infill. "
-                     "'Whole group time': the merged group's total print time must reach the minimum; no slowdown if it already does. "
-                     "'Top layer sets speed': the per-feature speed limit is computed on the top layer and applied to the layers beneath it. "
+    def->tooltip = L("How the minimum layer time is applied to combined layers (combined internal perimeters or combined infill). "
+                     "'Whole group time': the layers of a combined group are cooled together, and only their total print time must reach the minimum. "
+                     "'Top layer sets speed': the speeds are slowed as the top layer of the group needs, and the layers below it get the same limits. "
+                     "'Each layer on its own': no grouping, every layer must reach the minimum time, as in stock PrusaSlicer. "
                      "Print settings, objects and height ranges can override this ('Override cooling of combined layers').");
     def->set_enum<CoolingCombineLogicType>({
         { "group_time",        L("Whole group time")     },
         { "top_layer_ceiling", L("Top layer sets speed") },
+        { "each_layer",        L("Each layer on its own") },
     });
     def->mode = comExpert;
     def->set_default_value(new ConfigOptionEnums<CoolingCombineLogicType>{ CoolingCombineLogicType::GroupTime });
@@ -1126,11 +1130,15 @@ void PrintConfigDef::init_fff_params()
     def->category = L("Layers and Perimeters");
     def->tooltip = L("Overrides the filament setting 'Cooling of combined layers', for the whole print, one object or a height range. "
                      "Where one height has both 'Whole group time' and 'Top layer sets speed' (two objects, or a height range "
-                     "which ends inside a combined group), 'Top layer sets speed' is used, and a warning says so.");
+                     "which ends inside a combined group), 'Top layer sets speed' is used. "
+                     "'Each layer on its own' wins over both: where one layer of a combined group asks for it, the group is not formed "
+                     "and every layer of it is cooled separately. "
+                     "A warning says where a choice made on the print, an object or a height range gives way.");
     def->set_enum<CombinedLayersCooling>({
         { "filament",          L("As in the filament settings") },
         { "group_time",        L("Whole group time")            },
         { "top_layer_ceiling", L("Top layer sets speed")        },
+        { "each_layer",        L("Each layer on its own")       },
     });
     def->mode = comExpert;
     def->set_default_value(new ConfigOptionEnum<CombinedLayersCooling>{ CombinedLayersCooling::Filament });

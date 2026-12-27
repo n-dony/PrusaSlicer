@@ -323,7 +323,8 @@ void add_temperature_warnings(std::vector<std::string> &result, const Print &pri
 
 std::vector<std::string> settings_warnings(const Print &print,
                                            const std::vector<CombinedCoolingRequest> &overruled_cooling,
-                                           const std::vector<CombinedCoolingRequest> &cut_cooling)
+                                           const std::vector<CombinedCoolingRequest> &cut_cooling,
+                                           const std::vector<CombinedCoolingRequest> &apart_cooling)
 {
     std::vector<std::string> result;
     for (const PrintObject *object : print.objects())
@@ -339,6 +340,14 @@ std::vector<std::string> settings_warnings(const Print &print,
                                                      "%1% layer(s), first at height %2% mm. Another object which does "
                                                      "not combine the same layers is printed with this one, so its "
                                                      "combined layers are not cooled as one."),
+                                                heights.size(), Slic3r::format("%1$.2f", *heights.begin())));
+    for (const PrintObject *object : print.objects())
+        if (const std::set<double> heights{heights_of(*object, apart_cooling)}; !heights.empty())
+            add(result, *object, Slic3r::format(_u8L("Cooling of combined layers: the chosen setting has no effect on "
+                                                     "%1% layer(s), first at height %2% mm. 'Each layer on its own' is asked "
+                                                     "at the heights of their combined group, by another object or by a "
+                                                     "height range which ends inside it, so each layer of the group is "
+                                                     "cooled on its own."),
                                                 heights.size(), Slic3r::format("%1$.2f", *heights.begin())));
     for (const PrintObject *object : print.objects())
         if (const auto [layers, first]{count_layers(*object, 0, misses_a_bridge_pass)}; layers > 0)

@@ -5,6 +5,7 @@
 #include <catch2/generators/catch_generators.hpp>
 
 #include <algorithm>
+#include <cmath>
 #include <functional>
 #include <map>
 #include <memory>
@@ -21,6 +22,7 @@
 #include "libslic3r/ExtrusionEntity.hpp"
 #include "libslic3r/ExtrusionEntityCollection.hpp"
 #include "libslic3r/GCode/TemperatureSettings.hpp"
+#include "libslic3r/GCodeReader.hpp"
 #include "libslic3r/Format/3mf.hpp"
 #include "libslic3r/Layer.hpp"
 #include "libslic3r/LayerRegion.hpp"
@@ -323,13 +325,19 @@ std::string moves_of(const std::string &gcode)
     return gcode.substr(begin, end - begin);
 }
 
-std::vector<std::string> export_warnings(Print &print)
+// Those of the last export.
+std::vector<std::string> warnings_of(Print &print)
 {
-    Test::gcode(print);
     std::vector<std::string> out;
     for (const auto &warning : print.step_state_with_warnings(psGCodeExport).warnings)
         out.push_back(warning.message);
     return out;
+}
+
+std::vector<std::string> export_warnings(Print &print)
+{
+    Test::gcode(print);
+    return warnings_of(print);
 }
 
 } // namespace
@@ -1303,6 +1311,180 @@ TEST_CASE("Range settings: where two cooling choices meet the layers are cooled 
         const auto top{layers("top_layer_ceiling", "top_layer_ceiling")};
         check_layers(layers("top_layer_ceiling", "group_time"), top, layers("group_time", "group_time"), 0.2, 3.);
     }
+}
+
+// ---- Cooling of combined layers 'Each layer on its own': no grouping, every layer on its own ----
+
+namespace {
+
+// combine_print with a minimum print speed low enough for one layer alone to reach the minimum layer time.
+const Items alone_print{with(combine_print, {{"min_print_speed", "1"}})};
+
+// The seconds which the moves of each print height take at their feedrates: what the cooling buffer lengthens
+// to the minimum layer time.
+std::map<double, double> seconds_of_layers(const std::string &gcode)
+{
+    std::map<double, double> seconds;
+    double                   z{0.};
+    GCodeReader              parser;
+    parser.parse_buffer(gcode, [&](GCodeReader &reader, const GCodeReader::GCodeLine &line) {
+        if (line.raw().rfind(";Z:", 0) == 0)
+            z = std::stod(line.raw().substr(3));
+        if (z == 0. || !(line.cmd_is("G0") || line.cmd_is("G1")))
+            return;
+        double length{std::sqrt(sqr(double(line.dist_X(reader))) + sqr(double(line.dist_Y(reader))) +
+                                sqr(double(line.dist_Z(reader))))};
+        if (length == 0.)
+            length = std::abs(line.dist_E(reader));
+        if (const double feedrate{line.new_F(reader)}; feedrate > 0.)
+            seconds[z] += length / feedrate * 60.;
+    });
+    return seconds;
+}
+
+// The layers above the first and between 'from' and 'to' which take less than the minimum layer time of 40 s.
+size_t short_layers(const std::map<double, double> &seconds, const double from = 0.2, const double to = 100.)
+{
+    return std::count_if(seconds.begin(), seconds.end(), [from, to](const auto &layer) {
+        return layer.first > from + EPSILON && layer.first < to - EPSILON && layer.second < 39.;
+    });
+}
+
+const std::string each_layer_of_filament{std::to_string(int(CoolingCombineLogicType::EachLayer))};
+
+} // namespace
+
+TEST_CASE("Range settings: the choices of the cooling of combined layers", "[RangeSettings]")
+{
+    DynamicPrintConfig config;
+    for (const std::string name : {"group_time", "top_layer_ceiling", "each_layer"}) {
+        config.set_deserialize_strict("cooling_combine_logic", name);
+        CHECK(config.opt_serialize("cooling_combine_logic") == name);
+    }
+    for (const std::string name : {"filament", "group_time", "top_layer_ceiling", "each_layer"}) {
+        config.set_deserialize_strict("combined_layers_cooling", name);
+        CHECK(config.opt_serialize("combined_layers_cooling") == name);
+    }
+    // The defaults of before: a project which says nothing behaves as it did.
+    CHECK(FullPrintConfig::defaults().option("cooling_combine_logic")->getInts() ==
+          std::vector<int>{int(CoolingCombineLogicType::GroupTime)});
+    CHECK(FullPrintConfig::defaults().combined_layers_cooling.value == CombinedLayersCooling::Filament);
+    // The existing choices keep their places, the new one comes after them.
+    CHECK(print_config_def.get("cooling_combine_logic")->enum_def->labels() ==
+          std::vector<std::string>{"Whole group time", "Top layer sets speed", "Each layer on its own"});
+    CHECK(print_config_def.get("combined_layers_cooling")->enum_def->labels() ==
+          std::vector<std::string>{"As in the filament settings", "Whole group time", "Top layer sets speed",
+                                   "Each layer on its own"});
+}
+
+TEST_CASE("Range settings: with 'Each layer on its own' every combined layer has its minimum time", "[RangeSettings]")
+{
+    // Whichever feature combines them.
+    const std::string combined = GENERATE("perimeters", "infill", "both");
+    const std::string asked    = GENERATE("filament", "print", "object", "range");
+    CAPTURE(combined, asked);
+    Items print{alone_print};
+    if (combined == "perimeters")
+        print = with(print, {{"infill_every_layers", "1"}});
+    if (combined == "infill")
+        print = with(print, {{"first_internal_perimeter_every_layers", "1"},
+                             {"second_internal_perimeter_every_layers", "1"}});
+
+    // Grouped, the layers held back for the group are shorter than the minimum.
+    auto grouped = place(make_cube(20., 20., 6.), print);
+    REQUIRE(short_layers(seconds_of_layers(Test::gcode(grouped->print))) > 10);
+
+    Items each{print};
+    if (asked == "filament")
+        each = with(each, {{"cooling_combine_logic", each_layer_of_filament}});
+    if (asked == "print")
+        each = with(each, {{"combined_layers_cooling", "each_layer"}});
+    // The object and the range override a filament which groups.
+    auto sliced = place(make_cube(20., 20., 6.), with(each, asked == "object" || asked == "range" ? filament_top : Items{}));
+    if (asked == "object")
+        sliced->object().config.set_deserialize_strict("combined_layers_cooling", "each_layer");
+    if (asked == "range")
+        set_range(*sliced, 0., 6., {{"combined_layers_cooling", "each_layer"}});
+    sliced->apply();
+    const std::map<double, double> seconds{seconds_of_layers(Test::gcode(sliced->print))};
+    CHECK(seconds.size() > 30);
+    CHECK(short_layers(seconds) == 0);
+}
+
+TEST_CASE("Range settings: a height range with 'Each layer on its own' ungroups the combined groups it touches",
+          "[RangeSettings]")
+{
+    // Combined groups are (0.35, 0.5), (0.65, 0.8), ... The range starts at the layer of 1.7 mm, the top of the
+    // group of 1.55 mm, and ends after the layer of 4.55 mm, which the layer of 4.7 mm takes its walls from.
+    const std::string grouping = GENERATE("filament", "group_time", "top_layer_ceiling");
+    CAPTURE(grouping);
+    const Items print{with(alone_print, {{"combined_layers_cooling", grouping}})};
+    auto plain = place(make_cube(20., 20., 6.), print);
+    const std::string plain_gcode{Test::gcode(plain->print)};
+
+    auto sliced = place(make_cube(20., 20., 6.), print);
+    set_range(*sliced, 1.6, 4.5, {{"combined_layers_cooling", "each_layer"}});
+    sliced->apply();
+    const std::string gcode{Test::gcode(sliced->print)};
+    const std::vector<std::string> warnings{warnings_of(sliced->print)};
+
+    const std::map<double, double> seconds{seconds_of_layers(gcode)};
+    // The range and the two layers outside it which belong to a group reaching into it.
+    CHECK(short_layers(seconds, 1.4, 4.85) == 0);
+    CHECK(short_layers(seconds_of_layers(plain_gcode), 1.4, 4.85) > 5);
+    // Below, the groups are as before. The layer of 1.4 mm ends with the fan of the next one.
+    const auto layers{layers_of(gcode)};
+    const auto plain_layers{layers_of(plain_gcode)};
+    size_t below{0};
+    for (const auto &[z, text] : layers)
+        if (z < 1.3) {
+            INFO(z);
+            ++below;
+            CHECK(text == plain_layers.at(z));
+        }
+    CHECK(below > 5);
+    CHECK(short_layers(seconds, 0.2, 1.5) > 0);
+
+    // A grouping chosen on the print, an object or a range has no effect on the two layers outside the range.
+    if (grouping == "filament") {
+        CHECK(warnings.empty());
+    } else {
+        REQUIRE(warnings.size() == 1);
+        INFO(warnings.front());
+        CHECK(Test::contains(warnings.front(), "Cooling of combined layers"));
+        CHECK(Test::contains(warnings.front(), "has no effect on 2 layer(s), first at height 1.55 mm"));
+        CHECK(Test::contains(warnings.front(), "'Each layer on its own'"));
+    }
+}
+
+TEST_CASE("Range settings: an object with 'Each layer on its own' beside an object with combined layers", "[RangeSettings]")
+{
+    const std::string sequential = GENERATE("0", "1");
+    const std::string other      = GENERATE("group_time", "filament");
+    // 0.2 mm: the first object has a layer inside each group of the second without sharing its heights.
+    const std::string height     = GENERATE("0.15", "0.2");
+    CAPTURE(sequential, other, height);
+    const Items print{with(alone_print, {{"complete_objects", sequential}})};
+    auto sliced = place_two(print, {{"combined_layers_cooling", "each_layer"}, {"layer_height", height}},
+                            {{"combined_layers_cooling", other}});
+    const std::string gcode{Test::gcode(sliced->print)};
+    const std::vector<std::string> warnings{warnings_of(sliced->print)};
+
+    if (sequential == "1") {
+        // Each object prints alone.
+        CHECK(warnings.empty());
+        return;
+    }
+    CHECK(short_layers(seconds_of_layers(gcode)) == 0);
+    if (other == "filament") {
+        CHECK(warnings.empty());
+        return;
+    }
+    REQUIRE(warnings.size() == 1);
+    INFO(warnings.front());
+    CHECK(Test::contains(warnings.front(), "second\n"));
+    CHECK(Test::contains(warnings.front(), "has no effect on 18 layer(s), first at height 0.35 mm"));
+    CHECK(Test::contains(warnings.front(), "'Each layer on its own'"));
 }
 
 // ---- Temperature offsets per object and height range (design section 7) ----

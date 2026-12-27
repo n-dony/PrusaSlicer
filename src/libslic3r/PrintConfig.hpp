@@ -304,6 +304,7 @@ enum class CoolingCombineLogicType
 {
     GroupTime,       // (default) whole combine group vs T — Alt A
     TopLayerCeiling, // per-feature ceiling from top layer propagated to sub-layers
+    EachLayer,       // "Each layer on its own": no grouping, every layer is cooled on its own
 };
 
 // CoolingCombineLogicType as the print, an object or a height range asks for it.
@@ -312,6 +313,7 @@ enum class CombinedLayersCooling
     Filament,        // (default) as in the filament settings (cooling_combine_logic)
     GroupTime,
     TopLayerCeiling,
+    EachLayer,
 };
 
 enum class ToolChangeOrderingType

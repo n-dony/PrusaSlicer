@@ -1608,7 +1608,8 @@ void GCodeGenerator::_do_export(Print& print, GCodeOutputStream &file, Thumbnail
     }
     // Where a setting of the print, an object or a height range asks for something the print does not have.
     for (const std::string &warning : GCode::settings_warnings(print, m_cooling_buffer->overruled_requests(),
-                                                             m_cooling_buffer->cut_requests())) {
+                                                             m_cooling_buffer->cut_requests(),
+                                                             m_cooling_buffer->apart_requests())) {
         BOOST_LOG_TRIVIAL(warning) << warning;
         print.active_step_add_warning(PrintStateBase::WarningLevel::NON_CRITICAL, warning);
     }
@@ -2871,8 +2872,53 @@ static bool is_combine_pure_sub_layer(const Layer &layer)
            std::none_of(regions.begin(), regions.end(), [](const LayerRegion *r) { return r->is_combine_top(); });
 }
 
+// The cooling of combined layers which this object layer asks for: what the print, its object or its height range
+// say, else 'filament' ("As in the filament settings").
+static CoolingCombineLogicType asked_combine_logic(const Layer &layer, const CoolingCombineLogicType filament)
+{
+    switch (layer.object_config().combined_layers_cooling.value) {
+    case CombinedLayersCooling::GroupTime:       return CoolingCombineLogicType::GroupTime;
+    case CombinedLayersCooling::TopLayerCeiling: return CoolingCombineLogicType::TopLayerCeiling;
+    case CombinedLayersCooling::EachLayer:       return CoolingCombineLogicType::EachLayer;
+    case CombinedLayersCooling::Filament:        break;
+    }
+    return filament;
+}
+
+// Whether the combined group of this layer is not formed, because a layer printed at one of its heights asks for
+// "Each layer on its own": then no layer of the group is held back, and each is cooled on its own. The group is the
+// run of pure sub-layers with the layer which takes their extrusions; false for a layer in no group. All objects
+// printed together have a say, as they share the cooling buffer.
+static bool is_group_cooled_apart(const Layer &layer, const CoolingCombineLogicType filament)
+{
+    const Layer *bottom = &layer;
+    while (bottom->lower_layer != nullptr && is_combine_pure_sub_layer(*bottom->lower_layer))
+        bottom = bottom->lower_layer;
+    const Layer *top = &layer;
+    while (top->upper_layer != nullptr && is_combine_pure_sub_layer(*top))
+        top = top->upper_layer;
+    if (bottom == top)
+        return false;
+
+    const auto asks = [bottom, top, filament](const PrintObject &object) {
+        const auto layers = object.layers();
+        for (auto it = std::lower_bound(layers.begin(), layers.end(), bottom->print_z - EPSILON,
+                 [](const Layer *l, const double z) { return l->print_z < z; });
+             it != layers.end() && (*it)->print_z < top->print_z + EPSILON; ++ it)
+            if (asked_combine_logic(**it, filament) == CoolingCombineLogicType::EachLayer)
+                return true;
+        return false;
+    };
+    const Print &print = *layer.object()->print();
+    if (print.config().complete_objects)
+        return asks(*layer.object());
+    return std::any_of(print.objects().begin(), print.objects().end(),
+        [&asks](const PrintObject *object) { return asks(*object); });
+}
+
 // The cooling of combined layers which object layers of one print_z ask for. Only those which are combined, or
-// printed in external perimeter sub-layers, have a say. 'filament' stands for "As in the filament settings".
+// printed in external perimeter sub-layers, have a say. A layer which asks for "Each layer on its own" asks for no
+// grouping and makes no request. 'filament' stands for "As in the filament settings".
 static std::vector<CombinedCoolingRequest> combined_cooling_requests(const std::vector<const Layer*> &object_layers,
                                                                      const CoolingCombineLogicType filament)
 {
@@ -2884,12 +2930,12 @@ static std::vector<CombinedCoolingRequest> combined_cooling_requests(const std::
                        r->infill_moved_to_upper_layer();
             }))
             continue;
-        const CombinedLayersCooling asked = layer->object_config().combined_layers_cooling.value;
-        requests.push_back({ layer->object(), layer->print_z,
-            asked == CombinedLayersCooling::Filament        ? filament :
-            asked == CombinedLayersCooling::TopLayerCeiling ? CoolingCombineLogicType::TopLayerCeiling :
-                                                              CoolingCombineLogicType::GroupTime,
-            asked != CombinedLayersCooling::Filament, is_combine_pure_sub_layer(*layer) });
+        const CoolingCombineLogicType logic = asked_combine_logic(*layer, filament);
+        if (logic == CoolingCombineLogicType::EachLayer)
+            continue;
+        requests.push_back({ layer->object(), layer->print_z, logic,
+            layer->object_config().combined_layers_cooling.value != CombinedLayersCooling::Filament,
+            is_combine_pure_sub_layer(*layer), is_group_cooled_apart(*layer, filament) });
     }
     return requests;
 }
@@ -3514,7 +3560,8 @@ LayerResult GCodeGenerator::process_layer(
     for (const ObjectLayerToPrint &l : layers)
         if (l.object_layer)
             object_layers.push_back(l.object_layer);
-    const CombineFlushDecision decision = combine_flush_decision(object_layers, object_layer != nullptr, raft_layer, last_layer);
+    const CombineFlushDecision decision = combine_flush_decision(object_layers, object_layer != nullptr, raft_layer, last_layer,
+        this->filament_combine_logic());
     result.cooling_buffer_flush = decision.flush;
     result.cooling_buffer_combine_sub_layer = decision.is_sub_layer;
     result.combined_cooling_requests = combined_cooling_requests(object_layers, this->filament_combine_logic());
@@ -3522,16 +3569,19 @@ LayerResult GCodeGenerator::process_layer(
     return result;
 }
 
-CombineFlushDecision combine_flush_decision(const std::vector<const Layer*> &object_layers, bool has_object_layer, bool raft_layer, bool last_layer)
+CombineFlushDecision combine_flush_decision(const std::vector<const Layer*> &object_layers, bool has_object_layer, bool raft_layer, bool last_layer,
+                                            CoolingCombineLogicType filament)
 {
     // A layer is a buffered sub-layer iff, for EVERY object layer at this print_z, it has at least one region
     // whose material of some role was moved to a higher layer (sub mask / legacy boolean flags) AND no region
     // receives combined material from lower layers (top mask), i.e. it is not the group top of any role.
     // Conservative multi-object rule: flush if ANY object layer is not such a pure sub-layer -- a wrong
     // deferral under-cools, a wrong flush only over-slows.
+    // Nor is a layer held back which asks for "Each layer on its own", or whose group has such a layer.
     bool combine_sub_layer = has_object_layer;
     for (const Layer *l : object_layers) {
-        if (! is_combine_pure_sub_layer(*l)) {
+        if (! is_combine_pure_sub_layer(*l) || asked_combine_logic(*l, filament) == CoolingCombineLogicType::EachLayer ||
+            is_group_cooled_apart(*l, filament)) {
             combine_sub_layer = false;
             break;
         }

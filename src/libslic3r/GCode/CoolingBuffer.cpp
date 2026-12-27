@@ -612,11 +612,14 @@ std::string CoolingBuffer::process_layer(std::string &&gcode, size_t layer_id, b
         } else if (!m_extruder_ids.empty())
             combine_logic = m_config.cooling_combine_logic.get_at(m_extruder_ids[0]);
 
-        // A combined group is cooled as one only if it is buffered up to its top. Another object printed with it
-        // can end the buffer before that. Noted for the warning; the cooling stays as it is.
+        // A combined group is cooled as one only if it is buffered up to its top. "Each layer on its own" on one of its
+        // layers, or another object printed with it, can prevent that. Noted for the warnings; the cooling stays
+        // as it is.
+        std::copy_if(m_requests.begin(), m_requests.end(), std::back_inserter(m_apart_requests),
+            [](const CombinedCoolingRequest &r) { return r.chosen && r.cooled_apart; });
         std::copy_if(m_requests.begin(), m_requests.end(), std::back_inserter(m_cut_requests),
             [this](const CombinedCoolingRequest &r) {
-                return r.chosen && r.sub_layer && std::none_of(m_requests.begin(), m_requests.end(),
+                return r.chosen && r.sub_layer && ! r.cooled_apart && std::none_of(m_requests.begin(), m_requests.end(),
                     [&r](const CombinedCoolingRequest &top) {
                         return top.object == r.object && !top.sub_layer && top.print_z > r.print_z;
                     });

@@ -31,7 +31,8 @@ class PrintObject;
 enum class CoolingCombineLogicType;
 
 // The cooling of combined layers which an object layer asks for, if that layer is combined or printed in external
-// perimeter sub-layers. "As in the filament settings" is the filament's value here.
+// perimeter sub-layers. "As in the filament settings" is the filament's value here. A layer which asks for
+// "Each layer on its own" makes no request: it is cooled on its own, as without one.
 struct CombinedCoolingRequest
 {
     const PrintObject      *object;
@@ -41,6 +42,8 @@ struct CombinedCoolingRequest
     bool                    chosen;
     // The layer's combined extrusions are all printed higher up, and it takes none from below.
     bool                    sub_layer;
+    // Its combined group is not formed: a layer at one of the group's heights asks for "Each layer on its own".
+    bool                    cooled_apart;
 };
 
 // A standalone G-code filter, to control cooling of the print.
@@ -68,6 +71,8 @@ public:
     const std::vector<CombinedCoolingRequest>& overruled_requests() const { return m_overruled_requests; }
     // The chosen requests of layers which were cooled before their combined group was complete: they could not act.
     const std::vector<CombinedCoolingRequest>& cut_requests() const { return m_cut_requests; }
+    // The chosen requests of layers whose group was not formed because of "Each layer on its own".
+    const std::vector<CombinedCoolingRequest>& apart_requests() const { return m_apart_requests; }
 
 private:
 	CoolingBuffer& operator=(const CoolingBuffer&) = delete;
@@ -96,6 +101,7 @@ private:
     std::vector<CombinedCoolingRequest> m_requests;
     std::vector<CombinedCoolingRequest> m_overruled_requests;
     std::vector<CombinedCoolingRequest> m_cut_requests;
+    std::vector<CombinedCoolingRequest> m_apart_requests;
     // Internal data.
     std::vector<char>           m_axis;
     enum AxisIdx : int {
