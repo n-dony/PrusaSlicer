@@ -342,15 +342,9 @@ void ConfigManipulation::toggle_print_fff_options(DynamicPrintConfig* config)
                          "continuous_route_link_length", "continuous_route_overlap", "continuous_route_ramp_length",
                          "continuous_route_crossing_taper", "continuous_route_steepness",
                          "continuous_route_max_seam_move", "continuous_route_max_step_move",
-                         "continuous_route_max_overhang", "continuous_route_join_at_infill" })
+                         "continuous_route_max_overhang", "continuous_route_join_at_infill",
+                         "continuous_route_thin_wall_order", "continuous_route_min_joint_flow" })
             toggle_field(el, can_route);
-        // The thin wall order is that of Half height alone, and only its crossing order has a joint with a least flow.
-        const bool half_height = can_route &&
-            config->option<ConfigOptionEnum<ContinuousRoute>>("continuous_route")->value == ContinuousRoute::HalfHeight;
-        toggle_field("continuous_route_thin_wall_order", half_height);
-        toggle_field("continuous_route_min_joint_flow", half_height &&
-            config->option<ConfigOptionEnum<RouteThinWallOrder>>("continuous_route_thin_wall_order")->value ==
-                RouteThinWallOrder::Crossing);
     }
     toggle_field("reverse_internal_perimeters_at", have_perimeters && config->opt_bool("reverse_internal_perimeters"));
 

@@ -77,3 +77,27 @@ TEST_CASE("Settings panel: the accelerations of the internal perimeters are grey
         }
     }
 }
+
+// An object, a part, a modifier or a height range can choose a route the print has not, and then takes the print's
+// values of the other route settings.
+TEST_CASE("Settings panel: the thin wall order and the least joint flow are greyed only under spiral vase",
+          "[ConfigManipulation]")
+{
+    for (const char *route : {"off", "half_loops", "one_crossing", "half_height", "half_height_half_loops"})
+        for (const char *order : {"hole_last", "crossing"})
+            for (const bool spiral_vase : {false, true}) {
+                CAPTURE(route, order, spiral_vase);
+                DynamicPrintConfig config{DynamicPrintConfig::full_print_config()};
+                config.set_deserialize_strict({{"continuous_route", route}, {"continuous_route_thin_wall_order", order},
+                    {"spiral_vase", spiral_vase ? "1" : "0"}});
+                std::map<std::string, bool> enabled;
+                ConfigManipulation manipulation{nullptr,
+                    [&enabled](const std::string &key, const bool toggle, int) { enabled[key] = toggle; }, nullptr};
+                manipulation.toggle_print_fff_options(&config);
+                for (const char *key : {"continuous_route_thin_wall_order", "continuous_route_min_joint_flow"}) {
+                    INFO(key);
+                    REQUIRE(enabled.count(key) == 1);
+                    CHECK(enabled.at(key) == !spiral_vase);
+                }
+            }
+}
