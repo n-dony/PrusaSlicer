@@ -16,7 +16,6 @@
 #include <cassert>
 #include <cstddef>
 
-#include "libslic3r/GCode/RouteCooling.hpp"
 #include "libslic3r/libslic3r.h"
 #include "libslic3r/PrintConfig.hpp"
 #include "libslic3r/ExtrusionRole.hpp"
@@ -93,7 +92,6 @@ private:
     GCodeExtrusionRole              m_current_extrusion_role;
     // Set only for external and internal perimeters. The external perimeter has value 0, the first internal perimeter has 1, and so on.
     std::optional<uint16_t>         m_current_perimeter_index;
-    float                           m_current_cooling_share{GCode::Routes::NoCoolingShare};
     bool                            m_retracted;
     bool                            m_use_relative_e_distances;
 
@@ -170,9 +168,6 @@ private:
 
         // Set only for external and internal perimeters. The external perimeter has value 0, the first internal perimeter has 1, and so on.
         std::optional<uint16_t> perimeter_index;
-
-        // Of an element of a continuous route.
-        float cooling_share{GCode::Routes::NoCoolingShare};
 
         // Current volumetric extrusion rate.
         float       volumetric_extrusion_rate;

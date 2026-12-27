@@ -4117,22 +4117,15 @@ std::vector<GCodeGenerator::RouteMotion> GCodeGenerator::route_motion(const GCod
     {
         ExtrusionRole role;
         double set;            // the speed of the settings, 0: automatic
-        double typical;        // with the volumetric limits, the mean over its length
         unsigned acceleration; // 0: none is sent
     };
     std::vector<Line> lines;
-    double fastest{0.};
     for (const std::vector<const ExtrusionLoop *> *loops : {&route.members, &route.joined})
         for (const ExtrusionLoop *loop : *loops) {
             const ExtrusionRole role{loop->paths.front().role()};
-            Line line{role, loop->length() <= SMALL_PERIMETER_LENGTH ?
-                m_config.small_perimeter_speed.get_abs_value(m_config.perimeter_speed) : this->speed_of_role(role), 0.,
-                static_cast<unsigned int>(floor(this->acceleration_of_role(role) + 0.5))};
-            for (const ExtrusionPath &path : loop->paths)
-                line.typical += path.length() / loop->length() *
-                    cap_speed(automatic(line.set, path.mm3_per_mm()), m_config, extruder, path.attributes());
-            fastest = std::max(fastest, line.typical);
-            lines.push_back(line);
+            lines.push_back({role, loop->length() <= SMALL_PERIMETER_LENGTH ?
+                m_config.small_perimeter_speed.get_abs_value(m_config.perimeter_speed) : this->speed_of_role(role),
+                static_cast<unsigned int>(floor(this->acceleration_of_role(role) + 0.5))});
         }
 
     // STEP-35: the links, the end beads and the ramp are slowed; the firmware brakes before them. A ramp starts the Z
@@ -4161,13 +4154,12 @@ std::vector<GCodeGenerator::RouteMotion> GCodeGenerator::route_motion(const GCod
         // The element with a whole bead, also where it has half a one: no half is faster than its whole line.
         ExtrusionAttributes whole{element.path_attributes};
         whole.mm3_per_mm *= route.members.front()->paths.front().height() / whole.height;
-        double own{std::numeric_limits<double>::max()}, typical{own};
+        double own{std::numeric_limits<double>::max()};
         unsigned acceleration{std::numeric_limits<unsigned>::max()};
         ExtrusionRole temperature_role{lines[of.front()].role};
         for (const std::size_t index : of) {
             const Line &line{lines[index]};
             own = std::min(own, automatic(line.set, whole.mm3_per_mm));
-            typical = std::min(typical, line.typical);
             acceleration = std::min(acceleration, line.acceleration);
             if (line.role.is_external_perimeter())
                 temperature_role = line.role;
@@ -4211,8 +4203,7 @@ std::vector<GCodeGenerator::RouteMotion> GCodeGenerator::route_motion(const GCod
                 float(reference), float(automatic(lines[of.front()].set, whole.mm3_per_mm)), std::nullopt).print_speed));
         }
 
-        result.push_back({speed, acceleration, temperature_role,
-            fastest > 0. ? float(typical / fastest) : GCode::Routes::NoCoolingShare});
+        result.push_back({speed, acceleration, temperature_role});
     }
     return result;
 }
@@ -4454,10 +4445,6 @@ std::string GCodeGenerator::_extrude(
             }
         }
     }
-
-    // The slowdown keeps the speeds of the lines of a route apart.
-    if (m_enable_cooling_markers && emit_modifiers.route)
-        cooling_marker_setspeed_comments += GCode::Routes::cooling_share_tag(emit_modifiers.route->cooling_share);
 
     // F is mm per minute.
     gcode += m_writer.set_speed(F, "", cooling_marker_setspeed_comments);

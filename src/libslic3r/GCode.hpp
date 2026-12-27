@@ -31,7 +31,6 @@
 #include "libslic3r/GCode/GCodeWriter.hpp"
 #include "libslic3r/GCode/LabelObjects.hpp"
 #include "libslic3r/GCode/PressureEqualizer.hpp"
-#include "libslic3r/GCode/RouteCooling.hpp"
 #include "libslic3r/GCode/RoutePlanner.hpp"
 #include "libslic3r/GCode/RetractWhenCrossingPerimeters.hpp"
 #include "libslic3r/GCode/SmoothPath.hpp"
@@ -325,7 +324,6 @@ private:
         double                      speed;            // mm/s
         unsigned                    acceleration;     // 0: none is sent
         ExtrusionRole               temperature_role; // whose temperature offset it has
-        float                       cooling_share; // as GCode/RouteCooling.hpp has it
     };
     // `slowed`: the bends of its links (D27) or its ramp (Z jerk) lowered the speed somewhere.
     // One for each element of the path.
