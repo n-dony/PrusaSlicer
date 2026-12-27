@@ -243,7 +243,8 @@ TEST_CASE("Joint flow: every line is filled where a short start begins", "[Route
     // The lines of the pot wall as three loops, the walls of 3 and of 5.
     const WallOf wide{"wide middle", {0.42, 0.64, 0.42}, false};
     for (const WallOf &wall : {wide, Thick3, Thick5})
-        for (const Joint &joint : {Joint{}, Joint{3.}, Joint{8.}, Joint{5., 1.}, Joint{5., 5.}})
+        for (const Joint &joint :
+            {Joint{}, Joint{3.}, Joint{4.}, Joint{8.}, Joint{5., 1.}, Joint{5., 5.}, Joint{5., 3., 20.}})
             for (const Lands lands : {Lands::Before, Lands::First, Lands::Last}) {
                 const Case tested{wall, joint};
                 INFO(name_of(tested) << ", lands " << int(lands));

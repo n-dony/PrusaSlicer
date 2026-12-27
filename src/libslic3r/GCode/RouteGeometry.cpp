@@ -879,6 +879,9 @@ struct ShortStart
     double at;   // arc of the start on the first loop
     double link; // over which the flow rises
     double steepness, reserve;
+    // The extra of the lower link which leaves the first loop, and of the upper half over it (JointOverStartReserve):
+    // where a short start begins that link is what the start bead is elsewhere. 0 unless the link is short or steep.
+    double over_link;
     // x and u (0 to 1 along the link) of the lower link which leaves the first loop.
     std::vector<std::pair<double, double>> leaving{};
 
@@ -902,7 +905,7 @@ struct ShortStart
         const std::pair<double, double> &a{after == leaving.begin() ? b : *std::prev(after)};
         const double u{b.first > a.first ? a.second + (b.second - a.second) * (x - a.first) / (b.first - a.first) :
                                           b.second};
-        return 1. + sigmoid(u, steepness);
+        return (1. + over_link) * (1. + sigmoid(u, steepness));
     }
 };
 
@@ -1860,7 +1863,7 @@ std::optional<Built> build(
         // STEP-06: along the first loop from the start, the flow rising over one link length.
         const double rise{on_external(shape.link, length, lengths.empty() ? rings[loop].length() : lengths[loop],
             lengths.empty() ? rings[loop].length() : lengths[loop])};
-        short_start = ShortStart{from, shape.link, shape.steepness, rule.reserve};
+        short_start = ShortStart{from, shape.link, shape.steepness, rule.reserve, rule.over_start};
         follow_short(points, rings[loop], loop, from, shape.link, t, t + rise, *short_start, false, 0.);
         from = rings[loop].wrap(from + shape.link);
         ahead = shape.link;
@@ -2024,7 +2027,8 @@ std::optional<Built> build(
                 short_start->leaving.emplace_back(
                     rings[link.from].wrap(on_source(step) - short_start->at), u);
             if (beside_bead) {
-                const double extra{leaves_external ? rule.step_reserve : rule.reserve};
+                const double extra{leaves_external ? rule.step_reserve :
+                                                     rule.reserve + (lone ? short_start->over_link : 0.)};
                 // Where the height follows from the section and the written width (STEP-38), the extra plastic
                 // goes into the width: the bead gets wider, not higher.
                 if (across) {

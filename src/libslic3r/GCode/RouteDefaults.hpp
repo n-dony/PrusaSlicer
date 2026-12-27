@@ -44,6 +44,7 @@ constexpr double JointShortRamp{3.};
 // ... and on the upper half which passes over the start bead, with a short or steep link: one whose length times
 // DefaultSigmoidSteepness / steepness is below JointShortTransition mm. Elsewhere the lines are full without the two,
 // and walls with many small routes would pass a normal print by more than 0.5 % of a layer.
+// A short start has no start bead: the lower link which leaves its first loop, and the upper half over it, take this.
 constexpr double JointOverStartReserve{0.02};
 constexpr double JointShortTransition{4.5};
 // Where the path ends on the line onto which it steps off the external (a wall of two lines, Half height + half loops),
