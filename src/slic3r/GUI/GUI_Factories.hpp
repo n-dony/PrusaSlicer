@@ -56,6 +56,8 @@ struct SettingsFactory
     static wxBitmapBundle*                      get_category_bitmap(const std::string& category_name);
     static Bundle                               get_bundle(const DynamicPrintConfig* config, bool is_object_settings);
     static std::vector<std::string>             get_options(bool is_part);
+    // The entries of the context menu which add several settings at once. for_range: the menu of a height range.
+    static Bundle                               frequent_settings(PrinterTechnology technology, bool for_range);
 };
 
 class MenuFactory
