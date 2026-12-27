@@ -80,6 +80,7 @@ struct NoJoin
     ContinuousRoute route;
     double beyond{0.}; // the seam move limit refused every place: the least move which one would need, mm
     bool painted{false};
+    bool blocked{false}; // every place is one painted as no place for a seam
 };
 
 struct LayerJoins
@@ -125,7 +126,7 @@ struct Findings
     Beyond beyond; // as Report::beyond_seam, beyond_hidden and beyond_at_paint
     // The join at the infill start, as Report::join_moved and the following.
     std::optional<double> join_moved, join_beyond;
-    bool join_painted{}, join_unfit{}, join_far{}, join_apart{};
+    bool join_painted{}, join_blocked{}, join_unfit{}, join_far{}, join_apart{};
     std::size_t join_short{}, join_clamped{};
     bool covered{};  // as Report::covered_layers
     bool other_extruder{}; // as Report::other_extruder_layers
@@ -321,7 +322,8 @@ SeamStart seam_start(
     const Seams::Scarf::Scarf *scarf{boost::get<Seams::Scarf::Scarf>(&seam)};
     return {unscaled(scarf != nullptr ? scarf->end_point : boost::get<Point>(seam)),
         external.is_clockwise() != flipped,
-        seam_placer.painted_seam(&layer, &region, external, flipped).has_value()};
+        seam_placer.painted_seam(&layer, &region, external, flipped).has_value(),
+        seam_placer.blocked_places(&layer, external)};
 }
 
 // What refuses a wall, asked of the loops which follow each other all the way round. In Half height that can be the
@@ -1542,6 +1544,13 @@ Outcome plan_wall(
     // The join at the infill start: the first of its places at which the path is built as meant.
     std::optional<Attempt> found;
     const JoinTry *joined{nullptr};
+    bool refused_blocked{false};
+    // The joints of the path lie on the outer line from a link before the seam to a link behind the ramp. None of
+    // that stretch may be painted as no place for a seam.
+    const auto blocked = [&](const Attempt &of) {
+        return stretch_blocked(
+            of.lines.back(), of.seam_arc - shape.link, of.seam_arc + shape.ramp + shape.link, seam.blocked);
+    };
     if (join != nullptr && !join->tries.empty()) {
         // Along the line of the path's tip, the way from the tip to where it is meant to be. The seam moves by that:
         // on a straight stretch both are the same way.
@@ -1564,10 +1573,15 @@ Outcome plan_wall(
                 const Vec2d again{point_at_arc(of.lines.back(), of.seam_arc + off)};
                 Attempt aimed{attempt(again, way.moved + off)};
                 if (aimed.path.built && aimed.moves.moved.seam == 0. && aimed.lines.size() >= of.lines.size() &&
-                    std::abs(miss(aimed, way)) < std::abs(off)) {
+                    std::abs(miss(aimed, way)) < std::abs(off) && !blocked(aimed)) {
                     off = miss(aimed, way);
                     of = std::move(aimed);
                 }
+            }
+            // Also where the steps have moved the seam on to.
+            if (blocked(of)) {
+                refused_blocked = true;
+                continue;
             }
             // A step which moves the seam on takes the tip with it.
             const double worse{std::abs(off) + of.moves.moved.seam};
@@ -1594,7 +1608,7 @@ Outcome plan_wall(
         found = attempt(seam.point, 0.);
     // A wall which has no path either way is told as such and no more.
     if (join != nullptr && !join->tries.empty() && !joined && !found->no_offset && found->path.built)
-        findings.join_unfit = true;
+        (refused_blocked ? findings.join_blocked : findings.join_unfit) = true;
     // STEP-07: the path starts where the nozzle arrives. The seam and the end stay; if that cannot be built, the
     // plain form is.
     if (join != nullptr && join->arrival && menu == ContinuousRoute::HalfHeight && !found->no_offset &&
@@ -1817,6 +1831,11 @@ LayerSites sites_of(
                             loop_line(*wall.loops.front(), seam.clockwise), 0., shape.ramp + shape.link, shape.link},
                         {}, {}, choice.join_at_infill && !seam.painted, choice.join_at_infill};
                     of.wall.seam = arc_near(of.wall.external, seam.point);
+                    if (seam.blocked)
+                        of.wall.forbidden = [line = of.wall.external, blocked = seam.blocked,
+                                                ahead = of.wall.ahead, behind = of.wall.behind](const double at) {
+                            return stretch_blocked(line, at - ahead, at + behind, blocked);
+                        };
                     whole = wall.loops.size() == lines->entities.size();
                     short_lines.clear();
                     for (const ExtrusionLoop *loop : wall.loops)
@@ -1935,6 +1954,8 @@ std::optional<Vec2d> join_island(
         start_only();
         if (choice.needed > 0.)
             joins.none.push_back({site.route, choice.needed, false});
+        else if (choice.blocked)
+            joins.none.push_back({site.route, 0., false, true});
         else if (walls.empty() && site.painted)
             joins.none.push_back({site.route, 0., true});
         return left_at(site.walls.back().last);
@@ -2288,6 +2309,7 @@ LayerResult plan_layer(
         if (none.beyond > 0.)
             findings.join_beyond = std::max(findings.join_beyond.value_or(0.), none.beyond);
         findings.join_painted = findings.join_painted || none.painted;
+        findings.join_blocked = findings.join_blocked || none.blocked;
     }
     return result;
 }
@@ -2353,6 +2375,7 @@ void add_layer(Report &report, const Findings &found, const Layer &layer, const 
             of->mm = std::max(of->mm, *mm);
         }
     count_layer(report.join_painted, found.join_painted);
+    count_layer(report.join_blocked, found.join_blocked);
     count_layer(report.join_unfit, found.join_unfit);
     count_layer(report.join_far, found.join_far);
     count_layer(report.join_apart, found.join_apart);

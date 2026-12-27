@@ -67,6 +67,8 @@ struct SeamStart
     Vec2d point; // mm
     bool clockwise;
     bool painted{false}; // a painted seam is never moved (STEP-46)
+    // Whether a point is painted as no place for a seam; empty where nothing of the loop is.
+    std::function<bool(const Vec2d &)> blocked{};
 };
 
 // STEP-42, the second pass, after find_walls() and for Half height only. Each wall with one visible side, and

@@ -749,8 +749,9 @@ double moved_round(const Arrival &on, const Arrival &off, const Vec2d &centre, c
     return std::abs(std::atan2(a.x() * b.y() - a.y() * b.x(), a.dot(b))) * radius;
 }
 
-// Sliced with an enforcer on the side facets whose middle lies within `around` of `seam`, in x and in y.
-std::unique_ptr<Sliced> painted(const Items &items, TriangleMesh mesh, const Vec2d &seam, const Vec2d &around)
+// Sliced with `state` painted on the side facets whose middle, in the object, `on` takes.
+std::unique_ptr<Sliced> painted_where(const Items &items, TriangleMesh mesh, const TriangleStateType state,
+    const std::function<bool(const Vec2d &)> &on)
 {
     auto sliced{std::make_unique<Sliced>()};
     sliced->config = config_with(items);
@@ -767,10 +768,9 @@ std::unique_ptr<Sliced> painted(const Items &items, TriangleMesh mesh, const Vec
         const Vec3f &c{its.vertices[its.indices[i][2]]};
         // The volume has centred its mesh.
         const Vec2d middle{(volume->get_matrix() * ((a + b + c) / 3.f).cast<double>()).head<2>()};
-        if (std::abs((b - a).cross(c - a).normalized().z()) > .5f ||
-            ((middle - seam).cwiseAbs() - around).maxCoeff() > 0.)
+        if (std::abs((b - a).cross(c - a).normalized().z()) > .5f || !on(middle))
             continue;
-        selector.set_facet(int(i), TriangleStateType::ENFORCER);
+        selector.set_facet(int(i), state);
         ++count;
     }
     REQUIRE(count > 0);
@@ -778,6 +778,37 @@ std::unique_ptr<Sliced> painted(const Items &items, TriangleMesh mesh, const Vec
     Test::init_print(std::vector<TriangleMesh>{}, sliced->print, sliced->model, sliced->config);
     sliced->gcode = Test::gcode(sliced->print);
     return sliced;
+}
+
+// Sliced with an enforcer on the side facets whose middle lies within `around` of `seam`, in x and in y.
+std::unique_ptr<Sliced> painted(const Items &items, TriangleMesh mesh, const Vec2d &seam, const Vec2d &around)
+{
+    return painted_where(items, std::move(mesh), TriangleStateType::ENFORCER,
+        [seam, around](const Vec2d &middle) { return ((middle - seam).cwiseAbs() - around).maxCoeff() <= 0.; });
+}
+
+// Of each layer, where the lines of the outer perimeter start and end.
+std::map<int, std::vector<Vec2d>> external_joints(const std::string &gcode)
+{
+    std::map<int, std::vector<Vec2d>> result;
+    std::optional<Vec2d> on;
+    int layer{-1};
+    GcodeLine before;
+    for (const GcodeLine &line : parse(gcode)) {
+        const bool external{line.e > 0. && line.layer == layer && line.type == "External perimeter" &&
+            (line.x != before.x || line.y != before.y)};
+        if (external && !on)
+            result[line.layer].push_back({before.x, before.y});
+        if (external)
+            on = Vec2d{line.x, line.y};
+        else if (on && (line.x != before.x || line.y != before.y || line.layer != layer)) {
+            result[layer].push_back(*on);
+            on.reset();
+        }
+        layer = line.layer;
+        before = line;
+    }
+    return result;
 }
 
 // The routes of every layer above the first are there, each of them.
@@ -910,6 +941,63 @@ TEST_CASE("Routes join: a painted seam stays", "[Routes][Join]")
         const Report &report{only_report(planned.planner, on->print.objects().front())};
         CHECK(report.join_painted.layers == layers_of(*on) - 1);
         CHECK(report.join_moved.layers == 0);
+    }
+}
+
+TEST_CASE("Routes join: the seam is not moved to where it is painted not to be", "[Routes][Join]")
+{
+    // A cylinder which may have its seam at the rear only: in the rear third, and in the rear half, which leaves
+    // room on some layers for the join.
+    const Vec2d centre{100., 100.};
+    const double radius{12.};
+    for (const double allowed : {M_PI / 3., M_PI / 2.}) {
+        const auto blocked{[allowed](const Vec2d &middle) {
+            return std::abs(std::remainder(std::atan2(middle.y(), middle.x()) - M_PI / 2., 2. * M_PI)) > allowed;
+        }};
+        // How far into the blocked part the farthest of the places lies, mm along the outer line.
+        const auto into_blocked = [&](const std::vector<Vec2d> &places) {
+            double most{0.};
+            for (const Vec2d &place : places) {
+                const double angle{std::atan2(place.y() - centre.y(), place.x() - centre.x())};
+                most = std::max(most, radius * (std::abs(std::remainder(angle - M_PI / 2., 2. * M_PI)) - allowed));
+            }
+            return most;
+        };
+        for (const std::string &route : half_heights)
+            for (const std::string &generator : generators) {
+                INFO("allowed " << allowed << ", " << route << ", " << generator);
+                const Items items{{"seam_position", "random"}, {"fill_pattern", "rectilinear"}};
+                const auto sliced = [&](const bool join) {
+                    return painted_where(joined(route, generator, join, items), cylinder_of(radius, 4.),
+                        TriangleStateType::BLOCKER, blocked);
+                };
+                const auto off{sliced(false)}, on{sliced(true)};
+                const auto without{external_joints(off->gcode)}, with{external_joints(on->gcode)};
+                std::size_t moved{0}, kept{0};
+                for (std::size_t layer = 1; layer < layers_of(*on); ++layer) {
+                    INFO("layer " << layer);
+                    REQUIRE(with.count(int(layer)) == 1);
+                    REQUIRE(without.count(int(layer)) == 1);
+                    // Where the seam moved, all of its joints on the outer line are out of the painted part.
+                    if (with.at(int(layer)) != without.at(int(layer))) {
+                        ++moved;
+                        CHECK(into_blocked(with.at(int(layer))) < 0.6);
+                    } else {
+                        ++kept;
+                    }
+                }
+                // The join is made where it may be, and told where it may not.
+                if (allowed > 1.5)
+                    CHECK(moved > 0);
+                else
+                    CHECK(kept > 0);
+                const Planned planned{on->print};
+                const Report &report{only_report(planned.planner, on->print.objects().front())};
+                CHECK(report.join_moved.layers == moved);
+                CHECK(report.join_blocked.layers == kept);
+                CHECK(report.join_beyond.layers == 0);
+                CHECK(report.join_painted.layers == 0);
+            }
     }
 }
 

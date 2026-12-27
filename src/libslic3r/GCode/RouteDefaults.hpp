@@ -61,6 +61,8 @@ constexpr double JointRuleMinLink{3.};
 // The join at the infill start: a start of the infill is beside a wall if it is at most this many spacings of the
 // wall's innermost line from it. A judgement: further off the nozzle travels there.
 constexpr double JoinReach{1.5};
+// mm: how finely the stretch of the outer line which the joints of a seam take is looked at for paint.
+constexpr double BlockedStep{0.4};
 // STEP-06: the lower link which leaves the first loop of a short start has no narrowed bead beside it: its path goes
 // across this share of JointPlaceLag late. Found with the bead model of the short start: with 0 or with all of it a
 // line is below 99 % there.

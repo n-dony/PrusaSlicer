@@ -60,6 +60,18 @@ Vec2d point_at_arc(const LoopLine &line, const double arc)
 
 double arc_near(const LoopLine &line, const Vec2d &point) { return nearest(line, point).arc; }
 
+bool stretch_blocked(const LoopLine &line, const double from, const double to,
+    const std::function<bool(const Vec2d &)> &blocked)
+{
+    if (!blocked)
+        return false;
+    const int steps{int(std::ceil((to - from) / BlockedStep))};
+    for (int i = 0; i <= steps; ++i)
+        if (blocked(point_at_arc(line, from + (to - from) * i / std::max(steps, 1))))
+            return true;
+    return false;
+}
+
 bool beside_line(const LoopLine &line, const Vec2d &point)
 {
     return nearest(line, point).distance <= JoinReach * spacing_of(line);
@@ -73,6 +85,7 @@ JoinChoice choose_join(const std::vector<JoinWall> &walls, const Points &starts,
 
     std::vector<std::pair<Rank, Join>> ranked;
     double least{std::numeric_limits<double>::infinity()};
+    bool refused{false};
     for (const JoinWall &wall : walls) {
         const double length{wall.external.arc.back()};
         const double reach{JoinReach * spacing_of(wall.innermost)};
@@ -91,6 +104,10 @@ JoinChoice choose_join(const std::vector<JoinWall> &walls, const Points &starts,
         const auto take = [&](double seam, const std::optional<std::size_t> i, const bool beside) {
             seam = std::fmod(seam, length);
             seam += seam < 0. ? length : 0.;
+            if (wall.forbidden && wall.forbidden(seam)) {
+                refused = true;
+                return;
+            }
             double moved{std::fmod(seam - wall.seam, length)};
             moved += moved > length / 2. ? -length : (moved < -length / 2. ? length : 0.);
             least = std::min(least, std::abs(moved));
@@ -146,6 +163,7 @@ JoinChoice choose_join(const std::vector<JoinWall> &walls, const Points &starts,
         result.joins.push_back(join);
     if (result.joins.empty() && std::isfinite(least))
         result.needed = least;
+    result.blocked = result.joins.empty() && !std::isfinite(least) && refused;
     return result;
 }
 

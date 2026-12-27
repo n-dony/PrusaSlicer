@@ -114,7 +114,7 @@ struct Report
         std::size_t layers{};
         double z{};
     };
-    LayersOf join_painted, join_unfit, join_far, join_apart;
+    LayersOf join_painted, join_blocked, join_unfit, join_far, join_apart;
     // STEP-07: walls which start where the nozzle arrives, and of them those for which that place is outside where a
     // short start may be, so that they start at the nearest place which may.
     std::size_t join_short{}, join_clamped{};

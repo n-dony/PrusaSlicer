@@ -82,6 +82,10 @@ public:
         const Layer *layer, const PrintRegion *region, const ExtrusionLoop &loop, bool flipped
     ) const;
 
+    // Continuous routes: whether a point of this external loop, mm, is painted as no place for a seam, judged at
+    // the nearest point of the method's perimeter. Empty where nothing of the loop is painted so.
+    std::function<bool(const Vec2d &)> blocked_places(const Layer *layer, const ExtrusionLoop &loop) const;
+
     // What the internal seam offset could not avoid, for every object planned by init(), in its order.
     // The starts of the `joined` loops are left out. The objects must be as init() saw them.
     std::vector<std::pair<const PrintObject *, Offset::Report>> offset_reports(const Offset::Joined &joined) const;

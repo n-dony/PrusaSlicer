@@ -908,6 +908,28 @@ std::optional<Point> Placer::painted_seam(
     return point != nullptr ? *point : boost::get<Scarf::Scarf>(seam).end_point;
 }
 
+std::function<bool(const Vec2d &)> Placer::blocked_places(const Layer *layer, const ExtrusionLoop &loop) const {
+    const PrintObject *po{layer->object()};
+    const auto seams{this->seams_per_object.find(po)};
+    const std::size_t layer_index{layer->id() - po->slicing_parameters().raft_layers()};
+    if (seams == this->seams_per_object.end() || layer_index >= seams->second.size()) {
+        return {};
+    }
+    const SeamPerimeterChoice *entry{match_seam_entry(seams->second[layer_index], loop, loop.is_clockwise())};
+    if (entry == nullptr) {
+        return {};
+    }
+    const std::vector<Perimeters::PointType> &types{entry->perimeter.point_types};
+    if (std::find(types.begin(), types.end(), Perimeters::PointType::blocker) == types.end()) {
+        return {};
+    }
+    return [perimeter = &entry->perimeter](const Vec2d &point) {
+        const Perimeters::PointOnPerimeter on{Perimeters::project_point_to_perimeter(point, *perimeter)};
+        return perimeter->point_types[on.previous_index] == Perimeters::PointType::blocker ||
+            perimeter->point_types[on.next_index] == Perimeters::PointType::blocker;
+    };
+}
+
 std::vector<std::pair<const PrintObject *, Offset::Report>> Placer::offset_reports(const Offset::Joined &joined) const
 {
     std::vector<std::pair<const PrintObject *, Offset::Report>> result;

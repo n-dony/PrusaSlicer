@@ -2,6 +2,7 @@
 #define libslic3r_RouteJoin_hpp_
 
 #include <cstddef>
+#include <functional>
 #include <optional>
 #include <utility>
 #include <vector>
@@ -27,6 +28,8 @@ struct JoinWall
     // STEP-07: where the path may start in place of `ahead` before its seam, if it has a short form (Landing), in mm
     // on the external from the seam on.
     std::optional<std::pair<double, double>> short_start{};
+    // Whether the seam may not be at this arc of the external, mm; empty: it may be anywhere.
+    std::function<bool(double)> forbidden{};
 };
 
 struct Join
@@ -44,6 +47,7 @@ struct JoinChoice
 {
     std::vector<Join> joins; // those which the limit allows, the best first
     double needed{0.};       // where it allows none: the least move which one would need, mm
+    bool blocked{false};     // every place is one where the seam may not be
 };
 
 // The wall and the start of the infill (mm in the object, scaled) for which the path of that wall ends there, the
@@ -56,6 +60,9 @@ struct JoinChoice
 bool beside_line(const LoopLine &line, const Vec2d &point);
 
 JoinChoice choose_join(const std::vector<JoinWall> &walls, const Points &starts, double max_seam_move);
+
+// Whether any place of the loop from arc `from` to arc `to`, taken round the loop, is blocked.
+bool stretch_blocked(const LoopLine &line, double from, double to, const std::function<bool(const Vec2d &)> &blocked);
 
 // The place of the loop at arc `arc`, taken round the loop.
 Vec2d point_at_arc(const LoopLine &line, double arc);
