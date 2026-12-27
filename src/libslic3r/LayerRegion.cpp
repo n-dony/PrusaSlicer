@@ -308,7 +308,7 @@ void LayerRegion::make_perimeters(
         this->bridging_flow(frPerimeter),
         this->flow(frSolidInfill),
         region_config,
-        this->layer()->object()->config(),
+        this->layer()->object_config(),
         print_config,
         perimeter_regions,
         spiral_vase

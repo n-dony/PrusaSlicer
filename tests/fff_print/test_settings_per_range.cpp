@@ -2,6 +2,7 @@
 // (design 2026-12-27-settings-per-range).
 
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/generators/catch_generators.hpp>
 
 #include <algorithm>
 #include <memory>
@@ -10,7 +11,13 @@
 #include <utility>
 #include <vector>
 
+#include <boost/filesystem.hpp>
+
+#include "libslic3r/ExtrusionEntity.hpp"
+#include "libslic3r/ExtrusionEntityCollection.hpp"
+#include "libslic3r/Format/3mf.hpp"
 #include "libslic3r/Layer.hpp"
+#include "libslic3r/LayerRegion.hpp"
 #include "libslic3r/Model.hpp"
 #include "libslic3r/Print.hpp"
 #include "libslic3r/PrintConfig.hpp"
@@ -65,7 +72,7 @@ const std::set<std::string> pending_keys{
     "staggered_inner_seams_mode", "internal_seam_offset", "internal_seam_offset_holes",
     "seam_rotation_define_by", "seam_rotation_count", "seam_rotation_step", "seam_rotation_start",
     "seam_rotation_order", "seam_rotation_drift", "seam_rotation_hole_offset", "seam_rotation_sublayers",
-    "two_pass_bridge_scope", "external_perimeter_sublayers"};
+    "external_perimeter_sublayers"};
 
 bool contains(const std::vector<std::string> &keys, const std::string &key)
 {
@@ -234,4 +241,249 @@ TEST_CASE("Range settings: the entries follow the settings of the object and of 
     sliced->apply();
     for (const double z : {0.5, 1.5, 3.})
         CHECK(sliced->print_object().config_at(z).seam_rotation_count.value == 7);
+}
+
+namespace {
+
+// Two legs with two rungs, each rung a bridge over 20 mm: one at 4 mm, one at 11 mm.
+TriangleMesh two_bridges()
+{
+    TriangleMesh mesh{make_cube(5., 10., 14.)};
+    TriangleMesh leg{make_cube(5., 10., 14.)};
+    leg.translate(25.f, 0.f, 0.f);
+    mesh.merge(leg);
+    for (const float z : {4.f, 11.f}) {
+        TriangleMesh rung{make_cube(20., 10., 1.)};
+        rung.translate(5.f, 0.f, z);
+        mesh.merge(rung);
+    }
+    return mesh;
+}
+
+const Items bridge_print{{"layer_height", "0.2"}, {"first_layer_height", "0.2"}, {"fill_density", "0"},
+    {"perimeters", "2"}, {"skirts", "0"}};
+
+// Bridge paths of a layer: {printed in two passes, printed in one}.
+struct Bridges
+{
+    size_t two_pass{0};
+    size_t single{0};
+};
+
+void count_bridges(const ExtrusionEntity &entity, Bridges &out)
+{
+    const auto count = [&out](const ExtrusionPath &path) {
+        if (path.role().is_bridge())
+            ++(path.attributes().pass_index.has_value() ? out.two_pass : out.single);
+    };
+    if (const auto *collection = dynamic_cast<const ExtrusionEntityCollection *>(&entity)) {
+        for (const ExtrusionEntity *child : collection->entities)
+            count_bridges(*child, out);
+    } else if (const auto *loop = dynamic_cast<const ExtrusionLoop *>(&entity)) {
+        for (const ExtrusionPath &path : loop->paths)
+            count(path);
+    } else if (const auto *multi_path = dynamic_cast<const ExtrusionMultiPath *>(&entity)) {
+        for (const ExtrusionPath &path : multi_path->paths)
+            count(path);
+    } else if (const auto *path = dynamic_cast<const ExtrusionPath *>(&entity)) {
+        count(*path);
+    }
+}
+
+// The bridge paths of the layers with a print height in [from, to): infill and perimeters.
+std::pair<Bridges, Bridges> bridges(const PrintObject &object, const double from, const double to)
+{
+    std::pair<Bridges, Bridges> out;
+    for (const Layer *layer : object.layers()) {
+        if (layer->print_z < from || layer->print_z >= to)
+            continue;
+        for (const LayerRegion *region : layer->regions()) {
+            count_bridges(region->fills(), out.first);
+            count_bridges(region->perimeters(), out.second);
+        }
+    }
+    return out;
+}
+
+// The G-code without the date and without the settings at its end.
+std::string moves_of(const std::string &gcode)
+{
+    const size_t begin{gcode.find('\n')};
+    const size_t end{gcode.find("; prusaslicer_config = begin")};
+    REQUIRE(begin != std::string::npos);
+    REQUIRE(end != std::string::npos);
+    return gcode.substr(begin, end - begin);
+}
+
+std::vector<std::string> export_warnings(Print &print)
+{
+    Test::gcode(print);
+    std::vector<std::string> out;
+    for (const auto &warning : print.step_state_with_warnings(psGCodeExport).warnings)
+        out.push_back(warning.message);
+    return out;
+}
+
+} // namespace
+
+TEST_CASE("Range settings: two-pass bridges in a height range only", "[RangeSettings]")
+{
+    const std::string generator = GENERATE("arachne", "classic");
+    CAPTURE(generator);
+    Items items{bridge_print};
+    items.emplace_back("perimeter_generator", generator);
+    auto sliced = place(two_bridges(), items);
+    set_range(*sliced, 3., 8., {{"two_pass_bridge_scope", "bridge_infill_and_perims"}});
+    sliced->apply();
+    sliced->print.process();
+
+    const auto [fills_inside, walls_inside] = bridges(sliced->print_object(), 3., 8.);
+    CHECK(fills_inside.two_pass > 0);
+    CHECK(fills_inside.single == 0);
+    CHECK(walls_inside.two_pass > 0);
+    CHECK(walls_inside.single == 0);
+    const auto [fills_above, walls_above] = bridges(sliced->print_object(), 8., 14.);
+    CHECK(fills_above.single > 0);
+    CHECK(fills_above.two_pass == 0);
+    CHECK(walls_above.two_pass == 0);
+}
+
+TEST_CASE("Range settings: a height range switches two-pass bridges off", "[RangeSettings]")
+{
+    Items items{bridge_print};
+    items.emplace_back("two_pass_bridge_scope", "bridge_infill_only");
+    auto sliced = place(two_bridges(), items);
+    set_range(*sliced, 3., 8., {{"two_pass_bridge_scope", "disabled"}});
+    sliced->apply();
+    sliced->print.process();
+
+    const Bridges inside{bridges(sliced->print_object(), 3., 8.).first};
+    CHECK(inside.single > 0);
+    CHECK(inside.two_pass == 0);
+    const Bridges above{bridges(sliced->print_object(), 8., 14.).first};
+    CHECK(above.two_pass > 0);
+    CHECK(above.single == 0);
+}
+
+TEST_CASE("Range settings: a changed two-pass value of a height range slices its object again", "[RangeSettings]")
+{
+    auto sliced = place(two_bridges(), bridge_print);
+    set_range(*sliced, 3., 8., {{"two_pass_bridge_scope", "bridge_infill_only"}});
+    sliced->apply();
+    sliced->print.process();
+
+    const auto redone = [&sliced]() {
+        const PrintObject &object{sliced->print_object()};
+        CHECK(object.is_step_done(posSlice));
+        CHECK_FALSE(object.is_step_done(posPerimeters));
+        CHECK_FALSE(object.is_step_done(posInfill));
+        sliced->print.process();
+    };
+    ModelConfig &range{sliced->object().layer_config_ranges[{3., 8.}]};
+
+    range.set_deserialize_strict("two_pass_bridge_scope", "crosshatch_infill_only");
+    CHECK(sliced->apply() == PrintBase::APPLY_STATUS_INVALIDATED);
+    redone();
+
+    range.set_deserialize_strict("two_pass_bridge_scope", "crosshatch_infill_only");
+    CHECK(sliced->apply() == PrintBase::APPLY_STATUS_UNCHANGED);
+    CHECK(sliced->print_object().is_step_done(posInfill));
+
+    // Removed from the range: the object's value is back.
+    range.erase("two_pass_bridge_scope");
+    CHECK(sliced->apply() == PrintBase::APPLY_STATUS_INVALIDATED);
+    CHECK(sliced->print_object().config_at(5.).two_pass_bridge_scope.value == TwoPassBridgeScope::Disabled);
+    redone();
+
+    // Added to a range which did not have it.
+    range.set_deserialize_strict("two_pass_bridge_scope", "bridge_infill_only");
+    CHECK(sliced->apply() == PrintBase::APPLY_STATUS_INVALIDATED);
+    redone();
+
+    // The object changes under the range: nothing changes inside it.
+    sliced->object().config.set_deserialize_strict("two_pass_bridge_scope", "bridge_infill_only");
+    CHECK(sliced->apply() == PrintBase::APPLY_STATUS_INVALIDATED);
+    CHECK(sliced->print_object().config_at(5.).two_pass_bridge_scope.value == TwoPassBridgeScope::BridgeInfillOnly);
+}
+
+TEST_CASE("Range settings: a height range with the inherited values changes no G-code", "[RangeSettings]")
+{
+    Items items{bridge_print};
+    items.emplace_back("two_pass_bridge_scope", "bridge_infill_and_perims");
+    auto plain = place(two_bridges(), items);
+    auto ranged = place(two_bridges(), items);
+    set_range(*ranged, 3., 8., {{"two_pass_bridge_scope", "bridge_infill_and_perims"}});
+    ranged->apply();
+
+    CHECK(moves_of(Test::gcode(plain->print)) == moves_of(Test::gcode(ranged->print)));
+}
+
+TEST_CASE("Range settings: a bridge printed in one pass where two were asked for is warned about", "[RangeSettings]")
+{
+    // Half of 0.1 mm is below the minimum layer height of 0.07 mm.
+    Items items{bridge_print};
+    items.emplace_back("layer_height", "0.1");
+
+    SECTION("asked by a height range") {
+        auto sliced = place(two_bridges(), items);
+        set_range(*sliced, 3., 8., {{"two_pass_bridge_scope", "bridge_infill_only"}});
+        sliced->apply();
+        const std::vector<std::string> warnings{export_warnings(sliced->print)};
+        REQUIRE(warnings.size() == 1);
+        INFO(warnings.front());
+        CHECK(Test::contains(warnings.front(), "Two-pass bridges"));
+        CHECK(Test::contains(warnings.front(), sliced->object().name + "\n"));
+        // The bridge of the rung, and the first solid layer over its hollow middle.
+        CHECK(Test::contains(warnings.front(), "on 2 layer(s), first at height 4.10 mm"));
+        // Nothing was switched off.
+        CHECK(sliced->print_object().config_at(5.).two_pass_bridge_scope.value ==
+              TwoPassBridgeScope::BridgeInfillOnly);
+    }
+    SECTION("asked by the print settings") {
+        items.emplace_back("two_pass_bridge_scope", "bridge_infill_only");
+        auto sliced = place(two_bridges(), items);
+        const std::vector<std::string> warnings{export_warnings(sliced->print)};
+        REQUIRE(warnings.size() == 1);
+        INFO(warnings.front());
+        // Both rungs, and the top of the legs.
+        CHECK(Test::contains(warnings.front(), "on 5 layer(s), first at height 4.10 mm"));
+    }
+    SECTION("nobody asked") {
+        auto sliced = place(two_bridges(), items);
+        CHECK(export_warnings(sliced->print).empty());
+    }
+}
+
+TEST_CASE("Range settings: no two-pass warning where the asked passes are printed", "[RangeSettings]")
+{
+    // 'Bridge infill only' asks for perimeters in one pass.
+    const std::string scope = GENERATE("bridge_infill_only", "bridge_infill_and_perims");
+    CAPTURE(scope);
+    auto sliced = place(two_bridges(), bridge_print);
+    set_range(*sliced, 3., 8., {{"two_pass_bridge_scope", scope}});
+    sliced->apply();
+    CHECK(export_warnings(sliced->print).empty());
+}
+
+TEST_CASE("Range settings: values of height ranges are saved in a project", "[RangeSettings]")
+{
+    auto sliced = place(make_cube(20., 20., 4.));
+    set_range(*sliced, 1., 2., {{"two_pass_bridge_scope", "crosshatch_infill_only"}});
+
+    const boost::filesystem::path file{
+        boost::filesystem::temp_directory_path() / boost::filesystem::unique_path("ranges-%%%%-%%%%.3mf")};
+    REQUIRE(store_3mf(file.string().c_str(), &sliced->model, &sliced->config, false));
+    DynamicPrintConfig loaded_config;
+    Model loaded;
+    ConfigSubstitutionContext context{ForwardCompatibilitySubstitutionRule::Disable};
+    boost::optional<Semver> version;
+    const bool ok{load_3mf(file.string().c_str(), loaded_config, context, &loaded, false, version)};
+    boost::filesystem::remove(file);
+    REQUIRE(ok);
+
+    REQUIRE(loaded.objects.size() == 1);
+    const t_layer_config_ranges &ranges{loaded.objects.front()->layer_config_ranges};
+    REQUIRE(ranges.size() == 1);
+    REQUIRE(ranges.begin()->second.has("two_pass_bridge_scope"));
+    CHECK(ranges.begin()->second.opt_serialize("two_pass_bridge_scope") == "crosshatch_infill_only");
 }

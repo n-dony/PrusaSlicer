@@ -559,7 +559,7 @@ void Layer::make_fills(FillAdaptive::Octree* adaptive_fill_octree, FillAdaptive:
         // minimum layer height of the extruder printing this fill.
         // The two-pass bridge is forced off on layers printing the external perimeter in k > 1 passes (external perimeter resolution, MVP).
         const bool two_pass_ok =
-            layerm.layer()->object()->config().two_pass_bridge_scope.value != TwoPassBridgeScope::Disabled &&
+            layerm.layer()->object_config().two_pass_bridge_scope.value != TwoPassBridgeScope::Disabled &&
             layerm.layer()->external_resolution() <= 1 &&
             two_pass_height_allowed(layerm.layer()->object()->print()->config(), surface_fill.params.extruder, params.layer_height);
         const bool two_pass_round_bridge =
@@ -625,7 +625,7 @@ void Layer::make_fills(FillAdaptive::Octree* adaptive_fill_octree, FillAdaptive:
 
                     thick_polylines.clear();
                 } else {
-                    const PrintObjectConfig &obj_cfg = layerm.layer()->object()->config();
+                    const PrintObjectConfig &obj_cfg = layerm.layer()->object_config();
                     // TODO(two_pass_bridge): pass_index is set here. Global dwell-time batching
                     // (all pass-0 before all pass-1 across the layer) requires reordering in
                     // get_normal_extrusions() (ExtrusionOrder.cpp) before path smoothing —

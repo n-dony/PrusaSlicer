@@ -33,6 +33,7 @@
 #include "libslic3r/GCode/PrintExtents.hpp"
 #include "libslic3r/GCode/RouteDefaults.hpp"
 #include "libslic3r/GCode/RouteWarnings.hpp"
+#include "libslic3r/GCode/SettingsWarnings.hpp"
 #include "libslic3r/GCode/Thumbnails.hpp"
 #include "libslic3r/GCode/WipeTower.hpp"
 #include "libslic3r/GCode/WipeTowerIntegration.hpp"
@@ -1594,6 +1595,11 @@ void GCodeGenerator::_do_export(Print& print, GCodeOutputStream &file, Thumbnail
     // Which walls of the continuous routes print normally and why. Only now are the layers counted whose
     // speed the export lowered.
     for (const std::string &warning : GCode::Routes::route_warnings(print, m_routes)) {
+        BOOST_LOG_TRIVIAL(warning) << warning;
+        print.active_step_add_warning(PrintStateBase::WarningLevel::NON_CRITICAL, warning);
+    }
+    // Where a setting of the print, an object or a height range asks for something the print does not have.
+    for (const std::string &warning : GCode::settings_warnings(print)) {
         BOOST_LOG_TRIVIAL(warning) << warning;
         print.active_step_add_warning(PrintStateBase::WarningLevel::NON_CRITICAL, warning);
     }

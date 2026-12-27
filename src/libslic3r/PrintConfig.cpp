@@ -7609,6 +7609,8 @@ bool is_XL_printer(const PrintConfig &cfg)
 const std::vector<std::string>& height_range_object_keys()
 {
     static const std::vector<std::string> keys{
+        // PerimeterGenerator (through LayerRegion::make_perimeters()) and Layer::make_fills().
+        "two_pass_bridge_scope",
     };
     return keys;
 }
