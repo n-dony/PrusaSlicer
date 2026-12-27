@@ -980,6 +980,7 @@ bool PrintObject::invalidate_state_by_config_options(
             || opt_key == "second_internal_perimeter_speed"
             || opt_key == "first_internal_perimeter_acceleration"
             || opt_key == "second_internal_perimeter_acceleration"
+            || opt_key == "combined_layers_cooling"
             || opt_key == "small_perimeter_speed"
             || opt_key == "solid_infill_speed"
             || opt_key == "first_layer_infill_speed"

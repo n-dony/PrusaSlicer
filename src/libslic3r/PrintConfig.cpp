@@ -435,6 +435,13 @@ static const t_config_enum_values s_keys_map_CoolingCombineLogicType {
 };
 CONFIG_OPTION_ENUM_DEFINE_STATIC_MAPS(CoolingCombineLogicType)
 
+static const t_config_enum_values s_keys_map_CombinedLayersCooling {
+    { "filament",           int(CombinedLayersCooling::Filament)        },
+    { "group_time",         int(CombinedLayersCooling::GroupTime)       },
+    { "top_layer_ceiling",  int(CombinedLayersCooling::TopLayerCeiling) },
+};
+CONFIG_OPTION_ENUM_DEFINE_STATIC_MAPS(CombinedLayersCooling)
+
 static t_config_enum_values s_keys_map_ToolChangeOrderingType {
         { "optimized", int(ToolChangeOrderingType::Optimized) },
         { "cyclic",    int(ToolChangeOrderingType::Cyclic) }
@@ -1105,13 +1112,28 @@ void PrintConfigDef::init_fff_params()
     def->label = L("Cooling of combined layers");
     def->tooltip = L("How minimum layer time is enforced on layers merged by combine perimeters / combine infill. "
                      "'Whole group time': the merged group's total print time must reach the minimum; no slowdown if it already does. "
-                     "'Top layer sets speed': the per-feature speed limit is computed on the top layer and applied to the layers beneath it.");
+                     "'Top layer sets speed': the per-feature speed limit is computed on the top layer and applied to the layers beneath it. "
+                     "Print settings, objects and height ranges can override this ('Override cooling of combined layers').");
     def->set_enum<CoolingCombineLogicType>({
         { "group_time",        L("Whole group time")     },
         { "top_layer_ceiling", L("Top layer sets speed") },
     });
     def->mode = comExpert;
     def->set_default_value(new ConfigOptionEnums<CoolingCombineLogicType>{ CoolingCombineLogicType::GroupTime });
+
+    def = this->add("combined_layers_cooling", coEnum);
+    def->label = L("Override cooling of combined layers");
+    def->category = L("Layers and Perimeters");
+    def->tooltip = L("Overrides the filament setting 'Cooling of combined layers', for the whole print, one object or a height range. "
+                     "Where one height has both 'Whole group time' and 'Top layer sets speed' (two objects, or a height range "
+                     "which ends inside a combined group), 'Top layer sets speed' is used, and a warning says so.");
+    def->set_enum<CombinedLayersCooling>({
+        { "filament",          L("As in the filament settings") },
+        { "group_time",        L("Whole group time")            },
+        { "top_layer_ceiling", L("Top layer sets speed")        },
+    });
+    def->mode = comExpert;
+    def->set_default_value(new ConfigOptionEnum<CombinedLayersCooling>{ CombinedLayersCooling::Filament });
 
     def = this->add("cooling_perimeter_transition_distance", coFloats);
     def->label = L("Perimeter transition distance");
@@ -7611,6 +7633,8 @@ const std::vector<std::string>& height_range_object_keys()
     static const std::vector<std::string> keys{
         // PerimeterGenerator (through LayerRegion::make_perimeters()) and Layer::make_fills().
         "two_pass_bridge_scope",
+        // GCodeGenerator, which hands it to the cooling buffer with each layer.
+        "combined_layers_cooling",
     };
     return keys;
 }

@@ -564,8 +564,11 @@ finished:
 	return new_feedrate;
 }
 
-std::string CoolingBuffer::process_layer(std::string &&gcode, size_t layer_id, bool flush, bool is_combine_sub_layer, size_t fan_group)
+std::string CoolingBuffer::process_layer(std::string &&gcode, size_t layer_id, bool flush, bool is_combine_sub_layer, size_t fan_group,
+                                         const std::vector<CombinedCoolingRequest> &requests)
 {
+    m_requests.insert(m_requests.end(), requests.begin(), requests.end());
+
     // Record where this physical layer's chunk starts and its id, so the flush can emit
     // a per-layer fan level: the fan follows each layer's own print time, never the
     // combine group's total.
@@ -592,9 +595,19 @@ std::string CoolingBuffer::process_layer(std::string &&gcode, size_t layer_id, b
         // extruder-tracking state in parse_layer_gcode stays consistent across tool changes.
         std::vector<PerExtruderAdjustments> all_adj = this->parse_layer_gcode(m_gcode, m_current_pos);
 
-        // Determine which combine cooling mode the first printing extruder requests.
+        // The combine cooling mode: what the buffered layers ask for, "Top layer sets speed" first. Where none asks,
+        // what the first printing extruder's filament says. m_config is shared with the generator, which is ahead by
+        // now: only its print settings may be read here, not what objects and height ranges override.
         CoolingCombineLogicType combine_logic = CoolingCombineLogicType::GroupTime;
-        if (!m_extruder_ids.empty())
+        if (!m_requests.empty()) {
+            const bool top_layer = std::any_of(m_requests.begin(), m_requests.end(),
+                [](const CombinedCoolingRequest &r) { return r.logic == CoolingCombineLogicType::TopLayerCeiling; });
+            if (top_layer)
+                combine_logic = CoolingCombineLogicType::TopLayerCeiling;
+            if (top_layer && m_sub_layers_end > 0)
+                std::copy_if(m_requests.begin(), m_requests.end(), std::back_inserter(m_overruled_requests),
+                    [](const CombinedCoolingRequest &r) { return r.logic == CoolingCombineLogicType::GroupTime; });
+        } else if (!m_extruder_ids.empty())
             combine_logic = m_config.cooling_combine_logic.get_at(m_extruder_ids[0]);
 
         if (combine_logic == CoolingCombineLogicType::TopLayerCeiling && m_sub_layers_end > 0) {
@@ -713,6 +726,7 @@ std::string CoolingBuffer::process_layer(std::string &&gcode, size_t layer_id, b
         m_layer_starts.clear();
         m_layer_ids.clear();
         m_layer_fan_groups.clear();
+        m_requests.clear();
     }
     return out;
 }

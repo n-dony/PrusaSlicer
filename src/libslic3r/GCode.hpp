@@ -97,6 +97,9 @@ struct LayerResult {
     // External perimeter resolution: id shared by all levels (lower levels + top) of one print_z, 0 = none.
     // CoolingBuffer computes one fan value per group from the sum of the levels' times.
     size_t      cooling_fan_group { 0 };
+    // What the object layers of this chunk ask for the cooling of combined layers. Last member: the others are
+    // initialized by position.
+    std::vector<CombinedCoolingRequest> combined_cooling_requests {};
 
     static LayerResult make_nop_layer_result() { return {"", std::numeric_limits<coord_t>::max(), false, false, false, true}; }
 };
@@ -261,6 +264,8 @@ private:
         const bool first_layer
     );
 
+    // cooling_combine_logic of the filament which the cooling buffer takes it from: the first printing extruder.
+    CoolingCombineLogicType filament_combine_logic() const;
     LayerResult process_layer(
         const Print                     &print,
         // Set of object & print layers of the same PrintObject and with the same print_z.

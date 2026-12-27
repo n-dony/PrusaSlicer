@@ -1487,6 +1487,7 @@ void TabPrint::build()
         optgroup->append_single_option_line("combine_perimeters_method");
         optgroup->append_single_option_line("combine_perimeters_min_arc");
         optgroup->append_single_option_line("combine_perimeters_atomic_fragments");
+        optgroup->append_single_option_line("combined_layers_cooling");
 
         optgroup = page->new_optgroup(L("Seam"));
         optgroup->append_single_option_line("seam_position", category_path + "seam-position");

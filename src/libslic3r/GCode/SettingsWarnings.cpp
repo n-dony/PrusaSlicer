@@ -1,6 +1,7 @@
 #include "SettingsWarnings.hpp"
 
 #include <algorithm>
+#include <set>
 
 #include "libslic3r/ExtrusionEntity.hpp"
 #include "libslic3r/ExtrusionEntityCollection.hpp"
@@ -52,11 +53,33 @@ bool misses_a_bridge_pass(const Layer &layer)
     return false;
 }
 
+// Copies of an object with other rotations have the same text.
+void add(std::vector<std::string> &result, const PrintObject &object, const std::string &text)
+{
+    std::string warning{object.model_object()->name + "\n" + text};
+    if (std::find(result.begin(), result.end(), warning) == result.end())
+        result.push_back(std::move(warning));
+}
+
 } // namespace
 
-std::vector<std::string> settings_warnings(const Print &print)
+std::vector<std::string> settings_warnings(const Print &print,
+                                           const std::vector<CombinedCoolingRequest> &overruled_cooling)
 {
     std::vector<std::string> result;
+    for (const PrintObject *object : print.objects()) {
+        // A height may hold several requests of the object: one for each of its levels.
+        std::set<double> heights;
+        for (const CombinedCoolingRequest &request : overruled_cooling)
+            if (request.object == object)
+                heights.insert(request.print_z);
+        if (!heights.empty())
+            add(result, *object, Slic3r::format(_u8L("Cooling of combined layers: 'Whole group time' gives way to "
+                                                     "'Top layer sets speed' on %1% layer(s), first at height %2% mm. "
+                                                     "Another object, or a height range which ends inside a combined "
+                                                     "group, asks for it at that height."),
+                                                heights.size(), Slic3r::format("%1$.2f", *heights.begin())));
+    }
     for (const PrintObject *object : print.objects()) {
         size_t layers{0};
         double first{0.};
@@ -65,14 +88,10 @@ std::vector<std::string> settings_warnings(const Print &print)
                 first = layer->print_z;
         if (layers == 0)
             continue;
-        std::string text{object->model_object()->name + "\n" +
-            Slic3r::format(_u8L("Two-pass bridges: a bridge is printed in one pass on %1% layer(s), first at height "
-                                "%2% mm. Half the layer height is below the minimum layer height there, or the "
-                                "bridge of this layer cannot be split."),
-                           layers, Slic3r::format("%1$.2f", first))};
-        // Copies of an object with other rotations have the same text.
-        if (std::find(result.begin(), result.end(), text) == result.end())
-            result.push_back(std::move(text));
+        add(result, *object, Slic3r::format(_u8L("Two-pass bridges: a bridge is printed in one pass on %1% layer(s), "
+                                                 "first at height %2% mm. Half the layer height is below the minimum "
+                                                 "layer height there, or the bridge of this layer cannot be split."),
+                                            layers, Slic3r::format("%1$.2f", first)));
     }
     return result;
 }

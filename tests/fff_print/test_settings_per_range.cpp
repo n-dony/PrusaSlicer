@@ -5,8 +5,10 @@
 #include <catch2/generators/catch_generators.hpp>
 
 #include <algorithm>
+#include <map>
 #include <memory>
 #include <set>
+#include <sstream>
 #include <string>
 #include <utility>
 #include <vector>
@@ -66,7 +68,7 @@ const std::vector<std::string> fork_object_keys{
     "staggered_inner_seams_mode", "internal_seam_offset", "internal_seam_offset_holes",
     "seam_rotation_define_by", "seam_rotation_count", "seam_rotation_step", "seam_rotation_start",
     "seam_rotation_order", "seam_rotation_drift", "seam_rotation_hole_offset", "seam_rotation_sublayers",
-    "two_pass_bridge_scope", "external_perimeter_sublayers"};
+    "two_pass_bridge_scope", "external_perimeter_sublayers", "combined_layers_cooling"};
 
 const std::set<std::string> pending_keys{
     "staggered_inner_seams_mode", "internal_seam_offset", "internal_seam_offset_holes",
@@ -468,7 +470,8 @@ TEST_CASE("Range settings: no two-pass warning where the asked passes are printe
 TEST_CASE("Range settings: values of height ranges are saved in a project", "[RangeSettings]")
 {
     auto sliced = place(make_cube(20., 20., 4.));
-    set_range(*sliced, 1., 2., {{"two_pass_bridge_scope", "crosshatch_infill_only"}});
+    set_range(*sliced, 1., 2., {{"two_pass_bridge_scope", "crosshatch_infill_only"},
+                                {"combined_layers_cooling", "top_layer_ceiling"}});
 
     const boost::filesystem::path file{
         boost::filesystem::temp_directory_path() / boost::filesystem::unique_path("ranges-%%%%-%%%%.3mf")};
@@ -486,4 +489,192 @@ TEST_CASE("Range settings: values of height ranges are saved in a project", "[Ra
     REQUIRE(ranges.size() == 1);
     REQUIRE(ranges.begin()->second.has("two_pass_bridge_scope"));
     CHECK(ranges.begin()->second.opt_serialize("two_pass_bridge_scope") == "crosshatch_infill_only");
+    REQUIRE(ranges.begin()->second.has("combined_layers_cooling"));
+    CHECK(ranges.begin()->second.opt_serialize("combined_layers_cooling") == "top_layer_ceiling");
+}
+
+namespace {
+
+// Internal perimeters and infill combined over two layers, short layers which the cooling slows down.
+const Items combine_print{{"perimeters", "4"}, {"layer_height", "0.15"}, {"first_layer_height", "0.2"},
+    {"first_internal_perimeter_every_layers", "2"}, {"second_internal_perimeter_every_layers", "2"},
+    {"infill_every_layers", "2"}, {"slowdown_below_layer_time", "40"}, {"fan_below_layer_time", "60"},
+    {"skirts", "0"}};
+
+// The filament says "Top layer sets speed". Given as a number: the test harness holds this filament setting as
+// ConfigOptionEnums<T>, which reads numbers only and turns a name into "Whole group time".
+const Items filament_top{{"cooling_combine_logic", std::to_string(int(CoolingCombineLogicType::TopLayerCeiling))}};
+
+Items with(const Items &base, const Items &more)
+{
+    Items out{base};
+    out.insert(out.end(), more.begin(), more.end());
+    return out;
+}
+
+// The G-code of each print height.
+std::map<double, std::string> layers_of(const std::string &gcode)
+{
+    std::map<double, std::string> layers;
+    std::istringstream in{gcode};
+    double z{0.};
+    for (std::string line; std::getline(in, line) && line.rfind("; prusaslicer_config = begin", 0) != 0;) {
+        if (line.rfind(";Z:", 0) == 0)
+            z = std::stod(line.substr(3));
+        if (z > 0.)
+            layers[z] += line + "\n";
+    }
+    return layers;
+}
+
+// The layers from 'from' to 'to' are those of 'expected', and not those of 'other'.
+void check_layers(const std::map<double, std::string> &layers, const std::map<double, std::string> &expected,
+                  const std::map<double, std::string> &other, const double from, const double to)
+{
+    size_t count{0};
+    size_t differing{0};
+    for (const auto &[z, text] : layers)
+        if (z > from && z < to) {
+            INFO(z);
+            ++count;
+            CHECK(text == expected.at(z));
+            differing += text != other.at(z);
+        }
+    CHECK(count > 3);
+    CHECK(differing > 0);
+}
+
+std::map<double, std::string> sliced_layers(const Items &items)
+{
+    auto sliced = place(make_cube(20., 20., 6.), items);
+    return layers_of(Test::gcode(sliced->print));
+}
+
+} // namespace
+
+TEST_CASE("Range settings: cooling of combined layers in a height range", "[RangeSettings]")
+{
+    // 'other' is a stage between the generator and the cooling buffer, or external perimeter sub-layers.
+    const std::string other = GENERATE("none", "pressure equalizer", "sub-layers");
+    CAPTURE(other);
+    Items print{combine_print};
+    if (other == "pressure equalizer")
+        print = with(print, {{"max_volumetric_extrusion_rate_slope_positive", "3"},
+                             {"max_volumetric_extrusion_rate_slope_negative", "3"}});
+    if (other == "sub-layers")
+        print = with(print, {{"external_perimeter_sublayers", "2"}});
+
+    const auto group{sliced_layers(print)};
+    const auto top{sliced_layers(with(print, filament_top))};
+
+    SECTION("asked by the range") {
+        auto sliced = place(make_cube(20., 20., 6.), print);
+        set_range(*sliced, 1.5, 4.5, {{"combined_layers_cooling", "top_layer_ceiling"}});
+        sliced->apply();
+        const auto ranged{layers_of(Test::gcode(sliced->print))};
+        check_layers(ranged, top, group, 2., 4.);
+        check_layers(ranged, group, top, 0.2, 1.);
+        check_layers(ranged, group, top, 5., 6.);
+    }
+    SECTION("the range overrides the filament") {
+        auto sliced = place(make_cube(20., 20., 6.), with(print, filament_top));
+        set_range(*sliced, 1.5, 4.5, {{"combined_layers_cooling", "group_time"}});
+        sliced->apply();
+        const auto ranged{layers_of(Test::gcode(sliced->print))};
+        check_layers(ranged, group, top, 2., 4.);
+        check_layers(ranged, top, group, 0.2, 1.);
+    }
+    SECTION("asked by the object, and by the print") {
+        auto object = place(make_cube(20., 20., 6.), print);
+        object->object().config.set_deserialize_strict("combined_layers_cooling", "top_layer_ceiling");
+        object->apply();
+        check_layers(layers_of(Test::gcode(object->print)), top, group, 0.2, 6.);
+        check_layers(sliced_layers(with(print, {{"combined_layers_cooling", "top_layer_ceiling"}})), top, group,
+                     0.2, 6.);
+    }
+}
+
+TEST_CASE("Range settings: a range with the inherited cooling changes no G-code", "[RangeSettings]")
+{
+    const std::string filament = GENERATE("group_time", "top_layer_ceiling");
+    CAPTURE(filament);
+    const Items print{filament == "group_time" ? combine_print : with(combine_print, filament_top)};
+    auto plain = place(make_cube(20., 20., 6.), print);
+    const std::string expected{moves_of(Test::gcode(plain->print))};
+
+    for (const std::string &value : {std::string{"filament"}, filament}) {
+        CAPTURE(value);
+        auto ranged = place(make_cube(20., 20., 6.), print);
+        set_range(*ranged, 1.5, 4.5, {{"combined_layers_cooling", value}});
+        ranged->apply();
+        CHECK(moves_of(Test::gcode(ranged->print)) == expected);
+    }
+}
+
+TEST_CASE("Range settings: a changed cooling value of a height range exports again", "[RangeSettings]")
+{
+    auto sliced = place(make_cube(20., 20., 6.), combine_print);
+    set_range(*sliced, 1.5, 4.5, {{"combined_layers_cooling", "group_time"}});
+    sliced->apply();
+    Test::gcode(sliced->print);
+    REQUIRE(sliced->print.is_step_done(psGCodeExport));
+
+    sliced->object().layer_config_ranges[{1.5, 4.5}].set_deserialize_strict("combined_layers_cooling",
+                                                                           "top_layer_ceiling");
+    CHECK(sliced->apply() == PrintBase::APPLY_STATUS_INVALIDATED);
+    CHECK_FALSE(sliced->print.is_step_done(psGCodeExport));
+    CHECK(sliced->print_object().is_step_done(posSlice));
+    CHECK(sliced->print_object().is_step_done(posPerimeters));
+    CHECK(sliced->print_object().is_step_done(posInfill));
+}
+
+TEST_CASE("Range settings: two objects which ask for different cooling of combined layers", "[RangeSettings]")
+{
+    const std::string sequential = GENERATE("0", "1");
+    CAPTURE(sequential);
+    Items print{with(combine_print, {{"complete_objects", sequential}})};
+    auto sliced = std::make_unique<Sliced>();
+    sliced->config = DynamicPrintConfig::full_print_config();
+    for (const auto &[key, value] : print)
+        sliced->config.set_deserialize_strict(key, value);
+    Test::init_print(std::vector<TriangleMesh>{make_cube(20., 20., 3.), make_cube(20., 20., 3.)}, sliced->print,
+                     sliced->model, sliced->config);
+    ModelObject &first{*sliced->model.objects[0]};
+    ModelObject &second{*sliced->model.objects[1]};
+    first.name  = "asks for the top layer";
+    second.name = "asks for the group";
+    first.config.set_deserialize_strict("combined_layers_cooling", "top_layer_ceiling");
+    second.config.set_deserialize_strict("combined_layers_cooling", "group_time");
+    sliced->apply();
+
+    const std::vector<std::string> warnings{export_warnings(sliced->print)};
+    if (sequential == "1") {
+        // Each object prints alone.
+        CHECK(warnings.empty());
+    } else {
+        REQUIRE(warnings.size() == 1);
+        CHECK(Test::contains(warnings.front(), "asks for the group\n"));
+        CHECK(Test::contains(warnings.front(), "Cooling of combined layers"));
+    }
+}
+
+TEST_CASE("Range settings: a combined group across a range border", "[RangeSettings]")
+{
+    const Items print{with(combine_print, {{"combined_layers_cooling", "top_layer_ceiling"}})};
+
+    SECTION("one layer asks for the group time among layers which ask for the top layer") {
+        auto sliced = place(make_cube(20., 20., 6.), print);
+        // Only the layer from 1.55 to 1.7 mm.
+        set_range(*sliced, 1.55, 1.7, {{"combined_layers_cooling", "group_time"}});
+        sliced->apply();
+        const std::vector<std::string> warnings{export_warnings(sliced->print)};
+        REQUIRE(warnings.size() == 1);
+        CHECK(Test::contains(warnings.front(), "on 1 layer(s), first at height 1.70 mm"));
+    }
+    SECTION("all layers ask for the same") {
+        auto sliced = place(make_cube(20., 20., 6.), print);
+        set_range(*sliced, 0., 6., {{"combined_layers_cooling", "group_time"}});
+        sliced->apply();
+        CHECK(export_warnings(sliced->print).empty());
+    }
 }

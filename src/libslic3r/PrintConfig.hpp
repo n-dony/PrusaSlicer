@@ -306,6 +306,14 @@ enum class CoolingCombineLogicType
     TopLayerCeiling, // per-feature ceiling from top layer propagated to sub-layers
 };
 
+// CoolingCombineLogicType as the print, an object or a height range asks for it.
+enum class CombinedLayersCooling
+{
+    Filament,        // (default) as in the filament settings (cooling_combine_logic)
+    GroupTime,
+    TopLayerCeiling,
+};
+
 enum class ToolChangeOrderingType
 {
     Optimized,
@@ -381,6 +389,7 @@ CONFIG_OPTION_ENUM_DECLARE_STATIC_MAPS(TopOnePerimeterType)
 CONFIG_OPTION_ENUM_DECLARE_STATIC_MAPS(EnsureVerticalShellThickness)
 CONFIG_OPTION_ENUM_DECLARE_STATIC_MAPS(CoolingSlowdownLogicType)
 CONFIG_OPTION_ENUM_DECLARE_STATIC_MAPS(CoolingCombineLogicType)
+CONFIG_OPTION_ENUM_DECLARE_STATIC_MAPS(CombinedLayersCooling)
 CONFIG_OPTION_ENUM_DECLARE_STATIC_MAPS(ToolChangeOrderingType)
 CONFIG_OPTION_ENUM_DECLARE_STATIC_MAPS(TwoPassBridgeScope)
 CONFIG_OPTION_ENUM_DECLARE_STATIC_MAPS(CombinePerimetersMethod)
@@ -834,6 +843,7 @@ PRINT_CONFIG_CLASS_DEFINE(
     ((ConfigOptionBool,                thick_bridges))
     ((ConfigOptionEnum<TwoPassBridgeScope>, two_pass_bridge_scope))
     ((ConfigOptionInt,                 external_perimeter_sublayers))
+    ((ConfigOptionEnum<CombinedLayersCooling>, combined_layers_cooling))
     ((ConfigOptionFloat,               xy_size_compensation))
     ((ConfigOptionBool,                wipe_into_objects))
 

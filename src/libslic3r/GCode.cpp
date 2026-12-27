@@ -1599,7 +1599,7 @@ void GCodeGenerator::_do_export(Print& print, GCodeOutputStream &file, Thumbnail
         print.active_step_add_warning(PrintStateBase::WarningLevel::NON_CRITICAL, warning);
     }
     // Where a setting of the print, an object or a height range asks for something the print does not have.
-    for (const std::string &warning : GCode::settings_warnings(print)) {
+    for (const std::string &warning : GCode::settings_warnings(print, m_cooling_buffer->overruled_requests())) {
         BOOST_LOG_TRIVIAL(warning) << warning;
         print.active_step_add_warning(PrintStateBase::WarningLevel::NON_CRITICAL, warning);
     }
@@ -1818,7 +1818,8 @@ void GCodeGenerator::process_layers(
                 return in;
             spiral_vase->enable(in.spiral_vase_enable);
             bool last_layer = in.layer_id == layers_to_print.size() - 1;
-            return { spiral_vase->process_layer(std::move(in.gcode), last_layer), in.layer_id, in.spiral_vase_enable, in.cooling_buffer_flush, in.cooling_buffer_combine_sub_layer, false, in.cooling_fan_group};
+            in.gcode = spiral_vase->process_layer(std::move(in.gcode), last_layer);
+            return in;
         });
     const auto pressure_equalizer = tbb::make_filter<LayerResult, LayerResult>(slic3r_tbb_filtermode::serial_in_order,
         [pressure_equalizer = this->m_pressure_equalizer.get()](LayerResult in) -> LayerResult {
@@ -1829,7 +1830,7 @@ void GCodeGenerator::process_layers(
              if (in.nop_layer_result)
                 return in.gcode;
 
-             return cooling_buffer->process_layer(std::move(in.gcode), in.layer_id, in.cooling_buffer_flush, in.cooling_buffer_combine_sub_layer, in.cooling_fan_group);
+             return cooling_buffer->process_layer(std::move(in.gcode), in.layer_id, in.cooling_buffer_flush, in.cooling_buffer_combine_sub_layer, in.cooling_fan_group, in.combined_cooling_requests);
         });
     const auto find_replace = tbb::make_filter<std::string, std::string>(slic3r_tbb_filtermode::serial_in_order,
         [find_replace = this->m_find_replace.get()](std::string s) -> std::string {
@@ -1935,7 +1936,8 @@ void GCodeGenerator::process_layers(
                 return in;
             spiral_vase->enable(in.spiral_vase_enable);
             bool last_layer = in.layer_id == layers_to_print.size() - 1;
-            return { spiral_vase->process_layer(std::move(in.gcode), last_layer), in.layer_id, in.spiral_vase_enable, in.cooling_buffer_flush, in.cooling_buffer_combine_sub_layer, false, in.cooling_fan_group};
+            in.gcode = spiral_vase->process_layer(std::move(in.gcode), last_layer);
+            return in;
         });
     const auto pressure_equalizer = tbb::make_filter<LayerResult, LayerResult>(slic3r_tbb_filtermode::serial_in_order,
         [pressure_equalizer = this->m_pressure_equalizer.get()](LayerResult in) -> LayerResult {
@@ -1945,7 +1947,7 @@ void GCodeGenerator::process_layers(
         [cooling_buffer = this->m_cooling_buffer.get()](LayerResult in)->std::string {
             if (in.nop_layer_result)
                 return in.gcode;
-            return cooling_buffer->process_layer(std::move(in.gcode), in.layer_id, in.cooling_buffer_flush, in.cooling_buffer_combine_sub_layer, in.cooling_fan_group);
+            return cooling_buffer->process_layer(std::move(in.gcode), in.layer_id, in.cooling_buffer_flush, in.cooling_buffer_combine_sub_layer, in.cooling_fan_group, in.combined_cooling_requests);
         });
     const auto find_replace = tbb::make_filter<std::string, std::string>(slic3r_tbb_filtermode::serial_in_order,
         [find_replace = this->m_find_replace.get()](std::string s) -> std::string {
@@ -2843,6 +2845,28 @@ std::string GCodeGenerator::second_layer_transition(const Print &print, unsigned
     return gcode;
 }
 
+// The cooling of combined layers which object layers of one print_z ask for. Only those which are combined, or
+// printed in external perimeter sub-layers, have a say. 'filament' stands for "As in the filament settings".
+static std::vector<CombinedCoolingRequest> combined_cooling_requests(const std::vector<const Layer*> &object_layers,
+                                                                     const CoolingCombineLogicType filament)
+{
+    std::vector<CombinedCoolingRequest> requests;
+    for (const Layer *layer : object_layers) {
+        const auto &regions = layer->regions();
+        if (layer->external_resolution() <= 1 && std::none_of(regions.begin(), regions.end(), [](const LayerRegion *r) {
+                return r->is_combine_sub() || r->is_combine_top() || r->perimeters_moved_to_upper_layer() ||
+                       r->infill_moved_to_upper_layer();
+            }))
+            continue;
+        const CombinedLayersCooling asked = layer->object_config().combined_layers_cooling.value;
+        requests.push_back({ layer->object(), layer->print_z,
+            asked == CombinedLayersCooling::Filament        ? filament :
+            asked == CombinedLayersCooling::TopLayerCeiling ? CoolingCombineLogicType::TopLayerCeiling :
+                                                              CoolingCombineLogicType::GroupTime });
+    }
+    return requests;
+}
+
 // External perimeter resolution: one lower level (a real layer at the nozzle Z of the level) of a print_z, printing the
 // lower passes of the external perimeters of all object instances having that level.
 // The top level (carrying the top pass, the internals, the infill, the supports, the skirt / brim, the wipe tower and the custom G-code)
@@ -3077,8 +3101,21 @@ LayerResult GCodeGenerator::process_sub_level(
 
     BOOST_LOG_TRIVIAL(trace) << "Exported external perimeter level " << level_idx << " of layer " << object_layer->id() << " print_z " << print_z;
 
+    std::vector<const Layer*> object_layers;
+    for (const ObjectLayerToPrint &l : layers)
+        if (l.object_layer)
+            object_layers.push_back(l.object_layer);
+    result.combined_cooling_requests = combined_cooling_requests(object_layers, this->filament_combine_logic());
+
     result.gcode = std::move(gcode);
     return result;
+}
+
+CoolingCombineLogicType GCodeGenerator::filament_combine_logic() const
+{
+    const std::vector<Extruder> &extruders = m_writer.extruders();
+    return extruders.empty() ? CoolingCombineLogicType::GroupTime :
+        CoolingCombineLogicType(m_config.cooling_combine_logic.get_at(extruders.front().id()));
 }
 
 // In sequential mode, process_layer is called once per each object and its copy,
@@ -3441,6 +3478,7 @@ LayerResult GCodeGenerator::process_layer(
     const CombineFlushDecision decision = combine_flush_decision(object_layers, object_layer != nullptr, raft_layer, last_layer);
     result.cooling_buffer_flush = decision.flush;
     result.cooling_buffer_combine_sub_layer = decision.is_sub_layer;
+    result.combined_cooling_requests = combined_cooling_requests(object_layers, this->filament_combine_logic());
 
     return result;
 }

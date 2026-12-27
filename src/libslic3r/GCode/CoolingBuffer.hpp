@@ -27,6 +27,17 @@ class GCodeGenerator;
 class Layer;
 struct PerExtruderAdjustments;
 class PrintConfig;
+class PrintObject;
+enum class CoolingCombineLogicType;
+
+// The cooling of combined layers which an object layer asks for, if that layer is combined or printed in external
+// perimeter sub-layers. "As in the filament settings" is the filament's value here.
+struct CombinedCoolingRequest
+{
+    const PrintObject      *object;
+    double                  print_z;
+    CoolingCombineLogicType logic;
+};
 
 // A standalone G-code filter, to control cooling of the print.
 // The G-code is processed per layer. Once a layer is collected, fan start / stop commands are edited
@@ -42,9 +53,15 @@ public:
     CoolingBuffer(GCodeGenerator &gcodegen);
     void        reset(const Vec3d &position);
     void        set_current_extruder(unsigned int extruder_id) { m_current_extruder = extruder_id; }
-    std::string process_layer(std::string &&gcode, size_t layer_id, bool flush, bool is_combine_sub_layer = false, size_t fan_group = 0);
+    // requests: those of the object layers of this chunk. The buffered layers are cooled with "Top layer sets speed"
+    // if any of their requests asks for it, else with "Whole group time" if any asks for that, else as the first
+    // printing filament says.
+    std::string process_layer(std::string &&gcode, size_t layer_id, bool flush, bool is_combine_sub_layer = false, size_t fan_group = 0,
+                              const std::vector<CombinedCoolingRequest> &requests = {});
     std::string process_layer(const std::string &gcode, size_t layer_id, bool flush, bool is_combine_sub_layer = false, size_t fan_group = 0)
         { return this->process_layer(std::string(gcode), layer_id, flush, is_combine_sub_layer, fan_group); }
+    // The requests of "Whole group time" which lost against "Top layer sets speed" where that was applied.
+    const std::vector<CombinedCoolingRequest>& overruled_requests() const { return m_overruled_requests; }
 
 private:
 	CoolingBuffer& operator=(const CoolingBuffer&) = delete;
@@ -69,6 +86,9 @@ private:
     // Fan group of each buffered chunk (parallel to m_layer_starts): chunks sharing a non-zero id (the levels
     // of one print_z, external perimeter resolution) get one fan value from the sum of their times. 0 = none.
     std::vector<size_t>         m_layer_fan_groups;
+    // The requests of the buffered chunks.
+    std::vector<CombinedCoolingRequest> m_requests;
+    std::vector<CombinedCoolingRequest> m_overruled_requests;
     // Internal data.
     std::vector<char>           m_axis;
     enum AxisIdx : int {
