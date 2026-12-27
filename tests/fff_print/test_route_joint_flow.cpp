@@ -909,7 +909,7 @@ TEST_CASE("Crossing order: the faces stay even", "[Routes][JointFlow][CrossingOr
                                     << ", dent " << reading.high.dent);
             for (const BeadReading::Face &face : {reading.low, reading.high}) {
                 CHECK(face.bump <= bump + 1e-9);
-                CHECK(face.dent <= 0.015);
+                CHECK(face.dent <= 0.01);
             }
         }
     }
