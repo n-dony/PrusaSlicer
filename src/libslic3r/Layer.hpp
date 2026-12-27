@@ -36,6 +36,7 @@
 namespace Slic3r {
 
 class ExPolygon;
+class PrintObjectConfig;
 
 using ExPolygons = std::vector<ExPolygon>;
 class Layer;
@@ -237,6 +238,8 @@ public:
     // External perimeter resolution: number of stacked passes k (1 = disabled) of the external perimeter of this layer,
     // computed by PrintObject::slice() from external_perimeter_sublayers, the layer height and the minimum layer height.
     unsigned int            external_resolution() const { return m_external_resolution; }
+    // The object settings which hold for this layer, see PrintObject::config_at().
+    const PrintObjectConfig& object_config() const;
     void                    make_perimeters();
     void                    make_fills(FillAdaptive::Octree     *adaptive_fill_octree,
                                        FillAdaptive::Octree     *support_fill_octree,
@@ -269,6 +272,9 @@ protected:
     virtual ~Layer();
     // Clear fill extrusions, remove them from layer islands.
     void clear_fills();
+    // The height above the bottom of the object which chooses the height range of this layer: its middle, in the
+    // precision by which the region settings choose theirs.
+    virtual double object_config_z() const { return float(this->slice_z); }
 
 private:
     void sort_perimeters_into_islands(
@@ -314,6 +320,9 @@ public:
     size_t                      interface_id() const { return m_interface_id; }
 
 protected:
+    // A support layer is not sliced, its slice_z does not tell its middle.
+    double                      object_config_z() const override;
+
     friend class PrintObject;
 
     // The constructor has been made public to be able to insert additional support layers for the skirt or a wipe tower

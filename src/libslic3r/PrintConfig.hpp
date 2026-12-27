@@ -1800,6 +1800,20 @@ private:
     static uint64_t             s_last_timestamp;
 };
 
+// The object settings (PrintObjectConfig) which a height range may override, besides the region settings.
+// A key is listed only if every reader of it asks the layer (Layer::object_config()).
+const std::vector<std::string>& height_range_object_keys();
+
+// What a list of settings in the user interface is for.
+enum class SettingsTarget { Object, Range, Part };
+// The FFF settings which an object, a height range, or a part (or modifier) of an object can override.
+std::vector<std::string> fff_settings_keys(SettingsTarget target);
+
+// A check of the settings in force for a part or a height range may correct values. 'checked' holds the result,
+// 'inherited' what the part or range has without settings of its own: each value which differs and which 'config'
+// does not have yet is set there. Returns true if any was added.
+bool keep_corrected_options(ModelConfig &config, const DynamicPrintConfig &checked, const DynamicPrintConfig &inherited);
+
 } // namespace Slic3r
 
 // Serialization through the Cereal library

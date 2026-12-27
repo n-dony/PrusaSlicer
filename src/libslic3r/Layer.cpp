@@ -63,6 +63,16 @@ LayerRegion* Layer::add_region(const PrintRegion *print_region)
 }
 
 // merge all regions' slices to get islands
+const PrintObjectConfig& Layer::object_config() const
+{
+    return this->object()->config_at(this->object_config_z());
+}
+
+double SupportLayer::object_config_z() const
+{
+    return this->print_z - 0.5 * this->height - this->object()->slicing_parameters().object_print_z_min;
+}
+
 void Layer::make_slices()
 {
     {

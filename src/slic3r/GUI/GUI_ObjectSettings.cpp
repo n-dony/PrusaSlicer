@@ -88,8 +88,8 @@ bool ObjectSettings::update_settings_list()
     if (!item || !objects_model->IsSettingsItem(item) || !config || objects_ctrl->multiple_selection())
         return false;
 
-    const bool is_object_settings = objects_model->GetItemType(objects_model->GetParent(item)) == itObject;
-    SettingsFactory::Bundle cat_options = SettingsFactory::get_bundle(&config->get(), is_object_settings);
+    SettingsFactory::Bundle cat_options = SettingsFactory::get_bundle(&config->get(),
+        SettingsFactory::target_of(objects_model->GetItemType(objects_model->GetParent(item))));
 
     if (!cat_options.empty())
     {
@@ -180,22 +180,6 @@ bool ObjectSettings::update_settings_list()
     return true;
 }
 
-bool ObjectSettings::add_missed_options(ModelConfig* config_to, const DynamicPrintConfig& config_from)
-{
-    const DynamicPrintConfig& print_config = wxGetApp().plater()->printer_technology() == ptFFF ?
-                                             wxGetApp().preset_bundle->prints.get_edited_preset().config :
-                                             wxGetApp().preset_bundle->sla_prints.get_edited_preset().config;
-    bool is_added = false;
-
-    for (auto opt_key : config_from.diff(print_config))
-        if (!config_to->has(opt_key)) {
-            config_to->set_key_value(opt_key, config_from.option(opt_key)->clone());
-            is_added = true;
-        }
-
-    return is_added;
-}
-
 void ObjectSettings::update_config_values(ModelConfig* config)
 {
     const auto objects_model        = wxGetApp().obj_list()->GetModel();
@@ -211,13 +195,16 @@ void ObjectSettings::update_config_values(ModelConfig* config)
                                         wxGetApp().preset_bundle->prints.get_edited_preset().config :
                                         wxGetApp().preset_bundle->sla_prints.get_edited_preset().config;
 
-    auto load_config = [this, config, &main_config]()
+    // What the item has without settings of its own.
+    DynamicPrintConfig  inherited;
+
+    auto load_config = [this, config, &main_config, &inherited]()
     {
         /* Additional check for overrided options.
          * There is a case, when some options should to be added, 
          * to avoid check loop in the next configuration update
          */
-        bool is_added = add_missed_options(config, main_config);
+        const bool is_added = keep_corrected_options(*config, main_config, inherited);
 
         // load checked values from main_config to config
         config->apply_only(main_config, config->keys(), true);
@@ -260,6 +247,7 @@ void ObjectSettings::update_config_values(ModelConfig* config)
         // and then from its own config
     }
 
+    inherited = main_config;
     main_config.apply(config->get(), true);
     if (printer_technology == ptFFF) 
         config_manipulation.update_print_fff_config(&main_config);

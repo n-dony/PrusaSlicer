@@ -884,12 +884,12 @@ void ObjectList::paste_settings_into_list()
     assert(!config_cache.empty());
 
     auto keys = config_cache.keys();
-    auto part_options = SettingsFactory::get_options(true);
+    const auto options = SettingsFactory::get_options(SettingsFactory::target_of(item_type));
 
     for (const std::string& opt_key: keys) {
         if (item_type & (itVolume | itLayer) &&
-            std::find(part_options.begin(), part_options.end(), opt_key) == part_options.end())
-            continue; // we can't to add object specific options for the part's(itVolume | itLayer) config 
+            std::find(options.begin(), options.end(), opt_key) == options.end())
+            continue; // a part or a height range can't take all the settings of an object 
 
         const ConfigOption* option = config_cache.option(opt_key);
         if (option)
@@ -2883,7 +2883,8 @@ wxDataViewItem ObjectList::add_settings_item(wxDataViewItem parent_item, const D
             return ret;
     }
 
-    SettingsFactory::Bundle cat_options = SettingsFactory::get_bundle(config, is_object_settings);
+    SettingsFactory::Bundle cat_options = SettingsFactory::get_bundle(config,
+        SettingsFactory::target_of(m_objects_model->GetItemType(parent_item)));
     if (cat_options.empty())
         return ret;
 

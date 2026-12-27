@@ -56,10 +56,9 @@ public:
 
     bool        update_settings_list();
     /* Additional check for override options: Add options, if its needed.
-     * Example: if Infill is set to 100%, and Fill Pattern is missed in config_to,
-     * we should add fill_pattern to avoid endless loop in update
+     * Example: if Infill is set to 100%, and Fill Pattern is missed in config,
+     * we should add fill_pattern to avoid endless loop in update (see keep_corrected_options()).
      */
-    bool        add_missed_options(ModelConfig *config_to, const DynamicPrintConfig &config_from);
     void        update_config_values(ModelConfig *config);
     void        UpdateAndShow(const bool show) override;
     void        sys_color_changed();

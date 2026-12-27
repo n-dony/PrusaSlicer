@@ -7606,6 +7606,34 @@ bool is_XL_printer(const PrintConfig &cfg)
     return is_XL_printer(cfg.printer_notes.value);
 }
 
+const std::vector<std::string>& height_range_object_keys()
+{
+    static const std::vector<std::string> keys{
+    };
+    return keys;
+}
+
+std::vector<std::string> fff_settings_keys(const SettingsTarget target)
+{
+    std::vector<std::string> keys{PrintRegionConfig{}.keys()};
+    if (target == SettingsTarget::Object)
+        append(keys, PrintObjectConfig{}.keys());
+    else if (target == SettingsTarget::Range)
+        append(keys, height_range_object_keys());
+    return keys;
+}
+
+bool keep_corrected_options(ModelConfig &config, const DynamicPrintConfig &checked, const DynamicPrintConfig &inherited)
+{
+    bool added{false};
+    for (const t_config_option_key &key : checked.diff(inherited))
+        if (!config.has(key)) {
+            config.set_key_value(key, checked.option(key)->clone());
+            added = true;
+        }
+    return added;
+}
+
 } // namespace Slic3r
 
 #include <cereal/types/polymorphic.hpp> // IWYU pragma: keep

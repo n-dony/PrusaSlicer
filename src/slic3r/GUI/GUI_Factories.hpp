@@ -54,8 +54,10 @@ struct SettingsFactory
     static std::map<std::string, std::string>               CATEGORY_ICON;
 
     static wxBitmapBundle*                      get_category_bitmap(const std::string& category_name);
-    static Bundle                               get_bundle(const DynamicPrintConfig* config, bool is_object_settings);
-    static std::vector<std::string>             get_options(bool is_part);
+    static Bundle                               get_bundle(const DynamicPrintConfig* config, SettingsTarget target);
+    static std::vector<std::string>             get_options(SettingsTarget target);
+    // What the settings of an item of the object list are for. item_type is an ItemType.
+    static SettingsTarget                       target_of(int item_type);
     // The entries of the context menu which add several settings at once. for_range: the menu of a height range.
     static Bundle                               frequent_settings(PrinterTechnology technology, bool for_range);
 };

@@ -1728,6 +1728,11 @@ Print::ApplyStatus Print::apply(const Model &model, DynamicPrintConfig new_full_
             }
     }
 
+    // The object settings at each height. This must precede the update of the slicing parameters and cleanup(),
+    // which act on the steps invalidated here.
+    for (PrintObject *object : m_objects)
+        apply_status = std::max<unsigned int>(apply_status, object->update_range_configs());
+
     // Update SlicingParameters for each object where the SlicingParameters is not valid.
     // If it is not valid, then it is ensured that PrintObject.m_slicing_params is not in use
     // (posSlicing and posSupportMaterial was invalidated).
@@ -1765,6 +1770,62 @@ void Print::cleanup()
 bool Print::is_shared_print_object_step_valid_unguarded(SpanOfConstPtrs<PrintObject> print_objects, PrintObjectStep print_object_step)
 {
     return std::any_of(print_objects.begin(), print_objects.end(), [print_object_step](auto po){ return po->is_step_done_unguarded(print_object_step); });
+}
+
+PrintBase::ApplyStatus PrintObject::update_range_configs()
+{
+    std::vector<RangeConfig> entries;
+    if (const t_layer_config_ranges &ranges = this->model_object()->layer_config_ranges; ! ranges.empty())
+        for (const LayerRanges::LayerRange &range : LayerRanges(ranges)) {
+            RangeConfig entry{range.layer_height_range, m_config};
+            if (range.config)
+                entry.config.apply_only(*range.config, height_range_object_keys(), true);
+            entries.push_back(std::move(entry));
+        }
+
+    // A new object: nothing was made with other entries.
+    if (m_range_configs.empty()) {
+        m_range_configs = std::move(entries);
+        return PrintBase::APPLY_STATUS_UNCHANGED;
+    }
+
+    // Ranges which are added, removed or moved make apply() create the object anew, except for a move within the
+    // tolerance of layer_height_ranges_equal().
+    if (! std::equal(entries.begin(), entries.end(), m_range_configs.begin(), m_range_configs.end(),
+            [](const RangeConfig &l, const RangeConfig &r) { return l.z_range == r.z_range; })) {
+        const bool invalidated{this->invalidate_all_steps()};
+        m_range_configs = std::move(entries);
+        return invalidated ? PrintBase::APPLY_STATUS_INVALIDATED : PrintBase::APPLY_STATUS_CHANGED;
+    }
+
+    // Write in place: the steps keep references to the entries.
+    PrintBase::ApplyStatus status{PrintBase::APPLY_STATUS_UNCHANGED};
+    for (size_t i = 0; i < entries.size(); ++ i) {
+        PrintObjectConfig       &old_config = m_range_configs[i].config;
+        const PrintObjectConfig &new_config = entries[i].config;
+        const t_config_option_keys diff = old_config.diff(new_config);
+        if (diff.empty())
+            continue;
+        // A change of another key comes from the object or the print settings and is handled there.
+        t_config_option_keys changed;
+        for (const std::string &key : height_range_object_keys())
+            if (std::find(diff.begin(), diff.end(), key) != diff.end())
+                changed.emplace_back(key);
+        if (! changed.empty())
+            status = std::max(status, this->invalidate_state_by_config_options(old_config, new_config, changed) ?
+                PrintBase::APPLY_STATUS_INVALIDATED : PrintBase::APPLY_STATUS_CHANGED);
+        old_config = new_config;
+    }
+    return status;
+}
+
+const PrintObjectConfig& PrintObject::config_at(const double object_z) const
+{
+    if (object_z >= 0.)
+        for (const RangeConfig &range : m_range_configs)
+            if (object_z < range.z_range.second)
+                return range.config;
+    return m_config;
 }
 
 } // namespace Slic3r

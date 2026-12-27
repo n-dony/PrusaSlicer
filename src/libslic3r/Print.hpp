@@ -367,6 +367,11 @@ public:
     std::vector<std::reference_wrapper<const PrintRegion>> all_regions() const;
     const PrintObjectRegions*   shared_regions() const throw() { return m_shared_regions; }
 
+    // The object settings which hold at a height above the bottom of the object: the object's own, with what a
+    // height range there overrides (height_range_object_keys()). Below the object, where the raft is, the
+    // object's own. A height on a border belongs to the range above, as for the region settings.
+    const PrintObjectConfig&    config_at(double object_z) const;
+
     bool                        has_support()           const { return m_config.support_material || m_config.support_material_enforce_layers > 0; }
     bool                        has_raft()              const { return m_config.raft_layers > 0; }
     bool                        has_support_material()  const { return this->has_support() || this->has_raft(); }
@@ -415,6 +420,9 @@ private:
         const ConfigOptionResolver &old_config, const ConfigOptionResolver &new_config, const std::vector<t_config_option_key> &opt_keys);
     // If ! m_slicing_params.valid, recalculate.
     void                    update_slicing_parameters();
+    // Brings the entries which config_at() returns up to date with the object's settings and height ranges, and
+    // invalidates the steps which a changed value of a setting which a range may override requires.
+    PrintBase::ApplyStatus  update_range_configs();
 
     // Called on main thread with stopped or paused background processing to let PrintObject release data for its milestones that were invalidated or canceled.
     void                    cleanup();
@@ -454,6 +462,13 @@ private:
     // XYZ in scaled coordinates
     Vec3crd									m_size;
     PrintObjectConfig                       m_config;
+    // One height range of the model object, or a gap between ranges, and the object settings which hold in it.
+    struct RangeConfig {
+        t_layer_height_range z_range;
+        PrintObjectConfig    config;
+    };
+    // From 0 upwards without gaps, as the region settings are cut. Empty if the object has no height range.
+    std::vector<RangeConfig>                m_range_configs;
     // Translation in Z + Rotation + Scaling / Mirroring.
     Transform3d                             m_trafo = Transform3d::Identity();
     // Slic3r::Point objects in scaled G-code coordinates

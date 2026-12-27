@@ -111,7 +111,14 @@ SettingsFactory::Bundle SettingsFactory::frequent_settings(const PrinterTechnolo
     return bundle;
 }
 
-std::vector<std::string> SettingsFactory::get_options(const bool is_part)
+SettingsTarget SettingsFactory::target_of(const int item_type)
+{
+    if (item_type & itLayer)
+        return SettingsTarget::Range;
+    return item_type & itVolume ? SettingsTarget::Part : SettingsTarget::Object;
+}
+
+std::vector<std::string> SettingsFactory::get_options(const SettingsTarget target)
 {
     if (printer_technology() == ptSLA) {
         SLAPrintObjectConfig full_sla_config;
@@ -120,24 +127,17 @@ std::vector<std::string> SettingsFactory::get_options(const bool is_part)
         return options;
     }
 
-    PrintRegionConfig reg_config;
-    auto options = reg_config.keys();
-    if (!is_part) {
-        PrintObjectConfig obj_config;
-        std::vector<std::string> obj_options = obj_config.keys();
-        options.insert(options.end(), obj_options.begin(), obj_options.end());
-    }
-    return options;
+    return fff_settings_keys(target);
 }
 
-SettingsFactory::Bundle SettingsFactory::get_bundle(const DynamicPrintConfig* config, bool is_object_settings)
+SettingsFactory::Bundle SettingsFactory::get_bundle(const DynamicPrintConfig* config, const SettingsTarget target)
 {
     auto opt_keys = config->keys();
     if (opt_keys.empty())
         return Bundle();
 
     // update options list according to print technology
-    auto full_current_opts = get_options(!is_object_settings);
+    auto full_current_opts = get_options(target);
     for (int i = opt_keys.size() - 1; i >= 0; --i)
         if (find(full_current_opts.begin(), full_current_opts.end(), opt_keys[i]) == full_current_opts.end())
             opt_keys.erase(opt_keys.begin() + i);
@@ -151,7 +151,7 @@ SettingsFactory::Bundle SettingsFactory::get_bundle(const DynamicPrintConfig* co
     for (auto& opt_key : opt_keys)
     {
         auto category = config->def()->get(opt_key)->category;
-        if (is_improper_category(category, extruders_cnt, is_object_settings))
+        if (is_improper_category(category, extruders_cnt, target == SettingsTarget::Object))
             continue;
 
         std::vector< std::string > new_category;
@@ -246,9 +246,9 @@ static const Selection& get_selection()
 
 //				  category ->		vector 			 ( option	;  label )
 typedef std::map< std::string, std::vector< std::pair<std::string, std::string> > > FullSettingsHierarchy;
-static void get_full_settings_hierarchy(FullSettingsHierarchy& settings_menu, const bool is_part)
+static void get_full_settings_hierarchy(FullSettingsHierarchy& settings_menu, const SettingsTarget target)
 {
-    auto options = SettingsFactory::get_options(is_part);
+    auto options = SettingsFactory::get_options(target);
 
     const int extruders_cnt = extruders_count();
 
@@ -257,7 +257,7 @@ static void get_full_settings_hierarchy(FullSettingsHierarchy& settings_menu, co
     {
         auto const opt = config.def()->get(option);
         auto category = opt->category;
-        if (is_improper_category(category, extruders_cnt, !is_part))
+        if (is_improper_category(category, extruders_cnt, target == SettingsTarget::Object))
             continue;
 
         const std::string& label = !opt->full_label.empty() ? opt->full_label : opt->label;
@@ -327,12 +327,12 @@ static int GetSelectedChoices(  wxArrayInt& selections,
     return static_cast<int>(selections.GetCount());
 }
 
-static wxMenu* create_settings_popupmenu(wxMenu* parent_menu, const bool is_object_settings, wxDataViewItem item/*, ModelConfig& config*/)
+static wxMenu* create_settings_popupmenu(wxMenu* parent_menu, const SettingsTarget target, wxDataViewItem item/*, ModelConfig& config*/)
 {
     wxMenu* menu = new wxMenu;
 
     FullSettingsHierarchy categories;
-    get_full_settings_hierarchy(categories, !is_object_settings);
+    get_full_settings_hierarchy(categories, target);
 
     auto get_selected_options_for_category = [categories, item](const wxString& category_name) {
         wxArrayString names;
@@ -787,7 +787,7 @@ wxMenuItem* MenuFactory::append_menu_item_settings(wxMenu* menu_)
     // Add full settings list
     auto  menu_item = new wxMenuItem(menu, wxID_ANY, menu_name);
     menu_item->SetBitmap(*get_bmp_bundle("cog"));
-    menu_item->SetSubMenu(create_settings_popupmenu(menu, is_object_settings, item));
+    menu_item->SetSubMenu(create_settings_popupmenu(menu, SettingsFactory::target_of(item_type), item));
 
     return menu->Append(menu_item);
 }
