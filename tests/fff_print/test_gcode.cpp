@@ -452,3 +452,28 @@ TEST_CASE("Fork: the names of the inner walls change nothing in the pressure equ
     CHECK(fork.find(";TYPE:Second internal perimeter") != std::string::npos);
     CHECK(without_type_lines(fork) == upstream);
 }
+
+TEST_CASE("Fork: without a bridge pass the travel height is rounded as upstream does", "[GCode]")
+{
+    // A lift of 0.2005 puts the lifted height on the half of the last digit written, so one nanometre in the
+    // height of the layer decides it. Upstream keeps the layer height in float, which gives these values.
+    DynamicPrintConfig config = DynamicPrintConfig::full_print_config_with({
+        { "layer_height",          "0.2" },
+        { "first_layer_height",    "0.2" },
+        { "perimeters",            "1" },
+        { "fill_density",          "0" },
+        { "top_solid_layers",      "0" },
+        { "bottom_solid_layers",   "0" },
+        { "skirts",                "0" },
+        { "travel_ramping_lift",   "0" },
+        { "retract_lift",          "0.2005" },
+        { "retract_before_travel", "1" },
+    });
+    // Two objects, so that there is a travel long enough for a lift on every layer.
+    const std::string gcode = Slic3r::Test::slice({ TestMesh::cube_20x20x20, TestMesh::cube_20x20x20 }, config);
+
+    for (const char *lifted : { "G1 Z1.601 ", "G1 Z2.801 ", "G1 Z4.401 " }) {
+        INFO(lifted);
+        CHECK(gcode.find(lifted) != std::string::npos);
+    }
+}
