@@ -42,9 +42,10 @@ std::optional<Reason> reason_of(
     WallIssue issue, const std::vector<const ExtrusionLoop *> &externals, const Layer &layer
 );
 
-// Why this wall is printed normally, asked before it is planned. No other setting refuses it: dynamic overhang
-// speed and fan act inside a route. Called from several threads, for different layers.
-std::optional<Reason> wall_refusal(const Wall &wall, const Layer &layer);
+// Why this wall is printed normally, asked before it is planned. Of the settings only `choice` acts, in both Half
+// heights with its largest overhang (STEP-13): dynamic overhang speed and fan act inside a route. Called from several
+// threads, for different layers.
+std::optional<Reason> wall_refusal(const Wall &wall, const Layer &layer, const WallChoice &choice);
 
 // Whether an outer line of this wall hangs over: dynamic overhang speed would slow it by OverhangSlowdownTolerance
 // of its own speed or more, or dynamic fan raise its fan, for more than MaxOverhangLength in one stretch.

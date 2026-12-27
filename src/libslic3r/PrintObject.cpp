@@ -962,6 +962,7 @@ bool PrintObject::invalidate_state_by_config_options(
             || opt_key == "continuous_route_small_loops"
             || opt_key == "continuous_route_max_seam_move"
             || opt_key == "continuous_route_max_step_move"
+            || opt_key == "continuous_route_max_overhang"
             || opt_key == "scarf_seam_placement"
             || opt_key == "scarf_seam_only_on_smooth"
             || opt_key == "scarf_seam_start_height"

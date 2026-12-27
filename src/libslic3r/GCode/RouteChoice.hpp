@@ -29,12 +29,14 @@ struct WallChoice
     double link{DefaultLinkLength}, overlap_percent{DefaultOverlapPercent}, ramp{DefaultRampLength},
         taper_percent{DefaultCrossingTaperPercent}, steepness{DefaultSigmoidSteepness};
     MoveLimits limits{};
+    double max_overhang_percent{DefaultMaxOverhangPercent};
 
     bool operator==(const WallChoice &other) const
     {
         return route == other.route && protection == other.protection && link == other.link &&
             overlap_percent == other.overlap_percent && ramp == other.ramp && taper_percent == other.taper_percent &&
-            steepness == other.steepness && limits == other.limits;
+            steepness == other.steepness && limits == other.limits &&
+            max_overhang_percent == other.max_overhang_percent;
     }
     bool operator!=(const WallChoice &other) const { return !(*this == other); }
 };

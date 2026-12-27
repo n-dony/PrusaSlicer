@@ -67,15 +67,20 @@ bool has_fuzzy_skin(const std::vector<const ExtrusionLoop *> &externals, const L
     return false;
 }
 
-// D13: a centre line lies outside the layer below for more than MaxOverhangLength in one stretch.
-bool leaves_layer_below(const std::vector<const ExtrusionLoop *> &lines, const Layer &layer)
+// D13: for more than MaxOverhangLength in one stretch the centre line of a line is farther outside the layer below
+// than `allowed` times the width of its path there; below 0: it is less far inside than that.
+bool leaves_layer_below(const std::vector<const ExtrusionLoop *> &lines, const Layer &layer, const double allowed)
 {
     if (layer.lower_layer == nullptr)
         return false;
     for (const ExtrusionLoop *loop : lines) {
-        const Points points{loop->as_polyline().points};
-        // Only the islands of the layer below that reach the line: a plate can have very many.
-        const BoundingBox box{get_extents(points)};
+        // Only the islands of the layer below that reach the line, or are near enough beside it: a plate can have
+        // very many.
+        float widest{0.f};
+        for (const ExtrusionPath &path : loop->paths)
+            widest = std::max(widest, path.width());
+        BoundingBox box{get_extents(loop->as_polyline().points)};
+        box.offset(scaled<double>(std::max(allowed, 0.) * widest));
         ExPolygons near;
         for (std::size_t i = 0; i < layer.lower_layer->lslices.size(); ++i)
             if (layer.lower_layer->lslices_ex[i].bbox.overlap(box))
@@ -87,14 +92,17 @@ bool leaves_layer_below(const std::vector<const ExtrusionLoop *> &lines, const L
         }
         const AABBTreeLines::LinesDistancer<Linef> below{to_unscaled_linesf(near)};
         std::vector<std::pair<double, bool>> pieces;
-        for (std::size_t i = 1; i < points.size(); ++i) {
-            const Vec2d from{unscaled(points[i - 1])};
-            const Vec2d along{unscaled(points[i]) - from};
-            const int steps{std::max(1, int(std::ceil(along.norm() / SupportSampleStep)))};
-            for (int step = 0; step < steps; ++step)
-                // Negative is inside.
-                pieces.emplace_back(along.norm() / steps,
-                    below.distance_from_lines<true>(Vec2d{from + along * ((step + .5) / steps)}) > EPSILON);
+        for (const ExtrusionPath &path : loop->paths) {
+            const double farthest{allowed * path.width() + EPSILON};
+            for (const Line &line : path.polyline.lines()) {
+                const Vec2d from{unscaled(line.a)};
+                const Vec2d along{unscaled(line.b) - from};
+                const int steps{std::max(1, int(std::ceil(along.norm() / SupportSampleStep)))};
+                for (int step = 0; step < steps; ++step)
+                    // Negative is inside.
+                    pieces.emplace_back(along.norm() / steps,
+                        below.distance_from_lines<true>(Vec2d{from + along * ((step + .5) / steps)}) > farthest);
+            }
         }
         if (longest_marked_stretch(pieces) > MaxOverhangLength)
             return true;
@@ -109,6 +117,12 @@ std::vector<const ExtrusionLoop *> externals_of(const Wall &wall)
     if (wall.two_externals)
         externals.push_back(wall.loops.front());
     return externals;
+}
+
+// The lines of a wall without a visible face.
+std::vector<const ExtrusionLoop *> internals_of(const Wall &wall)
+{
+    return {wall.loops.begin() + (wall.two_externals ? 1 : 0), wall.loops.end() - 1};
 }
 
 // The extruders which may print the perimeters of the regions with a Half height, 0-based.
@@ -147,6 +161,7 @@ bool steepness_is_bad(const WallChoice &choice)
     return !(choice.steepness >= MinSigmoidSteepness && choice.steepness <= MaxSigmoidSteepness);
 }
 bool move_limit_is_bad(const double value) { return !(value > 0.); } // choice_from() has made infinity of 0
+bool max_overhang_is_bad(const double value) { return !(value >= MinMaxOverhangPercent && value <= 100.); }
 
 } // namespace
 
@@ -178,6 +193,8 @@ std::string route_error(const Print &print, const PrintObject &object)
             return invalid(_u8L("Continuous route: seam move limit"), _u8L("0 or more"));
         if (move_limit_is_bad(choice.limits.hidden))
             return invalid(_u8L("Continuous route: hidden step limit"), _u8L("0 or more"));
+        if (max_overhang_is_bad(choice.max_overhang_percent))
+            return invalid(_u8L("Continuous route: largest overhang"), _u8L("50% to 100%"));
     }
     if (!routed)
         return {};
@@ -210,7 +227,8 @@ std::vector<Reason> setting_refusals(const WallChoice &choice, const PrintRegion
     std::vector<Reason> reasons;
     if (link_is_bad(choice) || percent_is_bad(choice.overlap_percent) || ramp_is_bad(choice) ||
         percent_is_bad(choice.taper_percent) || steepness_is_bad(choice) ||
-        move_limit_is_bad(choice.limits.seam) || move_limit_is_bad(choice.limits.hidden))
+        move_limit_is_bad(choice.limits.seam) || move_limit_is_bad(choice.limits.hidden) ||
+        max_overhang_is_bad(choice.max_overhang_percent))
         reasons.push_back(Reason::BadValue);
     // Combined loops are missing on some layers and doubled on others. A group never crosses from one region
     // into another.
@@ -238,7 +256,7 @@ std::optional<Reason> reason_of(
     return std::nullopt;
 }
 
-std::optional<Reason> wall_refusal(const Wall &wall, const Layer &layer)
+std::optional<Reason> wall_refusal(const Wall &wall, const Layer &layer, const WallChoice &choice)
 {
     const std::vector<const ExtrusionLoop *> externals{externals_of(wall)};
     if (has_fuzzy_skin(externals, layer))
@@ -249,7 +267,15 @@ std::optional<Reason> wall_refusal(const Wall &wall, const Layer &layer)
         for (const ExtrusionPath &path : loop->paths)
             if (path.role().is_bridge())
                 return Reason::Overhang;
-    if (leaves_layer_below(externals, layer))
+    // STEP-13: the share of its width which an outer line may have past the layer below. 1/2, the centre line on its
+    // edge, where the setting does not act: in Half loops and One crossing, and in a wall without an inner line.
+    const std::vector<const ExtrusionLoop *> internals{internals_of(wall)};
+    const double share{prints_half_heights(choice.route) && !internals.empty() ?
+            choice.max_overhang_percent / 100. : .5};
+    if (leaves_layer_below(externals, layer, share - .5))
+        return Reason::Overhang;
+    // Where an outer line hangs out by more than half, the inner lines rest fully on the layer below.
+    if (share > .5 && leaves_layer_below(externals, layer, 0.) && leaves_layer_below(internals, layer, -.5))
         return Reason::Overhang;
     return std::nullopt;
 }

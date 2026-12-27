@@ -254,14 +254,30 @@ SeamStart seam_start(
         seam_placer.painted_seam(&layer, &region, external, flipped).has_value()};
 }
 
+// What refuses a wall, asked of the loops which follow each other all the way round. In Half height that can be the
+// outer line alone: where that one is refused it is asked with the line beside it at the seam, as a line which hangs
+// out has to have one to hang from (STEP-13).
+std::optional<Reason> all_round_refusal(const Wall &wall, const Layer &layer, const WallChoice &choice)
+{
+    const auto of_outermost = [&](const std::size_t count) {
+        Wall outermost{wall};
+        outermost.loops.erase(outermost.loops.begin(), outermost.loops.end() - count);
+        return wall_refusal(outermost, layer, choice);
+    };
+    std::optional<Reason> reason{of_outermost(wall.all_round)};
+    if (reason && wall.all_round == 1 && wall.loops.size() > 1)
+        reason = of_outermost(2);
+    return reason;
+}
+
 // STEP-44: a loop which is beside its neighbour where the path steps only is not joined if it brings a refusal of
 // its own; what is further in goes with it.
-void drop_refused(Wall &wall, const Layer &layer)
+void drop_refused(Wall &wall, const Layer &layer, const WallChoice &choice)
 {
     for (std::size_t members = wall.all_round + 1; members <= wall.loops.size(); ++members) {
         Wall longer{wall};
         longer.loops.erase(longer.loops.begin(), longer.loops.end() - members);
-        if (wall_refusal(longer, layer)) {
+        if (wall_refusal(longer, layer, choice)) {
             wall.loops.erase(wall.loops.begin(), wall.loops.end() - (members - 1));
             return;
         }
@@ -735,7 +751,8 @@ void join_small_loops(
         Wall alone;
         alone.loops = {small.loop};
         alone.all_round = 1;
-        if (wall_refusal(alone, layer)) {
+        // A line alone takes no setting: its centre line stays on the layer below.
+        if (wall_refusal(alone, layer, {})) {
             ++result.findings[small.route].unjoined[LoopIssue::Overhang];
             continue;
         }
@@ -1315,9 +1332,7 @@ Outcome plan_wall(
 
     // Stream B (STEP-16): what refuses a wall is in RouteFallback. Asked of the loops which follow each other all
     // the way round first.
-    Wall all_round{wall};
-    all_round.loops.erase(all_round.loops.begin(), all_round.loops.end() - wall.all_round);
-    if (const std::optional<Reason> reason{wall_refusal(all_round, layer)}) {
+    if (const std::optional<Reason> reason{all_round_refusal(wall, layer, choice)}) {
         findings.reasons.insert(*reason);
         return Outcome::Refused;
     }
@@ -1331,7 +1346,7 @@ Outcome plan_wall(
             findings.reasons.insert(*reason);
             return Outcome::Refused;
         }
-    drop_refused(wall, layer);
+    drop_refused(wall, layer, choice);
     const SeamStart seam{
         seam_start(layer, region, *wall.loops.back(), seam_placer, prefer_clockwise_movements)};
 
@@ -1603,7 +1618,7 @@ LayerResult plan_layer(
             // other external waits until all lowered moves of the island are done.
             for (Wall &wall : searches[i].walls) {
                 if (!wall.two_externals || std::any_of(wall.loops.begin(), wall.loops.end(), is_thin) ||
-                    is_fuzzy({wall.loops.front(), wall.loops.back()}) || wall_refusal(wall, layer))
+                    is_fuzzy({wall.loops.front(), wall.loops.back()}) || wall_refusal(wall, layer, island.choice))
                     continue;
                 walls_of[i].hole_last.push_back(wall.loops.front());
                 findings_of(i).other_side = true;
@@ -1644,7 +1659,7 @@ LayerResult plan_layer(
             // Half height: what refuses the wall by itself, an overhang above all, is what is said, and the wall
             // is kept as it is.
             if (const std::optional<Reason> reason{halves_without_path(i) ?
-                    wall_refusal(wall, layer) : std::nullopt}) {
+                    wall_refusal(wall, layer, island.choice) : std::nullopt}) {
                 findings_of(i).reasons.insert(*reason);
                 keep(wall.loops);
             } else {
@@ -1652,11 +1667,11 @@ LayerResult plan_layer(
             }
         }
         for (const OutOfReach &note : searches[i].out_of_reach) {
-            Wall alone;
-            alone.loops = {note.external};
-            alone.all_round = 1;
+            Wall with_line; // the external, and the line which would have joined it
+            with_line.loops = {note.line, note.external};
+            with_line.all_round = 1;
             // Without the limit such a wall would have no path either.
-            if (judged.count(note.external) == 0 && !wall_refusal(alone, layer) &&
+            if (judged.count(note.external) == 0 && !all_round_refusal(with_line, layer, island.choice) &&
                 !island_refusal(layer, region, fills_of(layer, *island.lines), *lowered))
                 add_beyond(findings_of(i).beyond, note.beyond);
         }

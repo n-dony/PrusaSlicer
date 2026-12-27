@@ -3529,7 +3529,8 @@ void PrintConfigDef::init_fff_params()
                      "value has no effect: Half loops and One crossing start opposite the seam, both Half heights at "
                      "the seam.\n"
                      "Printed normally: the first layer (also on a raft), walls with a single perimeter, bridges and "
-                     "walls whose outer perimeter is outside the layer below, perimeters that do not run side by "
+                     "walls whose outer perimeter is outside the layer below (in both Half heights: hangs out further "
+                     "than 'Continuous route: largest overhang' allows), perimeters that do not run side by "
                      "side all the way round (not so in Half height, see above), thin walls with no internal perimeter between their two external ones, "
                      "and walls without room for the transitions or with a corner they cannot follow.\n"
                      "Combined perimeters, external perimeter sub-layers, spiral vase and fuzzy skin do not work with a "
@@ -3610,6 +3611,19 @@ void PrintConfigDef::init_fff_params()
     def->min = 0;
     def->mode = comAdvanced;
     def->set_default_value(new ConfigOptionFloat(0));
+
+    def = this->add("continuous_route_max_overhang", coPercent);
+    def->label = L("Continuous route: largest overhang");
+    def->category = L("Layers and Perimeters");
+    def->tooltip = L("How much of the outer line's width may lie past the layer below: 75 % here is 25 % overlap in the "
+                     "overhang speeds. Above it the wall is printed normally. Where the outer line hangs out by more "
+                     "than half, the inner lines must rest fully on the layer below. Bridges are always printed "
+                     "normally. Both Half heights only: in Half loops and One crossing it is 50 %.");
+    def->sidetext = L("%");
+    def->min = GCode::Routes::MinMaxOverhangPercent;
+    def->max = 100;
+    def->mode = comExpert;
+    def->set_default_value(new ConfigOptionPercent(GCode::Routes::DefaultMaxOverhangPercent));
 
     def = this->add("continuous_route_protection", coEnum);
     def->label = L("Continuous route: joint protection");
@@ -6759,6 +6773,9 @@ std::string validate(const FullPrintConfig &cfg)
         return "Invalid value for --continuous-route-max-seam-move: 0 or more";
     if (!(cfg.continuous_route_max_step_move.value >= 0))
         return "Invalid value for --continuous-route-max-step-move: 0 or more";
+    if (!(cfg.continuous_route_max_overhang.value >= GCode::Routes::MinMaxOverhangPercent &&
+            cfg.continuous_route_max_overhang.value <= 100))
+        return "Invalid value for --continuous-route-max-overhang: 50% to 100%";
 
     // --skirt-height
     if (cfg.skirt_height < 0)

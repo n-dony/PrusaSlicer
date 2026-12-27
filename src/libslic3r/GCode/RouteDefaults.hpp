@@ -30,6 +30,10 @@ constexpr double MinSigmoidSteepness = 6.;
 constexpr double MaxSigmoidSteepness = 20.;
 // D13, mm: longest stretch of the external centre line outside the layer below (judgement, not measured).
 constexpr double MaxOverhangLength = 1.;
+// STEP-13, percent: how much of the width of an outer line may lie past the layer below, in both Half heights. The
+// default, and the value of the other modes, which is the least: the centre line on the edge of the layer below.
+constexpr double DefaultMaxOverhangPercent = 75.;
+constexpr double MinMaxOverhangPercent = 50.;
 // Share of its own speed: an outer line which dynamic overhang speeds slow by less than this is not said to hang
 // over. Arachne puts the perimeters of a vertical hole a hair outside the supported distance, about 2 % slower.
 constexpr double OverhangSlowdownTolerance = 0.05;

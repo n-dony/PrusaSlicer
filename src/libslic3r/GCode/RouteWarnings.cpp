@@ -39,7 +39,7 @@ std::string route_name(const ContinuousRoute route)
 }
 
 // Why walls are printed normally, with the number of layers (%1%) and the first height (%2%).
-std::string reason_text(const Reason reason)
+std::string reason_text(const Reason reason, const ContinuousRoute route)
 {
     // No default: the compiler names a reason that has no text.
     switch (reason) {
@@ -54,8 +54,12 @@ std::string reason_text(const Reason reason)
         return _u8L("The perimeters do not follow each other all the way round on %1% layer(s), "
                     "first at height %2% mm.");
     case Reason::Overhang:
-        return _u8L("The wall is on a bridge, or its outer perimeter is outside the layer below for more than 1 mm, "
-                    "on %1% layer(s), first at height %2% mm.");
+        return prints_half_heights(route) ?
+            _u8L("The wall is on a bridge, or its outer perimeter hangs out further than 'Continuous route: largest "
+                 "overhang' allows, or an inner one does not rest on the layer below, on %1% layer(s), first at "
+                 "height %2% mm.") :
+            _u8L("The wall is on a bridge, or its outer perimeter is outside the layer below for more than 1 mm, "
+                 "on %1% layer(s), first at height %2% mm.");
     case Reason::NoRoom:
         return _u8L("There is no room for the links and joints on %1% layer(s), first at height %2% mm.");
     case Reason::Corner:
@@ -261,7 +265,8 @@ std::string warning_text(const std::string &object_name, const Report &report, c
     std::string lines;
     for (const auto &[reason, counted] : report.normal) {
         lines += "\n" + Slic3r::format(keeps_the_order(reason, settings.route) ?
-                                            without_path_text(reason, settings.unjoined) : reason_text(reason),
+                                            without_path_text(reason, settings.unjoined) :
+                                            reason_text(reason, settings.route),
                             counted.first, counted.second);
         if (reason == Reason::NoRoom && report.no_room && report.no_room->needed > 0.)
             // What is needed is rounded up.

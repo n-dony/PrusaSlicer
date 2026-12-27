@@ -1109,6 +1109,55 @@ TEST_CASE("Routes interactions: overhang attributes do not move or thin a route"
 
 namespace {
 
+// STEP-13: the outer line of these walls hangs out further than that of any route before.
+TEST_CASE("Routes interactions: a route whose outer line hangs out by more than half has the speed and fan of a "
+          "normal print", "[Routes][Interactions]")
+{
+    const Items options{{"enable_dynamic_overhang_speeds", "1"}, {"overhang_speed_0", "6"}, {"overhang_speed_1", "9"},
+        {"overhang_speed_2", "12"}, {"overhang_speed_3", "50%"}, {"enable_dynamic_fan_speeds", "1"},
+        {"overhang_fan_speed_0", "100"}, {"overhang_fan_speed_1", "90"}, {"overhang_fan_speed_2", "80"},
+        {"overhang_fan_speed_3", "60"}};
+    // 63 % of the outer line over air.
+    const AddVolumes solid{mesh_volume(cone(55.))};
+    for (const RouteUnderTest &route : built_routes) {
+        if (!route.lowered)
+            continue;
+        for (const std::string generator : {"classic", "arachne"}) {
+            INFO(route.name << ", " << generator);
+            const Output off{run_slicer(config_of("off", generator, options), solid)};
+            const Output out{run_slicer(config_of(route.name, generator, options), solid)};
+            check_routes(out, route, false);
+            const Compared compared{compare_overhangs(out, off, 30.)};
+            INFO("mm overhanging " << compared.overhang << ", same speed " << compared.same_speed << ", faster "
+                 << compared.faster << ", same fan " << compared.same_fan << ", less fan " << compared.less_fan
+                 << ", not found " << compared.missing);
+            CHECK(compared.overhang > 400.);
+            CHECK(compared.same_speed > 0.9 * compared.overhang);
+            CHECK(compared.same_fan > 0.9 * compared.overhang);
+            CHECK(compared.faster < 0.01 * compared.overhang);
+            CHECK(compared.less_fan < 0.01 * compared.overhang);
+
+            // The lower halves of the inner lines are there before the outer line.
+            for (int layer = 1; layer < out.layers(); ++layer) {
+                INFO("layer " << layer);
+                std::size_t last_lower{0}, first_outer{out.lines.size()};
+                for (std::size_t i = 1; i < out.lines.size(); ++i) {
+                    const RT::GcodeLine &line{out.lines[i]};
+                    if (line.layer != layer || !RT::is_wall(line) || std::abs(line.z - out.lines[i - 1].z) > 1e-6)
+                        continue;
+                    if (std::abs(line.z - (out.z[layer] - 0.1)) < 1e-3)
+                        last_lower = i;
+                    else if (line.type == "External perimeter" && std::abs(line.z - out.z[layer]) < 1e-3)
+                        first_outer = std::min(first_outer, i);
+                }
+                REQUIRE(last_lower > 0);
+                REQUIRE(first_outer < out.lines.size());
+                CHECK(last_lower < first_outer);
+            }
+        }
+    }
+}
+
 // Nothing hangs over in a tube. A 1.7 mm wall is one route, a 6 mm wall two: its contour and its hole.
 void check_tubes_routed(const Items &items)
 {

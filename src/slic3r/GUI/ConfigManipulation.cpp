@@ -343,6 +343,10 @@ void ConfigManipulation::toggle_print_fff_options(DynamicPrintConfig* config)
                          "continuous_route_crossing_taper", "continuous_route_steepness",
                          "continuous_route_max_seam_move", "continuous_route_max_step_move" })
             toggle_field(el, can_route);
+        // Half loops and One crossing do not read it. Off leaves it open: a range can turn a route on.
+        const ContinuousRoute route = config->opt_enum<ContinuousRoute>("continuous_route");
+        toggle_field("continuous_route_max_overhang",
+                     can_route && (route == ContinuousRoute::Off || prints_half_heights(route)));
     }
     toggle_field("reverse_internal_perimeters_at", have_perimeters && config->opt_bool("reverse_internal_perimeters"));
 

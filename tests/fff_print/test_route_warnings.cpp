@@ -126,6 +126,25 @@ TEST_CASE("Routes warnings: an overhanging wall of which the outer line comes fi
     CHECK(lines_of(text) == 4);
 }
 
+TEST_CASE("Routes warnings: the overhang line of a Half height names the largest overhang", "[Routes][Warnings]")
+{
+    for (const ContinuousRoute route : {ContinuousRoute::HalfHeight, ContinuousRoute::HalfHeightHalfLoops}) {
+        const std::string text{text_of(Reason::Overhang, settings_of(route))};
+        INFO(text);
+        CHECK(has(text, "bridge"));
+        CHECK(has(text, "hangs out further than 'Continuous route: largest overhang' allows"));
+        CHECK(has(text, "an inner one does not rest on the layer below"));
+        CHECK(has(text, " on 3 layer(s), first at height 0.4 mm."));
+    }
+    // The other two keep the rule of before.
+    for (const ContinuousRoute route : {ContinuousRoute::HalfLoops, ContinuousRoute::OneCrossing}) {
+        const std::string text{text_of(Reason::Overhang, settings_of(route))};
+        INFO(text);
+        CHECK(has(text, "outside the layer below for more than 1 mm"));
+        CHECK_FALSE(has(text, "largest overhang"));
+    }
+}
+
 TEST_CASE("Routes warnings: several reasons give one line each", "[Routes][Warnings]")
 {
     Report report;

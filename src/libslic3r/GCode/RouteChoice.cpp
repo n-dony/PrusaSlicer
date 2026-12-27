@@ -66,6 +66,7 @@ WallChoice choice_from(const PrintRegionConfig &config)
         config.continuous_route_crossing_taper.value,
         config.continuous_route_steepness.value,
         {limit(config.continuous_route_max_seam_move.value), limit(config.continuous_route_max_step_move.value)},
+        config.continuous_route_max_overhang.value,
     };
 }
 

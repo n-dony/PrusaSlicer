@@ -35,6 +35,7 @@ const std::vector<std::pair<std::string, std::string>> route_defaults = {
     {"continuous_route_small_loops", "after"},
     {"continuous_route_max_seam_move", "0"},
     {"continuous_route_max_step_move", "0"},
+    {"continuous_route_max_overhang", "75%"},
 };
 
 // Key and a value that is not the default.
@@ -49,6 +50,7 @@ const std::vector<std::pair<std::string, std::string>> route_changes = {
     {"continuous_route_small_loops", "halves"},
     {"continuous_route_max_seam_move", "12.5"},
     {"continuous_route_max_step_move", "30"},
+    {"continuous_route_max_overhang", "90%"},
 };
 
 std::vector<std::string> route_keys()
@@ -174,6 +176,17 @@ TEST_CASE("Route keys have a label, a tooltip and their category", "[Routes][Con
     }
 }
 
+TEST_CASE("The largest overhang is an Expert setting of 50 to 100 %", "[Routes][Config]")
+{
+    const ConfigOptionDef *def{print_config_def.get("continuous_route_max_overhang")};
+    REQUIRE(def != nullptr);
+    CHECK(def->mode == comExpert);
+    CHECK(def->type == coPercent);
+    // The field does not take what the checks refuse.
+    CHECK(def->min == 50.);
+    CHECK(def->max == 100.);
+}
+
 TEST_CASE("Route keys appear in the G-code footer", "[Routes][Config]")
 {
     require_route_keys();
@@ -199,6 +212,7 @@ TEST_CASE("Route values are validated", "[Routes][Config]")
         {"continuous_route_steepness", {"-1", "0", "5.9", "20.1"}},
         {"continuous_route_max_seam_move", {"-1", "-0.01"}},
         {"continuous_route_max_step_move", {"-1", "-0.01"}},
+        {"continuous_route_max_overhang", {"-1%", "0%", "49%", "101%"}},
     };
     for (const auto &[key, values] : rejected)
         for (const std::string &value : values) {
@@ -217,6 +231,7 @@ TEST_CASE("Route values are validated", "[Routes][Config]")
         {"continuous_route_steepness", {"6", "12", "20"}},
         {"continuous_route_max_seam_move", {"0", "0.5", "50", "1000"}},
         {"continuous_route_max_step_move", {"0", "0.5", "50", "1000"}},
+        {"continuous_route_max_overhang", {"50%", "75%", "100%"}},
     };
     for (const auto &[key, values] : accepted)
         for (const std::string &value : values) {
@@ -461,6 +476,7 @@ TEST_CASE("The new route settings are checked per object before slicing", "[Rout
         {{"continuous_route_ramp_length", "0.5"}, "'Continuous route: ramp length'"},
         {{"continuous_route_max_seam_move", "-1"}, "'Continuous route: seam move limit'"},
         {{"continuous_route_max_step_move", "-1"}, "'Continuous route: hidden step limit'"},
+        {{"continuous_route_max_overhang", "49%"}, "'Continuous route: largest overhang'"},
         {{"internal_seam_offset", "-5"}, "'Internal seam offset'"},
     };
     for (const auto &[setting, label] : bad) {

@@ -12,9 +12,11 @@
 #include <utility>
 #include <vector>
 
+#include "libslic3r/AABBTreeLines.hpp"
 #include "libslic3r/ClipperUtils.hpp"
 #include "libslic3r/GCode/RouteChoice.hpp"
 #include "libslic3r/GCode/RouteFallback.hpp"
+#include "libslic3r/Line.hpp"
 #include "libslic3r/Model.hpp"
 #include "libslic3r/Tesselate.hpp"
 #include "route_fixtures.hpp"
@@ -30,29 +32,45 @@ Items with(Items items, const Items &more)
     return items;
 }
 
-// A round solid of 4 mm height, 10 mm radius at the bottom, that grows outwards by `angle` degrees
-// from the vertical.
-TriangleMesh cone(const double angle)
+// A round wall of 10 mm radius at the bottom that grows outwards by `angle` degrees from the vertical:
+// solid, or `wall` mm thick.
+TriangleMesh cone(const double angle, const double wall = 0., const double height = 4.)
 {
     constexpr double bottom_radius{10.};
-    constexpr double height{4.};
     const double top_radius{bottom_radius + height * std::tan(angle * PI / 180.)};
     constexpr int segments{180};
 
     indexed_triangle_set its;
-    for (const auto &[radius, z] : {std::pair{bottom_radius, 0.}, std::pair{top_radius, height}})
+    const auto circle = [&its](const double radius, const double z) {
         for (int i = 0; i < segments; ++i) {
             const double at{2. * PI * i / segments};
             its.vertices.emplace_back(float(radius * std::cos(at)), float(radius * std::sin(at)), float(z));
         }
-    its.vertices.emplace_back(0.f, 0.f, 0.f);
-    its.vertices.emplace_back(0.f, 0.f, float(height));
+    };
+    circle(bottom_radius, 0.);
+    circle(top_radius, height);
+    if (wall > 0.) {
+        circle(bottom_radius - wall, 0.);
+        circle(top_radius - wall, height);
+    } else {
+        its.vertices.emplace_back(0.f, 0.f, 0.f);
+        its.vertices.emplace_back(0.f, 0.f, float(height));
+    }
     for (int i = 0; i < segments; ++i) {
-        const int next{(i + 1) % segments};
-        its.indices.emplace_back(i, next, segments + next);
-        its.indices.emplace_back(i, segments + next, segments + i);
-        its.indices.emplace_back(2 * segments, next, i);
-        its.indices.emplace_back(2 * segments + 1, segments + i, segments + next);
+        const int next{(i + 1) % segments}, n{segments};
+        its.indices.emplace_back(i, next, n + next);
+        its.indices.emplace_back(i, n + next, n + i);
+        if (wall > 0.) {
+            its.indices.emplace_back(2 * n + i, 3 * n + next, 2 * n + next); // inside, facing the axis
+            its.indices.emplace_back(2 * n + i, 3 * n + i, 3 * n + next);
+            its.indices.emplace_back(i, 2 * n + i, 2 * n + next); // bottom
+            its.indices.emplace_back(i, 2 * n + next, next);
+            its.indices.emplace_back(n + i, n + next, 3 * n + next); // top
+            its.indices.emplace_back(n + i, 3 * n + next, 3 * n + i);
+        } else {
+            its.indices.emplace_back(2 * n, next, i);
+            its.indices.emplace_back(2 * n + 1, n + i, n + next);
+        }
     }
     return TriangleMesh{its};
 }
@@ -114,6 +132,53 @@ void check_all_refused(const Sliced &sliced, const Reason reason)
     CHECK(layers_with(sliced, planned.planner, reason) == layers - 1);
 }
 
+// STEP-13. Of the lines of one layer the farthest their centre line is outside the layer below, as a share of the
+// width there; below 0: inside. An outer line hangs out by more than half where this is above 0, and an internal one
+// does not rest fully where it is above -0.5.
+struct Outside
+{
+    double contour{-1e9}, hole{-1e9}, inner{-1e9}; // the external of the contour, that of a hole, the internal lines
+};
+Outside outside_of(const Layer &layer)
+{
+    const AABBTreeLines::LinesDistancer<Linef> below{to_unscaled_linesf(layer.lower_layer->lslices)};
+    Outside result;
+    for (const LayerRegion *region : layer.regions())
+        for (const ExtrusionEntity *island : region->perimeters().entities)
+            for (const ExtrusionEntity *entity : dynamic_cast<const ExtrusionEntityCollection &>(*island).entities) {
+                const auto &loop{dynamic_cast<const ExtrusionLoop &>(*entity)};
+                const bool external{std::any_of(loop.paths.begin(), loop.paths.end(), [](const ExtrusionPath &path) {
+                    return path.attributes().perimeter_index == std::uint16_t{0};
+                })};
+                double &farthest{!external ? result.inner : loop.is_clockwise() ? result.hole : result.contour};
+                for (const ExtrusionPath &path : loop.paths)
+                    for (const Line &line : path.polyline.lines()) {
+                        const Vec2d from{unscaled(line.a)}, along{unscaled(line.b) - from};
+                        const int steps{std::max(1, int(std::ceil(along.norm() / 0.2)))};
+                        for (int step = 0; step < steps; ++step)
+                            farthest = std::max(farthest, below.distance_from_lines<true>(
+                                Vec2d{from + along * ((step + .5) / steps)}) / path.width());
+                    }
+            }
+    return result;
+}
+
+// What every layer above the first has: the outer line of the contour, over air by `least` to `most` of its width,
+// and the internal lines resting fully on the layer below, or not.
+void require_outside(const Sliced &sliced, const double least, const double most, const bool inner_rests)
+{
+    const auto layers{object_of(sliced).layers()};
+    for (std::size_t i = 1; i < layers.size(); ++i) {
+        const Outside of{outside_of(*layers[i])};
+        INFO("layer " << i << ", outer over air " << .5 + of.contour << ", inner " << of.inner);
+        REQUIRE(.5 + of.contour > least);
+        REQUIRE(.5 + of.contour < most);
+        REQUIRE((of.inner <= -0.5) == inner_rests);
+    }
+}
+
+const std::vector<std::string> half_heights{"half_height", "half_height_half_loops"};
+
 const Items speed_on{{"enable_dynamic_overhang_speeds", "1"}};
 // Fan values that would act on the 45 degree cone.
 const Items fan_on{{"enable_dynamic_fan_speeds", "1"}, {"overhang_fan_speed_0", "100"},
@@ -172,6 +237,235 @@ TEST_CASE("Routes fallback: an external centre line outside the layer below", "[
         check_all_refused(*process(base, cone(60.)), Reason::Overhang);
         check_all_refused(*process(with(base, {{"overhangs", "0"}}), cone(70.)), Reason::Overhang);
         check_all_routed(*process(with(base, {{"overhangs", "0"}}), cone(45.)));
+    }
+}
+
+TEST_CASE("Routes fallback: in both Half heights an outer line hanging out up to the largest overhang is routed",
+          "[Routes][Fallback]")
+{
+    for (const std::string generator : {"classic", "arachne"})
+        for (const std::string &route : half_heights) {
+            INFO(generator << ", " << route);
+            const Items base{{"perimeter_generator", generator}, {"continuous_route", route}};
+            // 55 degrees: 63 % of the outer line over air, the inner lines on the layer below.
+            const auto routed{process(base, cone(55.))};
+            require_outside(*routed, 0.6, 0.7, true);
+            // Dynamic overhang speed and fan change nothing about which walls are routed.
+            for (const Items &options : {Items{}, speed_on, fan_on, with(speed_on, fan_on)})
+                check_all_routed(*process(with(base, options), cone(55.)));
+            // 50 % is the rule of before: the centre line stays on the layer below.
+            check_all_refused(*process(with(base, {{"continuous_route_max_overhang", "50%"}}), cone(55.)),
+                Reason::Overhang);
+
+            // 60 degrees: 77 %. Above the default of 75 %, below 80 %.
+            const auto steeper{process(base, cone(60.))};
+            require_outside(*steeper, 0.75, 0.8, true);
+            check_all_refused(*steeper, Reason::Overhang);
+            check_all_routed(*process(with(base, {{"continuous_route_max_overhang", "80%"}}), cone(60.)));
+        }
+}
+
+TEST_CASE("Routes fallback: an inner line over air and a bridge line stay refused at any largest overhang",
+          "[Routes][Fallback]")
+{
+    for (const std::string generator : {"classic", "arachne"})
+        for (const std::string &route : half_heights) {
+            INFO(generator << ", " << route);
+            const Items base{{"perimeter_generator", generator}, {"continuous_route", route},
+                {"continuous_route_max_overhang", "100%"}};
+            // 65 degrees without bridge detection: the outer line is within 100 %, the inner line beside it does
+            // not rest.
+            const auto steep{process(with(base, {{"overhangs", "0"}}), cone(65.))};
+            require_outside(*steep, 0.9, 1., false);
+            check_all_refused(*steep, Reason::Overhang);
+            // 70 degrees: the outer line has the bridge role.
+            const auto bridged{process(base, cone(70.))};
+            for (std::size_t i = 1; i < object_of(*bridged).layers().size(); ++i) {
+                INFO("layer " << i);
+                bool bridge{false};
+                for (const LayerRegion *region : object_of(*bridged).layers()[i]->regions())
+                    for (const ExtrusionEntity *island : region->perimeters().entities)
+                        for (const ExtrusionEntity *entity :
+                            dynamic_cast<const ExtrusionEntityCollection &>(*island).entities)
+                            for (const ExtrusionPath &path : dynamic_cast<const ExtrusionLoop &>(*entity).paths)
+                                bridge = bridge || path.role().is_bridge();
+                REQUIRE(bridge);
+            }
+            check_all_refused(*bridged, Reason::Overhang);
+        }
+}
+
+TEST_CASE("Routes fallback: Half loops and One crossing do not read the largest overhang", "[Routes][Fallback]")
+{
+    for (const std::string generator : {"classic", "arachne"})
+        for (const std::string route : {"half_loops", "one_crossing"}) {
+            INFO(generator << ", " << route);
+            check_all_refused(*process({{"perimeter_generator", generator}, {"continuous_route", route},
+                                          {"continuous_route_max_overhang", "100%"}}, cone(55.)),
+                Reason::Overhang);
+        }
+}
+
+TEST_CASE("Routes fallback: a hanging outer line asks the inner lines all round", "[Routes][Fallback]")
+{
+    // Two squares of 20 mm, one on the other. In the second layer of the lower one a slot of 0.4 mm lies under the
+    // first inner line on the left, under no outer line. The upper one is wider by `wider` on the right.
+    const auto printed = [](const double wider, const bool slot, const std::string &route) {
+        auto sliced{std::make_unique<Sliced>()};
+        sliced->config = config_with({{"continuous_route", route}});
+        TriangleMesh mesh{make_cube(20., 20., 1.)};
+        TriangleMesh upper{make_cube(20. + wider, 20., 1.)};
+        upper.translate(0.f, 0.f, 1.f);
+        mesh.merge(upper);
+        Test::init_print({mesh}, sliced->print, sliced->model, sliced->config);
+        if (slot) {
+            const BoundingBoxf3 box{sliced->model.objects.front()->raw_mesh_bounding_box()};
+            TriangleMesh cut{make_cube(0.4, 6., 0.2)};
+            cut.translate(float(box.min.x() + 0.45), float(box.min.y() + 7.), float(box.min.z() + 0.8));
+            sliced->model.objects.front()->add_volume(std::move(cut), ModelVolumeType::NEGATIVE_VOLUME);
+            sliced->print.apply(sliced->model, sliced->config);
+        }
+        sliced->print.process();
+        return sliced;
+    };
+    constexpr std::size_t above{5}; // the first layer of the upper square
+    for (const std::string &route : half_heights) {
+        INFO(route);
+        const auto routed = [](const Sliced &sliced) {
+            const Planned planned{sliced.print};
+            return route_of(sliced.print, planned.planner, above) != nullptr;
+        };
+        const auto both{printed(0.3, true, route)};
+        const Outside of_both{outside_of(*object_of(*both).layers()[above])};
+        REQUIRE(of_both.contour > 0.1); // hangs out on the right
+        REQUIRE(of_both.inner > 0.);    // over the slot on the left
+        CHECK_FALSE(routed(*both));
+
+        const auto slot_only{printed(0., true, route)};
+        const Outside of_slot{outside_of(*object_of(*slot_only).layers()[above])};
+        REQUIRE(of_slot.contour <= 0.);
+        REQUIRE(of_slot.inner > 0.);
+        CHECK(routed(*slot_only));
+
+        const auto wider_only{printed(0.3, false, route)};
+        const Outside of_wider{outside_of(*object_of(*wider_only).layers()[above])};
+        REQUIRE(of_wider.contour > 0.1);
+        REQUIRE(of_wider.inner <= -0.5);
+        CHECK(routed(*wider_only));
+    }
+}
+
+TEST_CASE("Routes fallback: a hanging outer line alone all round is judged with the line beside it at the seam",
+          "[Routes][Fallback]")
+{
+    // A square with a fin of 0.9 mm on its front, which the inner lines do not go into, leaning to the right. The
+    // seam is at the rear, where the first inner line is beside the outer one.
+    TriangleMesh mesh{make_cube(20., 20., 1.)};
+    TriangleMesh fin{make_cube(0.9, 6., 1.)};
+    fin.translate(9.55f, -5.f, 0.f);
+    mesh.merge(fin);
+    Transform3d lean{Transform3d::Identity()};
+    lean(0, 2) = std::tan(55. * PI / 180.);
+    mesh.transform(lean);
+    for (const std::string generator : {"classic", "arachne"}) {
+        INFO(generator);
+        const Items base{{"perimeter_generator", generator}, {"continuous_route", "half_height"},
+            {"seam_position", "rear"}};
+        const auto sliced{process(base, mesh)};
+        require_outside(*sliced, 0.6, 0.7, true);
+        const Planned planned{sliced->print};
+        for (std::size_t i = 1; i < object_of(*sliced).layers().size(); ++i) {
+            INFO("layer " << i);
+            const Route *route{route_of(sliced->print, planned.planner, i)};
+            REQUIRE(route != nullptr);
+            CHECK(route->all_round == 1);
+            CHECK(route->members.size() >= 2);
+        }
+        CHECK(only_report(planned.planner, &object_of(*sliced)).normal.count(Reason::Overhang) == 0);
+        const auto before{process(with(base, {{"continuous_route_max_overhang", "50%"}}), mesh)};
+        const Planned as_before{before->print};
+        CHECK(routed_layers(*before, as_before.planner).empty());
+        CHECK(layers_with(*before, as_before.planner, Reason::Overhang) == object_of(*before).layers().size() - 1);
+    }
+}
+
+TEST_CASE("Routes fallback: a thin wall of which the hole's outer line hangs out", "[Routes][Fallback]")
+{
+    for (const std::string generator : {"classic", "arachne"})
+        for (const std::string &route : half_heights) {
+            INFO(generator << ", " << route);
+            const Items base{{"perimeter_generator", generator}, {"continuous_route", route}};
+            // A tube of 1.7 mm which narrows: the contour leans inwards, the hole's side over the hole.
+            const auto sliced{process(base, cone(-55., 1.7, 1.))};
+            const auto layers{object_of(*sliced).layers()};
+            const Planned planned{sliced->print};
+            for (std::size_t i = 1; i < layers.size(); ++i) {
+                const Outside of{outside_of(*layers[i])};
+                INFO("layer " << i << ", contour " << of.contour << ", hole " << of.hole << ", inner " << of.inner);
+                REQUIRE(of.contour < -0.5);
+                REQUIRE(.5 + of.hole > 0.6);
+                REQUIRE(.5 + of.hole < 0.7);
+                REQUIRE(of.inner <= -0.5);
+                const Route *path{route_of(sliced->print, planned.planner, i)};
+                REQUIRE(path != nullptr);
+                CHECK(std::count_if(path->members.begin(), path->members.end(), [](const ExtrusionLoop *loop) {
+                          return loop->paths.front().role().is_external();
+                      }) == 2);
+            }
+            check_all_refused(*process(with(base, {{"continuous_route_max_overhang", "50%"}}), cone(-55., 1.7, 1.)),
+                Reason::Overhang);
+
+            // Steeper, the inner line beside the hole's outer line is out too.
+            const auto steep{process(with(base, {{"continuous_route_max_overhang", "100%"}, {"overhangs", "0"}}),
+                cone(-64.5, 1.7, 1.))};
+            for (std::size_t i = 1; i < object_of(*steep).layers().size(); ++i) {
+                const Outside of{outside_of(*object_of(*steep).layers()[i])};
+                INFO("layer " << i << ", hole " << of.hole << ", inner " << of.inner);
+                REQUIRE(.5 + of.hole < 1.);
+                REQUIRE(of.inner > -0.5);
+            }
+            check_all_refused(*steep, Reason::Overhang);
+        }
+}
+
+TEST_CASE("Routes fallback: the largest overhang of a modifier decides in it only", "[Routes][Fallback]")
+{
+    // Two walls of 55 degrees side by side in one object; a modifier holds the right one.
+    for (const auto &[of_print, of_modifier] : Items{{"75%", "50%"}, {"50%", "75%"}}) {
+        INFO(of_print << " in the print, " << of_modifier << " in the modifier");
+        auto sliced{std::make_unique<Sliced>()};
+        sliced->config = config_with({{"continuous_route", "half_height"},
+            {"continuous_route_max_overhang", of_print}});
+        TriangleMesh mesh{cone(55., 0., 1.)};
+        TriangleMesh second{cone(55., 0., 1.)};
+        second.translate(30.f, 0.f, 0.f);
+        mesh.merge(second);
+        Test::init_print({mesh}, sliced->print, sliced->model, sliced->config);
+        const BoundingBoxf3 box{sliced->model.objects.front()->raw_mesh_bounding_box()};
+        TriangleMesh modifier{make_cube(26., 26., 2.)};
+        modifier.translate(float(box.max.x() - 24.5), float(box.center().y() - 13.), float(box.min.z() - 0.5));
+        ModelVolume *volume{
+            sliced->model.objects.front()->add_volume(std::move(modifier), ModelVolumeType::PARAMETER_MODIFIER)};
+        volume->config.set_deserialize_strict("continuous_route_max_overhang", of_modifier);
+        sliced->print.apply(sliced->model, sliced->config);
+        sliced->print.process();
+
+        const Planned planned{sliced->print};
+        const PrintObject &object{object_of(*sliced)};
+        for (std::size_t i = 1; i < object.layers().size(); ++i) {
+            INFO("layer " << i);
+            std::size_t walls{0};
+            for (const LayerRegion *region : object.layers()[i]->regions())
+                for (const ExtrusionEntity *entity : region->perimeters().entities) {
+                    const auto &island{dynamic_cast<const ExtrusionEntityCollection &>(*entity)};
+                    const bool right{unscaled(island.entities.front()->first_point()).x() > 0.};
+                    const bool found{std::any_of(island.entities.begin(), island.entities.end(),
+                        [&planned](const ExtrusionEntity *loop) { return planned.planner.find(loop) != nullptr; })};
+                    ++walls;
+                    CHECK(found == (right == (of_modifier == "75%")));
+                }
+            CHECK(walls == 2);
+        }
     }
 }
 
@@ -270,6 +564,33 @@ TEST_CASE("Routes fallback: a move limit below 0 in a height range stops slicing
                     std::vector<Reason>{Reason::BadValue};
             CHECK(refused == (value == "-1" ? 1 : 0));
         }
+    }
+}
+
+TEST_CASE("Routes fallback: a largest overhang outside its limits in a height range stops slicing", "[Routes][Fallback]")
+{
+    for (const std::string value : {"49%", "50%", "100%", "101%"}) {
+        INFO(value);
+        const bool bad{value == "49%" || value == "101%"};
+        Sliced sliced;
+        sliced.config = config_with({});
+        Test::init_print({make_cylinder(10., 4.)}, sliced.print, sliced.model, sliced.config);
+        ModelConfig &range{sliced.model.objects.front()->layer_config_ranges[{1., 3.}]};
+        range.set_deserialize_strict("layer_height", "0.2");
+        range.set_deserialize_strict("continuous_route_max_overhang", value);
+        sliced.print.apply(sliced.model, sliced.config);
+        const std::string error{sliced.print.validate()};
+        INFO(error);
+        CHECK(Test::contains(error, "'Continuous route: largest overhang'") == bad);
+        CHECK(error.empty() != bad);
+
+        // Were it sliced all the same, the range has no route.
+        const PrintObject &object{object_of(sliced)};
+        std::size_t refused{0};
+        for (const PrintRegion &region : object.all_regions())
+            refused += setting_refusals(choice_from(region.config()), region, object) ==
+                std::vector<Reason>{Reason::BadValue};
+        CHECK(refused == (bad ? 1 : 0));
     }
 }
 
@@ -376,6 +697,10 @@ TEST_CASE("Routes fallback: refused walls are left to today's code", "[Routes][F
     SECTION("every wall outside the layer below") {
         const Items dynamic{with(speed_on, fan_on)};
         CHECK(body(dynamic, cone(60.)) == body(with(dynamic, off), cone(60.)));
+    }
+    SECTION("every wall past a largest overhang of 50 %") {
+        const Items half_height{{"continuous_route", "half_height"}, {"continuous_route_max_overhang", "50%"}};
+        CHECK(body(half_height, cone(55.)) == body(with(half_height, off), cone(55.)));
     }
     SECTION("fuzzy skin") {
         // The random numbers of fuzzy skin start anew with each slice of a fresh process only, so the

@@ -17,6 +17,7 @@
 #include <utility>
 #include <vector>
 
+#include "libslic3r/AABBTreeLines.hpp"
 #include "libslic3r/ExtrusionEntity.hpp"
 #include "libslic3r/ExtrusionEntityCollection.hpp"
 #include "libslic3r/Flow.hpp"
@@ -1222,6 +1223,79 @@ TEST_CASE("Routes limits: a thin wall past its limit is counted and taken from o
         CHECK(report.other_side_layers == stopped);
         CHECK(report.moved_hole.mm <= limit);
         check_printed(*limited, *off);
+    }
+}
+
+// STEP-13: the two callers in plan_layer() which ask a wall with two outer lines. Both lines hang out here, by 63 %
+// where they do, and the wall has no path as a thin wall.
+TEST_CASE("Routes limits: a wall of two outer lines which hang out is taken from one side", "[Routes][Limits][Gcode]")
+{
+    // The dented ring, leaning: the contour hangs out on one side, the hole on the other.
+    TriangleMesh mesh{dented_ring()};
+    Transform3d lean{Transform3d::Identity()};
+    lean(0, 2) = std::tan(55. * PI / 180.);
+    mesh.transform(lean);
+    const Items same{{"seam_rotation_hole_offset", "same"}};
+    Items items{same};
+    items.emplace_back("continuous_route_max_seam_move", mm(1.));
+    Items before{items};
+    before.emplace_back("continuous_route_max_overhang", "50%");
+    const auto externals_in = [](const Route &route) {
+        return std::count_if(route.members.begin(), route.members.end(),
+            [](const ExtrusionLoop *loop) { return loop->paths.front().role().is_external(); });
+    };
+    for (const std::string &generator : Generators) {
+        INFO(generator);
+        const auto off{printed(generator, "off", mesh, same)};
+        const auto free{printed(generator, "half_height", mesh, same)};
+        const auto limited{printed(generator, "half_height", mesh, items)};
+        const Planned of_free{free->print}, of_limited{limited->print};
+        const Vec2d shift{unscaled(object_of(*off).instances().front().shift)};
+        std::size_t stopped{0};
+        for (std::size_t layer = 1; layer <= layers_of(*free); ++layer) {
+            INFO("layer " << layer);
+            const Layer &of_object{*object_of(*off).layers()[layer]};
+            const AABBTreeLines::LinesDistancer<Linef> below{to_unscaled_linesf(of_object.lower_layer->lslices)};
+            const std::vector<const ExtrusionLoop *> outer{loops_of(*off, layer, true)};
+            REQUIRE(outer.size() == 2);
+            for (const ExtrusionLoop *loop : outer) {
+                double farthest{-1e9};
+                for (const Point &point : loop->as_polyline().points)
+                    farthest = std::max(farthest, double(below.distance_from_lines<true>(unscaled(point))));
+                REQUIRE(farthest > 0.03);
+                REQUIRE(farthest < 0.1125);
+            }
+            const Route *thin{route_of(free->print, of_free.planner, layer)};
+            REQUIRE(thin != nullptr);
+            REQUIRE(externals_in(*thin) == 2);
+            if (thin->moved.hole <= 1.)
+                continue;
+            ++stopped;
+            const Route *route{route_of(limited->print, of_limited.planner, layer)};
+            REQUIRE(route != nullptr);
+            CHECK(externals_in(*route) == 1);
+            CHECK(route->members.back()->paths.front().role().is_external());
+            // The other outer line comes last on the layer.
+            const ExtrusionLoop &hole{outer.front()->is_clockwise() ? *outer.front() : *outer.back()};
+            REQUIRE(hole.is_clockwise());
+            Vec2d last{Vec2d::Zero()};
+            for (const GcodeLine &line : parse(limited->gcode))
+                if (line.layer == int(layer) && is_wall(line))
+                    last = Vec2d{line.x, line.y} - shift;
+            CHECK(on_loop(hole, last).distance < 0.02);
+        }
+        REQUIRE(stopped > 0);
+        const Report report{only_report(of_limited.planner, &object_of(*limited))};
+        CHECK(report.other_side_layers == stopped);
+        CHECK(report.normal.count(Reason::Overhang) == 0);
+        check_printed(*limited, *off);
+
+        // At 50 % the wall is kept as it is.
+        const auto kept{printed(generator, "half_height", mesh, before)};
+        const Planned of_kept{kept->print};
+        for (std::size_t layer = 1; layer <= layers_of(*kept); ++layer)
+            CHECK(route_of(kept->print, of_kept.planner, layer) == nullptr);
+        CHECK(only_report(of_kept.planner, &object_of(*kept)).normal.count(Reason::Overhang) == 1);
     }
 }
 
