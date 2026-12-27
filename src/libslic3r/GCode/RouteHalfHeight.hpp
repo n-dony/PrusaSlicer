@@ -41,6 +41,29 @@ PlanResult half_height_half_loops(const Request &request);
 
 // Thin walls: half_height() joins the hole's external at the outer seam, beside the other joins. True if
 // the holes setting, or a seam painted on the hole, asks for a place away from them (hole_joint_place()).
+// The three lines and the layer of a thin wall, for crossing_span().
+struct CrossingWall
+{
+    double external_section, internal_section, hole_section; // mm2
+    double external_spacing, internal_spacing, hole_spacing; // mm
+    double external_width, height, nozzle_flat;              // mm
+};
+
+// Where the parts of the joint of the crossing order lie (CrossingSpan); `min_flow` is the least plastic of a piece,
+// in full lines of the hole. Nothing if the nozzle would have to go down too near the outer line (NoPlace).
+std::optional<CrossingSpan> crossing_span(const CrossingWall &wall, const Shape &shape, double min_flow);
+
+struct CrossingPlan
+{
+    std::optional<Plan> plan;
+    std::optional<CrossingUnfit> unfit;
+};
+
+// The crossing order of a thin wall (plan 2026-12-27-thin-wall-crossing-order): as half_height() up to the outer
+// line's second passage; from there across the internal onto the hole's line, which starts low, and back onto the
+// internal in the upper half, where the path ends. Nothing and why: NotOneInternal, ShortLink or ShortHole.
+CrossingPlan half_height_crossing(const Request &request, const CrossingSpan &span);
+
 // STEP-06: where the path of a plan of half_height() may start, in the wall coordinate: from its last tip forwards to
 // a link before its first lower link leaves. `from` <= `to`, less than a lap apart. Nothing for a plan which has no
 // short form: of a thin wall, or with one inner line only.

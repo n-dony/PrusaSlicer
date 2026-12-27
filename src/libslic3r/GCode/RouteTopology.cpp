@@ -169,6 +169,49 @@ double on_external(const double distance, const double external_length, const do
     return distance * external_length / ((length_a + length_b) / 2.);
 }
 
+namespace {
+
+// The crossing order of a thin wall: which link goes where, and what each loop is covered over. `broken` notes why not.
+template<typename Broken> bool is_valid_crossing(const Plan &plan, const Request &request, const Broken &broken)
+{
+    if (!request.thin || request.lengths.size() != 3 || plan.first_loop != 1 || plan.first_level != Level::Lower ||
+        !plan.end_ramps)
+        return broken("not the crossing order of a thin wall with one internal");
+    const double length{request.lengths.back()};
+    const double tolerance{Tolerance * length};
+    const CrossingSpan &span{*plan.crossing};
+    // From the hole's line outwards: the internal to the outer line, over to the hole's, back to the internal.
+    constexpr std::array<std::pair<std::size_t, std::size_t>, 3> ways{{{1, 2}, {2, 0}, {0, 1}}};
+    constexpr std::array<Level, 3> levels{Level::Full, Level::Full, Level::Upper};
+    if (plan.links.size() != ways.size())
+        return broken("not the links of the crossing order");
+    for (std::size_t i = 0; i < ways.size(); ++i) {
+        const Link &link{plan.links[i]};
+        if (link.from != ways[i].first || link.to != ways[i].second || link.level_after != levels[i])
+            return broken("not the links of the crossing order");
+        if (link.at < plan.start || link.at > plan.end || (i > 0 && !(link.at > plan.links[i - 1].at)))
+            return broken("the links do not go forwards within the path");
+    }
+    const auto wall = [&](const double s) {
+        return on_external(s, length, request.lengths[1], request.lengths[1]);
+    };
+    const double onto{on_external(request.shape.link, length, request.lengths[1], request.lengths[2])};
+    const auto is = [tolerance](const double value, const double expected) {
+        return std::abs(value - expected) <= tolerance;
+    };
+    if (!is(plan.links[0].at - plan.start, length))
+        return broken("the internal is not one lap in the lower half");
+    if (!is(plan.links[1].at - plan.links[0].at, length + onto / 2. + wall((span.xs + span.d1) / 2.)))
+        return broken("the outer line is not covered up to the link onto the hole's line");
+    if (!is(plan.links[2].at - plan.links[1].at, length + wall((span.x0 + span.x1) / 2. - (span.xs + span.d1) / 2.)))
+        return broken("the hole's line is not covered once");
+    if (!is(plan.end - plan.links[2].at, length + wall((span.x1 - span.x0) / 2.)))
+        return broken("the internal is not one lap in the upper half");
+    return true;
+}
+
+} // namespace
+
 bool is_valid(const Plan &plan, const Request &request, std::string *why)
 {
     const std::size_t loops{request.lengths.size()};
@@ -184,6 +227,8 @@ bool is_valid(const Plan &plan, const Request &request, std::string *why)
         return broken("no such loop or no length");
     if (plan.end < plan.start)
         return broken("the path ends before it starts");
+    if (plan.crossing)
+        return is_valid_crossing(plan, request, broken);
 
     // Length covered on each loop at each level.
     std::vector<std::array<double, 3>> covered(loops, {0., 0., 0.});

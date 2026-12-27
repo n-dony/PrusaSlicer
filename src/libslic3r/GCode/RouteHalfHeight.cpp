@@ -4,7 +4,9 @@
 #include <cmath>
 #include <utility>
 
+#include "libslic3r/GCode/RouteClearance.hpp"
 #include "libslic3r/GCode/RouteDefaults.hpp"
+#include "libslic3r/GCode/RouteGeometry.hpp"
 
 namespace Slic3r::GCode::Routes {
 
@@ -204,6 +206,83 @@ PlanResult half_height(const Request &request)
         return {std::nullopt, Refusal::NoRoom};
     land(plan, request);
     return {std::move(plan), Refusal::None};
+}
+
+std::optional<CrossingSpan> crossing_span(const CrossingWall &wall, const Shape &shape, const double min_flow)
+{
+    // From the outer line's inner edge the nozzle may go down only this far away.
+    const double gap{clearance(wall.nozzle_flat, wall.external_width) - wall.external_spacing / 2.};
+    if (gap - wall.internal_spacing / 2. > (wall.internal_spacing + wall.hole_spacing) / 2.)
+        return std::nullopt;
+
+    const double step_off{shape.link + CrossingBackExtra};
+    CrossingSpan span{};
+    span.fade_lag = CrossingFadeLag * wall.external_spacing;
+    span.thread = min_flow + CrossingThreadMargin;
+    span.flat = wall.nozzle_flat;
+    // Where the outer line's fade is down to the least flow.
+    span.xs = span.fade_lag +
+        std::max(0., shape.ramp * (1. - 2. * min_flow * wall.hole_section / wall.external_section));
+    span.d0 = span.xs + shape.link + CrossingStepExtra;
+    span.d1 = span.d0 + CrossingDescent * std::max(1., wall.height / CrossingDescentHeight) *
+        std::max(1., wall.nozzle_flat / CrossingDescentFlat);
+    span.h1 = span.d1 + shape.ramp;
+
+    // Whether a step off the hole's line from x keeps the least flow all along: the hole's fade over its own start,
+    // half a line, and what of the internal's half line has arrived.
+    const auto keeps = [&](const double x) {
+        const int count{int(std::ceil(step_off / CrossingSearchStep))};
+        for (int i = 0; i <= count; ++i) {
+            const double s{x + std::min(step_off, i * CrossingSearchStep)};
+            const double fade{wall.hole_section / 2. *
+                std::clamp(1. - (s - span.fade_lag - span.d1) / shape.ramp, 0., 1.)};
+            const double arrived{wall.internal_section / 2. * sigmoid((s - x) / step_off, shape.steepness)};
+            if (fade + arrived < min_flow * wall.hole_section)
+                return false;
+        }
+        return true;
+    };
+    double low{span.d1 - 2.}, high{span.h1 + 1.};
+    for (int i = 0; i < 25; ++i) {
+        const double middle{(low + high) / 2.};
+        (keeps(middle) ? low : high) = middle;
+    }
+    span.x0 = low;
+    span.x1 = low + step_off;
+    return span;
+}
+
+CrossingPlan half_height_crossing(const Request &request, const CrossingSpan &span)
+{
+    if (!request.thin || request.lengths.size() != 3)
+        return {std::nullopt, CrossingUnfit::NotOneInternal};
+    if (request.shape.link < JointRuleMinLink)
+        return {std::nullopt, CrossingUnfit::ShortLink};
+    if (*std::min_element(request.lengths.begin(), request.lengths.end()) <
+        request.shape.link + span.x1 + CrossingHoleMargin)
+        return {std::nullopt, CrossingUnfit::ShortHole};
+    // The start, the internal's lower half and the link onto the outer line are those of the order with the hole last.
+    Request plain{request};
+    plain.lands.reset();
+    const PlanResult today{half_height(plain)};
+    if (!today.plan)
+        return {std::nullopt, CrossingUnfit::ShortHole};
+
+    Plan plan{*today.plan};
+    plan.links.resize(1);
+    const double length{request.lengths.back()};
+    const auto wall = [&](const double s) {
+        return on_external(s, length, request.lengths[1], request.lengths[1]);
+    };
+    // The second passage of the outer line begins one lap behind the first, where the link onto it ended.
+    const double second{plan.links.front().at +
+        on_external(request.shape.link, length, request.lengths[1], request.lengths[2]) / 2. + length};
+    plan.links.push_back({second + wall((span.xs + span.d1) / 2.), 2, 0, LinkKind::Joint, Level::Full});
+    plan.links.push_back({second + length + wall((span.x0 + span.x1) / 2.), 0, 1, LinkKind::Joint, Level::Upper});
+    plan.end = second + 2. * length + wall(span.x1);
+    plan.crossing = span;
+    plan.crossing->place = second;
+    return {std::move(plan), std::nullopt};
 }
 
 namespace {

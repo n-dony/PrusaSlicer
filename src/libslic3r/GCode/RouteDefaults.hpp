@@ -95,6 +95,31 @@ constexpr double MaxOverhangLength = 1.;
 constexpr double DefaultJointFlowPercent = 15.;
 constexpr double LeastJointFlowPercent = 10.;
 constexpr double MostJointFlowPercent = 25.;
+// The joint of the crossing order (DESIGN-02 and -03 of that plan). mm unless said otherwise. Read off bead models.
+// The step from the outer line onto the internal's strip and the step off the hole's line take one link length and this.
+constexpr double CrossingStepExtra = 0.33;
+constexpr double CrossingBackExtra = 1.23;
+// The way down beside the hole's line, for this layer height and flat; in proportion longer for more of either.
+constexpr double CrossingDescent = 10.7;
+constexpr double CrossingDescentHeight = 0.15;
+constexpr double CrossingDescentFlat = 1.;
+// The fade of the outer line's second passage starts this late, in spacings of that line.
+constexpr double CrossingFadeLag = 0.83;
+// The thread of the internal's first piece is this much above the least flow, in full lines of the hole, and grows
+// over CrossingThreadGrow mm.
+constexpr double CrossingThreadMargin = 0.005;
+constexpr double CrossingThreadGrow = 1.5;
+// Steepness of the two steps of the first piece: onto the internal's strip, and down to the hole's line.
+constexpr double CrossingStepSteepness = 8.;
+constexpr double CrossingDescentSteepness = 6.;
+// On the step off the hole's line the nozzle's place runs this behind the share of the plastic (JointParallelLag).
+constexpr double CrossingBackLag = 0.56;
+// Share of extra plastic on the stretches of the joint.
+constexpr double CrossingReserve = 0.035;
+// The step in which the start of the step off the hole's line is searched.
+constexpr double CrossingSearchStep = 0.05;
+// The shortest of the three lines is at least this long, more than a link and the joint.
+constexpr double CrossingHoleMargin = 2.;
 // STEP-13, percent: how much of the width of an outer line may lie past the layer below, in both Half heights. The
 // default, and the value of the other modes, which is the least: the centre line on the edge of the layer below.
 constexpr double DefaultMaxOverhangPercent = 75.;

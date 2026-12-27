@@ -2188,3 +2188,149 @@ TEST_CASE("Half height: a short start builds wherever it lands on a wall with co
             CHECK(most_apart < 0.002);
         }
 }
+
+// ---- The crossing order of a thin wall of three lines (plan 2026-12-27-thin-wall-crossing-order) ----
+
+namespace {
+
+// The lines of a thin wall with these spacings, the outer one, the internal and the hole's, on a nozzle of this flat.
+// The walls of the plan's bead models are given by their spacings.
+CrossingWall crossing_wall(const double external, const double internal, const double hole,
+    const double flat = NozzleFlatDiameter)
+{
+    return {LayerHeight * external, LayerHeight * internal, LayerHeight * hole, external, internal, hole,
+        external + LayerHeight * (1. - PI / 4.), LayerHeight, flat};
+}
+
+// DESIGN-02: whether every place of a step off the hole's line which starts at x keeps the least flow.
+bool keeps_the_flow(const CrossingWall &wall, const CrossingSpan &span, const Shape &shape, const double min_flow,
+    const double x)
+{
+    const double length{shape.link + 1.23};
+    for (double s = x; s <= x + length + 1e-9; s += 0.01) {
+        const double fade{wall.hole_section / 2. * std::clamp(1. - (s - span.fade_lag - span.d1) / shape.ramp, 0., 1.)};
+        if (fade + wall.internal_section / 2. * sigmoid((s - x) / length, shape.steepness) <
+            min_flow * wall.hole_section)
+            return false;
+    }
+    return true;
+}
+
+// A round thin wall whose hole's line is this long, counter-clockwise: hole's line, internal, outer line.
+std::vector<LoopLine> thin_ring(const double hole_length)
+{
+    const double radius{hole_length / (2. * PI)};
+    return {circle(radius, ExtrusionRole::ExternalPerimeter, false),
+        circle(radius + spacing(), ExtrusionRole::Perimeter, false),
+        circle(radius + 2. * spacing(), ExtrusionRole::ExternalPerimeter, false)};
+}
+
+} // namespace
+
+TEST_CASE("Crossing order: where the parts of the joint lie on the reference walls", "[Routes][HalfHeight][CrossingOrder]")
+{
+    const Shape shape{shape_with(3.)};
+    for (const auto &[internal, x1] : {std::pair{0.64, 25.6}, std::pair{0.42, 25.4}}) {
+        INFO("internal " << internal);
+        const CrossingWall wall{crossing_wall(0.42, internal, 0.42)};
+        const std::optional<CrossingSpan> span{crossing_span(wall, shape, 0.15)};
+        REQUIRE(span.has_value());
+        CHECK(std::abs(span->x1 - x1) <= 0.1);
+        CHECK(span->thread == Approx(0.155));
+        CHECK(span->fade_lag == Approx(0.83 * wall.external_spacing));
+        CHECK(span->xs >= span->fade_lag);
+        CHECK(span->xs < span->d0);
+        CHECK(span->d0 < span->d1);
+        CHECK(span->d1 < span->h1);
+        CHECK(span->x0 < span->h1 + 1.);
+        CHECK(span->x1 == Approx(span->x0 + shape.link + 1.23));
+        CHECK(keeps_the_flow(wall, *span, shape, 0.15 * (1. - 1e-3), span->x0));
+        CHECK_FALSE(keeps_the_flow(wall, *span, shape, 0.15, span->x0 + 0.1));
+    }
+}
+
+TEST_CASE("Crossing order: a larger least flow gives a shorter joint", "[Routes][HalfHeight][CrossingOrder]")
+{
+    const Shape shape{shape_with(3.)};
+    double last{1e9};
+    for (const auto &[flow, x1] : {std::pair{0.10, 26.2}, std::pair{0.15, 25.6}, std::pair{0.20, 25.0}, std::pair{0.25, 24.4}}) {
+        INFO("least flow " << flow);
+        const std::optional<CrossingSpan> span{crossing_span(crossing_wall(0.42, 0.64, 0.42), shape, flow)};
+        REQUIRE(span.has_value());
+        CHECK(std::abs(span->x1 - x1) <= 0.1);
+        CHECK(span->x1 < last);
+        last = span->x1;
+    }
+}
+
+TEST_CASE("Crossing order: what a wall is refused for before it is laid", "[Routes][HalfHeight][CrossingOrder]")
+{
+    const Shape shape{shape_with(3.)};
+    // A flat of 1.6 mm may not go down beside the outer line of .42 lines.
+    CHECK_FALSE(crossing_span(crossing_wall(0.42, 0.42, 0.42, 1.6), shape, 0.15).has_value());
+    CHECK(crossing_span(crossing_wall(0.42, 0.42, 0.42), shape, 0.15).has_value());
+
+    const std::optional<CrossingSpan> span{
+        crossing_span(crossing_wall(spacing(), spacing(), spacing()), shape, 0.15)};
+    REQUIRE(span.has_value());
+    const auto planned = [&span](const std::vector<LoopLine> &loops, const double link = 5.) {
+        Request request{thin_request_of(loops, HoleSeam::Alternate)};
+        request.shape.link = link;
+        return half_height_crossing(request, *span);
+    };
+    const CrossingPlan short_hole{planned(thin_ring(30.))};
+    CHECK_FALSE(short_hole.plan.has_value());
+    CHECK(short_hole.unfit == CrossingUnfit::ShortHole);
+    const CrossingPlan long_enough{planned(thin_ring(40.))};
+    CHECK(long_enough.plan.has_value());
+    CHECK_FALSE(long_enough.unfit.has_value());
+    CHECK(planned(thin_circles(4)).unfit == CrossingUnfit::NotOneInternal);
+    CHECK(planned(thin_ring(60.), 2.5).unfit == CrossingUnfit::ShortLink);
+}
+
+TEST_CASE("Crossing order: the internal, the outer line, the hole's line and the internal again",
+    "[Routes][HalfHeight][CrossingOrder]")
+{
+    const std::vector<LoopLine> loops{thin_circles(3)};
+    const Request request{thin_request_of(loops, HoleSeam::Alternate)};
+    const std::optional<CrossingSpan> span{
+        crossing_span(crossing_wall(spacing(), spacing(), spacing()), request.shape, 0.15)};
+    REQUIRE(span.has_value());
+    const CrossingPlan result{half_height_crossing(request, *span)};
+    REQUIRE(result.plan.has_value());
+    const Plan &plan{*result.plan};
+    REQUIRE(plan.crossing.has_value());
+    CHECK(plan.first_loop == 1);
+    CHECK(plan.first_level == Level::Lower);
+    CHECK(plan.end_ramps);
+    REQUIRE(plan.links.size() == 3);
+    const auto is_link = [&plan](const std::size_t i, const std::size_t from, const std::size_t to, const Level after) {
+        return plan.links[i].from == from && plan.links[i].to == to && plan.links[i].level_after == after;
+    };
+    CHECK(is_link(0, 1, 2, Level::Full));
+    CHECK(is_link(1, 2, 0, Level::Full));
+    CHECK(is_link(2, 0, 1, Level::Upper));
+    // Up to the outer line's second passage the plan is that of the order with the hole last.
+    const PlanResult today{half_height(request)};
+    REQUIRE(today.plan.has_value());
+    CHECK(plan.start == today.plan->start);
+    CHECK(plan.links.front().at == today.plan->links.front().at);
+
+    std::string why;
+    const bool valid{is_valid(plan, request, &why)};
+    INFO(why);
+    CHECK(valid);
+    Plan missing{plan};
+    missing.links[1].to = 1;
+    missing.links[1].level_after = Level::Upper;
+    missing.links.pop_back();
+    CHECK_FALSE(is_valid(missing, request));
+    Plan twice{plan};
+    twice.links.back().at += request.lengths.back();
+    twice.end += request.lengths.back();
+    CHECK_FALSE(is_valid(twice, request));
+
+    // The link from the outer line to the hole's passes over the internal: at it all three loops and both pairs.
+    CHECK(most_joined_loops(plan, request) == 3);
+    CHECK(most_joined_pairs(plan, request) == 2);
+}

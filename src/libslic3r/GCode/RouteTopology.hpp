@@ -24,6 +24,25 @@ struct Link
     double slide{0.};
 };
 
+// The joint of the crossing order of a thin wall (half_height_crossing()): mm along the wall, measured on the
+// internal, from the end of the link onto the outer line one lap after its ramp began: the outer line's second
+// passage.
+struct CrossingSpan
+{
+    double fade_lag; // the outer line's fade starts this late
+    double thread;   // the least plastic of the first piece of the internal, in full lines of the hole
+    double xs;       // the first piece leaves the outer line
+    double d0;       // it is over the internal and starts to go down
+    double d1;       // it is on the hole's line, at half height
+    double h1;       // the hole's line has reached the full height
+    double x0, x1;   // the step off the hole's line onto the internal; x1 ends the joint
+    double place;    // wall coordinate of 0; set by half_height_crossing()
+    double flat;     // mm: the nozzle's flat the span is made for
+};
+
+// Why a thin wall which asks for the crossing order is printed with the hole last.
+enum class CrossingUnfit { NotOneInternal, ShortLink, ShortHole, NoPlace, Corner, HangsOut, Blocked, TooLow, NoPath };
+
 struct Plan
 {
     double start, end;      // wall coordinate; end >= start
@@ -34,6 +53,8 @@ struct Plan
     // STEP-06, half_height(): the path starts on its first loop at `start` without a narrowed bead, the flow rising
     // over one link length (Request::lands).
     bool lands{false};
+    // Set: the crossing order of a thin wall, three loops and one internal.
+    std::optional<CrossingSpan> crossing{};
 };
 
 struct Shape
@@ -112,6 +133,8 @@ double on_external(double distance, double external_length, double length_a, dou
 // lap, the ramp and one link length. Each pair of neighbours is joined by a link, `at` increases strictly,
 // and the path ends at the wall coordinate where it began (not asked of a plan with end ramps). `why`
 // gets the first rule that is broken.
+// A plan of the crossing order has its own rules: the internal one lap in the lower half, the outer line and the
+// hole's line once at full height, over the stretches its CrossingSpan says, and the internal one lap in the upper.
 // `request` is the one the plan was made from.
 bool is_valid(const Plan &plan, const Request &request, std::string *why = nullptr);
 

@@ -110,10 +110,10 @@ std::size_t most_joined_loops(const Plan &plan, const Request &request)
     for (const double at : places(all, lap)) {
         std::vector<std::size_t> loops;
         for (const Stretch &stretch : all)
-            if (covers(stretch, at, lap)) {
-                loops.push_back(stretch.a);
-                loops.push_back(stretch.b);
-            }
+            if (covers(stretch, at, lap))
+                // With all between them: the link of the crossing order onto the hole's line passes over the internal.
+                for (std::size_t loop = std::min(stretch.a, stretch.b); loop <= std::max(stretch.a, stretch.b); ++loop)
+                    loops.push_back(loop);
         most = std::max(most, distinct(loops));
     }
     return most;
@@ -134,9 +134,9 @@ std::size_t most_joined_pairs(const Plan &plan, const Request &request)
         for (const Level level : levels) {
             std::vector<std::size_t> pairs; // by the inner loop of each
             for (const Stretch &stretch : all)
-                if (stretch.a != stretch.b && (stretch.every_level || stretch.level == level) &&
-                    covers(stretch, at, lap))
-                    pairs.push_back(std::min(stretch.a, stretch.b));
+                if ((stretch.every_level || stretch.level == level) && covers(stretch, at, lap))
+                    for (std::size_t inner = std::min(stretch.a, stretch.b); inner < std::max(stretch.a, stretch.b); ++inner)
+                        pairs.push_back(inner);
             most = std::max(most, distinct(pairs));
         }
     return most;
