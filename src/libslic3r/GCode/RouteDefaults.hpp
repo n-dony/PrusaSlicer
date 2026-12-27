@@ -116,6 +116,10 @@ constexpr double CrossingDescentSteepness = 6.;
 constexpr double CrossingBackLag = 0.56;
 // Share of extra plastic on the stretches of the joint.
 constexpr double CrossingReserve = 0.035;
+// mm: the pieces of the first piece of the crossing order where its bead crosses onto the hole's strip, that is where
+// its share there changes by more than CrossingShareSlope per mm; the later laps over them are cut at the same places.
+constexpr double CrossingFineStep = 0.1;
+constexpr double CrossingShareSlope = 0.5;
 // mm: how much nearer than the clearance a lowered move of the crossing order may come to the outer line (rounding).
 constexpr double CrossingClearanceTolerance = 0.005;
 // The step in which the start of the step off the hole's line is searched.

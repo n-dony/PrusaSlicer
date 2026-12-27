@@ -1484,6 +1484,20 @@ std::vector<double> piece_ends(const double begin, const double end, const std::
     return ends;
 }
 
+// `ends` of pieces with those of `fine`, ascending, in their place: from the first of these to the last they alone,
+// however short (piece_ends() keeps MinLinkStep).
+std::vector<double> with_fine(std::vector<double> ends, const std::vector<double> &fine)
+{
+    if (fine.empty())
+        return ends;
+    constexpr double margin{CrossingFineStep / 2.};
+    ends.erase(std::remove_if(ends.begin(), ends.end(), [&fine](const double end) {
+        return end > fine.front() - margin && end < fine.back() + margin;
+    }), ends.end());
+    ends.insert(std::upper_bound(ends.begin(), ends.end(), fine.front()), fine.begin(), fine.end());
+    return ends;
+}
+
 // The integral of `value` from `begin` to `end`.
 template<typename Value> double integral(const double begin, const double end, const Value &value)
 {
@@ -1653,11 +1667,33 @@ double follow_crossing(Points &points, const std::vector<Ring> &rings, const Pla
         rule.reserve, ramp + rule.behind_length, rule.behind, CrossingReserve};
     follow_scarf(points, scarf, 2, t, wall(span.xs));
 
+    // Where the bead of the first piece crosses onto the hole's strip, its share there changes within some tenths of
+    // a mm. A piece has one flow: a long one lays there the plastic of one place at another, and the later laps over
+    // it leave out what is not there.
+    std::vector<double> crossing_cuts; // s, ascending; empty: the share changes slowly everywhere
+    {
+        const auto share = [&table](const std::size_t i) {
+            const auto [on_internal, on_hole]{table[i]};
+            return on_internal + on_hole > 0. ? on_hole / (on_internal + on_hole) : 0.;
+        };
+        std::optional<std::pair<double, double>> steep;
+        for (std::size_t i = 1; i < table.size() && span.xs + i * TableStep < span.d0; ++i)
+            if (std::abs(share(i) - share(i - 1)) > CrossingShareSlope * TableStep) {
+                if (!steep)
+                    steep = std::pair{span.xs + (i - 1) * TableStep, 0.};
+                steep->second = span.xs + i * TableStep;
+            }
+        if (steep) {
+            crossing_cuts = piece_ends(steep->first, steep->second, {}, {}, CrossingFineStep);
+            crossing_cuts.insert(crossing_cuts.begin(), steep->first);
+        }
+    }
+
     // The places, in s, where the pieces of the first piece and of the hole's ramp end. The later passes over these
     // stretches are cut there too: then what each leaves out of a piece is what was laid there.
     const double on_outer{e + ramp}; // where the outer line's fade is over
-    const std::vector<double> first_ends{piece_ends(span.xs, span.d1,
-        {span.xs + CrossingThreadGrow, on_outer, span.d0}, {}, LinkStep)};
+    const std::vector<double> first_ends{with_fine(piece_ends(span.xs, span.d1,
+        {span.xs + CrossingThreadGrow, on_outer, span.d0}, {}, LinkStep), crossing_cuts)};
     const std::vector<double> ramp_ends{piece_ends(span.d1, span.h1, {}, {}, LinkStep)};
 
     // The first piece of the internal.
@@ -1665,7 +1701,9 @@ double follow_crossing(Points &points, const std::vector<Ring> &rings, const Pla
         CrossingStepSteepness, 0.)};
     const double down{bend_of(0, span.d0, span.d1 - span.d0, hole_y(span.d0) - low_y(span.d0), across(span.d0, 0.), false,
         CrossingDescentSteepness, 0.)};
-    lay(span.xs, first_ends, {span.d0, span.d1}, true,
+    std::vector<double> first_corners{crossing_cuts};
+    first_corners.insert(first_corners.end(), {span.d0, span.d1});
+    lay(span.xs, first_ends, first_corners, true,
         [&](const double s, const double middle) {
             const std::size_t line{middle < (span.xs + span.d1) / 2. ? std::size_t{2} : std::size_t{0}};
             const First at{first(s)};
@@ -1694,7 +1732,7 @@ double follow_crossing(Points &points, const std::vector<Ring> &rings, const Pla
         const double begin{partners.way(0, span.d1)}, end{hole.length() + partners.way(0, span.x0)};
         const auto way_of = [&](const double s) { return partners.way(0, s); };
         const auto again = [&](const double s) { return hole.length() + partners.way(0, s); };
-        std::vector<double> first_cuts{way_of(span.h1), again(span.xs), again(span.d1 - 0.5), again(span.d1),
+        std::vector<double> first_cuts{way_of(span.h1), again(span.xs), again(span.d1),
             again(std::min(span.x0, span.d1 + e)), again(std::min(span.x0, span.d1 + e + ramp))};
         std::vector<double> corners{first_cuts};
         for (const std::vector<double> *stations : {&first_ends, &ramp_ends})
@@ -1710,7 +1748,12 @@ double follow_crossing(Points &points, const std::vector<Ring> &rings, const Pla
         for (double way = again(span.h1) + LinkStep; way < end; way += LinkStep)
             others.push_back(way);
         corners.push_back(end);
-        lay(begin, piece_ends(begin, end, first_cuts, others, std::numeric_limits<double>::infinity()), corners, false,
+        std::vector<double> fine;
+        for (const double s : crossing_cuts)
+            fine.push_back(again(s));
+        lay(begin,
+            with_fine(piece_ends(begin, end, first_cuts, others, std::numeric_limits<double>::infinity()), fine),
+            corners, false,
             [&](const double way, const double middle) {
                 const double s{partners.along(0, way)}, inside{partners.along(0, middle)};
                 const double z{hole_height(s)};
@@ -1726,7 +1769,7 @@ double follow_crossing(Points &points, const std::vector<Ring> &rings, const Pla
                     const double amount{again_at > span.d1 ? hole_fade(again_at) :
                         again_at > span.xs              ? full - spread(again_at).second :
                                                            full * hole_height(s)};
-                    return amount * (s < span.h1 || again_at > span.d1 - 0.5 ? reserve : 1.);
+                    return amount * (s < span.h1 || again_at > span.xs ? reserve : 1.);
                 });
             });
     }
@@ -1771,7 +1814,12 @@ double follow_crossing(Points &points, const std::vector<Ring> &rings, const Pla
         }
         std::vector<double> corners{sharp};
         corners.push_back(end);
-        lay(begin, piece_ends(begin, end, first_cuts, others, std::numeric_limits<double>::infinity()), corners, false,
+        std::vector<double> fine;
+        for (const double s : crossing_cuts)
+            fine.push_back(again(s));
+        lay(begin,
+            with_fine(piece_ends(begin, end, first_cuts, others, std::numeric_limits<double>::infinity()), fine),
+            corners, false,
             [&](const double way, const double middle) {
                 const double arc{partners.arc_at(1, way)};
                 return sample_on(1, partners.arc_at(1, middle), internal.point(arc), lap + partners.along(1, way), 1., 0.5,
