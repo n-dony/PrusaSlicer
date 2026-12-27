@@ -3549,9 +3549,10 @@ std::string GCodeGenerator::_extrude(
         comment += " point";
         // Travel at the current Z (before any deferred Z drop) so the nozzle does not drag
         // across the part at foundation height.
-        const double travel_z_offset = deferred_z_drop ? 0. : m_bridge_pass_z_offset;
-        const Vec3crd from{to_3d(*this->last_position, scaled(this->m_last_layer_z + travel_z_offset))};
-        const Vec3crd to{to_3d(path.front().point, scaled(this->m_last_layer_z + travel_z_offset + (path.front().height_fraction - 1.0) * path_attr.height))};
+        // Kept in float like m_last_layer_z, so that without an offset Z is rounded exactly as upstream does.
+        const float travel_z = m_last_layer_z + float(deferred_z_drop ? 0. : m_bridge_pass_z_offset);
+        const Vec3crd from{to_3d(*this->last_position, scaled(travel_z))};
+        const Vec3crd to{to_3d(path.front().point, scaled(travel_z + (path.front().height_fraction - 1.0) * path_attr.height))};
         const std::string travel_gcode{this->travel_to(from, to, path_attr.role, comment, [this](){
             return m_writer.multiple_extruders ? "" : m_label_objects.maybe_change_instance(m_writer);
         }, config)};
