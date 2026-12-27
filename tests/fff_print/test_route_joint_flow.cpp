@@ -12,6 +12,7 @@
 #include <limits>
 #include <optional>
 #include <string>
+#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -74,8 +75,12 @@ struct Sliced
     Built built;
 };
 
+// Where the path of a short start begins: mm along the lower side from the seam, or an end of where it may.
+enum class Lands { Before, First, Last };
+
 // The route of the wall, or nothing if it cannot be planned or built.
-std::optional<Sliced> slice(const WallOf &wall_of, const Joint &joint)
+std::optional<Sliced> slice(const WallOf &wall_of, const Joint &joint, const std::optional<Lands> lands = {},
+    const std::optional<std::pair<double, double>> read_over = {})
 {
     BeadWall wall{{}, LayerHeight, 0., 0.};
     std::vector<LoopLine> loops(wall_of.spacings.size());
@@ -112,11 +117,27 @@ std::optional<Sliced> slice(const WallOf &wall_of, const Joint &joint)
     }
     if (wall_of.thin)
         request.thin = ThinWall{};
-    const PlanResult planned{joint.mode == Mode::OneCrossing ? one_crossing(request) :
+    PlanResult planned{joint.mode == Mode::OneCrossing ? one_crossing(request) :
             joint.mode == Mode::HalfLoops                    ? half_height_half_loops(request) :
                                                                half_height(request)};
     if (!planned.plan)
         return std::nullopt;
+    if (lands) {
+        const std::optional<Landing> room{landing_of(*planned.plan, request)};
+        if (!room)
+            return std::nullopt;
+        const double length{request.lengths.back()};
+        request.lands = *lands == Lands::Before ? length - 15. : *lands == Lands::First ? room->from : room->to;
+        planned = half_height(request);
+        if (!planned.plan || !planned.plan->lands)
+            return std::nullopt;
+        // Read the start too.
+        const double at{std::remainder(*request.lands, length)};
+        wall.from = std::min(wall.from, at - 4.);
+        wall.to = std::max(wall.to, at + joint.link + 6.);
+    }
+    if (read_over)
+        std::tie(wall.from, wall.to) = *read_over;
     std::optional<Built> built{build(loops, *planned.plan, request.shape, 0.)};
     if (!built)
         return std::nullopt;
@@ -128,9 +149,10 @@ struct Readings
     BeadReading plan, older;
 };
 
-std::optional<Readings> read(const WallOf &wall_of, const Joint &joint)
+std::optional<Readings> read(const WallOf &wall_of, const Joint &joint, const std::optional<Lands> lands = {},
+    const std::optional<std::pair<double, double>> read_over = {})
 {
-    const std::optional<Sliced> sliced{slice(wall_of, joint)};
+    const std::optional<Sliced> sliced{slice(wall_of, joint, lands, read_over)};
     if (!sliced)
         return std::nullopt;
     const std::vector<Sample> &samples{sliced->built.samples};
@@ -214,6 +236,47 @@ TEST_CASE("Joint flow: the faces of the pot wall stay even", "[Routes][JointFlow
             CHECK(face.dent <= 0.01);
         }
     }
+}
+
+TEST_CASE("Joint flow: every line is filled where a short start begins", "[Routes][JointFlow][Join]")
+{
+    // The lines of the pot wall as three loops, the walls of 3 and of 5.
+    const WallOf wide{"wide middle", {0.42, 0.64, 0.42}, false};
+    for (const WallOf &wall : {wide, Thick3, Thick5})
+        for (const Joint &joint : {Joint{}, Joint{3.}, Joint{8.}, Joint{5., 1.}, Joint{5., 5.}})
+            for (const Lands lands : {Lands::Before, Lands::First, Lands::Last}) {
+                const Case tested{wall, joint};
+                INFO(name_of(tested) << ", lands " << int(lands));
+                const std::optional<Sliced> sliced{slice(wall, joint, lands)};
+                REQUIRE(sliced.has_value());
+                // Both over the same stretch of wall.
+                const std::pair<double, double> over{sliced->wall.from, sliced->wall.to};
+                const std::optional<Readings> readings{read(wall, joint, lands)};
+                REQUIRE(readings.has_value());
+                const std::optional<Readings> plain{read(wall, joint, {}, over)};
+                REQUIRE(plain.has_value());
+                for (const bool plan : {true, false}) {
+                    INFO((plan ? "plan model" : "older model"));
+                    const BeadReading &reading{plan ? readings->plan : readings->older};
+                    const BeadReading &without{plan ? plain->plan : plain->older};
+                    for (std::size_t line = 0; line < reading.fill.size(); ++line) {
+                        INFO("line " << line << " from the outer one, plain " << without.fill[line].lower << " / "
+                                     << without.fill[line].upper);
+                        // No less full than the plain form, or full.
+                        CHECK(reading.fill[line].lower >=
+                            std::min(0.99, without.fill[line].lower - 0.001));
+                        CHECK(reading.fill[line].upper >=
+                            std::min(0.99, without.fill[line].upper - 0.001));
+                    }
+                    // The outer face is as even as with the plain form. The inner one, against the infill, has up to
+                    // 0.12 mm of bump where the last link lays a full bead, with links of 3 mm (plain: 0.1).
+                    CHECK(reading.low.bump <= std::max(0.06, without.low.bump + 0.002));
+                    CHECK(reading.high.bump <= 0.125);
+                    for (const auto &[face, other] : {std::pair{reading.low, without.low},
+                             std::pair{reading.high, without.high}})
+                        CHECK(face.dent <= std::max(0.01, other.dent + 0.002));
+                }
+            }
 }
 
 TEST_CASE("Joint flow: with links below 3 mm the path is that without the rule", "[Routes][JointFlow]")

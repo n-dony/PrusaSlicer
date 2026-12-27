@@ -41,6 +41,19 @@ PlanResult half_height_half_loops(const Request &request);
 
 // Thin walls: half_height() joins the hole's external at the outer seam, beside the other joins. True if
 // the holes setting, or a seam painted on the hole, asks for a place away from them (hole_joint_place()).
+// STEP-06: where the path of a plan of half_height() may start, in the wall coordinate: from its last tip forwards to
+// a link before its first lower link leaves. `from` <= `to`, less than a lap apart. Nothing for a plan which has no
+// short form: of a thin wall, or with one inner line only.
+struct Landing
+{
+    double from, to;
+};
+std::optional<Landing> landing_of(const Plan &plan, const Request &request);
+
+// STEP-06: moves the start of a plan of half_height() to request.lands, or to the nearer end of where it may start,
+// by the places of its links, slid ones included. Without request.lands or a short form the plan stays as it is.
+void land(Plan &plan, const Request &request);
+
 bool hole_join_asked_elsewhere(const Request &request);
 
 // HalfTooThin if half a layer is below the minimum layer height of the extruder (1-based).

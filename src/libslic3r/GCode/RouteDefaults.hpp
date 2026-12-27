@@ -60,6 +60,10 @@ constexpr double JointRuleMinLink{3.};
 // The join at the infill start: a start of the infill is beside a wall if it is at most this many spacings of the
 // wall's innermost line from it. A judgement: further off the nozzle travels there.
 constexpr double JoinReach{1.5};
+// STEP-06: the lower link which leaves the first loop of a short start has no narrowed bead beside it: its path goes
+// across this share of JointPlaceLag late. Found with the bead model of the short start: with 0 or with all of it a
+// line is below 99 % there.
+constexpr double LoneLinkLag{0.5};
 // The end of a path on a face (audit 2026-12-27-049). Half height ends on the hole's external of a thin wall: its end
 // bead narrowed there to a thread of 1 % on the face itself, with the retraction on it. Where an end bead lies on a face,
 // it lays no less than this share of the line, up to where the narrowing bead would have FaceEndStop of it left (stopping

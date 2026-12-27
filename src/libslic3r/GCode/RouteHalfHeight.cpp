@@ -12,6 +12,9 @@ namespace {
 
 // Rounding of wall coordinates, relative to the length of the loop.
 constexpr double Tolerance{1e-9};
+// mm: a short start ends its rise at least this much before the first link begins: what a corner between them takes
+// from the way on the innermost loop against that of the wall coordinate.
+constexpr double LandingSlack{2.};
 
 } // namespace
 
@@ -199,7 +202,67 @@ PlanResult half_height(const Request &request)
     // The last link has to end before the fade at the end starts.
     if (t > plan.end - onto / 2. + tolerance)
         return {std::nullopt, Refusal::NoRoom};
+    land(plan, request);
     return {std::move(plan), Refusal::None};
+}
+
+namespace {
+
+// Where the centre of the first lower link and that of the last upper one are, in the wall coordinate. Where a step
+// has slid (STEP-46), each centre follows from that of the step beside it nearer the external, and its slide is mm on
+// the outer loop of its link; `at` of the links holds only where nothing has slid.
+std::pair<double, double> end_centres(const Plan &plan, const Request &request)
+{
+    if (std::none_of(plan.links.begin(), plan.links.end(), [](const Link &link) { return link.slide != 0.; }))
+        return {plan.links.front().at, plan.links.back().at};
+    const double length{request.lengths.back()};
+    const auto slid = [&](const Link &link) {
+        return link.slide * length / request.lengths[std::max(link.from, link.to)];
+    };
+    double first{0.}, last{0.};
+    for (const Link &link : plan.links)
+        if (link.kind == LinkKind::Joint)
+            (link.level_after == Level::Upper ? last : first) += link.at + slid(link);
+        else
+            (link.level_after == Level::Upper ? last : first) += slid(link);
+    return {first, last};
+}
+
+} // namespace
+
+std::optional<Landing> landing_of(const Plan &plan, const Request &request)
+{
+    const std::size_t loops{request.lengths.size()};
+    if (loops < 3 || request.thin || plan.first_level != Level::Lower || plan.links.empty() ||
+        plan.links.front().kind != LinkKind::Plain)
+        return std::nullopt;
+    const double length{request.lengths.back()};
+    const double innermost{request.lengths[plan.first_loop]};
+    // The last tip is half the end bead beyond the end. The first lower link begins half of it before its centre, and
+    // the flow has risen over one link length there.
+    const auto [first, last]{end_centres(plan, request)};
+    const double from{wrapped(last + span(request, 0) / 2., length)};
+    const double latest{first - span(request, 0) / 2. -
+        on_external(request.shape.link, length, innermost, innermost) - LandingSlack};
+    return Landing{from, from + wrapped(latest - from, length)};
+}
+
+void land(Plan &plan, const Request &request)
+{
+    if (!request.lands)
+        return;
+    const std::optional<Landing> room{landing_of(plan, request)};
+    if (!room)
+        return;
+    const double length{request.lengths.back()};
+    const double wide{room->to - room->from};
+    double way{wrapped(*request.lands - room->from, length)};
+    // In the stretch where no path can start: the nearer end of where it can.
+    if (way > wide)
+        way = way - wide < length - way ? wide : 0.;
+    // The place of the start itself. `start` is not after the first link's `at`, as for every plan.
+    plan.start = plan.links.front().at - wrapped(plan.links.front().at - (room->from + way), length);
+    plan.lands = true;
 }
 
 bool hole_join_asked_elsewhere(const Request &request)

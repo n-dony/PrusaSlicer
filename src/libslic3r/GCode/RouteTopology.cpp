@@ -234,7 +234,10 @@ bool is_valid(const Plan &plan, const Request &request, std::string *why)
         const double lower{covered[i][index_of(Level::Lower)]};
         const double upper{covered[i][index_of(Level::Upper)]};
         const bool once_at_full_height{is(full, lap[i]) && is(lower, 0.) && is(upper, 0.)};
-        const bool once_in_each_half{is(full, 0.) && is(lower, length) && is(upper, length)};
+        // STEP-06: of the loop on which a short path starts, the lower half from the start to its first link.
+        const double lower_lap{plan.lands && i == plan.first_loop && !plan.links.empty() ?
+                std::min(length, plan.links.front().at - plan.start) : length};
+        const bool once_in_each_half{is(full, 0.) && is(lower, lower_lap) && is(upper, length)};
         // Both externals of a thin wall are printed in one pass of full height.
         if (thin_halves && (i == 0 || i + 1 == loops) && !once_at_full_height)
             return broken("an external of a thin wall is not printed once at full height");

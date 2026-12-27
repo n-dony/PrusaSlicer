@@ -873,6 +873,102 @@ std::vector<Piece> pieces_of(const Doubled &doubled, const double from_x, const 
     return pieces;
 }
 
+// STEP-06: the first loop around the start of a short path. Places are x mm along the loop from the start.
+struct ShortStart
+{
+    double at;   // arc of the start on the first loop
+    double link; // over which the flow rises
+    double steepness, reserve;
+    // x and u (0 to 1 along the link) of the lower link which leaves the first loop.
+    std::vector<std::pair<double, double>> leaving{};
+
+    // Of the lower half, as a share of its half bead: rising from the start.
+    double rise(const double x) const { return (1. + reserve) * sigmoid(x / link, steepness); }
+
+    // Of the upper half on its last lap, in half beads: what the lower one has not laid. Two where nothing lies.
+    double rest(const double x) const
+    {
+        if (x < link)
+            return (1. + reserve) * (2. - sigmoid(x / link, steepness));
+        if (leaving.empty())
+            return 1.;
+        if (x < leaving.front().first)
+            return 1.;
+        if (x > leaving.back().first)
+            return 2.;
+        const auto after{std::lower_bound(leaving.begin(), leaving.end(), x,
+            [](const std::pair<double, double> &knot, const double value) { return knot.first < value; })};
+        const std::pair<double, double> &b{*after};
+        const std::pair<double, double> &a{after == leaving.begin() ? b : *std::prev(after)};
+        const double u{b.first > a.first ? a.second + (b.second - a.second) * (x - a.first) / (b.first - a.first) :
+                                          b.second};
+        return 1. + sigmoid(u, steepness);
+    }
+};
+
+// The loop from `from` over `distance` mm, as follow(), where the flow of a short start holds: the rise of the lower
+// half, or with `upper` what the last lap of the upper half fills. `x0`: the x of `from`, below a lap. The wall
+// coordinate goes from t0 to t1.
+void follow_short(
+    Points &points,
+    const Ring &ring,
+    const std::size_t loop,
+    const double from,
+    const double distance,
+    const double t0,
+    const double t1,
+    const ShortStart &start,
+    const bool upper,
+    const double x0
+)
+{
+    // Where the flow changes, as ways from `from`: the same places of the loop on both passes. Between two of these
+    // one value holds, so that the pieces between close vertices can be merged.
+    std::vector<double> cuts{0., distance};
+    for (const double lap : {0., ring.length(), 2. * ring.length()}) {
+        const auto cut = [&](const double x) {
+            if (const double at{lap + x - x0}; at > ArcTolerance && at < distance - ArcTolerance)
+                cuts.push_back(at);
+        };
+        const int count{std::max(1, int(std::ceil(start.link / LinkStep - ArcTolerance)))};
+        for (int i = 0; i <= count; ++i)
+            cut(start.link * i / count);
+        if (upper)
+            for (const std::pair<double, double> &knot : start.leaving)
+                cut(knot.first);
+    }
+    std::sort(cuts.begin(), cuts.end());
+    cuts.erase(std::unique(cuts.begin(), cuts.end(),
+                   [](const double a, const double b) { return b - a < ArcTolerance; }),
+        cuts.end());
+
+    const double z{bead_of(upper ? Level::Upper : Level::Lower).z};
+    const double half{bead_of(upper ? Level::Upper : Level::Lower).height};
+    // The sample which ends at way `to`, inside the stretch between the cuts `i` - 1 and `i`.
+    const auto add = [&](const double to, const std::size_t i, const bool at_cut) {
+        const double middle{(cuts[i - 1] + cuts[i]) / 2.};
+        const double x{ring.wrap(x0 + middle)};
+        const double value{upper ? start.rest(x) : start.rise(x)};
+        const std::size_t segment{ring.segment(from + middle)};
+        const bool changes{value != 1. && value != 2.};
+        const double height{upper ? std::min(1., half * value) : half};
+        points.add({ring.point(from + to), distance > 0. ? t0 + (t1 - t0) * to / distance : t1,
+                       value * half * ring.attributes(from + middle).mm3_per_mm, z, loop, segment, height},
+            {changes, ring.at_sharp_vertex(from + to) || at_cut ? Keep::Corner : Keep::No});
+    };
+    if (points.samples.empty()) {
+        // The first point of the path: no segment ends here, it takes the values of the one that starts.
+        add(0., 1, true);
+    }
+    double done{0.};
+    for (std::size_t i = 1; i < cuts.size(); ++i)
+        while (done < cuts[i] - ArcTolerance) {
+            const double to{std::min(cuts[i], done + ring.to_vertex(from + done, 1))};
+            add(to, i, to >= cuts[i] - ArcTolerance);
+            done = to;
+        }
+}
+
 // Where the points of a ramp or of its fade lie, from its start (vertices() of the prototype): even segments
 // of at most RampStep.
 std::vector<double> ramp_cuts(const double length)
@@ -1236,6 +1332,9 @@ bool is_buildable(const Plan &plan, const std::size_t loops)
 {
     const bool halves{plan.first_level != Level::Full};
     if (plan.first_loop >= loops || (halves && (plan.first_level != Level::Lower || !plan.end_ramps)))
+        return false;
+    // A short start is that of the lower half of the whole innermost loop.
+    if (plan.lands && (!halves || plan.links.empty() || plan.links.front().kind != LinkKind::Plain))
         return false;
     std::size_t loop{plan.first_loop};
     double at{plan.start};
@@ -1664,9 +1763,14 @@ std::optional<Built> build(
     // The links beside which the two end ramps lie.
     std::optional<std::size_t> starts_beside, ends_beside;
     if (plan.end_ramps) {
-        starts_beside = ramp_link(plan, End::Start, length);
+        // STEP-06: a short start has no narrowed bead.
+        if (!plan.lands) {
+            starts_beside = ramp_link(plan, End::Start, length);
+            if (!starts_beside)
+                return std::nullopt;
+        }
         ends_beside = ramp_link(plan, End::Finish, length);
-        if (!starts_beside || !ends_beside)
+        if (!ends_beside)
             return std::nullopt;
     }
 
@@ -1682,6 +1786,10 @@ std::optional<Built> build(
     double ahead{0.}; // the way on the loop from `centre` to `from`
     double t{plan.start};
     Level level{plan.first_level};
+    // STEP-06.
+    std::optional<ShortStart> short_start;
+    if (plan.lands)
+        from = centre = place(loop, at);
     // Half height: where the link onto the external came in, as Scarf::over.
     std::vector<std::pair<double, double>> over;
 
@@ -1696,15 +1804,16 @@ std::optional<Built> build(
 
     // Follow the loop up to arc `to`, `behind` mm before the centre `next_centre` of the event at `next_at`.
     const auto follow_to = [&](const double next_at, const double next_centre, const double to, const double behind,
-                               const double next_t) {
+                               const double next_t, const bool fills = false) {
         const Ring &ring{rings[loop]};
         // STEP-46: what this half passes twice of the loop.
         const std::optional<Doubled> &twice{doubled[half_of(level)][loop]};
         // Between the two centres lies the way round the loop that is closest to the share of the lap the
         // plan asks for, and what the step off it has slid from the one onto it.
         const double way{ring.wrap(next_centre - centre)};
-        const double laps{std::round(
-            ((next_at - at) * ring.length() / length + (twice ? twice->twice : 0.) - way) / ring.length())};
+        // STEP-06: a short start lies less than a lap before its first link.
+        const double laps{plan.lands && at == plan.start ? 0. :
+            std::round(((next_at - at) * ring.length() / length + (twice ? twice->twice : 0.) - way) / ring.length())};
         const double between{way + laps * ring.length()};
         const double distance{between - ahead - behind};
         // What the events at both ends take of the loop lies over each other: the loop is too short.
@@ -1712,6 +1821,11 @@ std::optional<Built> build(
             if (refusal != nullptr)
                 *refusal = Refusal::NoRoom;
             return false;
+        }
+        if (fills) {
+            follow_short(points, ring, loop, from, std::max(0., distance), t, next_t, *short_start, true,
+                ring.wrap(from - short_start->at));
+            return true;
         }
         // The path is on an external only between the two links of its joint.
         follow(points, ring, loop, from, std::max(0., distance), t, next_t, joints[loop] ? &*joints[loop] : nullptr,
@@ -1733,13 +1847,25 @@ std::optional<Built> build(
                     [](const ExtrusionAttributes &attributes) { return attributes.role.is_external(); }))};
         const double span{span_between(shape.link, link)};
         // Half height ends on the upper level, or on a thin wall's hole at full height (half_height()).
-        const Bead bead{bead_of(!halves ? Level::Full :
+        // STEP-06: nothing lies under the end of a short path: its last tip has the full height.
+        const Bead bead{bead_of(!halves || (plan.lands && end == End::Finish) ? Level::Full :
             end == End::Start ? Level::Lower : plan.links.back().level_after)};
         const double bend{ramp(points, ways[index], end, rings[on], on, rings[walks[index]],
             end == End::Start ? plan.start : plan.end, span, shape, bead, rule, face ? &built.retreat : nullptr)};
         built.tightest_bend = std::min(built.tightest_bend, bend);
         return span;
     };
+
+    if (plan.lands) {
+        // STEP-06: along the first loop from the start, the flow rising over one link length.
+        const double rise{on_external(shape.link, length, lengths.empty() ? rings[loop].length() : lengths[loop],
+            lengths.empty() ? rings[loop].length() : lengths[loop])};
+        short_start = ShortStart{from, shape.link, shape.steepness, rule.reserve};
+        follow_short(points, rings[loop], loop, from, shape.link, t, t + rise, *short_start, false, 0.);
+        from = rings[loop].wrap(from + shape.link);
+        ahead = shape.link;
+        t += rise;
+    }
 
     if (starts_beside) {
         const double span{add_ramp(*starts_beside, End::Start)};
@@ -1801,9 +1927,14 @@ std::optional<Built> build(
         // The joint flow rule acts on a link beside a laid bead, not where two links cross.
         const bool beside_bead{link.kind == LinkKind::Plain ||
             (halves && link.kind == LinkKind::Joint && !hole_crossed)};
+        // STEP-06: the lower link which leaves a short start, and the upper one onto the loop under which that start
+        // has left a stretch empty.
+        const bool lone{plan.lands && index == 0};
+        const bool fills{plan.lands && link.kind == LinkKind::Plain && link.level_after == Level::Upper &&
+            link.to == plan.first_loop};
         const double place_lag{!beside_bead ? 0. :
             leaves_external              ? rule.step_lag :
-            link.kind == LinkKind::Plain ? rule.parallel_lag :
+            link.kind == LinkKind::Plain ? rule.parallel_lag * (lone ? LoneLinkLag : 1.) :
             hole                         ? rule.hole_lag :
                                            rule.place_lag};
         const double bend{tightest_bend(way, rings[walked], shape.link, shape.steepness, place_lag)};
@@ -1877,6 +2008,21 @@ std::optional<Built> build(
             }
             if (leaves || arrives)
                 section = std::max(section, MinFlowFraction * target.attributes(on_target(step)).mm3_per_mm);
+            if (fills) {
+                // STEP-06: no lower half lies under the end of this link: it lays a full bead there, its plastic,
+                // height and width going over from the half bead as on the link onto a hole's line. `height` is
+                // set from the written width.
+                const ExtrusionAttributes &from_wall{source.attributes(on_source(step))};
+                const ExtrusionAttributes &to_wall{target.attributes(on_target(step))};
+                const double half{bead.height};
+                section = of_source * half * from_wall.mm3_per_mm + of_target * to_wall.mm3_per_mm;
+                height = 1.;
+                across = (1. - share) * width_of_bead(half * from_wall.mm3_per_mm, half * from_wall.height) +
+                    share * width_of_bead(to_wall.mm3_per_mm, to_wall.height);
+            }
+            if (lone)
+                short_start->leaving.emplace_back(
+                    rings[link.from].wrap(on_source(step) - short_start->at), u);
             if (beside_bead) {
                 const double extra{leaves_external ? rule.step_reserve : rule.reserve};
                 // Where the height follows from the section and the written width (STEP-38), the extra plastic
@@ -1925,7 +2071,7 @@ std::optional<Built> build(
         behind = half_way(rings[loop], way, false, last, false);
         to_t -= span_between(shape.link, link) / 2.;
     }
-    if (!follow_to(plan.end, last, to, behind, to_t))
+    if (!follow_to(plan.end, last, to, behind, to_t, plan.lands))
         return std::nullopt;
     if (ends_beside)
         add_ramp(*ends_beside, End::Finish);

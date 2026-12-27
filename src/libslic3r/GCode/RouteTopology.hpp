@@ -31,6 +31,9 @@ struct Plan
     Level first_level{Level::Full};
     std::vector<Link> links; // strictly increasing `at`
     bool end_ramps{false};   // narrowed beads at both ends (One crossing, both Half heights)
+    // STEP-06, half_height(): the path starts on its first loop at `start` without a narrowed bead, the flow rising
+    // over one link length (Request::lands).
+    bool lands{false};
 };
 
 struct Shape
@@ -64,6 +67,9 @@ struct Request
     // STEP-46: mm of the wall coordinate added to the place of the crossing or parallel link between loops i and
     // i + 1, and at i = 0 of a thin wall to that of the hole's joint. Empty: nothing is moved.
     std::vector<double> moves{};
+    // STEP-06: the wall coordinate at which the path of half_height() is wanted to start, as far as landing_of()
+    // allows. Not set: the plain form.
+    std::optional<double> lands{};
     double move(const std::size_t inner) const { return inner < moves.size() ? moves[inner] : 0.; }
 };
 

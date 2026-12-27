@@ -1935,3 +1935,256 @@ TEST_CASE("Half height + half loops: a moved seam leaves every crossing at its p
         CHECK(after[i].second == Approx(before[i].second).margin(1e-6));
     }
 }
+
+// ---- STEP-06: the short start of the join at the infill start ----
+
+namespace {
+
+// The plastic of each internal line of a wall of circles by place: the lines 1, 2, ... inwards from the external, in
+// stretches of 0.4 mm of angle, mm3 put to a line by where the nozzle is. Those of both halves together.
+std::vector<std::vector<double>> plastic_by_place(const Built &built, const std::size_t loops)
+{
+    const double s{spacing()};
+    const int bins{int(std::floor(2. * PI * Radius / 0.4))};
+    std::vector<std::vector<double>> result(loops - 1, std::vector<double>(bins, 0.));
+    for (const Segment &segment : segments_of(built)) {
+        const double from{std::atan2(segment.from.y(), segment.from.x())};
+        double way{std::atan2(segment.to.y(), segment.to.x()) - from};
+        way += way < -PI ? 2. * PI : way > PI ? -2. * PI : 0.;
+        const int parts{std::max(1, int(std::ceil(segment.length / 0.002)))};
+        for (int i = 0; i < parts; ++i) {
+            const Vec2d at{segment.from + (segment.to - segment.from) * (i + 0.5) / parts};
+            // What lies beyond the innermost line is its own.
+            const double depth{std::min((Radius - at.norm()) / s, double(loops - 1))};
+            if (depth < 0.5) // the external and what is half way to it
+                continue;
+            const std::size_t near{std::size_t(depth)};
+            const double share{depth - double(near)};
+            double angle{from + way * (i + 0.5) / parts};
+            angle = wrapped(angle, 2. * PI);
+            const std::size_t bin{std::min(std::size_t(angle / (2. * PI) * bins), std::size_t(bins - 1))};
+            const double volume{segment.flow * bead_area() * segment.length / parts};
+            for (const auto &[line, of] : {std::pair{near, 1. - share}, std::pair{near + 1, share}})
+                if (line >= 1 && line < loops)
+                    result[line - 1][bin] += of * volume;
+        }
+    }
+    return result;
+}
+
+// The most a stretch of the wall has more or less plastic on its internal lines in one path than in the other, as a
+// share of what there is in the other, one bead of the innermost line at least. By all of them together: a link which
+// goes from a half bead to a full one lies between two of them.
+double plastic_apart(const Built &a, const Built &b, const std::size_t loops)
+{
+    const auto first{plastic_by_place(a, loops)}, second{plastic_by_place(b, loops)};
+    const double s{spacing()};
+    const double bead{bead_area() * (Radius - double(loops - 1) * s) * 2. * PI / first.front().size()};
+    double most{0.};
+    for (std::size_t bin = 0; bin < first.front().size(); ++bin) {
+        double of_first{0.}, of_second{0.};
+        for (std::size_t line = 0; line < first.size(); ++line) {
+            of_first += first[line][bin];
+            of_second += second[line][bin];
+        }
+        most = std::max(most, std::abs(of_first - of_second) / std::max(of_second, bead));
+    }
+    return most;
+}
+
+// The place on the innermost line of a wall coordinate of circles().
+Vec2d on_innermost(const std::vector<LoopLine> &loops, const double t, const bool hole)
+{
+    const double angle{(hole ? -1. : 1.) * t / Radius};
+    const double radius{Radius + (hole ? 1. : -1.) * double(loops.size() - 1) * spacing()};
+    return {radius * std::cos(angle), radius * std::sin(angle)};
+}
+
+// The short start, checked against the plain path of the same plan.
+void check_short_start(const std::vector<LoopLine> &loops, const Request &plain, const double lands,
+    const double expected, const Plan &plain_plan, const Plan &plan, const bool hole)
+{
+    Request request{plain};
+    const std::size_t count{loops.size()};
+    const std::optional<Built> built{build(loops, plan, request.shape, 0.)};
+    const std::optional<Built> without{build(loops, plain_plan, request.shape, 0.)};
+    const std::optional<Built> built_bare{build(loops, plan, without_rule(request.shape), 0.)};
+    const std::optional<Built> bare{build(loops, plain_plan, without_rule(request.shape), 0.)};
+    REQUIRE(built.has_value());
+    REQUIRE(without.has_value());
+    REQUIRE(built_bare.has_value());
+    REQUIRE(bare.has_value());
+    INFO("lands " << lands << ", expected " << expected);
+    CHECK((built->samples.front().point - on_innermost(loops, expected, hole)).norm() < 0.05);
+    CHECK((built->samples.back().point - without->samples.back().point).norm() < 0.01);
+    CHECK(built->samples.front().section < 0.05 * bead_area());
+    // The same plastic at every place of every inner line, and in all.
+    CHECK(plastic_apart(*built_bare, *bare, count) < 0.01);
+    CHECK(volume_of(*built_bare, loops) == Approx(volume_of(*bare, loops)).epsilon(0.001));
+    CHECK(volume_of(*built, loops) == Approx(volume_of(*without, loops)).epsilon(0.001));
+
+    // Never down again after the climb.
+    bool top{false};
+    for (const Sample &sample : built->samples) {
+        top = top || sample.z == 1.;
+        if (top)
+            CHECK(sample.z == 1.);
+    }
+    // The lower half of the innermost line lies from the start to the first link, and nowhere else.
+    const double innermost{Radius - double(count - 1) * spacing()};
+    const double first_link{wrapped(plain_plan.links.front().at, 2. * PI * Radius)};
+    const double reach{wrapped(first_link - expected, 2. * PI * Radius) + request.shape.link};
+    // Where only the upper half lies, it has the full height and a full bead.
+    double slid_on{0.};
+    for (const Link &link : plain_plan.links)
+        if (link.kind == LinkKind::Plain && link.level_after == Level::Upper)
+            slid_on += link.slide * request.lengths.back() / request.lengths[std::max(link.from, link.to)];
+    const double tip{wrapped(plain_plan.end + span_of(request, 0, 1) / 2. + slid_on, 2. * PI * Radius)};
+    const double only_upper{wrapped(expected - tip, 2. * PI * Radius)};
+    for (const Segment &segment : segments_of(*built_bare)) {
+        const double r{segment.middle.norm()};
+        if (std::abs(r - innermost) > 0.02 || segment.length < 1e-3)
+            continue;
+        const double t{wrapped((hole ? -1. : 1.) * std::atan2(segment.middle.y(), segment.middle.x()) * Radius,
+            2. * PI * Radius)};
+        if (segment.z_to < 1.) {
+            CHECK(wrapped(t - expected, 2. * PI * Radius) <= reach + 0.3);
+        } else if (wrapped(t - tip, 2. * PI * Radius) > 0.2 &&
+            wrapped(t - tip, 2. * PI * Radius) < only_upper - 0.2) {
+            CHECK(segment.height == Approx(1.).margin(1e-9));
+            CHECK(segment.flow == Approx(1.).margin(0.001));
+        }
+    }
+    // The plastic changes smoothly along the innermost line.
+    const std::vector<Segment> segments{segments_of(*built_bare)};
+    for (std::size_t i = 1; i + 1 < segments.size(); ++i)
+        if (std::abs(segments[i].middle.norm() - innermost) < 0.02 &&
+            std::abs(segments[i - 1].middle.norm() - innermost) < 0.02 && segments[i].z_to == 1. &&
+            segments[i - 1].z_to == 1. && segments[i].length > 1e-3 && segments[i - 1].length > 1e-3 &&
+            wrapped(std::atan2(segments[i].middle.y(), segments[i].middle.x()) * (hole ? -Radius : Radius) - tip,
+                2. * PI * Radius) > 0.5)
+            CHECK(std::abs(segments[i].flow - segments[i - 1].flow) < 0.1);
+}
+
+} // namespace
+
+TEST_CASE("Half height: a short start begins where it lands and ends where the plain path ends",
+    "[Routes][HalfHeight][Join]")
+{
+    for (const std::size_t count : {3u, 4u})
+        for (const bool hole : {false, true}) {
+            INFO(count << " loops, hole " << hole);
+            const std::vector<LoopLine> loops{circles(count, Radius, hole)};
+            Request request{request_of(loops)};
+            const Plan plain{plan_of(request, half_height)};
+            const std::optional<Landing> room{landing_of(plain, request)};
+            REQUIRE(room.has_value());
+            const double length{request.lengths.back()};
+            // From the last tip, a ramp and a link behind the seam, to two links before the seam.
+            CHECK(wrapped(room->from, length) == Approx(request.shape.ramp +
+                (span_of(request, count - 1, count - 2) + span_of(request, 0, 1)) / 2.).margin(0.05));
+            CHECK(wrapped(room->to, length) == Approx(length - 2. * span_of(request, 0, 1)).margin(2.2));
+            const double forbidden{wrapped(room->from - room->to, length)};
+            // At the last tip, a little behind it, in the middle, at the last place, and in the forbidden stretch
+            // near each end.
+            const std::vector<std::pair<double, double>> places{{room->from, room->from},
+                {room->from - 1., room->from}, {(room->from + room->to) / 2., (room->from + room->to) / 2.},
+                {room->to, room->to}, {room->to + 1., room->to}, {room->from - 0.3 * forbidden, room->from}};
+            for (const auto &[lands, expected] : places) {
+                request.lands = lands;
+                const Plan plan{plan_of(request, half_height)};
+                CHECK(plan.lands);
+                CHECK(plan.links.size() == plain.links.size());
+                CHECK(plan.end == plain.end);
+                std::string why;
+                CHECK(is_valid(plan, request, &why));
+                INFO(why);
+                check_short_start(loops, request, lands, expected, plain, plan, hole);
+            }
+        }
+}
+
+TEST_CASE("Half height: a short start holds with slid steps", "[Routes][HalfHeight][Join]")
+{
+    for (const std::size_t count : {3u, 4u}) {
+        const std::vector<LoopLine> loops{circles(count)};
+        Request request{request_of(loops)};
+        for (const double slide : {1., 6., 12.}) {
+            INFO(count << " loops, slide " << slide);
+            const Plan plain{slid(request, slide)};
+            const std::optional<Landing> room{landing_of(plain, request)};
+            REQUIRE(room.has_value());
+            // Slid steps follow from the step onto or off the external, each by its slide: of 3 loops the one
+            // upper step from the step off it.
+            if (count == 3)
+                CHECK(wrapped(room->from, request.lengths.back()) == Approx(wrapped(plain.links[2].at +
+                    slide * request.lengths.back() / request.lengths[1] + span_of(request, 0, 1) / 2.,
+                    request.lengths.back())));
+            for (const double lands : {room->from, (room->from + room->to) / 2., room->to}) {
+                request.lands = lands;
+                Plan plan{plain};
+                land(plan, request);
+                REQUIRE(plan.lands);
+                check_short_start(loops, request, lands, lands, plain, plan, false);
+            }
+            request.lands.reset();
+        }
+    }
+}
+
+TEST_CASE("Half height: walls without a short form keep the plain start", "[Routes][HalfHeight][Join]")
+{
+    const std::vector<LoopLine> two{circles(2)};
+    Request request{request_of(two)};
+    const Plan plain{plan_of(request, half_height)};
+    request.lands = 40.;
+    CHECK_FALSE(landing_of(plain, request).has_value());
+    const Plan plan{plan_of(request, half_height)};
+    CHECK_FALSE(plan.lands);
+    CHECK(plan.start == plain.start);
+
+    const std::vector<LoopLine> three{circles(3)};
+    Request thin{request_of(three)};
+    thin.thin = ThinWall{};
+    const Plan thin_plain{plan_of(thin, half_height)};
+    thin.lands = 40.;
+    CHECK_FALSE(plan_of(thin, half_height).lands);
+    CHECK(plan_of(thin, half_height).start == thin_plain.start);
+
+    Request crossed{request_of(three)};
+    crossed.lands = 40.;
+    CHECK_FALSE(plan_of(crossed).lands);
+}
+
+
+
+
+TEST_CASE("Half height: a short start builds wherever it lands on a wall with corners", "[Routes][HalfHeight][Join]")
+{
+    for (const std::size_t count : {3u, 4u})
+        for (const bool rounded : {false, true}) {
+            const std::vector<LoopLine> loops{rounded ? rounded_squares(count) : squares(count)};
+            Request request{request_of(loops)};
+            const Plan plain{plan_of(request, half_height)};
+            const std::optional<Landing> room{landing_of(plain, request)};
+            REQUIRE(room.has_value());
+            const std::optional<Built> without{build(loops, plain, request.shape, 0.)};
+            REQUIRE(without.has_value());
+            const double volume{volume_of(*without, loops)};
+            std::vector<double> failed;
+            double most_apart{0.};
+            for (double lands = room->from; lands <= room->to; lands += 0.37) {
+                request.lands = lands;
+                const Plan plan{plan_of(request, half_height)};
+                const std::optional<Built> built{build(loops, plan, request.shape, 0.)};
+                if (!built)
+                    failed.push_back(lands);
+                else
+                    most_apart = std::max(most_apart, std::abs(volume_of(*built, loops) - volume) / volume);
+            }
+            INFO(count << " loops, rounded " << rounded << ", from " << room->from << " to " << room->to << ", first failed "
+                       << (failed.empty() ? -1. : failed.front()));
+            CHECK(failed.empty());
+            CHECK(most_apart < 0.002);
+        }
+}
