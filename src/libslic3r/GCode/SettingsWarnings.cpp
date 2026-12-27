@@ -87,6 +87,16 @@ bool sets_rotation(const std::vector<std::string> &keys)
         [](const std::string &key) { return key.rfind("seam_rotation_", 0) == 0; });
 }
 
+// The heights at which the object has one of these requests: one for each layer, however many levels it has.
+std::set<double> heights_of(const PrintObject &object, const std::vector<CombinedCoolingRequest> &requests)
+{
+    std::set<double> heights;
+    for (const CombinedCoolingRequest &request : requests)
+        if (request.object == &object)
+            heights.insert(request.print_z);
+    return heights;
+}
+
 // The layers of the object, from `first_index` on, on which `misses` holds, and the height of the lowest.
 template<class Misses> std::pair<size_t, double> count_layers(const PrintObject &object, const size_t first_index,
                                                              Misses &&misses)
@@ -109,22 +119,24 @@ void add(std::vector<std::string> &result, const PrintObject &object, const std:
 } // namespace
 
 std::vector<std::string> settings_warnings(const Print &print,
-                                           const std::vector<CombinedCoolingRequest> &overruled_cooling)
+                                           const std::vector<CombinedCoolingRequest> &overruled_cooling,
+                                           const std::vector<CombinedCoolingRequest> &cut_cooling)
 {
     std::vector<std::string> result;
-    for (const PrintObject *object : print.objects()) {
-        // A height may hold several requests of the object: one for each of its levels.
-        std::set<double> heights;
-        for (const CombinedCoolingRequest &request : overruled_cooling)
-            if (request.object == object)
-                heights.insert(request.print_z);
-        if (!heights.empty())
+    for (const PrintObject *object : print.objects())
+        if (const std::set<double> heights{heights_of(*object, overruled_cooling)}; !heights.empty())
             add(result, *object, Slic3r::format(_u8L("Cooling of combined layers: 'Whole group time' gives way to "
                                                      "'Top layer sets speed' on %1% layer(s), first at height %2% mm. "
                                                      "Another object, or a height range which ends inside a combined "
                                                      "group, asks for it at that height."),
                                                 heights.size(), Slic3r::format("%1$.2f", *heights.begin())));
-    }
+    for (const PrintObject *object : print.objects())
+        if (const std::set<double> heights{heights_of(*object, cut_cooling)}; !heights.empty())
+            add(result, *object, Slic3r::format(_u8L("Cooling of combined layers: the chosen setting has no effect on "
+                                                     "%1% layer(s), first at height %2% mm. Another object which does "
+                                                     "not combine the same layers is printed with this one, so its "
+                                                     "combined layers are not cooled as one."),
+                                                heights.size(), Slic3r::format("%1$.2f", *heights.begin())));
     for (const PrintObject *object : print.objects())
         if (const auto [layers, first]{count_layers(*object, 0, misses_a_bridge_pass)}; layers > 0)
             add(result, *object, Slic3r::format(_u8L("Two-pass bridges: a bridge is printed in one pass on %1% layer(s), "

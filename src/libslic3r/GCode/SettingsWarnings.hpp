@@ -14,9 +14,10 @@ namespace GCode {
 
 // Where a setting of the print, an object or a height range asks for something which the print does not have:
 // one text per object and cause, with the number of layers and the first height. It changes no setting and no
-// G-code. overruled_cooling: CoolingBuffer::overruled_requests() of this export.
+// G-code. overruled_cooling and cut_cooling: CoolingBuffer::overruled_requests() and cut_requests() of this export.
 std::vector<std::string> settings_warnings(const Print &print,
-                                           const std::vector<CombinedCoolingRequest> &overruled_cooling);
+                                           const std::vector<CombinedCoolingRequest> &overruled_cooling,
+                                           const std::vector<CombinedCoolingRequest> &cut_cooling);
 
 } // namespace GCode
 } // namespace Slic3r

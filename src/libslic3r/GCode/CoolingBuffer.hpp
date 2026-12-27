@@ -37,6 +37,10 @@ struct CombinedCoolingRequest
     const PrintObject      *object;
     double                  print_z;
     CoolingCombineLogicType logic;
+    // Whether the print, the object or a height range chose it, rather than leaving it to the filament.
+    bool                    chosen;
+    // The layer's combined extrusions are all printed higher up, and it takes none from below.
+    bool                    sub_layer;
 };
 
 // A standalone G-code filter, to control cooling of the print.
@@ -60,8 +64,10 @@ public:
                               const std::vector<CombinedCoolingRequest> &requests = {});
     std::string process_layer(const std::string &gcode, size_t layer_id, bool flush, bool is_combine_sub_layer = false, size_t fan_group = 0)
         { return this->process_layer(std::string(gcode), layer_id, flush, is_combine_sub_layer, fan_group); }
-    // The requests of "Whole group time" which lost against "Top layer sets speed" where that was applied.
+    // The chosen requests of "Whole group time" which lost against "Top layer sets speed" where that was applied.
     const std::vector<CombinedCoolingRequest>& overruled_requests() const { return m_overruled_requests; }
+    // The chosen requests of layers which were cooled before their combined group was complete: they could not act.
+    const std::vector<CombinedCoolingRequest>& cut_requests() const { return m_cut_requests; }
 
 private:
 	CoolingBuffer& operator=(const CoolingBuffer&) = delete;
@@ -89,6 +95,7 @@ private:
     // The requests of the buffered chunks.
     std::vector<CombinedCoolingRequest> m_requests;
     std::vector<CombinedCoolingRequest> m_overruled_requests;
+    std::vector<CombinedCoolingRequest> m_cut_requests;
     // Internal data.
     std::vector<char>           m_axis;
     enum AxisIdx : int {

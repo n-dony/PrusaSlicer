@@ -1599,7 +1599,8 @@ void GCodeGenerator::_do_export(Print& print, GCodeOutputStream &file, Thumbnail
         print.active_step_add_warning(PrintStateBase::WarningLevel::NON_CRITICAL, warning);
     }
     // Where a setting of the print, an object or a height range asks for something the print does not have.
-    for (const std::string &warning : GCode::settings_warnings(print, m_cooling_buffer->overruled_requests())) {
+    for (const std::string &warning : GCode::settings_warnings(print, m_cooling_buffer->overruled_requests(),
+                                                             m_cooling_buffer->cut_requests())) {
         BOOST_LOG_TRIVIAL(warning) << warning;
         print.active_step_add_warning(PrintStateBase::WarningLevel::NON_CRITICAL, warning);
     }
@@ -2845,6 +2846,16 @@ std::string GCodeGenerator::second_layer_transition(const Print &print, unsigned
     return gcode;
 }
 
+// Whether the combined extrusions of this layer are all printed higher up, and it takes none from below.
+static bool is_combine_pure_sub_layer(const Layer &layer)
+{
+    const auto &regions = layer.regions();
+    return std::any_of(regions.begin(), regions.end(), [](const LayerRegion *r) {
+               return r->is_combine_sub() || r->perimeters_moved_to_upper_layer() || r->infill_moved_to_upper_layer();
+           }) &&
+           std::none_of(regions.begin(), regions.end(), [](const LayerRegion *r) { return r->is_combine_top(); });
+}
+
 // The cooling of combined layers which object layers of one print_z ask for. Only those which are combined, or
 // printed in external perimeter sub-layers, have a say. 'filament' stands for "As in the filament settings".
 static std::vector<CombinedCoolingRequest> combined_cooling_requests(const std::vector<const Layer*> &object_layers,
@@ -2862,7 +2873,8 @@ static std::vector<CombinedCoolingRequest> combined_cooling_requests(const std::
         requests.push_back({ layer->object(), layer->print_z,
             asked == CombinedLayersCooling::Filament        ? filament :
             asked == CombinedLayersCooling::TopLayerCeiling ? CoolingCombineLogicType::TopLayerCeiling :
-                                                              CoolingCombineLogicType::GroupTime });
+                                                              CoolingCombineLogicType::GroupTime,
+            asked != CombinedLayersCooling::Filament, is_combine_pure_sub_layer(*layer) });
     }
     return requests;
 }
@@ -3492,12 +3504,7 @@ CombineFlushDecision combine_flush_decision(const std::vector<const Layer*> &obj
     // deferral under-cools, a wrong flush only over-slows.
     bool combine_sub_layer = has_object_layer;
     for (const Layer *l : object_layers) {
-        const auto &regions = l->regions();
-        const bool any_sub = std::any_of(regions.begin(), regions.end(), [](const LayerRegion *r) {
-            return r->is_combine_sub() || r->perimeters_moved_to_upper_layer() || r->infill_moved_to_upper_layer();
-        });
-        const bool any_top = std::any_of(regions.begin(), regions.end(), [](const LayerRegion *r) { return r->is_combine_top(); });
-        if (! any_sub || any_top) {
+        if (! is_combine_pure_sub_layer(*l)) {
             combine_sub_layer = false;
             break;
         }

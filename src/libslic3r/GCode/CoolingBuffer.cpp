@@ -606,9 +606,21 @@ std::string CoolingBuffer::process_layer(std::string &&gcode, size_t layer_id, b
                 combine_logic = CoolingCombineLogicType::TopLayerCeiling;
             if (top_layer && m_sub_layers_end > 0)
                 std::copy_if(m_requests.begin(), m_requests.end(), std::back_inserter(m_overruled_requests),
-                    [](const CombinedCoolingRequest &r) { return r.logic == CoolingCombineLogicType::GroupTime; });
+                    [](const CombinedCoolingRequest &r) {
+                        return r.chosen && r.logic == CoolingCombineLogicType::GroupTime;
+                    });
         } else if (!m_extruder_ids.empty())
             combine_logic = m_config.cooling_combine_logic.get_at(m_extruder_ids[0]);
+
+        // A combined group is cooled as one only if it is buffered up to its top. Another object printed with it
+        // can end the buffer before that. Noted for the warning; the cooling stays as it is.
+        std::copy_if(m_requests.begin(), m_requests.end(), std::back_inserter(m_cut_requests),
+            [this](const CombinedCoolingRequest &r) {
+                return r.chosen && r.sub_layer && std::none_of(m_requests.begin(), m_requests.end(),
+                    [&r](const CombinedCoolingRequest &top) {
+                        return top.object == r.object && !top.sub_layer && top.print_z > r.print_z;
+                    });
+            });
 
         if (combine_logic == CoolingCombineLogicType::TopLayerCeiling && m_sub_layers_end > 0) {
             // === TopLayerCeiling mode ===
