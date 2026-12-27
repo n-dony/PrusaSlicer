@@ -25,6 +25,7 @@ class wxMenuItem;
 
 namespace Slic3r {
 class ConfigOptionsGroup;
+class ConfigOption;
 class DynamicPrintConfig;
 class ModelConfig;
 class ModelObject;
@@ -252,6 +253,10 @@ public:
 
     void                add_category_to_settings_from_selection(const std::vector< std::pair<std::string, bool> >& category_options, wxDataViewItem item);
     void                add_category_to_settings_from_frequent(const std::vector<std::string>& category_options, wxDataViewItem item);
+    // The value a setting starts with when it is added to the settings of this item: the print's, for a height
+    // range the object's if it has one.
+    const ConfigOption* start_value(const std::string& opt_key, const wxDataViewItem& item,
+                                    const DynamicPrintConfig& print_config) const;
     void                show_settings(const wxDataViewItem settings_item);
     bool                is_instance_or_object_selected();
     bool                is_selected_object_cut();

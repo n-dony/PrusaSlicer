@@ -13,6 +13,7 @@
 #include <utility>
 #include <vector>
 
+#include <boost/algorithm/string/case_conv.hpp>
 #include <boost/filesystem.hpp>
 
 #include "libslic3r/ExtrusionEntity.hpp"
@@ -677,4 +678,42 @@ TEST_CASE("Range settings: a combined group across a range border", "[RangeSetti
         sliced->apply();
         CHECK(export_warnings(sliced->print).empty());
     }
+}
+
+TEST_CASE("Range settings: the menu groups of an object and a height range", "[RangeSettings]")
+{
+    // Two spellings of a group name make two groups.
+    std::map<std::string, std::set<std::string>> spellings;
+    for (const std::string &key : fff_settings_keys(SettingsTarget::Object)) {
+        const std::string &category{print_config_def.get(key)->category};
+        if (!category.empty())
+            spellings[boost::algorithm::to_lower_copy(category)].insert(category);
+    }
+    for (const auto &[name, written] : spellings) {
+        INFO(name);
+        CHECK(written.size() == 1);
+    }
+
+    // The accelerations of the internal perimeters are offered, each under a name of its own.
+    for (const std::string which : {"first", "second"}) {
+        CAPTURE(which);
+        const ConfigOptionDef &acceleration{*print_config_def.get(which + "_internal_perimeter_acceleration")};
+        const ConfigOptionDef &speed{*print_config_def.get(which + "_internal_perimeter_speed")};
+        const auto shown = [](const ConfigOptionDef &def) { return def.full_label.empty() ? def.label : def.full_label; };
+        CHECK(acceleration.category == "Speed");
+        CHECK(speed.category == "Speed");
+        CHECK(shown(acceleration) != shown(speed));
+    }
+}
+
+TEST_CASE("Range settings: a setting added to a height range starts with the object's value", "[RangeSettings]")
+{
+    DynamicPrintConfig print{DynamicPrintConfig::full_print_config()};
+    print.set_deserialize_strict("perimeters", "3");
+    ModelConfig object;
+    object.set_deserialize_strict("perimeters", "5");
+
+    CHECK(range_start_value("perimeters", object, print)->getInt() == 5);
+    // The object has none of its own: the print's.
+    CHECK(range_start_value("top_solid_layers", object, print)->getInt() == print.opt_int("top_solid_layers"));
 }

@@ -885,7 +885,7 @@ void PrintConfigDef::init_fff_params()
 
     def = this->add("bridge_anchor_length", coFloat);
     def->label = L("Two-pass bridge anchor length");
-    def->category = L("Layers and perimeters");
+    def->category = L("Layers and Perimeters");
     def->tooltip = L("[Experimental] Extend the two-pass bridge perimeter passes by this length into "
                      "the adjacent perimeter to improve adhesion at bridge start/end points. Applies "
                      "only to perimeter extrusions (two-pass bridge scope), never to bridge infill. "
@@ -3089,6 +3089,8 @@ void PrintConfigDef::init_fff_params()
 
     def = this->add("first_internal_perimeter_acceleration", coFloat);
     def->label = L("First internal perimeters");
+    def->full_label = L("First internal perimeters acceleration");
+    def->category = L("Speed");
     def->tooltip = L("This is the acceleration your printer will use for first internal perimeters. "
                      "Set zero to use the value for perimeters.");
     def->sidetext = L("mm/s²");
@@ -3097,6 +3099,8 @@ void PrintConfigDef::init_fff_params()
 
     def = this->add("second_internal_perimeter_acceleration", coFloat);
     def->label = L("Second internal perimeters");
+    def->full_label = L("Second internal perimeters acceleration");
+    def->category = L("Speed");
     def->tooltip = L("This is the acceleration your printer will use for second internal perimeters. "
                      "Set zero to use the value for perimeters.");
     def->sidetext = L("mm/s²");
@@ -7647,6 +7651,12 @@ std::vector<std::string> fff_settings_keys(const SettingsTarget target)
     else if (target == SettingsTarget::Range)
         append(keys, height_range_object_keys());
     return keys;
+}
+
+const ConfigOption *range_start_value(const t_config_option_key &key, const ModelConfig &object,
+                                      const DynamicPrintConfig &print)
+{
+    return object.has(key) ? object.option(key) : print.option(key);
 }
 
 bool keep_corrected_options(ModelConfig &config, const DynamicPrintConfig &checked, const DynamicPrintConfig &inherited)

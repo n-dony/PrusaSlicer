@@ -1,10 +1,12 @@
 #include <catch2/catch_test_macros.hpp>
 
 #include <algorithm>
+#include <map>
 #include <string>
 #include <vector>
 
 #include "libslic3r/PrintConfig.hpp"
+#include "slic3r/GUI/ConfigManipulation.hpp"
 #include "slic3r/GUI/GUI_Factories.hpp"
 
 using namespace Slic3r;
@@ -53,4 +55,24 @@ TEST_CASE("Frequent settings: objects, parts and SLA have the entries they had",
         std::vector<std::string>{"Infill", "Layers and Perimeters", "Support material", "Wipe options"});
     for (const bool for_range : {false, true})
         CHECK(names_of(SettingsFactory::frequent_settings(ptSLA, for_range)) == std::vector<std::string>{"Pad and Support"});
+}
+
+TEST_CASE("Settings panel: the accelerations of the internal perimeters are greyed without a default acceleration",
+          "[ConfigManipulation]")
+{
+    for (const bool has_default : {false, true}) {
+        CAPTURE(has_default);
+        DynamicPrintConfig config{DynamicPrintConfig::full_print_config()};
+        config.set_deserialize_strict("default_acceleration", has_default ? "1000" : "0");
+        std::map<std::string, bool> enabled;
+        ConfigManipulation manipulation{nullptr,
+            [&enabled](const std::string &key, const bool toggle, int) { enabled[key] = toggle; }, nullptr};
+        manipulation.toggle_print_fff_options(&config);
+        for (const char *key : {"external_perimeter_acceleration", "first_internal_perimeter_acceleration",
+                                "second_internal_perimeter_acceleration"}) {
+            INFO(key);
+            REQUIRE(enabled.count(key) == 1);
+            CHECK(enabled.at(key) == has_default);
+        }
+    }
 }

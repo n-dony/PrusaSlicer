@@ -1420,6 +1420,15 @@ void ObjectList::OnDrop(wxDataViewEvent &event)
     wxGetApp().plater()->set_current_canvas_as_dirty();
 }
 
+const ConfigOption* ObjectList::start_value(const std::string& opt_key, const wxDataViewItem& item,
+                                            const DynamicPrintConfig& print_config) const
+{
+    if (m_objects_model->GetItemType(item) & itLayer)
+        if (const int obj_idx = m_objects_model->GetObjectIdByItem(item); obj_idx >= 0)
+            return range_start_value(opt_key, (*m_objects)[obj_idx]->config, print_config);
+    return print_config.option(opt_key);
+}
+
 void ObjectList::add_category_to_settings_from_selection(const std::vector< std::pair<std::string, bool> >& category_options, wxDataViewItem item)
 {
     if (category_options.empty())
@@ -1448,7 +1457,7 @@ void ObjectList::add_category_to_settings_from_selection(const std::vector< std:
             m_config->erase(opt_key);
 
         if (find(opt_keys.begin(), opt_keys.end(), opt_key) == opt_keys.end() && opt.second) {
-            const ConfigOption* option = from_config.option(opt_key);
+            const ConfigOption* option = start_value(opt_key, item, from_config);
             if (!option) {
                 // if current option doesn't exist in prints.get_edited_preset(),
                 // get it from default config values
@@ -1483,7 +1492,7 @@ void ObjectList::add_category_to_settings_from_frequent(const std::vector<std::s
     for (auto& opt_key : options)
     {
         if (find(opt_keys.begin(), opt_keys.end(), opt_key) == opt_keys.end()) {
-            const ConfigOption* option = from_config.option(opt_key);
+            const ConfigOption* option = start_value(opt_key, item, from_config);
             if (!option) {
                 // if current option doesn't exist in prints.get_edited_preset(),
                 // get it from default config values

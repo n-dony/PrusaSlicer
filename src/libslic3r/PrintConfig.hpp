@@ -1819,6 +1819,11 @@ enum class SettingsTarget { Object, Range, Part };
 // The FFF settings which an object, a height range, or a part (or modifier) of an object can override.
 std::vector<std::string> fff_settings_keys(SettingsTarget target);
 
+// The value a setting starts with when it is added to a height range, so that adding it changes nothing: the
+// object's, if the object has one, else the print's. Null if neither has one.
+const ConfigOption *range_start_value(const t_config_option_key &key, const ModelConfig &object,
+                                      const DynamicPrintConfig &print);
+
 // A check of the settings in force for a part or a height range may correct values. 'checked' holds the result,
 // 'inherited' what the part or range has without settings of its own: each value which differs and which 'config'
 // does not have yet is set there. Returns true if any was added.
