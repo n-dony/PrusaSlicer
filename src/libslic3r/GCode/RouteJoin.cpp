@@ -72,6 +72,26 @@ bool stretch_blocked(const LoopLine &line, const double from, const double to,
     return false;
 }
 
+Way way_to(const JoinWall &wall, const double seam, const Vec2d &arrival)
+{
+    const double length{wall.external.arc.back()};
+    Way result{(nearest(wall.innermost, point_at_arc(wall.external, seam - wall.ahead)).point - arrival).norm(), false};
+    if (!wall.short_start)
+        return result;
+    // The short start where the nozzle arrives, or at the nearer end of where it may.
+    const Vec2d arrives_at{nearest(wall.innermost, arrival).point};
+    const auto [from, to]{*wall.short_start};
+    double way{std::fmod(nearest(wall.external, arrives_at).arc - seam - from, length)};
+    way += way < 0. ? length : 0.;
+    Vec2d start{arrives_at};
+    if (const double wide{to - from}; way > wide)
+        start = nearest(wall.innermost, point_at_arc(wall.external, seam + (way - wide < length - way ? to : from)))
+                    .point;
+    if (const double short_way{(start - arrival).norm()}; short_way < result.length - ShortGain)
+        result = {short_way, true};
+    return result;
+}
+
 JoinChoice choose_join(const std::vector<JoinWall> &walls, const Points &starts, const double max_seam_move)
 {
     // The order of preference, the better one first. The place of the start decides between equals, so that the
@@ -84,13 +104,6 @@ JoinChoice choose_join(const std::vector<JoinWall> &walls, const Points &starts,
     for (const JoinWall &wall : walls) {
         const double length{wall.external.arc.back()};
         const double reach{JoinReach * spacing_of(wall.innermost)};
-        // STEP-07: the place of the innermost line nearest to where the nozzle arrives, and its arc on the external.
-        std::optional<Vec2d> arrives_at;
-        double arrival_arc{0.};
-        if (wall.short_start && wall.arrival) {
-            arrives_at = nearest(wall.innermost, *wall.arrival).point;
-            arrival_arc = nearest(wall.external, *arrives_at).arc;
-        }
         // The seam `seam` on the external, for the path which is to end at start `i`, or to start where the nozzle
         // arrives.
         const auto take = [&](double seam, const std::optional<std::size_t> i, const bool beside) {
@@ -108,25 +121,9 @@ JoinChoice choose_join(const std::vector<JoinWall> &walls, const Points &starts,
             double travel{0.}, second{std::abs(moved)};
             bool lands{false};
             if (wall.arrival) {
-                const Vec2d on_external{point_at_arc(wall.external, seam - wall.ahead)};
-                const Vec2d tip{nearest(wall.innermost, on_external).point};
-                travel = wall.before + (tip - *wall.arrival).norm();
-                if (arrives_at) {
-                    // STEP-07: the short start where the nozzle arrives, or at the nearer end of where it may.
-                    const auto [from, to]{*wall.short_start};
-                    double way{std::fmod(arrival_arc - seam - from, length)};
-                    way += way < 0. ? length : 0.;
-                    Vec2d start{*arrives_at};
-                    if (const double wide{to - from}; way > wide)
-                        start = nearest(wall.innermost,
-                            point_at_arc(wall.external, seam + (way - wide < length - way ? to : from)))
-                                    .point;
-                    if (const double short_travel{wall.before + (start - *wall.arrival).norm()};
-                        short_travel < travel - ShortGain) {
-                        travel = short_travel;
-                        lands = true;
-                    }
-                }
+                const Way way{way_to(wall, seam, *wall.arrival)};
+                travel = wall.before + way.length;
+                lands = way.lands;
                 if (i)
                     second = (unscaled(starts[*i]) - *wall.arrival).norm();
             }

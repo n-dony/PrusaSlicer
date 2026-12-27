@@ -1179,10 +1179,11 @@ TEST_CASE("Routes join: of a part with a hole one wall ends at the infill, the o
                 const auto a{paths_of_layer(*off, without.planner, layer)}, b{paths_of_layer(*on, with.planner, layer)};
                 REQUIRE(a.size() == 2);
                 REQUIRE(b.size() == 2);
+                // The other may start elsewhere, by its short form, and still ends behind its seam as before.
                 std::size_t same{0};
                 for (const Route *route_a : a)
                     for (const Route *route_b : b)
-                        same += path_points(*route_a) == path_points(*route_b);
+                        same += path_points(*route_a).back() == path_points(*route_b).back();
                 CHECK(same == 1);
                 REQUIRE(arrived.count(int(layer)) == 1);
                 CHECK(arrived.at(int(layer)).front().gap() < (route == "half_height" ? 0.9 : 1.3));
@@ -1459,6 +1460,106 @@ TEST_CASE("Routes join: a thin wall keeps a painted seam, blockers and the move 
         CHECK(report.join_moved.mm <= 4.01);
         CHECK(report.join_beyond.layers > 0);
         CHECK(report.join_beyond.mm > 4.);
+    }
+}
+
+TEST_CASE("Routes join: of several walls the first starts at the nozzle and the last ends at the infill",
+    "[Routes][Join]")
+{
+    // A tube: the walls of its two sides, with infill between them.
+    const auto mesh = []() { return tube(15., 9., 4.); };
+    for (const std::string &route : half_heights)
+        for (const std::string &generator : generators) {
+            if (route == "half_height_half_loops")
+                continue; // it has no short start
+            INFO(route << ", " << generator);
+            const Items items{{"perimeters", "3"}, {"fill_pattern", "rectilinear"}};
+            const auto off{slice_mesh(config_with(joined(route, generator, false, items)), mesh())};
+            const auto on{slice_mesh(config_with(joined(route, generator, true, items)), mesh())};
+            const Planned without{off->print}, with{on->print};
+            const auto way_off{ways_in(off->gcode)}, way_on{ways_in(on->gcode)};
+            const auto externals_off{external_joints(off->gcode)}, externals_on{external_joints(on->gcode)};
+            double saved{0.};
+            for (std::size_t layer = 2; layer < layers_of(*on); ++layer) {
+                INFO("layer " << layer);
+                REQUIRE(paths_of_layer(*on, with.planner, layer).size() == 2);
+                for (std::size_t i = 0; i < 2; ++i)
+                    CHECK(paths_of_layer(*on, with.planner, layer)[i]->members.size() ==
+                        paths_of_layer(*off, without.planner, layer)[i]->members.size());
+                // The infill of the layer below ends between the walls. A short form of a path cannot start all
+                // round, so the nearer end of where it may is some way off on some layers.
+                CHECK(way_on.at(int(layer)) < 7.);
+                saved += way_off.at(int(layer)) - way_on.at(int(layer));
+                // The seam of the first wall stays.
+                CHECK(std::any_of(externals_on.at(int(layer)).begin(), externals_on.at(int(layer)).end(),
+                    [&](const Vec2d &place) {
+                        return std::any_of(externals_off.at(int(layer)).begin(), externals_off.at(int(layer)).end(),
+                            [&](const Vec2d &other) { return (other - place).norm() < 0.1; });
+                    }));
+            }
+            CHECK(saved > 3. * (layers_of(*on) - 2));
+        }
+}
+
+TEST_CASE("Routes join: a path after lines on their own starts where they end", "[Routes][Join]")
+{
+    // A part whose neck has lines on their own, the lower halves of which are printed before the path.
+    for (const std::string &generator : generators) {
+        INFO(generator);
+        // With the holes opposite those lines end away from where the path's own seam is.
+        const Items items{{"fill_pattern", "rectilinear"}, {"seam_position", "rotating"}, {"seam_rotation_count", "8"},
+            {"seam_rotation_hole_offset", "opposite"}};
+        const auto off{slice_mesh(config_with(joined("half_height", generator, false, items)), necked())};
+        const auto on{slice_mesh(config_with(joined("half_height", generator, true, items)), necked())};
+        const Planned planned{on->print};
+        const Report &report{only_report(planned.planner, on->print.objects().front())};
+        CHECK(report.join_short >= layers_of(*on) - 2);
+        const auto without{travels(off->gcode)}, with{travels(on->gcode)};
+        double saved{0.};
+        for (std::size_t layer = 2; layer < layers_of(*on); ++layer)
+            saved += without.at(int(layer)) - with.at(int(layer));
+        CHECK(saved > 5. * (layers_of(*on) - 2));
+    }
+}
+
+TEST_CASE("Routes join: without infill a seam is moved only where the way through the island gets shorter",
+    "[Routes][Join]")
+{
+    // No infill, lines on their own before and after the path.
+    for (const std::string &generator : generators)
+        for (const std::string seam : {"rotating", "aligned", "nearest"}) {
+            INFO(generator << " " << seam);
+            const Items items{{"fill_density", "0%"}, {"top_solid_layers", "0"}, {"bottom_solid_layers", "0"},
+                {"seam_position", seam}, {"seam_rotation_count", "8"}, {"seam_rotation_hole_offset", "opposite"}};
+            const auto off{slice_mesh(config_with(joined("half_height", generator, false, items)), necked())};
+            const auto on{slice_mesh(config_with(joined("half_height", generator, true, items)), necked())};
+            const auto without{travels(off->gcode)}, with{travels(on->gcode)};
+            double saved{0.};
+            for (std::size_t layer = 2; layer < layers_of(*on); ++layer)
+                saved += without.at(int(layer)) - with.at(int(layer));
+            CHECK(saved > -1.);
+            if (seam == "rotating")
+                CHECK(saved > 0.);
+        }
+}
+
+TEST_CASE("Routes join: the next part of a layer is started where the one before ended", "[Routes][Join]")
+{
+    const auto mesh = []() {
+        TriangleMesh result{box(10., 10.)};
+        TriangleMesh other{box(10., 10.)};
+        other.translate(14.f, 0.f, 0.f);
+        result.merge(other);
+        return result;
+    };
+    const Items items{{"perimeters", "3"}, {"fill_pattern", "rectilinear"}};
+    for (const std::string &generator : generators) {
+        INFO(generator);
+        const auto on{slice_mesh(config_with(joined("half_height", generator, true, items)), mesh())};
+        const Planned planned{on->print};
+        const Report &report{only_report(planned.planner, on->print.objects().front())};
+        // Both parts of all layers above the second.
+        CHECK(report.join_short >= 2 * (layers_of(*on) - 2) - 1);
     }
 }
 

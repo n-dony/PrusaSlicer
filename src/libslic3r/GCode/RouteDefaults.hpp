@@ -69,6 +69,8 @@ constexpr double BlockedStep{0.4};
 constexpr double LoneLinkLag{0.5};
 // STEP-07, mm: a path takes the short form where that starts at least this much nearer to the nozzle.
 constexpr double ShortGain{0.1};
+// On an island without infill a seam is moved for the travel only: not for less than this, mm.
+constexpr double JoinGain{1.};
 // The end of a path on a face (audit 2026-12-27-049). Half height ends on the hole's external of a thin wall: its end
 // bead narrowed there to a thread of 1 % on the face itself, with the retraction on it. Where an end bead lies on a face,
 // it lays no less than this share of the line, up to where the narrowing bead would have FaceEndStop of it left (stopping

@@ -58,6 +58,15 @@ struct JoinChoice
 // there is nothing to join.
 JoinChoice choose_join(const std::vector<JoinWall> &walls, const Points &starts, double max_seam_move);
 
+// The way from where the nozzle arrives to where the wall's path starts with its seam at `seam`, without
+// `before`, and whether that is to its short start (STEP-07), which is taken where it is shorter.
+struct Way
+{
+    double length;
+    bool lands;
+};
+Way way_to(const JoinWall &wall, double seam, const Vec2d &arrival);
+
 // Whether any place of the loop from arc `from` to arc `to`, taken round the loop, is blocked.
 bool stretch_blocked(const LoopLine &line, double from, double to, const std::function<bool(const Vec2d &)> &blocked);
 
