@@ -6,12 +6,15 @@
 #include <algorithm>
 #include <cmath>
 #include <cstddef>
+#include <cstdint>
 #include <functional>
 #include <limits>
 #include <optional>
 #include <utility>
 #include <vector>
 
+#include "libslic3r/ExtrusionEntity.hpp"
+#include "libslic3r/ExtrusionEntityCollection.hpp"
 #include "libslic3r/Flow.hpp"
 #include "libslic3r/GCode/RouteDefaults.hpp"
 #include "libslic3r/GCode/RouteGeometry.hpp"
@@ -19,6 +22,7 @@
 #include "libslic3r/GCode/RouteOneCrossing.hpp"
 #include "libslic3r/GCode/RouteSteps.hpp"
 #include "libslic3r/GCode/RouteTopology.hpp"
+#include "libslic3r/GCode/RouteWalls.hpp"
 #include "libslic3r/libslic3r.h"
 
 using namespace Slic3r;
@@ -518,4 +522,155 @@ TEST_CASE("Routes limits: a crossing past its limit one way is moved back the ot
     CHECK(back.request.moves[0] < 0.);
     CHECK(std::abs(back.request.moves[0] + outer) <= limit + 1e-9);
     check_nothing_beyond(back.beyond);
+}
+
+// ---- Which lines a wall takes ----
+
+namespace {
+
+ExtrusionLoop to_loop(const LoopLine &line, const std::uint16_t index)
+{
+    Polyline polyline;
+    for (const Vec2d &point : line.points)
+        polyline.points.emplace_back(Point::new_scale(point.x(), point.y()));
+    const ExtrusionRole role{index == 0 ? ExtrusionRole::ExternalPerimeter :
+            index == 1 ? ExtrusionRole::FirstInternalPerimeter : ExtrusionRole::SecondInternalPerimeter};
+    return ExtrusionLoop{ExtrusionPath{std::move(polyline),
+        ExtrusionAttributes{role, ExtrusionFlow{LayerHeight * spacing(), float(Width), float(LayerHeight)}, index}}};
+}
+
+// The line of a circle of this radius from one angle to the other, degrees, closed by its chord.
+LoopLine arc_line(const double radius, const double from, const double to)
+{
+    std::vector<Vec2d> points;
+    const int segments{int(std::ceil((to - from) / 2.))};
+    const bool whole{to - from >= 360.};
+    for (int i = 0; i <= segments - (whole ? 1 : 0); ++i) {
+        const double angle{(from + (to - from) * i / segments) * PI / 180.};
+        points.emplace_back(radius * Vec2d{std::cos(angle), std::sin(angle)});
+    }
+    return loop_of(points, false);
+}
+
+// The walls after the second pass, every external printed counter-clockwise. `seams`: by the radius of its external.
+struct Searched
+{
+    WallSearch search;
+    std::vector<std::vector<const ExtrusionLoop *>> walls;
+};
+Searched walls_with(const ExtrusionEntityCollection &island, const std::function<Vec2d(double)> &seam_at,
+    const MoveLimits &limits)
+{
+    Searched result{find_walls(island, LayerHeight), {}};
+    extend_at_seam(result.search, island, LayerHeight, [&](const ExtrusionLoop &external) {
+        return SeamStart{seam_at(unscaled(external.first_point()).norm()), false, false};
+    }, Links.link, Links.ramp, {}, limits);
+    for (const Wall &wall : result.search.walls)
+        result.walls.push_back(wall.loops);
+    return result;
+}
+
+const ExtrusionLoop *line_of(const ExtrusionEntityCollection &island, const std::size_t i)
+{
+    return static_cast<const ExtrusionLoop *>(island.entities[i]);
+}
+
+Vec2d on_circle(const double radius, const double degrees)
+{
+    return radius * Vec2d{std::cos(degrees * PI / 180.), std::sin(degrees * PI / 180.)};
+}
+
+using WallLoops = std::vector<std::vector<const ExtrusionLoop *>>;
+
+} // namespace
+
+TEST_CASE("Routes limits: a line past the limit of one wall goes to another one", "[Routes][Limits][Walls]")
+{
+    // A contour and a hole with a line between them on one side only. Both seams have to move to it: that of the
+    // contour, which comes first, by about 16 mm, that of the hole by 2.
+    ExtrusionEntityCollection island;
+    island.append(to_loop(arc_line(10., 0., 360.), 0));
+    ExtrusionLoop hole{to_loop(arc_line(9.2, 0., 360.), 0)};
+    hole.reverse_loop();
+    island.append(hole);
+    island.append(to_loop(arc_line(9.6, 60., 200.), 1));
+    const auto seam_at = [](const double radius) { return on_circle(radius, radius > 9.6 ? 0. : 80.); };
+    REQUIRE(find_walls(island, LayerHeight).walls.empty());
+
+    const Searched free{walls_with(island, seam_at, {})};
+    CHECK(free.walls == WallLoops{{line_of(island, 2), line_of(island, 0)}});
+    CHECK(free.search.out_of_reach.empty());
+
+    const Searched limited{walls_with(island, seam_at, {8.})};
+    CHECK(limited.walls == WallLoops{{line_of(island, 2), line_of(island, 1)}});
+    CHECK(limited.search.out_of_reach.empty());
+
+    // Out of the reach of both: as if the line were not there, and it is noted.
+    const Searched none{walls_with(island, seam_at, {0.5})};
+    CHECK(none.walls.empty());
+    CHECK(none.search.refused.size() == 2);
+    REQUIRE_FALSE(none.search.out_of_reach.empty());
+    for (const OutOfReach &note : none.search.out_of_reach) {
+        CHECK(note.line == line_of(island, 2));
+        CHECK(note.beyond.hidden == 0.);
+        CHECK(note.beyond.seam > 0.5);
+    }
+}
+
+TEST_CASE("Routes limits: of two lines the one within the limit in both halves is taken", "[Routes][Limits][Walls]")
+{
+    // Two second internals. The steps onto the first are 1.5 mm and 39 mm away, those onto the other 21 and 24 mm.
+    ExtrusionEntityCollection island;
+    island.append(to_loop(arc_line(10., 0., 360.), 0));
+    island.append(to_loop(arc_line(9.6, 0., 360.), 1));
+    island.append(to_loop(arc_line(9.2, 20., 130.), 2));
+    island.append(to_loop(arc_line(9.2, 140., 220.), 2));
+    const auto seam_at = [](const double radius) { return on_circle(radius, 0.); };
+    const auto wall_with = [&island](const std::size_t line) {
+        return WallLoops{{line_of(island, line), line_of(island, 1), line_of(island, 0)}};
+    };
+
+    const Searched free{walls_with(island, seam_at, {})};
+    CHECK(free.walls == wall_with(2));
+    // The limit of the seam says nothing here.
+    CHECK(walls_with(island, seam_at, {0.1}).walls == wall_with(2));
+    const Searched limited{walls_with(island, seam_at, {Unlimited, 30.})};
+    CHECK(limited.walls == wall_with(3));
+    CHECK(limited.search.out_of_reach.empty());
+
+    // Neither: the wall goes on without, and one note says how far the nearer one is.
+    const Searched none{walls_with(island, seam_at, {Unlimited, 5.})};
+    CHECK(none.walls == WallLoops{{line_of(island, 1), line_of(island, 0)}});
+    REQUIRE(none.search.out_of_reach.size() == 1);
+    const OutOfReach &note{none.search.out_of_reach.front()};
+    CHECK(note.line == line_of(island, 3));
+    CHECK(note.external == line_of(island, 0));
+    CHECK(note.beyond.seam == 0.);
+    CHECK(note.beyond.hidden > 20.);
+    CHECK(note.beyond.hidden < 28.);
+}
+
+TEST_CASE("Routes limits: a line past the limit by less than the error of the estimate is left to the exact search",
+          "[Routes][Limits][Walls]")
+{
+    // The first internal is beside the external from x = 5 on.
+    const std::vector<LoopLine> loops{plate({{}, {{-20., 5., 3.}}})};
+    ExtrusionEntityCollection island;
+    island.append(to_loop(loops[1], 0));
+    island.append(to_loop(loops[0], 1));
+    const auto seam_at = [](double) { return Vec2d{0., 0.}; };
+    Beyond beyond;
+    const std::optional<HalfHeightSteps> exact{steps_with(loops, at_x(0.), {}, beyond)};
+    REQUIRE(exact.has_value());
+    const Searched none{walls_with(island, seam_at, {0.5})};
+    REQUIRE(none.walls.empty());
+    REQUIRE(none.search.out_of_reach.size() == 1);
+    const double estimate{none.search.out_of_reach.front().beyond.seam};
+    REQUIRE(estimate > 5.);
+
+    const double limit{estimate - 0.3};
+    REQUIRE(exact->moved.seam < limit);
+    CHECK(walls_with(island, seam_at, {limit}).walls.size() == 1);
+    CHECK(steps_with(loops, at_x(0.), {limit}, beyond).has_value());
+    CHECK(walls_with(island, seam_at, {estimate - StepZoneSample - 0.1}).walls.empty());
 }

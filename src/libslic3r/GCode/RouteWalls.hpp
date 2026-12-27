@@ -9,7 +9,9 @@
 
 #include "libslic3r/ExtrusionEntity.hpp"
 #include "libslic3r/ExtrusionEntityCollection.hpp"
+#include "libslic3r/GCode/RouteDefaults.hpp"
 #include "libslic3r/GCode/RouteOrder.hpp"
+#include "libslic3r/GCode/RouteSteps.hpp"
 
 namespace Slic3r {
 class PrintObject;
@@ -36,6 +38,13 @@ struct Wall
 
 enum class WallIssue { SingleLoop, TwoExternalsOnly, NotNested, Overhang, Height };
 
+// A line which no wall has taken, as the steps onto it would have to move further than their limits (extend_at_seam()).
+struct OutOfReach
+{
+    const ExtrusionLoop *line, *external; // the external of the wall it is nearest to join
+    Beyond beyond;                        // an estimate, to StepZoneSample
+};
+
 struct WallSearch
 {
     std::vector<Wall> walls;
@@ -43,6 +52,7 @@ struct WallSearch
     // Parallel to `refused`: the loops of each refused chain, open lines left out. Of find_thin_walls() they
     // are ordered as Wall::loops.
     std::vector<std::vector<const ExtrusionLoop *>> refused_chains{};
+    std::vector<OutOfReach> out_of_reach{};
 };
 
 // The walls of one island of perimeters, from each external loop inwards while there is exactly one
@@ -67,6 +77,8 @@ struct SeamStart
 // step can move there, back in the lower half and on in the upper one, the step onto the external either way
 // unless the seam is painted. Of these the one whose steps move least. Lines of `taken`, as those of thin walls,
 // are not touched. An external which gets a line becomes a wall.
+// A line whose steps would move further than `limits` allow, by this estimate and by more than its error, is left to
+// another wall. Where a wall could go on with such a line only, the nearest one is noted, if no wall takes it.
 void extend_at_seam(
     WallSearch &search,
     const ExtrusionEntityCollection &island,
@@ -74,7 +86,8 @@ void extend_at_seam(
     const std::function<SeamStart(const ExtrusionLoop &)> &seam_of_external,
     double link,
     double ramp,
-    const std::unordered_set<const ExtrusionLoop *> &taken = {}
+    const std::unordered_set<const ExtrusionLoop *> &taken = {},
+    const MoveLimits &limits = {}
 );
 
 // The lines of `island`, closed or open, which may be printed as two halves, one above the other (STEP-41):
