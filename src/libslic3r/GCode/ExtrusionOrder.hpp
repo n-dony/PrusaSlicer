@@ -83,6 +83,25 @@ struct InfillRange {
     const PrintRegion *region;
 };
 
+// Where the infill of an island is to start, as a continuous route tells it. Both points are local to the object.
+struct InfillStart {
+    Point chain_from; // an end point of the first line, exactly: the chain of the fills starts there
+    Point at;         // where the nozzle starts; another point than chain_from only on a closed line, split there
+};
+
+// Where the infill of an island starts and ends. Both points are local to the object.
+struct InfillRun {
+    Point first, last;
+};
+
+// The places at which the infill of the island can start: those of its first region which has infill lines, as that
+// one is printed first. Gap fill and ironing are none. `near` only serves closed lines, which start at the nearest
+// place to it.
+std::vector<InfillStart> infill_starts(const Layer &layer, const LayerIsland &island, const Point &near);
+
+// The fills of the island as they are printed when told to start at `start`; nothing without infill lines.
+std::optional<InfillRun> infill_run(const Layer &layer, const LayerIsland &island, const InfillStart &start);
+
 struct Perimeter {
     GCode::SmoothPath smooth_path;
     bool reversed;

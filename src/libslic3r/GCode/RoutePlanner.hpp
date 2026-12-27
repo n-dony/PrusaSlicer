@@ -16,6 +16,7 @@
 
 #include "libslic3r/ExtrusionEntity.hpp"
 #include "libslic3r/GCode/RouteClearance.hpp"
+#include "libslic3r/GCode/ExtrusionOrder.hpp"
 #include "libslic3r/GCode/RouteDefaults.hpp"
 #include "libslic3r/GCode/RouteFallback.hpp"
 #include "libslic3r/GCode/RouteGeometry.hpp"
@@ -179,6 +180,8 @@ public:
     // which come close to each other where the nozzle is lowered share one order, the same vector: it is to be
     // printed once, at the first of them. Also asked of a fill of an area without perimeters.
     const std::vector<PrintedLine> *order_of(const ExtrusionEntityCollection *island) const;
+    // Where the infill of this island of perimeters is to start; nullptr: where the chain of the fills takes it.
+    const ExtrusionOrder::InfillStart *infill_start_of(const ExtrusionEntityCollection *island) const;
     // Whether this line is printed as two halves, one before and one after the paths of its island.
     bool in_halves(const ExtrusionEntity *entity) const { return m_halves.count(entity) > 0; }
     // Whether this line must not start with a scarf, which begins below the layer: a line in halves, an outer one of
@@ -192,6 +195,9 @@ public:
     // For tests only: when set, init() calls it for each route it planned, so that a test can export a
     // path that no topology builds yet. Empty otherwise.
     inline static std::function<void(Route &)> change_route_for_test{};
+    // For tests only: when set, init() hands it the starts of the infill, so that a test can set them.
+    inline static std::function<void(std::unordered_map<const ExtrusionEntityCollection *, ExtrusionOrder::InfillStart> &)>
+        change_infill_starts_for_test{};
     // How init() has lines in no path printed (STEP-47). Changed by tests and measurements only.
     inline static UnjoinedLines unjoined_lines{UnjoinedLinesPrinted};
 
@@ -203,6 +209,8 @@ private:
     std::unordered_map<const ExtrusionEntityCollection *, std::shared_ptr<const std::vector<PrintedLine>>> m_orders;
     std::unordered_set<const ExtrusionEntity *> m_halves;
     std::unordered_set<const ExtrusionEntity *> m_unscarfed;
+    // By the island of perimeters.
+    std::unordered_map<const ExtrusionEntityCollection *, ExtrusionOrder::InfillStart> m_infill_starts;
     // Object and layer index of each route of m_routes.
     std::vector<std::pair<const PrintObject *, std::size_t>> m_route_layers;
     // What count_slowed() writes: the layers counted so far, and m_reports.

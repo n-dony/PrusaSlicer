@@ -1823,6 +1823,7 @@ void Planner::init(
     m_orders.clear();
     m_halves.clear();
     m_unscarfed.clear();
+    m_infill_starts.clear();
     m_route_layers.clear();
     m_slowed.clear();
     m_reports.clear();
@@ -1879,6 +1880,8 @@ void Planner::init(
     if (change_route_for_test)
         for (Route &route : m_routes)
             change_route_for_test(route);
+    if (change_infill_starts_for_test)
+        change_infill_starts_for_test(m_infill_starts);
 
     for (std::size_t i = 0; i < m_routes.size(); ++i)
         for (const std::vector<const ExtrusionLoop *> *loops : {&m_routes[i].members, &m_routes[i].joined})
@@ -1896,6 +1899,12 @@ const std::vector<PrintedLine> *Planner::order_of(const ExtrusionEntityCollectio
 {
     const auto found{m_orders.find(island)};
     return found == m_orders.end() ? nullptr : found->second.get();
+}
+
+const ExtrusionOrder::InfillStart *Planner::infill_start_of(const ExtrusionEntityCollection *island) const
+{
+    const auto found{m_infill_starts.find(island)};
+    return found == m_infill_starts.end() ? nullptr : &found->second;
 }
 
 void Planner::count_slowed(const ExtrusionEntity *entity) const

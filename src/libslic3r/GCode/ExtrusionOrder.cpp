@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cassert>
 #include <cinttypes>
+#include <limits>
 #include <unordered_set>
 
 #include "libslic3r/GCode/RoutePlanner.hpp"
@@ -15,6 +16,7 @@
 #include "libslic3r/GCode/WipeTowerIntegration.hpp"
 #include "libslic3r/Geometry/ArcWelder.hpp"
 #include "libslic3r/LayerRegion.hpp"
+#include "libslic3r/Line.hpp"
 #include "libslic3r/Print.hpp"
 
 namespace Slic3r::GCode::ExtrusionOrder {
@@ -207,6 +209,116 @@ std::vector<ExtrusionEntityReference> sort_fill_extrusions(const ExtrusionEntiti
     return sorted_extrusions;
 }
 
+// Calls of_run(region of the layer, first and end of its ranges) for each run of equal regions of the fills of an
+// island, in the order in which they are printed.
+template<typename Function>
+void for_each_fill_run(const Layer &layer, const LayerIsland &island, const Function &of_run) {
+    for (auto it = island.fills.begin(); it != island.fills.end();) {
+        // Gather range of fill ranges with the same region.
+        auto it_end = it;
+        for (++ it_end; it_end != island.fills.end() && it->region() == it_end->region(); ++ it_end) ;
+        of_run(*layer.get_region(it->region()), it, it_end);
+        it = it_end;
+    }
+}
+
+// Whether this is a line of infill: gap fill and ironing are none.
+bool is_infill_line(const ExtrusionEntity &entity) {
+    if (const auto *collection{dynamic_cast<const ExtrusionEntityCollection *>(&entity)}) {
+        return !collection->empty() && is_infill_line(*collection->entities.front());
+    }
+    if (const auto *path{dynamic_cast<const ExtrusionPath *>(&entity)}; path && path->polyline.size() < 2) {
+        return false;
+    }
+    return entity.role() != ExtrusionRole::GapFill && entity.role() != ExtrusionRole::Ironing;
+}
+
+bool has_infill_line(const ExtrusionEntitiesPtr &fills) {
+    return std::any_of(fills.begin(), fills.end(), [](const ExtrusionEntity *fill) { return is_infill_line(*fill); });
+}
+
+// The fills of one run of the island which the export prints besides ironing, as it takes them to be sorted.
+ExtrusionEntitiesPtr infill_of_run(
+    const LayerRegion &layerm,
+    const LayerExtrusionRanges::const_iterator &begin,
+    const LayerExtrusionRanges::const_iterator &end
+) {
+    return extract_infill_extrusions(layerm.region(), layerm.fills(), begin, end,
+        [](const ExtrusionEntityCollection &eec, const PrintRegion &) { return eec.role() != ExtrusionRole::Ironing; });
+}
+
+// The place of a closed line nearest to `point`: there it is split.
+Point nearest_on(const ExtrusionLoop &loop, const Point &point) {
+    Point nearest{loop.first_point()};
+    double distance{std::numeric_limits<double>::max()};
+    for (const ExtrusionPath &path : loop.paths) {
+        for (std::size_t i = 1; i < path.polyline.points.size(); ++i) {
+            Point on;
+            const double to{line_alg::distance_to_squared(
+                Line{path.polyline.points[i - 1], path.polyline.points[i]}, point, &on)};
+            if (to < distance) {
+                distance = to;
+                nearest = on;
+            }
+        }
+    }
+    return nearest;
+}
+
+std::vector<InfillStart> infill_starts(const Layer &layer, const LayerIsland &island, const Point &near) {
+    std::vector<InfillStart> result;
+    bool found{false};
+    for_each_fill_run(layer, island, [&](const LayerRegion &layerm, const auto &begin, const auto &end) {
+        if (found) {
+            return;
+        }
+        for (const ExtrusionEntity *fill : infill_of_run(layerm, begin, end)) {
+            if (!is_infill_line(*fill)) {
+                continue;
+            }
+            found = true;
+            // A collection which keeps its order starts with its first line.
+            const auto *collection{dynamic_cast<const ExtrusionEntityCollection *>(fill)};
+            const ExtrusionEntity &line{collection != nullptr ? *collection->entities.front() : *fill};
+            if (const auto *loop{dynamic_cast<const ExtrusionLoop *>(&line)}) {
+                result.push_back({loop->first_point(), nearest_on(*loop, near)});
+            } else {
+                result.push_back({fill->first_point(), fill->first_point()});
+                if (collection == nullptr && fill->can_reverse()) {
+                    result.push_back({fill->last_point(), fill->last_point()});
+                }
+            }
+        }
+    });
+    return result;
+}
+
+std::optional<InfillRun> infill_run(const Layer &layer, const LayerIsland &island, const InfillStart &start) {
+    std::optional<InfillRun> result;
+    Point position{start.chain_from};
+    for_each_fill_run(layer, island, [&](const LayerRegion &layerm, const auto &begin, const auto &end) {
+        const ExtrusionEntitiesPtr fills{infill_of_run(layerm, begin, end)};
+        if (!result && !has_infill_line(fills)) {
+            return;
+        }
+        const Point near{position};
+        for (const ExtrusionEntityReference &reference : sort_fill_extrusions(fills, &near)) {
+            if (!result) {
+                result = InfillRun{start.at, start.at};
+                position = start.at;
+            }
+            const ExtrusionEntity &line{reference.extrusion_entity()};
+            if (const auto *loop{dynamic_cast<const ExtrusionLoop *>(&line)}) {
+                position = nearest_on(*loop, position);
+            } else if (const auto *path{dynamic_cast<const ExtrusionPath *>(&line)}; !path || !path->polyline.empty()) {
+                position = reference.flipped() ? line.first_point() : line.last_point();
+            }
+            result->last = position;
+        }
+    });
+    return result;
+}
+
 std::vector<InfillRange> extract_infill_ranges(
     const Print &print,
     const Layer &layer,
@@ -215,14 +327,12 @@ std::vector<InfillRange> extract_infill_ranges(
     std::optional<Point> &previous_position,
     const ExtractEntityPredicate &should_pick_extrusion,
     const PathSmoothingFunction &smooth_path,
-    const unsigned extruder_id
+    const unsigned extruder_id,
+    // Where the infill is to start, as infill_starts() offers it; nullptr: where the nozzle's place leads.
+    const InfillStart *start
 ) {
     std::vector<InfillRange> result;
-    for (auto it = island.fills.begin(); it != island.fills.end();) {
-        // Gather range of fill ranges with the same region.
-        auto it_end = it;
-        for (++ it_end; it_end != island.fills.end() && it->region() == it_end->region(); ++ it_end) ;
-        const LayerRegion &layerm = *layer.get_region(it->region());
+    for_each_fill_run(layer, island, [&](const LayerRegion &layerm, const auto &it, const auto &it_end) {
         // PrintObjects own the PrintRegions, thus the pointer to PrintRegion would be unique to a PrintObject, they would not
         // identify the content of PrintRegion accross the whole print uniquely. Translate to a Print specific PrintRegion.
         const PrintRegion &region = print.get_print_region(layerm.region().print_region_id());
@@ -235,13 +345,22 @@ std::vector<InfillRange> extract_infill_ranges(
             should_pick_extrusion
         )};
 
-        const std::optional<InstancePoint> previous_instance_point{get_instance_point(previous_position, offset)};
+        // The start which was told is that of the first run with a line of infill.
+        const bool told{start != nullptr && has_infill_line(extrusions)};
+        std::optional<InstancePoint> previous_instance_point{get_instance_point(previous_position, offset)};
+        if (told) {
+            previous_instance_point = InstancePoint{start->chain_from};
+        }
         const Point* start_near{previous_instance_point ? &(previous_instance_point->local_point) : nullptr};
         const ExtrusionEntityReferences sorted_extrusions{sort_fill_extrusions(extrusions, start_near)};
 
         std::vector<SmoothPath> paths;
         for (const ExtrusionEntityReference &extrusion_reference : sorted_extrusions) {
             std::optional<InstancePoint> last_position{get_instance_point(previous_position, offset)};
+            // A closed line is split where it was told to start.
+            if (told && &extrusion_reference == &sorted_extrusions.front()) {
+                last_position = InstancePoint{start->at};
+            }
             auto [path, _]{smooth_path(&layer, &region, extrusion_reference, extruder_id, last_position, std::nullopt)};
             if (!path.empty()) {
                 paths.push_back(std::move(path));
@@ -251,8 +370,10 @@ std::vector<InfillRange> extract_infill_ranges(
         if (!paths.empty()) {
             result.push_back({std::move(paths), &region});
         }
-        it = it_end;
-    }
+        if (told) {
+            start = nullptr;
+        }
+    });
     return result;
 }
 
@@ -300,9 +421,19 @@ std::vector<IslandExtrusions> extract_island_extrusions(
         IslandExtrusions &island_extrusions{result.back()};
         island_extrusions.infill_first = print.config().infill_first;
 
+        // A continuous route which ends at the infill says where that starts.
+        const InfillStart *start{nullptr};
+        for (const uint32_t perimeter_id : island.perimeters) {
+            if (start != nullptr || routes == nullptr) {
+                break;
+            }
+            const auto *eec{dynamic_cast<const ExtrusionEntityCollection *>(layerm.perimeters().entities[perimeter_id])};
+            start = eec != nullptr ? routes->infill_start_of(eec) : nullptr;
+        }
+
         if (print.config().infill_first) {
             island_extrusions.infill_ranges = extract_infill_ranges(
-                print, layer, island, offset, previous_position, should_pick_infill, smooth_path, extruder_id
+                print, layer, island, offset, previous_position, should_pick_infill, smooth_path, extruder_id, start
             );
 
             island_extrusions.perimeters = extract_perimeter_extrusions(print, layer, island, should_pick_extrusion, extruder_id, offset, previous_position, smooth_path, routes, printed);
@@ -310,7 +441,7 @@ std::vector<IslandExtrusions> extract_island_extrusions(
             island_extrusions.perimeters = extract_perimeter_extrusions(print, layer, island, should_pick_extrusion, extruder_id, offset, previous_position, smooth_path, routes, printed);
 
             island_extrusions.infill_ranges = extract_infill_ranges(
-                print, layer, island, offset, previous_position, should_pick_infill, smooth_path, extruder_id
+                print, layer, island, offset, previous_position, should_pick_infill, smooth_path, extruder_id, start
             );
         }
     }
@@ -336,7 +467,7 @@ std::vector<InfillRange> extract_ironing_extrusions(
     std::vector<InfillRange> result;
     for (const LayerIsland &island : ordered_islands) {
         const std::vector<InfillRange> ironing_ranges{extract_infill_ranges(
-            print, layer, island, offset, previous_position, should_pick_ironing, smooth_path, extruder_id
+            print, layer, island, offset, previous_position, should_pick_ironing, smooth_path, extruder_id, nullptr
         )};
         result.insert(
             result.end(), ironing_ranges.begin(), ironing_ranges.end()
