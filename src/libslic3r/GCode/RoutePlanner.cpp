@@ -173,7 +173,6 @@ struct LayerResult
     std::vector<const ExtrusionEntity *> unscarfed; // as Planner::takes_no_scarf(), besides those in halves
     // Where the infill of these islands is to start, by their perimeters.
     std::vector<std::pair<const ExtrusionEntityCollection *, ExtrusionOrder::InfillStart>> starts;
-    bool path_lost{}; // a wall which was to join has no path, or some wall gave its path up
     std::map<ContinuousRoute, Findings> findings; // by the route of the islands
     // For the choice of the joins, of a plan without them: whether it is recorded, the walls which ask for one, and
     // the carriers of the paths after which no path of their island runs beside them with the nozzle lowered.
@@ -1288,10 +1287,8 @@ void count_routes(const std::vector<bool> &given_up, LayerResult &result)
 {
     std::vector<Route> kept;
     for (std::size_t i = 0; i < result.routes.size(); ++i) {
-        if (given_up[i]) {
-            result.path_lost = true;
+        if (given_up[i])
             continue;
-        }
         const RouteNotes &notes{result.notes[i]};
         const Moved &moved{result.routes[i].moved};
         Findings &findings{result.findings[result.routes[i].mode]};
@@ -1628,8 +1625,6 @@ Outcome plan_wall(
                 joined = nullptr;
             }
         }
-        if (!joined)
-            result.path_lost = true;
     }
     if (!found)
         found = attempt(seam.point, 0.);
@@ -2142,16 +2137,12 @@ LayerResult plan_layer_with(
             [external](const WallJoin &join) { return join.external == external; })};
         return found == joins.end() ? nullptr : &*found;
     };
-    // The join walls which are still without a path.
-    std::size_t unmet{joins.size()};
     const auto plan = [&](const Wall &wall, const std::size_t island, const bool report_no_path) {
         const std::size_t routes{result.routes.size()};
         Beyond beyond;
         const WallJoin *join{wall.two_externals ? nullptr : join_on(wall.loops.back())};
         const Outcome outcome{plan_wall(wall, islands[island], layer, seam_placer, prefer_clockwise_movements,
             lowered, report_no_path, result, beyond, join)};
-        if (join != nullptr && outcome == Outcome::Routed)
-            --unmet;
         if (outcome == Outcome::Refused || beyond.seam > 0. || beyond.hidden > 0. || beyond.at_paint > 0.)
             judged.insert(wall.loops.back());
         if (outcome == Outcome::Routed)
@@ -2306,16 +2297,17 @@ LayerResult plan_layer_with(
     for (auto &[route, findings] : result.findings)
         if (findings.separate)
             findings.reasons.erase(Reason::OuterOnly);
-    result.path_lost = result.path_lost || unmet > 0;
     return result;
 }
 
-// The lines in the paths of a layer.
-std::size_t routed_lines(const LayerResult &result)
+// The lines in the paths of a layer; of one island's lines only, where they are given.
+std::size_t routed_lines(const LayerResult &result, const ExtrusionEntityCollection *of = nullptr)
 {
     std::size_t count{0};
     for (const Route &route : result.routes)
-        count += route.members.size() + route.joined.size();
+        if (of == nullptr ||
+            std::find(of->entities.begin(), of->entities.end(), route.members.back()) != of->entities.end())
+            count += route.members.size() + route.joined.size();
     return count;
 }
 
@@ -2366,22 +2358,27 @@ LayerResult plan_layer(
     while (!walls.empty()) {
         result = plan_layer_with(
             object, layer_index, seam_placer, prefer_clockwise_movements, lowered, walls, false);
-        // No path which the layer has without the join is lost by it.
-        if (result.path_lost && routed_lines(plain) > routed_lines(result)) {
-            for (const WallJoin &join : walls)
-                if (!join.tries.empty())
-                    unfit.insert(join.route);
-            walls.clear();
-            break;
-        }
-        // Nor is a seam moved for an order which the island does not have.
+        // No line which the island has in a path without the join is left out with it. Nor is a seam moved for an
+        // order which the island does not have.
         std::set<const ExtrusionEntityCollection *> dropped;
         for (const WallJoin &join : walls)
-            if (!holds(result, join)) {
+            if (routed_lines(result, join.lines) < routed_lines(plain, join.lines)) {
+                dropped.insert(join.lines);
+                if (!join.tries.empty())
+                    unfit.insert(join.route);
+            } else if (!holds(result, join)) {
                 dropped.insert(join.lines);
                 if (join.last)
                     apart.insert(join.route);
             }
+        // A line which another island loses is taken to be lost by the joins beside it.
+        if (dropped.empty() && routed_lines(result) < routed_lines(plain)) {
+            for (const WallJoin &join : walls) {
+                dropped.insert(join.lines);
+                if (!join.tries.empty())
+                    unfit.insert(join.route);
+            }
+        }
         if (dropped.empty())
             break;
         walls.erase(std::remove_if(walls.begin(), walls.end(),

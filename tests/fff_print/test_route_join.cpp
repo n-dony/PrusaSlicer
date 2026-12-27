@@ -1094,6 +1094,27 @@ TEST_CASE("Routes join: the seam is not moved for the infill where other lines a
             }
 }
 
+TEST_CASE("Routes join: with a hidden step limit no line is left out of a path for the join", "[Routes][Join]")
+{
+    for (const std::string &route : half_heights)
+        for (const std::string &generator : generators) {
+            INFO(route << ", " << generator);
+            const Items items{{"fill_pattern", "rectilinear"}, {"continuous_route_max_step_move", "10"}};
+            const auto off{slice_mesh(config_with(joined(route, generator, false, items)), finned())};
+            const auto on{slice_mesh(config_with(joined(route, generator, true, items)), finned())};
+            const Planned without{off->print}, with{on->print};
+            for (std::size_t layer = 1; layer < layers_of(*on); ++layer) {
+                INFO("layer " << layer);
+                std::size_t a{0}, b{0};
+                for (const Route *path : paths_of_layer(*off, without.planner, layer))
+                    a += path->members.size();
+                for (const Route *path : paths_of_layer(*on, with.planner, layer))
+                    b += path->members.size();
+                CHECK(b >= a);
+            }
+        }
+}
+
 TEST_CASE("Routes join: of a part with a hole one wall ends at the infill, the other keeps its seam", "[Routes][Join]")
 {
     for (const std::string &route : half_heights)
@@ -1156,6 +1177,33 @@ TEST_CASE("Routes join: each of two parts of a layer ends at its own infill", "[
             CHECK(arrival.gap() < 0.9);
             CHECK_FALSE(arrival.retracted);
         }
+    }
+}
+
+TEST_CASE("Routes join: a part which cannot join does not keep another from it", "[Routes][Join]")
+{
+    // A finned block, of which some lines follow the path, beside a plain block.
+    const auto two = []() {
+        TriangleMesh mesh{finned()};
+        TriangleMesh other{prism({{0., 0.}, {16., 0.}, {16., 16.}, {0., 16.}}, 4.)};
+        other.translate(30.f, 0.f, 0.f);
+        mesh.merge(other);
+        return mesh;
+    };
+    const Items items{{"fill_pattern", "rectilinear"}};
+    const auto off{slice_mesh(config_with(joined("half_height", "classic", false, items)), two())};
+    const auto on{slice_mesh(config_with(joined("half_height", "classic", true, items)), two())};
+    const auto arrived{arrivals(on->gcode)};
+    const Planned planned{on->print};
+    const Report &report{only_report(planned.planner, on->print.objects().front())};
+    CHECK(report.join_apart.layers == layers_of(*on) - 1);
+    CHECK(report.join_moved.layers == layers_of(*on) - 1);
+    for (std::size_t layer = 1; layer < layers_of(*on); ++layer) {
+        INFO("layer " << layer);
+        REQUIRE(arrived.count(int(layer)) == 1);
+        // One of the two parts ends at its infill.
+        CHECK(std::any_of(arrived.at(int(layer)).begin(), arrived.at(int(layer)).end(),
+            [](const Arrival &arrival) { return arrival.gap() < 0.9; }));
     }
 }
 
