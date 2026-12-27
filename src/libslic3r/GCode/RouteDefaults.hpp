@@ -119,10 +119,6 @@ constexpr double StepRefine = 0.05;
 // external, with next to no plastic, for up to this many link lengths (5 mm at the default link) and steps off
 // there, before the seam is moved. 0: the seam moves at once.
 constexpr double LateStepLinks = 1.;
-// STEP-46, open question 3b, mm: the farthest the seam of an outer perimeter is moved for a path; a wall which would
-// need more has none. The plan sets no limit.
-constexpr double MaxSeamMove = std::numeric_limits<double>::infinity();
-
 // mm: the farthest a step of a path may move from its normal place. seam: that onto an outer perimeter, which is
 // visible; hidden: one between two inner perimeters.
 struct MoveLimits
