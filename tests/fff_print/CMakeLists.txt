@@ -42,6 +42,8 @@ add_executable(${_TEST_NAME}_tests
     test_route_walls.cpp
     test_route_topology.cpp
     test_route_geometry.cpp
+    route_bead.hpp
+    test_route_joint_flow.cpp
     test_route_planner.cpp
     test_route_gcode.cpp
     test_route_prototype.cpp

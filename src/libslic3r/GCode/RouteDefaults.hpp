@@ -19,6 +19,23 @@ constexpr double DefaultOverlapPercent = 75.;
 constexpr double DefaultRampLength = 3.;
 // STEP-38, mm: the shortest ramp of a Half height that is accepted.
 constexpr double MinRampLength = 1.;
+// The flow at joints (audit 2026-12-27-044). Where the plastic lands a little ahead of the nozzle, or a bead is a little
+// narrow, a hairline gap stays beside a link and behind a ramp, and the surplus bulges out of the far face, though the
+// total is right. Chosen with bead models on straight walls, not printed yet. It acts on what lies beside a laid bead:
+// the parallel links, the links onto and off the external of a Half height, the end beads, the ramp and its fade.
+// Not on links which cross.
+// Such a link moves sideways later than its plastic changes over, at its middle by this many line spacings of path ...
+constexpr double JointPlaceLag{0.5};
+// ... but at most by this share of the link, so that its place still moves forwards.
+constexpr double JointMaxPlaceLag{0.2};
+// The fade over the ramp of a Half height ends this many spacings of the external past the end of the ramp.
+constexpr double JointFadeLag{0.8};
+// Extra plastic, as a share: on these links, the end beads, the ramp, its fade and where the ramp's lap passes over the
+// low link.
+constexpr double JointReserve{0.02};
+// mm: a route with shorter links is built without any of this. On them it would push a face further out, or leave a
+// line less full, than without it. The three numbers at 0 build any route without it.
+constexpr double JointRuleMinLink{3.};
 // D4, percent: full flow at internal crossings. Awaiting owner; print P3 compares.
 constexpr double DefaultCrossingTaperPercent = 0.;
 // D5: k of the sigmoid, the default of the prototype's --steepness.

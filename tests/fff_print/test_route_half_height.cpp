@@ -42,6 +42,49 @@ double bead_area() { return float(LayerHeight) * float(spacing()); }
 
 Shape shape_with(const double ramp) { return {5., 3.75, ramp, 0., 12.}; }
 
+// The flow rule at joints (RouteDefaults) as a route of this shape applies it, for lines spacing() apart: the share
+// of extra plastic, and the mm by which the fade over the ramp runs late.
+bool ruled(const Shape &shape) { return shape.joint_flow && shape.link >= JointRuleMinLink; }
+double reserve(const Shape &shape) { return ruled(shape) ? JointReserve : 0.; }
+double fade_lag(const Shape &shape) { return ruled(shape) ? JointFadeLag * spacing() : 0.; }
+
+// What ramp and fade lay together x mm from the start of the ramp, in beads.
+double ramp_and_fade(const Shape &shape, const double x)
+{
+    return (1. + reserve(shape)) * (1. + std::min(x, fade_lag(shape)) / (2. * shape.ramp));
+}
+
+// The same route without the flow rule: what its geometry alone does.
+Shape without_rule(Shape shape)
+{
+    shape.joint_flow = false;
+    return shape;
+}
+
+// The E of the path of a route, as mm3.
+double volume_of(const Built &built, const std::vector<LoopLine> &loops)
+{
+    double volume{0.};
+    for (const GCode::SmoothPathElement &element : to_smooth_path(built.samples, loops, LayerHeight))
+        for (std::size_t i = 1; i < element.path.size(); ++i)
+            volume += unscaled((element.path[i].point - element.path[i - 1].point).cast<double>().norm()) *
+                element.path_attributes.mm3_per_mm * element.path[i].e_fraction;
+    return volume;
+}
+
+// The flow rule adds half of fade_lag of bead, by the late fade, and its reserve on the joint moves (the links, the end
+// beads, the ramp, its fade and the lap over the low link), and nothing else: no lap, no second bead.
+bool rule_adds_its_own(const Built &built, const Built &plain, const std::vector<LoopLine> &loops, const Plan &plan,
+    const Shape &shape)
+{
+    const double added{volume_of(built, loops) - volume_of(plain, loops)};
+    const double late{fade_lag(shape) / 2. * bead_area()};
+    const double joint_moves{plan.links.size() * (shape.link + 1.) + 4. * shape.ramp + 2. * shape.link};
+    // 0.002 mm3: the paths of the links differ in length by a little.
+    return added >= late - 0.002 &&
+        added <= (1. + reserve(shape)) * late + reserve(shape) * joint_moves * bead_area() + 0.002;
+}
+
 ExtrusionAttributes attributes(const ExtrusionRole role)
 {
     return {role, ExtrusionFlow{bead_area(), float(Width), float(LayerHeight)}};
@@ -255,13 +298,15 @@ std::vector<std::size_t> ramp_of(const std::vector<Segment> &segments)
 }
 
 // Both passes over the ramp: every ramp segment has a segment of the fade at the same place, and the two
-// add up to one bead.
-void check_ramp_sum(const std::vector<Segment> &segments)
+// add up to ramp_and_fade().
+void check_ramp_sum(const std::vector<Segment> &segments, const Shape &shape)
 {
     const std::vector<std::size_t> ramp{ramp_of(segments)};
     REQUIRE_FALSE(ramp.empty());
-    double worst_sum{0.}, worst_place{0.};
+    double worst_sum{0.}, worst_place{0.}, along{0.};
     for (const std::size_t i : ramp) {
+        const double x{along + segments[i].length / 2.};
+        along += segments[i].length;
         double nearest{std::numeric_limits<double>::max()}, flow{0.};
         for (std::size_t k = ramp.back() + 1; k < segments.size(); ++k)
             if (segments[k].height == 1. && (segments[k].middle - segments[i].middle).norm() < nearest) {
@@ -269,7 +314,7 @@ void check_ramp_sum(const std::vector<Segment> &segments)
                 flow = segments[k].flow;
             }
         worst_place = std::max(worst_place, nearest);
-        worst_sum = std::max(worst_sum, std::abs(segments[i].flow + flow - 1.));
+        worst_sum = std::max(worst_sum, std::abs(segments[i].flow + flow - ramp_and_fade(shape, x)));
     }
     INFO("largest distance " << worst_place << " mm, largest error " << worst_sum << " of a bead");
     CHECK(worst_place <= 0.01);
@@ -487,8 +532,8 @@ TEST_CASE("A Half height path climbs on a ramp of the asked length", "[Routes][H
                 length += segment.length;
                 CHECK(segment.z_from == Approx(0.5 + 0.5 * (length - segment.length) / ramp).margin(2e-4));
                 CHECK(segment.z_to == Approx(0.5 + 0.5 * length / ramp).margin(2e-4));
-                // Flow of a segment: that of the straight ramp at its middle.
-                CHECK(segment.flow == Approx((1. + middle) / 2.).margin(2e-3));
+                // Flow of a segment: that of the straight ramp at its middle, and the reserve.
+                CHECK(segment.flow == Approx((1. + reserve(shape_with(ramp))) * (1. + middle) / 2.).margin(2e-3));
             }
             CHECK(length == Approx(ramp).margin(2e-3));
             CHECK(built->steepest_rise == Approx(0.5 / ramp).epsilon(0.01));
@@ -501,7 +546,7 @@ TEST_CASE("A Half height path climbs on a ramp of the asked length", "[Routes][H
             }
             CHECK(segments[climb.back() + 1].length >= MinRampBlock - 1e-3);
 
-            check_ramp_sum(segments);
+            check_ramp_sum(segments, shape_with(ramp));
         }
 }
 
@@ -537,7 +582,6 @@ TEST_CASE("A Half height path writes its half beads as elements of half the heig
         REQUIRE(built.has_value());
         const GCode::SmoothPath path{to_smooth_path(built->samples, loops, LayerHeight)};
 
-        double volume{0.};
         int levels{0}; // the changes of the element height
         double previous{0.5};
         for (const GCode::SmoothPathElement &element : path) {
@@ -554,21 +598,23 @@ TEST_CASE("A Half height path writes its half beads as elements of half the heig
                 CHECK(z <= LayerHeight + 1e-6);
                 if (i == 0)
                     continue;
-                CHECK(element.path[i].e_fraction <= 1.001f);
+                CHECK(element.path[i].e_fraction <= float(1.001 * (1. + JointReserve)));
                 CHECK(element.path[i].e_fraction >= float(MinFlowFraction));
-                volume += unscaled((element.path[i].point - element.path[i - 1].point).cast<double>().norm()) *
-                    element.path_attributes.mm3_per_mm * element.path[i].e_fraction;
             }
         }
         // Lower halves, then the external at full height, then upper halves.
         CHECK(levels == 2);
         CHECK(path.front().path.front().height_fraction == Approx(0.f).margin(1e-6));
         CHECK(path.back().path.back().height_fraction == Approx(1.f));
-        // As much plastic as three whole loops, within a part in 1000.
+        // Without the flow rule as much plastic as three whole loops, within a part in 1000, and the rule's on top.
         double expected{0.};
         for (const LoopLine &loop : loops)
             expected += loop.arc.back() * bead_area();
-        CHECK(volume == Approx(expected).epsilon(0.001));
+        const Plan plan{plan_of(request_of(loops), order.plan)};
+        const std::optional<Built> plain{build(loops, plan, without_rule(shape_with(3.)), 0.)};
+        REQUIRE(plain.has_value());
+        CHECK(volume_of(*plain, loops) == Approx(expected).epsilon(0.001));
+        CHECK(rule_adds_its_own(*built, *plain, loops, plan, shape_with(3.)));
     }
 }
 
@@ -593,7 +639,7 @@ TEST_CASE("A Half height path keeps the corners of a square wall", "[Routes][Hal
                 const Segment &segment{segments[i]};
                 CHECK(std::max(std::abs(segment.middle.x()), std::abs(segment.middle.y())) == Approx(15.).margin(0.02));
             }
-            check_ramp_sum(segments);
+            check_ramp_sum(segments, shape_with(3.));
             // A corner does not make the climb look steeper: the speed is lowered for it (STEP-24).
             CHECK(built->steepest_rise == Approx(0.5 / 3.).epsilon(0.02));
         }
@@ -622,7 +668,10 @@ TEST_CASE("A Half height fade is cut where its ramp is, wherever the seam lies",
                 const std::vector<Segment> segments{segments_of(*built)};
                 const std::vector<std::size_t> climb{ramp_of(segments)};
                 REQUIRE_FALSE(climb.empty());
+                double along{0.};
                 for (const std::size_t up : climb) {
+                    const double x{along + segments[up].length / 2.};
+                    along += segments[up].length;
                     double nearest{std::numeric_limits<double>::max()}, flow{0.};
                     for (std::size_t k = climb.back() + 1; k < segments.size(); ++k)
                         if (segments[k].height == 1. && (segments[k].middle - segments[up].middle).norm() < nearest) {
@@ -630,7 +679,8 @@ TEST_CASE("A Half height fade is cut where its ramp is, wherever the seam lies",
                             flow = segments[k].flow;
                         }
                     worst_place = std::max(worst_place, nearest);
-                    worst_sum = std::max(worst_sum, std::abs(segments[up].flow + flow - 1.));
+                    worst_sum = std::max(worst_sum,
+                        std::abs(segments[up].flow + flow - ramp_and_fade(shape_with(wall.ramp), x)));
                 }
             }
             INFO(wall.name << ": largest distance " << worst_place << " mm, largest error " << worst_sum << " of a bead");
@@ -772,7 +822,7 @@ TEST_CASE("A Half height path of a thin wall prints both externals at full heigh
             double volume{0.};
             for (const GCode::SmoothPathElement &element : path)
                 for (std::size_t i = 1; i < element.path.size(); ++i) {
-                    CHECK(element.path[i].e_fraction <= 1.001f);
+                    CHECK(element.path[i].e_fraction <= float(1.001 * (1. + JointReserve)));
                     volume += unscaled((element.path[i].point - element.path[i - 1].point).cast<double>().norm()) *
                         element.path_attributes.mm3_per_mm * element.path[i].e_fraction;
                 }
@@ -861,7 +911,10 @@ TEST_CASE("A Half height path fits a round hole wherever the seam lies", "[Route
                         (i * 0.0731 - external.arc[next - 1])};
                 farthest = std::max(farthest, (segments[climb.front()].from - seam).norm());
                 // And it and its fade still complete each other.
+                double along{0.};
                 for (const std::size_t up : climb) {
+                    const double x{along + segments[up].length / 2.};
+                    along += segments[up].length;
                     double nearest{std::numeric_limits<double>::max()}, flow{0.};
                     for (std::size_t k = climb.back() + 1; k < segments.size(); ++k)
                         if (segments[k].height == 1. && (segments[k].middle - segments[up].middle).norm() < nearest) {
@@ -869,7 +922,8 @@ TEST_CASE("A Half height path fits a round hole wherever the seam lies", "[Route
                             flow = segments[k].flow;
                         }
                     worst_place = std::max(worst_place, nearest);
-                    worst_sum = std::max(worst_sum, std::abs(segments[up].flow + flow - 1.));
+                    worst_sum =
+                        std::max(worst_sum, std::abs(segments[up].flow + flow - ramp_and_fade(request.shape, x)));
                 }
             }
             INFO("radius " << hole.radius << ", " << hole.facets << " facets, link " << hole.link);
@@ -931,16 +985,6 @@ bool same_plan(const Plan &a, const Plan &b)
             return x.at == y.at && x.from == y.from && x.to == y.to && x.kind == y.kind &&
                 x.level_after == y.level_after;
         });
-}
-
-double volume_of(const Built &built, const std::vector<LoopLine> &loops)
-{
-    double volume{0.};
-    for (const GCode::SmoothPathElement &element : to_smooth_path(built.samples, loops, LayerHeight))
-        for (std::size_t i = 1; i < element.path.size(); ++i)
-            volume += unscaled((element.path[i].point - element.path[i - 1].point).cast<double>().norm()) *
-                element.path_attributes.mm3_per_mm * element.path[i].e_fraction;
-    return volume;
 }
 
 } // namespace
@@ -1103,7 +1147,7 @@ TEST_CASE("A Half height path of whole walls is built wherever the one with half
         double expected{0.};
         for (const LoopLine &loop : wall.loops)
             expected += loop.arc.back() * bead_area();
-        std::size_t refused_alone{0}, down{0};
+        std::size_t refused_alone{0}, down{0}, rule_off{0};
         double volume{0.};
         for (int i = 0; i * 0.137 < wall.loops.back().arc.back(); ++i) {
             const std::optional<Built> built{build(wall.loops, whole, request.shape, i * 0.137)};
@@ -1116,12 +1160,17 @@ TEST_CASE("A Half height path of whole walls is built wherever the one with half
                 down += sample.z < lowest - 1e-9 || sample.z > 1. + 1e-9;
                 lowest = sample.z;
             }
-            volume = std::max(volume, std::abs(volume_of(*built, wall.loops) / expected - 1.));
+            // The plastic of the geometry, and on top of it that of the flow rule.
+            const std::optional<Built> plain{build(wall.loops, whole, without_rule(request.shape), i * 0.137)};
+            REQUIRE(plain.has_value());
+            volume = std::max(volume, std::abs(volume_of(*plain, wall.loops) / expected - 1.));
+            rule_off += !rule_adds_its_own(*built, *plain, wall.loops, whole, request.shape);
         }
         INFO(wall.name << ": largest error of the plastic " << 100. * volume << " %");
         CHECK(refused_alone == 0);
         CHECK(down == 0);
         CHECK(volume <= 0.003);
+        CHECK(rule_off == 0);
     }
 }
 
@@ -1293,7 +1342,13 @@ TEST_CASE("A half_height path of a thin wall goes onto the hole's line once and 
         const auto written = [](const double section, const double height) {
             return section / height + height * (1. - PI / 4.);
         };
-        const double narrow{written(half_bead, 0.5 * layer)}, wide{written(full_bead, layer)};
+        // With the reserve of the flow rule in the width, not in the height: between the two ends it is
+        // 1.02 times the width without it, less 2 % of the rounding of the height there.
+        const double more{1. + reserve(request.shape)};
+        const double plain_narrow{written(half_bead, 0.5 * layer)}, plain_wide{written(full_bead, layer)};
+        const double rounding{reserve(request.shape) * layer * (1. - PI / 4.)};
+        const double narrowest{more * std::min(plain_narrow, plain_wide) - rounding};
+        const double widest{more * std::max(plain_narrow, plain_wide) - 0.5 * rounding};
         double previous_height{0.5};
         std::size_t on_link{0};
         for (std::size_t i = 1; i < built->samples.size(); ++i) {
@@ -1308,13 +1363,13 @@ TEST_CASE("A half_height path of a thin wall goes onto the hole's line once and 
             CHECK(sample.height >= previous_height - 1e-9);
             CHECK(sample.height <= 1. + 1e-9);
             previous_height = sample.height;
-            CHECK(written(sample.section, sample.height * layer) >= std::min(narrow, wide) - 1e-9);
-            CHECK(written(sample.section, sample.height * layer) <= std::max(narrow, wide) + 1e-9);
+            CHECK(written(sample.section, sample.height * layer) >= narrowest - 1e-9);
+            CHECK(written(sample.section, sample.height * layer) <= widest + 1e-9);
             CHECK((sample.section - previous) * (full_bead - half_bead) >= -1e-9);
             previous = sample.section;
         }
         CHECK(on_link > 20);
-        CHECK(previous == Approx(full_bead).epsilon(0.01));
+        CHECK(previous == Approx(more * full_bead).epsilon(0.01));
 
         CHECK(crossings_of(*built) == 0);
         double expected{0.};
@@ -1373,7 +1428,12 @@ TEST_CASE("A link which takes half a short loop or more adds no lap on it", "[Ro
             const std::optional<Built> built{
                 build(loops, plan, request.shape, i / 16. * loops.back().arc.back(), &refusal)};
             if (built) {
-                CHECK((volume_of(*built, loops) - expected) / bead_area() <= wall.excess);
+                const std::optional<Built> plain{
+                    build(loops, plan, without_rule(request.shape), i / 16. * loops.back().arc.back())};
+                REQUIRE(plain.has_value());
+                CHECK((volume_of(*plain, loops) - expected) / bead_area() <= wall.excess);
+                if (wall.plan == half_height)
+                    CHECK(rule_adds_its_own(*built, *plain, loops, plan, request.shape));
             } else {
                 CHECK(refusal == Refusal::NoRoom);
                 ++refused;
@@ -1448,7 +1508,9 @@ TEST_CASE("A Half height path keeps the plastic per mm where loops are beside ea
     for (const double length : at_seam.lengths)
         CHECK(length == Approx(290.).epsilon(0.01));
 
+    // The plastic is put to a line by where the nozzle is, which with the flow rule is not where its plastic lies.
     Request request{request_of(loops)};
+    request.shape = without_rule(request.shape);
     request.lengths = at_seam.lengths;
     const Plan plan{plan_of(request, half_height)};
     const std::optional<Built> built{build(loops, plan, request.shape, seam, nullptr, at_seam.lengths)};
@@ -1599,8 +1661,12 @@ TEST_CASE("Half height: steps which slide share the plastic of the stretch passe
             INFO(count << " loops, slide " << slide);
             const Plan plan{slid(request, slide)};
             const std::optional<Built> built{build(loops, plan, request.shape, 0.)};
+            const std::optional<Built> plain{build(loops, plan, without_rule(request.shape), 0.)};
             REQUIRE(built.has_value());
-            const std::vector<Segment> segments{segments_of(*built)};
+            REQUIRE(plain.has_value());
+            CHECK(rule_adds_its_own(*built, *plain, loops, plan, request.shape));
+            // What the sliding shares out, without the rule's extra plastic.
+            const std::vector<Segment> segments{segments_of(*plain)};
             const auto [least, most]{half_beads_all_round(segments, count)};
             CHECK(least > 0.98);
             CHECK(most < 1.02);

@@ -303,6 +303,31 @@ double spacing(const ExtrusionAttributes &attributes)
     return Flow::rounded_rectangle_extrusion_spacing(attributes.width, attributes.height);
 }
 
+// The rule for the flow at joints (RouteDefaults), as a route with links of this length applies it.
+struct JointRule
+{
+    double place_lag{0.}, fade_lag{0.}; // spacings
+    double reserve{0.};                 // share
+};
+
+JointRule joint_rule(const double link)
+{
+    if (link < JointRuleMinLink)
+        return {};
+    return {JointPlaceLag, JointFadeLag, JointReserve};
+}
+
+// The share of a link by which its path is behind its plastic at the middle, `place_lag` spacings of path, for lines
+// this far apart. 0 at a `place_lag` of 0.
+double lag_share(const double place_lag, const double spacing, const double link)
+{
+    return std::min(JointMaxPlaceLag, place_lag * spacing / link);
+}
+
+// The u of the S-curve which the path of a link has reached at u, 0 to 1: nothing behind at the ends, `lag` behind at
+// the middle. Its derivatives are 1 - 4 lag (1 - 2 u) and 8 lag.
+double behind(const double u, const double lag) { return u - 4. * lag * u * (1. - u); }
+
 // One place of a link: a point on the loop that is walked along, and the nearest point on the other one.
 struct Station
 {
@@ -469,9 +494,9 @@ std::optional<Trace> anchored(
 // as ringlib.tightest_bend of the prototype: the curvature of the loop and that of the move. The path runs
 // `walked` mm along the loop from arc `start`. At one of its ends it is on the loop and at the other
 // `distance` mm beside it: at the far end if it `grows`. `side` is 1 if that is left of the loop, -1 if
-// right.
+// right. The path is `lag` behind the sigmoid (behind()).
 double bend_radius(const Ring &ring, const double start, const double walked, const double distance,
-    const double side, const bool grows, const double length, const double steepness)
+    const double side, const bool grows, const double length, const double steepness, const double lag)
 {
     // The sideways move is spread over the link length, which is measured on the middle line. A walked
     // loop that cuts inside a corner is shorter, and would make the bend look tighter than it is.
@@ -482,10 +507,16 @@ double bend_radius(const Ring &ring, const double start, const double walked, co
     double highest{0.};
     for (int i = 1; i < BendPoints; ++i) {
         const double u{double(i) / BendPoints};
-        const double g{logistic(u)};
-        const double value{sigmoid(u, steepness)};
-        const double slope{steepness * g * (1. - g) / range / span};
-        const double bend{steepness * steepness * g * (1. - g) * (1. - 2. * g) / range / (span * span)};
+        // The path is at the sigmoid of w: its derivatives by the chain rule.
+        const double w{behind(u, lag)};
+        const double rate{1. - 4. * lag * (1. - 2. * u)};
+        const double g{logistic(w)};
+        const double value{sigmoid(w, steepness)};
+        const double by_w{steepness * g * (1. - g) / range};
+        const double slope{by_w * rate / span};
+        const double bend{(steepness * steepness * g * (1. - g) * (1. - 2. * g) / range * rate * rate +
+                              by_w * 8. * lag) /
+                          (span * span)};
         // Offset from the loop and its two derivatives along that loop. The curvature of the loop counts
         // towards the side of the offset.
         const double offset{distance * (grows ? value : 1. - value)};
@@ -501,18 +532,22 @@ double bend_radius(const Ring &ring, const double start, const double walked, co
 }
 
 // Tightest bend of the path of a link: from the walked loop to the other one, or the other way round.
-double tightest_bend(const Trace &link, const Ring &walk, const double length, const double steepness)
+double tightest_bend(const Trace &link, const Ring &walk, const double length, const double steepness,
+    const double place_lag)
 {
     const double start{link.stations.front().walk};
-    double distance{0.};
-    for (const Station &at : link.stations)
+    double distance{0.}, pitch{0.};
+    for (const Station &at : link.stations) {
         distance += (at.point - at.partner_point).norm();
+        pitch += at.spacing;
+    }
     distance /= double(link.stations.size());
+    pitch /= double(link.stations.size());
     // On which side of the walked loop the other one lies.
     const Station &centre{link.stations[link.stations.size() / 2]};
     const double side{cross2(walk.direction(centre.walk), Vec2d{centre.partner_point - centre.point}) >= 0. ? 1. : -1.};
-    return bend_radius(
-        walk, start, link.stations.back().walk - start, distance, side, link.walks_from, length, steepness);
+    return bend_radius(walk, start, link.stations.back().walk - start, distance, side, link.walks_from, length,
+        steepness, lag_share(place_lag, pitch, length));
 }
 
 // The external joint of a route with an overlap: onto the external and off it again one lap and the
@@ -827,6 +862,9 @@ struct Scarf
     std::vector<std::pair<double, double>> over;
     double steepness;
     bool late{false}; // STEP-46: the pass goes on behind its fade, over the finished external
+    // Of the joint flow rule: the mm by which the fade runs late, and the extra plastic on the ramp, on the fade and
+    // where the lap passes over the low link.
+    double fade_lag{0.}, reserve{0.};
 
     double z(const double x) const { return std::min(1., 0.5 + 0.5 * x / ramp); }
 
@@ -835,12 +873,12 @@ struct Scarf
     {
         const double lap{external->length()};
         if (x < ramp)
-            return (1. + x / ramp) / 2.;
+            return (1. + reserve) * (1. + x / ramp) / 2.;
         if (late && x >= lap + ramp)
             return MinFlowFraction;
-        // What the ramp left open; the two are cut at the same places, so they add up to one bead.
+        // What the ramp left open, fade_lag mm later than it was left; the two are cut at the same places.
         if (x >= lap)
-            return std::max(0., 1. - (x - lap) / ramp) / 2.;
+            return (1. + reserve) * std::clamp(1. - (x - lap - fade_lag) / ramp, 0., 1.) / 2.;
         if (x <= over.front().first)
             return 1.;
         const auto after{std::lower_bound(over.begin(), over.end(), x,
@@ -850,7 +888,7 @@ struct Scarf
         const double u{b.first > a.first ? a.second + (b.second - a.second) * (x - a.first) / (b.first - a.first) :
                                           b.second};
         // The link laid this share of the lower half here.
-        return 1. - sigmoid(u, steepness) / 2.;
+        return (1. + reserve) * (1. - sigmoid(u, steepness) / 2.);
     }
 };
 
@@ -939,7 +977,7 @@ void follow_scarf(Points &points, const Scarf &scarf, const std::size_t loop, co
         all.push_back(place);
     }
 
-    // The fade has the places of the ramp, one lap later: then the two add up to one bead everywhere.
+    // The fade has the places of the ramp, one lap later: then the two add up to the same everywhere.
     for (const double x : ramp_part)
         if (x > 0. && x <= scarf.ramp + ArcTolerance && lap + x < scarf.length - ArcTolerance)
             all.push_back(lap + x);
@@ -984,7 +1022,8 @@ enum class End { Start, Finish };
 // of that curve (STEP-35), which is returned.
 double ramp(
     Points &points, const Trace &way, const End end, const Ring &ring, const std::size_t loop,
-    const Ring &walked, const double centre, const double span, const Shape &shape, const Bead bead
+    const Ring &walked, const double centre, const double span, const Shape &shape, const Bead bead,
+    const JointRule &rule
 )
 {
     const Sides middle{sides(way, way.stations[way.stations.size() / 2])};
@@ -999,16 +1038,21 @@ double ramp(
         return end == End::Start ? at.from_arc : at.to_arc;
     };
     const double begin{arc_of(way.stations.front())};
-    double run{0.}, distance{0.}, previous{begin};
+    double run{0.}, distance{0.}, previous{begin}, pitch{0.};
     for (const Station &step : way.stations) {
         const double arc{arc_of(step)};
         run += ring.shortest(previous, arc);
         previous = arc;
         distance += spacing(ring.attributes(arc)) / 2.;
+        pitch += step.spacing;
     }
     distance /= double(way.stations.size());
-    const double bend{
-        bend_radius(ring, begin, run, distance, away, end == End::Finish, shape.link, shape.steepness)};
+    pitch /= double(way.stations.size());
+    // The end bead lies beside a laid one, as its link does, and goes across as late. Beside the start one there is
+    // nothing yet.
+    const double place_lag{end == End::Finish ? rule.place_lag : 0.};
+    const double bend{bend_radius(ring, begin, run, distance, away, end == End::Finish, shape.link, shape.steepness,
+        lag_share(place_lag, pitch, shape.link))};
 
     double u_before{0.};
     bool after_corner{false}; // the last point is the mitre of a corner
@@ -1016,11 +1060,12 @@ double ramp(
         const Station &step{way.stations[i]};
         const double arc{arc_of(step)};
         const double u{step.middle / shape.link};
-        const double weight{sigmoid(u, shape.steepness)};
+        const double place{
+            sigmoid(behind(u, lag_share(place_lag, step.spacing, shape.link)), shape.steepness)};
         const double across{sigmoid((u_before + u) / 2., shape.steepness)};
         u_before = u;
         const ExtrusionAttributes &attributes{ring.attributes(arc)};
-        const double missing{end == End::Start ? 1. - weight : weight};
+        const double missing{end == End::Start ? 1. - place : place};
         const Ring::Beside beside{ring.beside(arc, away * missing / 2. * spacing(attributes))};
         // Inside a corner the mitre moves back as the distance grows, and the loop stands still while the
         // ramp goes on. So at a corner and next after it, only a point that goes mostly forwards along the
@@ -1032,7 +1077,7 @@ double ramp(
                 continue;
         }
         after_corner = beside.corner;
-        const double share{end == End::Start ? across : 1. - across};
+        const double share{(1. + rule.reserve) * (end == End::Start ? across : 1. - across)};
         const Keep keep{walked.at_sharp_vertex(step.walk) ? Keep::Corner :
             i == 0 || i + 1 == way.stations.size() ? Keep::LinkEnd : Keep::No};
         points.add({beside.point, centre + (u - 0.5) * span, share * bead.height * attributes.mm3_per_mm, bead.z,
@@ -1395,6 +1440,10 @@ std::optional<Built> build(
     rings.push_back(external);
     const double length{rings.back().length()};
     const bool halves{plan.first_level != Level::Full};
+    const JointRule rule{shape.joint_flow ? joint_rule(shape.link) : JointRule{}};
+    // Half height, of the fade over the ramp: the mm it runs late, and how far it has come where the path leaves
+    // the external.
+    double fade_lag{0.}, faded{0.};
     // The length of a link of this distance, in the wall coordinate.
     const auto span_between = [&](const double distance, const Link &link) {
         const auto of_loop = [&](const std::size_t loop) {
@@ -1584,7 +1633,7 @@ std::optional<Built> build(
         const Bead bead{bead_of(!halves ? Level::Full :
             end == End::Start ? Level::Lower : plan.links.back().level_after)};
         const double bend{ramp(points, ways[index], end, rings[on], on, rings[walks[index]],
-            end == End::Start ? plan.start : plan.end, span, shape, bead)};
+            end == End::Start ? plan.start : plan.end, span, shape, bead, rule)};
         built.tightest_bend = std::min(built.tightest_bend, bend);
         return span;
     };
@@ -1612,8 +1661,10 @@ std::optional<Built> build(
         const double exit{source.wrap(on_source(way.stations.front()))};
         if (halves && level == Level::Full && loop + 1 == loops.size()) {
             // The external of Half height: one lap and the ramp from where the link onto it ended.
+            fade_lag = rule.fade_lag * spacing(source.attributes(from));
+            faded = std::max(shape.ramp, source.shortest(from, exit));
             const Scarf scarf{&source, from, shape.ramp, length + source.shortest(from, exit), over, shape.steepness,
-                link.slide > 0.};
+                link.slide > 0., fade_lag, rule.reserve};
             if (over.empty() || scarf.length < length)
                 return std::nullopt;
             follow_scarf(points, scarf, loop, t, link.at - span / 2.);
@@ -1645,7 +1696,11 @@ std::optional<Built> build(
         const bool crosses{link.kind == LinkKind::Crossing ||
             (link.kind == LinkKind::Joint && !halves && !(shape.overlap > 0.))};
         const bool walks_external{walked == (early ? link.to : link.from)};
-        const double bend{tightest_bend(way, rings[walked], shape.link, shape.steepness)};
+        // The joint flow rule acts on a link beside a laid bead, not where two links cross.
+        const bool beside_bead{link.kind == LinkKind::Plain ||
+            (halves && link.kind == LinkKind::Joint && !hole_crossed)};
+        const double place_lag{beside_bead ? rule.place_lag : 0.};
+        const double bend{tightest_bend(way, rings[walked], shape.link, shape.steepness, place_lag)};
 
         // STEP-46: where the link leaves a loop, or comes onto one, of which its half passes a stretch twice.
         const std::optional<Doubled> &leaves{doubled[half_of(on)][link.from]};
@@ -1662,7 +1717,8 @@ std::optional<Built> build(
             const Station &step{way.stations[i]};
             const Station &previous{way.stations[i == 0 ? 0 : i - 1]};
             const double u{step.middle / shape.link};
-            const double weight{sigmoid(u, shape.steepness)};
+            const double weight{
+                sigmoid(behind(u, lag_share(place_lag, step.spacing, shape.link)), shape.steepness)};
             const auto [start, end, from_arc, to_arc]{sides(way, step)};
             // The full flow goes from the bead of one loop to that of the other.
             const double middle{(u_before + u) / 2.};
@@ -1703,9 +1759,26 @@ std::optional<Built> build(
             } else if (leaves_external) {
                 // The external is printed in full where the link leaves it: the bead grows on its way in.
                 section = of_target * target.attributes(on_target(step)).mm3_per_mm;
+                // What the late fade over the ramp has still to lay. Behind a step off which has slid the path
+                // goes on over the finished external, and it is left out.
+                if (fade_lag > 0. && !(link.slide > 0.)) {
+                    const double way_on{source.shortest(on_source(previous), on_source(step))};
+                    const double x{faded + std::abs(source.shortest(exit, on_source(previous) + way_on / 2.))};
+                    section += std::clamp(1. - (x - fade_lag) / shape.ramp, 0., 1.) / 2. *
+                        source.attributes(on_source(step)).mm3_per_mm / height;
+                }
             }
             if (leaves || arrives)
                 section = std::max(section, MinFlowFraction * target.attributes(on_target(step)).mm3_per_mm);
+            if (beside_bead) {
+                // Where the height follows from the section and the written width (STEP-38), the extra plastic
+                // goes into the width: the bead gets wider, not higher.
+                if (across) {
+                    const double laid{section * height};
+                    *across += rule.reserve * laid / height_of_bead(laid, *across);
+                }
+                section *= 1. + rule.reserve;
+            }
             const Keep keep{rings[walked].at_sharp_vertex(step.walk) ? Keep::Corner :
                 i == 0 || i + 1 == way.stations.size() ? Keep::LinkEnd : Keep::No};
             points.add({start + (end - start) * weight, link.at + (u - 0.5) * span, section * height, bead.z,

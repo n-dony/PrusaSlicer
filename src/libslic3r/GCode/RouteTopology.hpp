@@ -36,6 +36,8 @@ struct Plan
 struct Shape
 {
     double link, overlap, ramp, taper, steepness; // mm, mm, mm, 0..1, -
+    // false: build() leaves out the flow rule at joints (RouteDefaults), as the prototypes do. Only tests set it.
+    bool joint_flow{true};
 };
 
 // Thin walls (D28): where the external of the hole joins the route (not read by half_height(), which joins it

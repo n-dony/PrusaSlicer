@@ -414,7 +414,13 @@ TEST_CASE("Routes G-code: percentages, small perimeters, volumetric limits and a
                     INFO(type << ": " << normal.highest() << " mm/s without a route");
                     REQUIRE(normal.speeds.size() == 1);
                     CHECK(routed.at(type).highest() == normal.highest());
-                    CHECK(routed.at(type).share(routed.at(type).speeds, int(normal.highest())) > 0.6);
+                    // Where a volumetric limit sets the speed, an element with the reserve of the flow rule at joints
+                    // (RouteDefaults) is that much slower.
+                    const int capped{int(std::lround(normal.highest() / (1. + JointReserve)))};
+                    double share{routed.at(type).share(routed.at(type).speeds, int(normal.highest()))};
+                    if (capped != int(normal.highest()))
+                        share += routed.at(type).share(routed.at(type).speeds, capped);
+                    CHECK(share > 0.6);
                 }
             }
 }
@@ -2488,7 +2494,8 @@ TEST_CASE("Routes G-code: Half height on a square thin wall prints the hole's li
         }
         CHECK(laid == Approx(volume).epsilon(0.015));
         CHECK(wrong == 0);
-        CHECK(written_widest <= widest + 0.002);
+        // The flow rule at joints (RouteDefaults) gives the joint moves more plastic, which shows as width.
+        CHECK(written_widest <= widest + JointReserve * (widest - 0.2 * (1. - 0.25 * PI)) + 0.002);
         const std::vector<double> laid_on_hole{plastic_of_square_hole(of_route, centre, hole, internal,
             route->members[0]->paths.front().mm3_per_mm(), route->members[1]->paths.front().mm3_per_mm())};
         const auto [least, most]{std::minmax_element(laid_on_hole.begin(), laid_on_hole.end())};
@@ -2518,6 +2525,8 @@ TEST_CASE("Routes G-code: the ramp and the fade of Half height are written in sh
         const Route *route{route_of(sliced->print, planned.planner, 1)};
         REQUIRE(route != nullptr);
         const double full{route->members.back()->paths.front().mm3_per_mm()};
+        // The flow rule at joints (RouteDefaults): the reserve on both, and the fade runs late by this much.
+        const double late{JointFadeLag * full / route->members.back()->paths.front().height()};
         // The fade starts one lap of the external after the ramp does.
         const double lap{unscaled(route->members.back()->length())};
         const double filament{PI * 0.25 * 1.75 * 1.75};
@@ -2548,11 +2557,11 @@ TEST_CASE("Routes G-code: the ramp and the fade of Half height are written in sh
                 // Each has the plastic of a straight ramp, or of its fade, at its middle.
                 double share;
                 if (move.z_to > move.z_from + 2e-4) {
-                    share = (1. + middle / ramp) / 2.;
+                    share = (1. + JointReserve) * (1. + middle / ramp) / 2.;
                     climbed += length;
                     ++climbing;
                 } else if (middle > lap && middle < lap + ramp) {
-                    share = (1. - (middle - lap) / ramp) / 2.;
+                    share = (1. + JointReserve) * std::min(1., 1. - (middle - lap - late) / ramp) / 2.;
                     faded += length;
                 } else
                     continue;
@@ -2719,7 +2728,7 @@ TEST_CASE("Routes G-code: each link of the hole's join is as wide and high as th
                     // The one link of half_height blends the plastic of the two walls: its width goes from that
                     // of one to that of the other, and its height follows from the two (STEP-38).
                     CHECK(move.width >= narrowest[0] - 0.002);
-                    CHECK(move.width <= widest[1] + 0.002);
+                    CHECK(move.width <= widest[1] + JointReserve * (widest[1] - 0.1 * (1. - 0.25 * PI)) + 0.002);
                     CHECK(move.height >= 0.1 - 1e-3);
                     CHECK(move.height <= 0.2 + 1e-3);
                     between_heights += move.height > 0.11 && move.height < 0.19;

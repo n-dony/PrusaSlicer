@@ -120,9 +120,9 @@ struct Wall3
 };
 
 Wall3 built_wall(std::vector<LoopLine> loops, const double offset_fraction, const double overlap, const double seam_arc,
-                 const std::optional<ThinWall> thin = std::nullopt)
+                 const std::optional<ThinWall> thin = std::nullopt, const bool joint_flow = true)
 {
-    Wall3 wall{std::move(loops), {}, {}, {LinkLength, overlap, 3., 0., 12.}, {}};
+    Wall3 wall{std::move(loops), {}, {}, {LinkLength, overlap, 3., 0., 12., joint_flow}, {}};
     for (const LoopLine &loop : wall.loops)
         wall.lengths.push_back(loop.arc.back());
     const PlanResult planned{
@@ -446,10 +446,13 @@ TEST_CASE("One crossing on a thin wall: the path holds its loops and its end ram
         for (std::size_t i = 0; i < internals + 2; ++i)
             loops.push_back(circle(10. - double(internals + 1 - i) * s, false));
         const ThinWall thin{HoleSeam::SameAsOuter};
-        const Wall3 wall{built_wall(loops, 0.5, 3.75, 0., thin)};
+        const Wall3 wall{built_wall(loops, 0.5, 3.75, 0., thin, false)};
 
         const double outer_internal{10. - s}, inner_internal{10. - double(internals) * s};
         check_ramps_fill(wall, round, inner_internal - s / 2., outer_internal + s / 2., 0.02, internals + 1);
+        // The flow rule moves the links off this layout: their plastic goes across before the nozzle does.
+        check_ramps_fill(built_wall(loops, 0.5, 3.75, 0., thin), round, inner_internal - s / 2.,
+            outer_internal + s / 2., 0.07, internals + 1);
         const std::vector<Sample> &samples{wall.built.samples};
         CHECK(samples.front().loop == internals);
         CHECK(samples.back().loop == 1);
@@ -550,7 +553,7 @@ TEST_CASE("One crossing: the end ramps fill what the links leave free", "[Routes
             std::vector<LoopLine> loops;
             for (std::size_t i = 0; i < count; ++i)
                 loops.push_back(circle(25. + (hole ? 1. : -1.) * double(count - 1 - i) * s, hole));
-            const Wall3 wall{built_wall(std::move(loops), 0.5, 3.75, 0.)};
+            const Wall3 wall{built_wall(loops, 0.5, 3.75, 0., std::nullopt, false)};
 
             const double inner{25. + (hole ? 1. : -1.) * double(count - 1) * s};
             const double beside{25. + (hole ? s : -s)};
@@ -558,6 +561,8 @@ TEST_CASE("One crossing: the end ramps fill what the links leave free", "[Routes
             // A ramp and the link beside it merge their short pieces at different points, and the flow is
             // constant along a piece: up to 0.015 mm between them.
             check_ramps_fill(wall, round, low, high, count == 3 ? 0.015 : 0.02, count);
+            // As on the thin wall.
+            check_ramps_fill(built_wall(loops, 0.5, 3.75, 0.), round, low, high, 0.07, count);
 
             // The path starts half a spacing from the loop beside the external, towards it, and ends
             // half a spacing inside the innermost one: the side its link leaves free.

@@ -128,7 +128,7 @@ LinkLengths link_lengths(
 // may miss that place by spacing x CornerAngle / 2, as on a hole no link ends everywhere. There the
 // external climbs from half to full height on a straight ramp of shape.ramp mm, its flow rising with it,
 // laps at full height and fades over its own ramp. The ramp and the fade are cut at the same places, in
-// segments of at most RampStep, so that the two add up to one bead.
+// segments of at most RampStep, so that the two add up to one bead (without the flow rule at joints, below).
 // A thin wall in Half height also goes onto the hole's external, loop 0, from the upper level, at the
 // height of the layer and without a ramp. A link of it is as high as the wall it is on: up to its middle as
 // the loop it leaves, after it as the loop it goes to, so half a bead on the internal and a full one on the
@@ -137,6 +137,12 @@ LinkLengths link_lengths(
 // the full one along the S-curve, its written width from that of the one wall to that of the other, with the
 // height which gives both (STEP-38), and the path ends on the external with its narrowed bead there, on the side
 // of the hole's face (STEP-37). Half height reads neither shape.overlap nor, at this joint, shape.taper.
+// The flow at joints (RouteDefaults), from links of JointRuleMinLink on: the path of a Plain link, of Half height's links
+// onto and off its externals (not of two which cross) and of the end bead at the end goes across later than its plastic,
+// which lies as said here. Those moves, the start bead, the ramp, its fade and where its lap passes over the low link
+// have JointReserve more plastic. The fade over the ramp ends JointFadeLag spacings late, and what it has not laid where
+// the link off the external starts is laid by the first of that link (not of a late one). So ramp and fade add up to more
+// than one bead. tightest_bend is that of the path as it goes.
 // `lengths`: those of link_lengths(), the ones the plan was made from; empty: those of the loops.
 // STEP-46, Half height: a step with a slide is that far from the step beside it which is nearer the external. A
 // loop between two steps with different slides is passed twice over the difference; the two passes share the

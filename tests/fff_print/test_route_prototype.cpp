@@ -125,8 +125,10 @@ Profile built_profile(const std::string &params)
     const bool halves{params.find("\"continuous_route\": \"half_height\"") != std::string::npos};
     // Variant b1 lays the internals whole, b3 in two parts.
     const bool whole{params.find("\"variant\": \"b1\"") != std::string::npos};
+    // The prototypes have no flow rule at joints.
     const Shape shape{link, halves ? 0. : link * number(params, "overlap") / 100.,
-        halves ? number(params, "ramp_length") : 3., number(params, "taper_fraction"), number(params, "steepness")};
+        halves ? number(params, "ramp_length") : 3., number(params, "taper_fraction"), number(params, "steepness"),
+        false};
 
     const bool crosses_once{params.find("\"continuous_route\": \"one_crossing\"") != std::string::npos};
     const auto plan_of{halves       ? (whole ? half_height : half_height_half_loops) :
