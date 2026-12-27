@@ -310,6 +310,20 @@ std::string warning_text(const std::string &object_name, const Report &report, c
     moved(report.moved_hole,
         _u8L("On %1% layer(s), first at height %2% mm, the change onto the second outer perimeter of a thin wall "
              "did not fit at its place and was moved, by up to %3% mm."));
+    // Rounded up, so that what it says is enough as the limit.
+    const auto beyond = [&lines](const Report::MovedSteps &steps, const std::string &text) {
+        if (steps.layers > 0)
+            lines += "\n" + Slic3r::format(text, steps.layers, steps.z,
+                                millimetres(std::ceil(steps.mm * 10. - 1e-6) / 10.));
+    };
+    beyond(report.beyond_seam,
+        _u8L("On %1% layer(s), first at height %2% mm, the seam would have to move by up to %3% mm, more than "
+             "'Continuous route: seam move limit' allows. These walls have no unbroken path."));
+    beyond(report.beyond_hidden,
+        _u8L("On %1% layer(s), first at height %2% mm, a change between inner perimeters would have to move by up to "
+             "%3% mm, more than 'Continuous route: hidden step limit' allows.") + " " +
+            (prints_half_heights(settings.route) ? _u8L("These lines are printed on their own.") :
+                                                   _u8L("These walls are printed as usual.")));
     if (report.painted_layers > 0)
         lines += "\n" + Slic3r::format(_u8L("On %1% layer(s), first at height %2% mm, the path cannot change "
                                             "perimeter at the painted seam, which stays where it was painted."),
