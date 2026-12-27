@@ -173,9 +173,14 @@ struct FakeSeams
 
 Settings offset_of_2mm() { return Settings{true, 2., false, isohAlternate}; }
 
+SettingsOfLayer on_every_layer(const Settings &settings)
+{
+    return [settings](std::size_t) { return settings; };
+}
+
 SeamTable plan(const Sliced &sliced, FakeSeams &seams)
 {
-    return plan_object(sliced.object(), offset_of_2mm(), seams.callbacks(), []() {});
+    return plan_object(sliced.object(), on_every_layer(offset_of_2mm()), seams.callbacks(), []() {});
 }
 
 Vec2d seam_at(const SeamTable &table, const ExtrusionLoop *loop)
@@ -211,7 +216,7 @@ std::size_t internal_count(const Layer &layer)
 Report report_of(const Sliced &sliced, const Settings &settings, const Callbacks &callbacks)
 {
     Report report;
-    plan_object(sliced.object(), settings, callbacks, []() {}, &report);
+    plan_object(sliced.object(), on_every_layer(settings), callbacks, []() {}, &report);
     return report;
 }
 
@@ -483,7 +488,7 @@ TEST_CASE("Seam offset: planning can be canceled", "[SeamOffset][Plan]")
     struct Canceled
     {};
     CHECK_THROWS_AS(
-        plan_object(sliced->object(), offset_of_2mm(), seams.callbacks(), []() { throw Canceled{}; }), Canceled
+        plan_object(sliced->object(), on_every_layer(offset_of_2mm()), seams.callbacks(), []() { throw Canceled{}; }), Canceled
     );
 }
 

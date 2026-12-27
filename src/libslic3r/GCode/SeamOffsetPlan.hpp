@@ -69,11 +69,16 @@ using Joined = std::function<bool(const ExtrusionLoop *)>;
 // was planned.
 using ReportWithout = std::function<Report(const Joined &)>;
 
-// The seams of every closed perimeter loop of the object which plan_level() places, external sub-layers included.
+// The settings of the layer at this position in PrintObject::layers(): a height range can set them. Called from
+// several threads.
+using SettingsOfLayer = std::function<Settings(std::size_t layer)>;
+
+// The seams of every closed perimeter loop of the object which plan_level() places, external sub-layers included,
+// on the layers with the offset on.
 // `report` and `report_without`, when given, are overwritten. They do not change the seams.
 SeamTable plan_object(
     const PrintObject &print_object,
-    const Settings &settings,
+    const SettingsOfLayer &settings_of,
     const Callbacks &callbacks,
     const std::function<void()> &throw_if_canceled,
     Report *report = nullptr,

@@ -720,3 +720,47 @@ TEST_CASE("Routes warnings: no room says what length is needed", "[Routes][Warni
     CHECK(has(on_thin, "There is no room"));
     CHECK(has(on_thin, "On a thin wall"));
 }
+
+TEST_CASE("Routes warnings: 'Same as outer' of a height range is named where Strict is not met",
+          "[Routes][Warnings][Gcode]")
+{
+    const std::string advice{"On a thin wall, 'Same as outer' for 'Internal seam offset: holes'"};
+    for (const bool ranged : {false, true}) {
+        CAPTURE(ranged);
+        const auto sliced{cylinders(with(steady, {{"perimeters", "2"}, {"continuous_route_protection", "strict"}}))};
+        if (ranged) {
+            ModelConfig &range{sliced->model.objects.front()->layer_config_ranges[{0.4, 1.6}]};
+            range.set_deserialize_strict("layer_height", "0.2");
+            range.set_deserialize_strict("internal_seam_offset_holes", "same");
+            sliced->print.apply(sliced->model, sliced->config);
+        }
+        const std::vector<std::string> warnings{export_warnings(sliced->print)};
+        REQUIRE(warnings.size() == 1);
+        INFO(warnings.front());
+        CHECK(has(warnings.front(), "'Strict' joint protection is not met"));
+        CHECK(has(warnings.front(), advice) == ranged);
+    }
+}
+
+TEST_CASE("Routes warnings: the holes setting of the layers at fault is the one named", "[Routes][Warnings]")
+{
+    // A height range can set it: the report has it for the layers of which an advice speaks.
+    Report report;
+    report.normal[Reason::NoRoom] = {3, 0.4};
+    report.routed_layers = 9;
+    report.strict_unmet_layers = 2;
+    report.no_room_thin = true;
+    report.no_room_holes = isohSame;
+    report.strict_holes = isohSame;
+    const std::string same{warning_text("part", report, {ContinuousRoute::HalfLoops, isohAlternate, false})};
+    INFO(same);
+    CHECK(has(same, "use Alternate or Opposite for 'Internal seam offset: holes'"));
+    CHECK(has(same, "On a thin wall, 'Same as outer' for"));
+
+    report.no_room_holes = isohAlternate;
+    report.strict_holes = isohAlternate;
+    const std::string other{warning_text("part", report, {ContinuousRoute::HalfLoops, isohSame, false})};
+    INFO(other);
+    CHECK_FALSE(has(other, "use Alternate or Opposite for"));
+    CHECK_FALSE(has(other, "On a thin wall, 'Same as outer' for"));
+}

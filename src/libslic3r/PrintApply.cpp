@@ -1777,9 +1777,13 @@ PrintBase::ApplyStatus PrintObject::update_range_configs()
     std::vector<RangeConfig> entries;
     if (const t_layer_config_ranges &ranges = this->model_object()->layer_config_ranges; ! ranges.empty())
         for (const LayerRanges::LayerRange &range : LayerRanges(ranges)) {
-            RangeConfig entry{range.layer_height_range, m_config};
-            if (range.config)
+            RangeConfig entry{range.layer_height_range, m_config, {}};
+            if (range.config) {
                 entry.config.apply_only(*range.config, height_range_object_keys(), true);
+                for (const std::string &key : height_range_object_keys())
+                    if (range.config->has(key))
+                        entry.set_keys.push_back(key);
+            }
             entries.push_back(std::move(entry));
         }
 
@@ -1803,6 +1807,13 @@ PrintBase::ApplyStatus PrintObject::update_range_configs()
     for (size_t i = 0; i < entries.size(); ++ i) {
         PrintObjectConfig       &old_config = m_range_configs[i].config;
         const PrintObjectConfig &new_config = entries[i].config;
+        // Which settings a range sets itself changes no G-code where the values stay, but the warnings of the
+        // export ask for it.
+        if (entries[i].set_keys != m_range_configs[i].set_keys) {
+            status = std::max(status, m_print->invalidate_step(psGCodeExport) ?
+                PrintBase::APPLY_STATUS_INVALIDATED : PrintBase::APPLY_STATUS_CHANGED);
+            m_range_configs[i].set_keys = entries[i].set_keys;
+        }
         const t_config_option_keys diff = old_config.diff(new_config);
         if (diff.empty())
             continue;
@@ -1819,13 +1830,26 @@ PrintBase::ApplyStatus PrintObject::update_range_configs()
     return status;
 }
 
-const PrintObjectConfig& PrintObject::config_at(const double object_z) const
+const PrintObject::RangeConfig* PrintObject::range_at(const double object_z) const
 {
     if (object_z >= 0.)
         for (const RangeConfig &range : m_range_configs)
             if (object_z < range.z_range.second)
-                return range.config;
-    return m_config;
+                return &range;
+    return nullptr;
+}
+
+const PrintObjectConfig& PrintObject::config_at(const double object_z) const
+{
+    const RangeConfig *range{this->range_at(object_z)};
+    return range == nullptr ? m_config : range->config;
+}
+
+const std::vector<std::string>& PrintObject::range_keys_at(const double object_z) const
+{
+    static const std::vector<std::string> none;
+    const RangeConfig *range{this->range_at(object_z)};
+    return range == nullptr ? none : range->set_keys;
 }
 
 } // namespace Slic3r

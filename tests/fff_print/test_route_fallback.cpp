@@ -741,3 +741,50 @@ TEST_CASE("Routes fallback: refused walls are left to today's code", "[Routes][F
         CHECK(routed_layers(*fuzzy, planned.planner).empty());
     }
 }
+
+TEST_CASE("Routes fallback: the internal seam offset of a height range decides the routes of its layers",
+          "[Routes][Fallback]")
+{
+    for (const bool on_in_range : {true, false}) {
+        CAPTURE(on_in_range);
+        // Switched on by a height range alone, or set by the print and switched off by the range.
+        Sliced sliced;
+        sliced.config = config_with({{"internal_seam_offset", on_in_range ? "0" : "50%"}});
+        Test::init_print({make_cylinder(10., 6.)}, sliced.print, sliced.model, sliced.config);
+        ModelConfig &range{sliced.model.objects.front()->layer_config_ranges[{2., 4.}]};
+        range.set_deserialize_strict("layer_height", "0.2");
+        range.set_deserialize_strict("internal_seam_offset", on_in_range ? "50%" : "0");
+        sliced.print.apply(sliced.model, sliced.config);
+        sliced.print.process();
+
+        const Planned planned{sliced.print};
+        const std::set<std::size_t> routed{routed_layers(sliced, planned.planner)};
+        std::size_t inside{0};
+        for (std::size_t i = 1; i < object_of(sliced).layers().size(); ++i) {
+            const Layer &layer{*object_of(sliced).layers()[i]};
+            const bool in_range{layer.slice_z > 2. && layer.slice_z < 4.};
+            inside += in_range;
+            INFO(layer.slice_z);
+            CHECK(routed.count(i) == (in_range == on_in_range ? 1 : 0));
+        }
+        CHECK(layers_with(sliced, planned.planner, Reason::NoOffset) ==
+              (on_in_range ? object_of(sliced).layers().size() - 1 - inside : inside));
+    }
+}
+
+TEST_CASE("Routes fallback: an internal seam offset below 0 in a height range stops slicing", "[Routes][Fallback]")
+{
+    for (const std::string value : {"-1", "0", "10%"}) {
+        INFO(value);
+        Sliced sliced;
+        sliced.config = config_with({});
+        Test::init_print({make_cylinder(10., 4.)}, sliced.print, sliced.model, sliced.config);
+        ModelConfig &range{sliced.model.objects.front()->layer_config_ranges[{1., 3.}]};
+        range.set_deserialize_strict("layer_height", "0.2");
+        range.set_deserialize_strict("internal_seam_offset", value);
+        sliced.print.apply(sliced.model, sliced.config);
+        const std::string error{sliced.print.validate()};
+        INFO(error);
+        CHECK(Test::contains(error, "Internal seam offset") == (value == "-1"));
+    }
+}

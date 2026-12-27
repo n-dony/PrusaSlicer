@@ -68,6 +68,11 @@ const PrintObjectConfig& Layer::object_config() const
     return this->object()->config_at(this->object_config_z());
 }
 
+const std::vector<std::string>& Layer::range_keys() const
+{
+    return this->object()->range_keys_at(this->object_config_z());
+}
+
 double SupportLayer::object_config_z() const
 {
     return this->print_z - 0.5 * this->height - this->object()->slicing_parameters().object_print_z_min;

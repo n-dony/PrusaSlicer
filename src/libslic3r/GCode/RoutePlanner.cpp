@@ -47,6 +47,7 @@ struct RouteNotes
 {
     bool lined_up{}, strict_unmet{}, hole_join{}, outer_only{}, overhang{};
     Beyond beyond{}; // of the lines left out of it for their limit
+    InternalSeamOffsetHoles holes{isohAlternate}; // of its layer
 };
 
 // What one layer adds to the report of its object, of the islands which take one route.
@@ -59,6 +60,7 @@ struct Findings
     bool hole_join{};    // a route of Half height joins the hole at the seam, another place being asked for
     TooClose too_close; // what stands too close for the lowered nozzle of a route
     std::optional<NoRoomWall> no_room; // as in Report
+    std::optional<InternalSeamOffsetHoles> no_room_holes, strict_holes; // as in Report
     bool no_room_thin{};
     bool no_room_ramp{};
     // Of both Half heights: whether any inner perimeter is in no path (STEP-41).
@@ -205,12 +207,21 @@ std::optional<double> length_with_room(
     return std::nullopt;
 }
 
+// The advice speaks of 'Same as outer' alone: once noted it stays.
+void note_holes(std::optional<InternalSeamOffsetHoles> &noted, const std::optional<InternalSeamOffsetHoles> holes)
+{
+    if (holes && noted != isohSame)
+        noted = holes;
+}
+
 // What the warning says of a wall whose plan has no room.
 void add_no_room(
     Request request, const ContinuousRoute menu, const Seams::Offset::Settings &offset, Findings &result
 )
 {
     result.no_room_thin = result.no_room_thin || request.thin.has_value();
+    if (request.thin)
+        note_holes(result.no_room_holes, offset.holes);
     // The lengths are searched for one wall of the layer: with many small ones each would cost as much.
     if (result.no_room)
         return;
@@ -1101,7 +1112,7 @@ void leave_out_scarfs(
         return before;
     };
     // With the Nearest seam a line in no path starts where the nozzle comes from: any place of it can have the scarf.
-    const PrintObjectConfig &object_config{layer.object()->config()};
+    const PrintObjectConfig &object_config{layer.object_config()};
     const bool anywhere{object_config.seam_position.value == spNearest &&
         !Seams::Offset::Settings::from_config(object_config).enabled};
 
@@ -1172,6 +1183,8 @@ void count_routes(const std::vector<bool> &given_up, LayerResult &result)
         findings.routed = true;
         findings.lined_up = findings.lined_up || notes.lined_up;
         findings.strict_unmet = findings.strict_unmet || notes.strict_unmet;
+        if (notes.strict_unmet)
+            note_holes(findings.strict_holes, notes.holes);
         findings.hole_join = findings.hole_join || notes.hole_join;
         findings.overhang = findings.overhang || notes.overhang;
         if (notes.outer_only)
@@ -1360,7 +1373,7 @@ Outcome plan_wall(
         return Outcome::Refused;
     }
 
-    const PrintObjectConfig &config{layer.object()->config()};
+    const PrintObjectConfig &config{layer.object_config()};
     const ContinuousRoute menu{choice.route};
     const bool halves{prints_half_heights(menu)};
     if (halves)
@@ -1436,6 +1449,8 @@ Outcome plan_wall(
         findings.reasons.insert(no_room ? Reason::NoRoom : Reason::Corner); // D18
         if (no_room) {
             findings.no_room_thin = findings.no_room_thin || wall.two_externals;
+            if (wall.two_externals)
+                note_holes(findings.no_room_holes, offset.holes);
             findings.no_room_ramp = findings.no_room_ramp || (halves && shape.ramp > MinRampLength);
         }
         return outcome;
@@ -1467,6 +1482,7 @@ Outcome plan_wall(
         // In both Half heights the lower halves of the inner lines are there before the outer line.
         !halves && outer_line_hangs_over(wall, layer, region),
         moves.beyond,
+        offset.holes,
     });
     return Outcome::Routed;
 }
@@ -1730,6 +1746,8 @@ void add_layer(Report &report, const Findings &found, const Layer &layer, const 
     // The lengths of the warning are those of the first layer without room.
     if (found.reasons.count(Reason::NoRoom) > 0 && report.normal.count(Reason::NoRoom) == 0)
         report.no_room = found.no_room;
+    note_holes(report.no_room_holes, found.no_room_holes);
+    note_holes(report.strict_holes, found.strict_holes);
     report.no_room_thin = report.no_room_thin || found.no_room_thin;
     report.no_room_ramp = report.no_room_ramp || found.no_room_ramp;
     if (found.too_close.materials != 0) {

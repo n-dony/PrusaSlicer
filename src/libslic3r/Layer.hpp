@@ -240,6 +240,8 @@ public:
     unsigned int            external_resolution() const { return m_external_resolution; }
     // The object settings which hold for this layer, see PrintObject::config_at().
     const PrintObjectConfig& object_config() const;
+    // Those of them which a height range sets itself for this layer, see PrintObject::range_keys_at().
+    const std::vector<std::string>& range_keys() const;
     void                    make_perimeters();
     void                    make_fills(FillAdaptive::Octree     *adaptive_fill_octree,
                                        FillAdaptive::Octree     *support_fill_octree,

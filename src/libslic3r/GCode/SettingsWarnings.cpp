@@ -80,6 +80,13 @@ bool misses_an_external_pass(const Layer &layer)
     });
 }
 
+// Whether one of these settings is a number or choice of the rotating seam.
+bool sets_rotation(const std::vector<std::string> &keys)
+{
+    return std::any_of(keys.begin(), keys.end(),
+        [](const std::string &key) { return key.rfind("seam_rotation_", 0) == 0; });
+}
+
 // The layers of the object, from `first_index` on, on which `misses` holds, and the height of the lowest.
 template<class Misses> std::pair<size_t, double> count_layers(const PrintObject &object, const size_t first_index,
                                                              Misses &&misses)
@@ -133,6 +140,19 @@ std::vector<std::string> settings_warnings(const Print &print,
                                                      "be split: painting, interlocking, a virtual extruder, or walls of "
                                                      "several regions made together."),
                                                 layers, Slic3r::format("%1$.2f", first)));
+    // Numbers of the rotating seam set on an object or a height range. Those of the print settings are not
+    // asked for: every print has values there.
+    for (const PrintObject *object : print.objects()) {
+        if (object->config().seam_position.value == spRotating)
+            continue;
+        const bool on_object{sets_rotation(object->model_object()->config.keys())};
+        const auto asks = [on_object](const Layer &layer) { return on_object || sets_rotation(layer.range_keys()); };
+        if (const auto [layers, first]{count_layers(*object, 0, asks)}; layers > 0)
+            add(result, *object, Slic3r::format(_u8L("Seam rotation: the numbers set for the object or a height range "
+                                                     "have no effect on %1% layer(s), first at height %2% mm, as "
+                                                     "'Seam position' is not 'Rotating'."),
+                                                layers, Slic3r::format("%1$.2f", first)));
+    }
     return result;
 }
 

@@ -125,6 +125,10 @@ struct Report
     std::optional<NoRoomWall> no_room;
     bool no_room_thin{};
     bool no_room_ramp{};
+    // 'Internal seam offset: holes' on the layers of which an advice speaks, as a height range can set it: those
+    // with a thin wall without room, and those on which Strict is not met. 'Same as outer' if one of them has
+    // it; nothing: no such layer.
+    std::optional<InternalSeamOffsetHoles> no_room_holes, strict_holes;
     // STEP-50: layers with a wall of which a modifier or a part with another continuous route covers only the
     // smaller part, and the first z of them.
     std::size_t covered_layers{};

@@ -371,6 +371,9 @@ public:
     // height range there overrides (height_range_object_keys()). Below the object, where the raft is, the
     // object's own. A height on a border belongs to the range above, as for the region settings.
     const PrintObjectConfig&    config_at(double object_z) const;
+    // The settings of height_range_object_keys() which the height range at that height sets itself; none where
+    // there is no range.
+    const std::vector<std::string>& range_keys_at(double object_z) const;
     // Whether the object settings of some height of the object fulfil `condition`. For what must be known of
     // the whole object before it has layers.
     template<class Condition> bool any_config(Condition &&condition) const {
@@ -476,7 +479,11 @@ private:
     struct RangeConfig {
         t_layer_height_range z_range;
         PrintObjectConfig    config;
+        // The settings which the range sets itself, of those of height_range_object_keys().
+        std::vector<std::string> set_keys;
     };
+    // The entry which holds that height; null where the object's own settings hold.
+    const RangeConfig*      range_at(double object_z) const;
     // From 0 upwards without gaps, as the region settings are cut. Empty if the object has no height range.
     std::vector<RangeConfig>                m_range_configs;
     // Translation in Z + Rotation + Scaling / Mirroring.

@@ -64,18 +64,12 @@ void set_range(Sliced &sliced, const double from, const double to, const Items &
         range.set_deserialize_strict(key, value);
 }
 
-// The object settings which the fork added. Each must be on the list of the settings of a height range, or still
-// waiting for the step which makes every reader of it ask the layer.
+// The object settings which the fork added. A height range offers each of them.
 const std::vector<std::string> fork_object_keys{
     "staggered_inner_seams_mode", "internal_seam_offset", "internal_seam_offset_holes",
     "seam_rotation_define_by", "seam_rotation_count", "seam_rotation_step", "seam_rotation_start",
     "seam_rotation_order", "seam_rotation_drift", "seam_rotation_hole_offset", "seam_rotation_sublayers",
     "two_pass_bridge_scope", "external_perimeter_sublayers", "combined_layers_cooling"};
-
-const std::set<std::string> pending_keys{
-    "staggered_inner_seams_mode", "internal_seam_offset", "internal_seam_offset_holes",
-    "seam_rotation_define_by", "seam_rotation_count", "seam_rotation_step", "seam_rotation_start",
-    "seam_rotation_order", "seam_rotation_drift", "seam_rotation_hole_offset", "seam_rotation_sublayers"};
 
 bool contains(const std::vector<std::string> &keys, const std::string &key)
 {
@@ -92,11 +86,12 @@ TEST_CASE("Range settings: every listed key is an object setting and no fork set
     for (const std::string &key : listed) {
         INFO(key);
         CHECK(object_config.has(key));
-        CHECK(pending_keys.count(key) == 0);
+        // The menus of an object and a height range sort their settings by this.
+        CHECK_FALSE(print_config_def.get(key)->category.empty());
     }
     for (const std::string &key : fork_object_keys) {
         INFO(key);
-        CHECK((contains(listed, key) || pending_keys.count(key) == 1));
+        CHECK(contains(listed, key));
     }
 }
 
@@ -917,4 +912,253 @@ TEST_CASE("Range settings: an external perimeter printed in fewer passes than as
              {"bottom_solid_layers", "0"}}));
         CHECK(export_warnings(sliced->print).empty());
     }
+}
+
+namespace {
+
+// A cylinder of 10 mm radius, 40 layers. Relative E and no cooling: a layer then depends on its own lines only.
+const Items seam_print{{"layer_height", "0.2"}, {"first_layer_height", "0.2"}, {"perimeters", "3"},
+    {"fill_density", "0"}, {"top_solid_layers", "0"}, {"skirts", "0"}, {"cooling", "0"},
+    {"use_relative_e_distances", "1"}};
+
+std::unique_ptr<Sliced> place_seamed(const Items &items)
+{
+    return place(make_cylinder(10., 8.), with(seam_print, items));
+}
+
+std::map<double, std::string> seamed_layers(const Items &items)
+{
+    auto sliced = place_seamed(items);
+    return layers_of(Test::gcode(sliced->print));
+}
+
+// The layers with a print height in (from, to] which are not those of `other`.
+size_t differing_layers(const std::map<double, std::string> &layers, const std::map<double, std::string> &other,
+                        const double from, const double to)
+{
+    size_t count{0};
+    for (const auto &[z, text] : layers)
+        if (z > from + 1e-3 && z < to + 1e-3) {
+            const auto found{other.find(z)};
+            count += found == other.end() || found->second != text;
+        }
+    return count;
+}
+
+// A print with `print` items and `range` items from 3 to 5 mm: inside the range the layers are those of a print
+// with the range's values everywhere, outside those of the print without the range. The layer at a border starts
+// where the layer below ended, which differs. `position` decides what can be compared: a seam chosen from the
+// nozzle position depends on all layers before.
+void check_seam_range(const std::string &position, const Items &print, const Items &range)
+{
+    const Items outside_items{with(print, {{"seam_position", position}})};
+    const Items inside_items{with(outside_items, range)};
+
+    auto sliced = place_seamed(outside_items);
+    set_range(*sliced, 3., 5., range);
+    sliced->apply();
+    const auto ranged{layers_of(Test::gcode(sliced->print))};
+    const auto outside{seamed_layers(outside_items)};
+    const auto inside{seamed_layers(inside_items)};
+
+    REQUIRE(differing_layers(inside, outside, 3.4, 5.) > 0);
+    check_same_layers(ranged, outside, 0.2, 3.);
+    CHECK(differing_layers(ranged, outside, 3.4, 5.) > 0);
+    // With 'Nearest' the seam is held from layer to layer where the offset is on, else it follows the nozzle:
+    // only the former does not depend on the layers below.
+    const bool held{position != "nearest" ||
+        std::any_of(range.begin(), range.end(), [](const auto &item) {
+            return item.first == "internal_seam_offset" && item.second != "0";
+        })};
+    if (held)
+        check_same_layers(ranged, inside, 3.4, 5.);
+    if (position != "nearest")
+        check_same_layers(ranged, outside, 5.4, 8.);
+}
+
+} // namespace
+
+TEST_CASE("Range settings: the internal seam offset in a height range only", "[RangeSettings][Seams]")
+{
+    const std::string position = GENERATE("aligned", "rear", "random", "rotating", "nearest");
+    CAPTURE(position);
+    check_seam_range(position, {{"internal_seam_offset", "0"}}, {{"internal_seam_offset", "20%"}});
+}
+
+TEST_CASE("Range settings: the internal seam offset off in a height range only", "[RangeSettings][Seams]")
+{
+    const std::string position = GENERATE("aligned", "rear", "random", "rotating", "nearest");
+    CAPTURE(position);
+    check_seam_range(position, {{"internal_seam_offset", "20%"}}, {{"internal_seam_offset", "0"}});
+}
+
+TEST_CASE("Range settings: the staggered inner seams mode of a height range", "[RangeSettings][Seams]")
+{
+    const std::string position = GENERATE("aligned", "rear", "nearest");
+    CAPTURE(position);
+    check_seam_range(position, {{"staggered_inner_seams", "1"}, {"staggered_inner_seams_mode", "depth"}},
+                     {{"staggered_inner_seams_mode", "half_loop"}});
+}
+
+TEST_CASE("Range settings: the rotating seam numbers of a height range", "[RangeSettings][Seams]")
+{
+    const std::string what = GENERATE("count", "start", "order", "degrees", "drift", "scarf");
+    CAPTURE(what);
+    Items print;
+    Items range;
+    if (what == "count")
+        range = {{"seam_rotation_count", "3"}};
+    else if (what == "start")
+        range = {{"seam_rotation_start", "45"}};
+    else if (what == "order")
+        range = {{"seam_rotation_order", "sequential"}};
+    else if (what == "degrees")
+        range = {{"seam_rotation_define_by", "degrees"}, {"seam_rotation_step", "50"}};
+    else if (what == "drift")
+        range = {{"seam_rotation_drift", "7"}};
+    else {
+        // A scarf longer than half the smallest seam gap is left out: with 2 positions there is room, with 12
+        // there is none.
+        print = {{"scarf_seam_placement", "everywhere"}, {"scarf_seam_only_on_smooth", "0"},
+                 {"scarf_seam_length", "5"}, {"seam_rotation_count", "2"}};
+        range = {{"seam_rotation_count", "12"}};
+    }
+    check_seam_range("rotating", print, range);
+}
+
+TEST_CASE("Range settings: the holes choice of the internal seam offset in a height range", "[RangeSettings][Seams]")
+{
+    const std::string position = GENERATE("aligned", "rotating");
+    CAPTURE(position);
+    // A tube with a thin wall: the holes choice places the seam of the hole's external perimeter.
+    const auto tube = [](const Items &items) {
+        auto sliced = std::make_unique<Sliced>();
+        sliced->config = DynamicPrintConfig::full_print_config();
+        for (const auto &[key, value] : items)
+            sliced->config.set_deserialize_strict(key, value);
+        TriangleMesh mesh{make_cylinder(10., 8.)};
+        indexed_triangle_set hole{make_cylinder(8.3, 8.).its};
+        for (stl_triangle_vertex_indices &face : hole.indices)
+            std::swap(face[0], face[1]);
+        its_merge(mesh.its, hole);
+        Test::init_print(std::vector<TriangleMesh>{mesh}, sliced->print, sliced->model, sliced->config);
+        return sliced;
+    };
+    const Items outside_items{with(seam_print, {{"seam_position", position}, {"internal_seam_offset", "20%"},
+                                                {"internal_seam_offset_holes", "alternate"}})};
+    const Items inside_items{with(outside_items, {{"internal_seam_offset_holes", "opposite"}})};
+    auto ranged = tube(outside_items);
+    set_range(*ranged, 3., 5., {{"internal_seam_offset_holes", "opposite"}});
+    ranged->apply();
+    const auto layers{layers_of(Test::gcode(ranged->print))};
+    const auto outside{layers_of(Test::gcode(tube(outside_items)->print))};
+    const auto inside{layers_of(Test::gcode(tube(inside_items)->print))};
+    REQUIRE(differing_layers(inside, outside, 3.4, 5.) > 0);
+    check_same_layers(layers, outside, 0.2, 3.);
+    check_same_layers(layers, inside, 3.4, 5.);
+    check_same_layers(layers, outside, 5.4, 8.);
+}
+
+TEST_CASE("Range settings: external sub-passes of the rotating seam in a height range", "[RangeSettings][Seams]")
+{
+    // One seam position per loop or per combine group of the sub-layers, in the range only.
+    const Items items{{"seam_position", "rotating"}, {"external_perimeter_sublayers", "2"},
+                      {"seam_rotation_sublayers", "group"}};
+    auto sliced = place_seamed(items);
+    set_range(*sliced, 3., 5., {{"seam_rotation_sublayers", "loop"}});
+    sliced->apply();
+    const auto ranged{layers_of(Test::gcode(sliced->print))};
+    const auto group{seamed_layers(items)};
+    const auto loop{seamed_layers(with(items, {{"seam_rotation_sublayers", "loop"}}))};
+    REQUIRE(differing_layers(loop, group, 3.4, 5.) > 0);
+    check_same_layers(ranged, group, 0.2, 3.);
+    CHECK(differing_layers(ranged, group, 3.4, 5.) > 0);
+}
+
+TEST_CASE("Range settings: a height range with the inherited seam values changes no G-code",
+          "[RangeSettings][Seams]")
+{
+    const std::string position = GENERATE("aligned", "rotating", "nearest");
+    CAPTURE(position);
+    const Items seams{{"internal_seam_offset", "20%"}, {"internal_seam_offset_holes", "same"},
+        {"staggered_inner_seams_mode", "half_loop"}, {"seam_rotation_count", "5"}, {"seam_rotation_drift", "3"},
+        {"seam_rotation_define_by", "count"}, {"seam_rotation_step", "50"}, {"seam_rotation_start", "10"},
+        {"seam_rotation_order", "sequential"}, {"seam_rotation_hole_offset", "same"},
+        {"seam_rotation_sublayers", "loop"}};
+    const Items print{with(seams, {{"seam_position", position}, {"staggered_inner_seams", "1"}})};
+    auto plain = place_seamed(print);
+    auto ranged = place_seamed(print);
+    set_range(*ranged, 3., 5., seams);
+    ranged->apply();
+    CHECK(moves_of(Test::gcode(plain->print)) == moves_of(Test::gcode(ranged->print)));
+}
+
+TEST_CASE("Range settings: a changed seam value of a height range exports again", "[RangeSettings][Seams]")
+{
+    auto sliced = place_seamed({{"seam_position", "rotating"}});
+    set_range(*sliced, 3., 5., {});
+    sliced->apply();
+    const auto exports_again = [&sliced]() {
+        CHECK(sliced->apply() == PrintBase::APPLY_STATUS_INVALIDATED);
+        CHECK_FALSE(sliced->print.is_step_done(psGCodeExport));
+        CHECK(sliced->print_object().is_step_done(posSlice));
+        CHECK(sliced->print_object().is_step_done(posPerimeters));
+        CHECK(sliced->print_object().is_step_done(posInfill));
+        Test::gcode(sliced->print);
+    };
+    Test::gcode(sliced->print);
+    ModelConfig &range{sliced->object().layer_config_ranges[{3., 5.}]};
+
+    for (const auto &[key, value] : Items{{"internal_seam_offset", "20%"}, {"internal_seam_offset_holes", "same"},
+             {"staggered_inner_seams_mode", "half_loop"}, {"seam_rotation_count", "7"}}) {
+        CAPTURE(key);
+        range.set_deserialize_strict(key, value);
+        exports_again();
+        CHECK(sliced->apply() == PrintBase::APPLY_STATUS_UNCHANGED);
+        range.erase(key);
+        exports_again();
+    }
+    // A value equal to the inherited one changes no G-code, but the warnings ask what a range sets.
+    range.set_deserialize_strict("seam_rotation_count", "4");
+    exports_again();
+}
+
+TEST_CASE("Range settings: an internal seam offset of 100% or more of a height range is refused",
+          "[RangeSettings][Seams]")
+{
+    for (const std::string value : {"99%", "100%", "150%"}) {
+        CAPTURE(value);
+        auto sliced = place_seamed({});
+        set_range(*sliced, 3., 5., {{"internal_seam_offset", value}});
+        sliced->apply();
+        const std::string error{sliced->print.validate()};
+        INFO(error);
+        CHECK(Test::contains(error, "Internal seam offset") == (value != "99%"));
+    }
+}
+
+TEST_CASE("Range settings: rotating seam numbers without the Rotating seam are warned about",
+          "[RangeSettings][Seams]")
+{
+    const std::string where = GENERATE("range", "object", "print", "rotating");
+    CAPTURE(where);
+    auto sliced = place_seamed({{"seam_position", where == "rotating" ? "rotating" : "aligned"},
+                                {"seam_rotation_count", where == "print" ? "7" : "4"}});
+    set_range(*sliced, 3., 5., {});
+    if (where == "range" || where == "rotating")
+        sliced->object().layer_config_ranges[{3., 5.}].set_deserialize_strict("seam_rotation_count", "7");
+    if (where == "object")
+        sliced->object().config.set_deserialize_strict("seam_rotation_drift", "5");
+    sliced->apply();
+    const std::vector<std::string> warnings{export_warnings(sliced->print)};
+    if (where == "print" || where == "rotating") {
+        CHECK(warnings.empty());
+        return;
+    }
+    REQUIRE(warnings.size() == 1);
+    INFO(warnings.front());
+    CHECK(Test::contains(warnings.front(), sliced->object().name + "\n"));
+    CHECK(Test::contains(warnings.front(), "Rotating"));
+    CHECK(Test::contains(warnings.front(), where == "range" ? "on 10 layer(s), first at height 3.20 mm" :
+                                                              "on 40 layer(s), first at height 0.20 mm"));
 }

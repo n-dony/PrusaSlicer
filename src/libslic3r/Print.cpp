@@ -532,8 +532,9 @@ std::string Print::validate(std::vector<std::string>* warnings) const
 
     // Per object: validate() of PrintConfig only sees the command line, not values from the GUI or set on an object.
     for (const PrintObject *object : m_objects)
-        if (const ConfigOptionFloatOrPercent &offset = object->config().internal_seam_offset;
-            offset.percent && offset.value >= 100)
+        if (object->any_config([](const PrintObjectConfig &config) {
+                return config.internal_seam_offset.percent && config.internal_seam_offset.value >= 100;
+            }))
             return _u8L("Invalid value for Internal seam offset: a percentage must be below 100%.");
     for (const PrintObject *object : m_objects)
         if (std::string error{GCode::Routes::route_error(*this, *object)}; !error.empty())

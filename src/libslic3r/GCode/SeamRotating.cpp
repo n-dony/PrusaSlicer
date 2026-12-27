@@ -260,8 +260,17 @@ bool has_external_sub_passes(const PrintObject &print_object) {
     return false;
 }
 
+std::vector<Params> params_of_layers(const PrintObject &print_object) {
+    std::vector<Params> result;
+    result.reserve(print_object.layers().size());
+    for (const Layer *layer : print_object.layers()) {
+        result.push_back(Params::from_config(layer->object_config()));
+    }
+    return result;
+}
+
 std::vector<std::vector<std::optional<std::size_t>>> layer_pass_seam_indices(
-    const PrintObject &print_object, const Params &params
+    const PrintObject &print_object, const std::vector<Params> &params
 ) {
     const auto &layers = print_object.layers();
     std::vector<std::vector<std::optional<std::size_t>>> result;
@@ -271,7 +280,7 @@ std::vector<std::vector<std::optional<std::size_t>>> layer_pass_seam_indices(
         const Layer *layer{layers[i]};
         const std::size_t k{std::max<std::size_t>(1, layer->external_resolution())};
         std::vector<std::optional<std::size_t>> passes(k);
-        if (params.sublayers == srsLoop) {
+        if (params[i].sublayers == srsLoop) {
             // Lower passes first, main pass last; every present virtual pass advances the index.
             for (std::size_t j{0}; j + 1 < k; ++j) {
                 if (sub_pass_present(layer, j)) {
@@ -292,7 +301,7 @@ std::vector<std::vector<std::optional<std::size_t>>> layer_pass_seam_indices(
     return result;
 }
 
-std::vector<std::size_t> layer_seam_indices(const PrintObject &print_object, const Params &params) {
+std::vector<std::size_t> layer_seam_indices(const PrintObject &print_object, const std::vector<Params> &params) {
     std::vector<std::size_t> result;
     for (const auto &passes : layer_pass_seam_indices(print_object, params)) {
         // The main pass is the last one.
@@ -342,7 +351,7 @@ static std::vector<SeamChoice> layer_seam_choices(
 std::vector<std::vector<SeamPerimeterChoice>> get_object_seams(
     std::vector<std::vector<Perimeters::BoundedPerimeter>> &&perimeters,
     const std::vector<std::size_t> &seam_index,
-    const Params &params,
+    const std::vector<Params> &params,
     const ObjectFrame &frame,
     const std::vector<std::vector<std::optional<std::size_t>>> *pass_seam_index,
     std::vector<std::vector<std::vector<SeamChoice>>> *pass_choices
@@ -354,8 +363,9 @@ std::vector<std::vector<SeamPerimeterChoice>> get_object_seams(
     for (std::size_t layer_index{0}; layer_index < perimeters.size(); ++layer_index) {
         std::vector<Perimeters::BoundedPerimeter> &layer{perimeters[layer_index]};
         const std::size_t k{layer_index < seam_index.size() ? seam_index[layer_index] : layer_index};
-        const double theta{to_bed_angle_rad(rotation_angle_deg(k, params), frame)};
-        std::vector<SeamChoice> choices{layer_seam_choices(layer, theta, params)};
+        const Params &of_layer{params.at(layer_index)};
+        const double theta{to_bed_angle_rad(rotation_angle_deg(k, of_layer), frame)};
+        std::vector<SeamChoice> choices{layer_seam_choices(layer, theta, of_layer)};
 
         if (pass_choices != nullptr && pass_seam_index != nullptr) {
             pass_choices->emplace_back();
@@ -366,8 +376,8 @@ std::vector<std::vector<SeamPerimeterChoice>> get_object_seams(
                     } else if (*pass_k == k) {
                         pass_choices->back().push_back(choices);
                     } else {
-                        const double pass_theta{to_bed_angle_rad(rotation_angle_deg(*pass_k, params), frame)};
-                        pass_choices->back().push_back(layer_seam_choices(layer, pass_theta, params));
+                        const double pass_theta{to_bed_angle_rad(rotation_angle_deg(*pass_k, of_layer), frame)};
+                        pass_choices->back().push_back(layer_seam_choices(layer, pass_theta, of_layer));
                     }
                 }
             }

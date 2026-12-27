@@ -124,7 +124,7 @@ std::string loop_issue_text(const LoopIssue issue)
 }
 
 // Where Strict is met, by the route which did not meet it.
-std::string strict_advice(const WarningSettings &settings)
+std::string strict_advice(const Report &report, const WarningSettings &settings)
 {
     if (settings.route == ContinuousRoute::HalfHeight)
         return half_loops_advice(_u8L("Half height changes perimeter at the outer seam and cannot meet Strict; "
@@ -137,7 +137,7 @@ std::string strict_advice(const WarningSettings &settings)
         text = _u8L("One crossing meets Strict from 3 perimeters on.");
     else
         text = _u8L("'Half height + half loops' meets Strict from 3 perimeters on.");
-    if (settings.holes == isohSame)
+    if (report.strict_holes.value_or(settings.holes) == isohSame)
         text += " " + _u8L("On a thin wall, 'Same as outer' for 'Internal seam offset: holes' can put two joints "
                            "at one place.");
     return text;
@@ -198,7 +198,7 @@ std::string advice_text(const Reason reason, const Report &report, const Warning
         // Only a thin wall is what this setting can make impossible.
         if (!report.no_room_thin)
             return text;
-        if (settings.holes == isohSame)
+        if (report.no_room_holes.value_or(settings.holes) == isohSame)
             text += " " + _u8L("On a thin wall, 'Same as outer' needs room for both joints: use Alternate or "
                                "Opposite for 'Internal seam offset: holes'.");
         // With two internals or more a link between them is at the offset, and so can be the hole's joint.
@@ -378,7 +378,7 @@ std::string warning_text(const std::string &object_name, const Report &report, c
         lines += "\n" + Slic3r::format(_u8L("The route is kept although 'Strict' joint protection is not met on "
                                             "%1% layer(s)."),
                             report.strict_unmet_layers) +
-            " " + strict_advice(settings);
+            " " + strict_advice(report, settings);
     if (report.hole_join_layers > 0)
         lines += "\n" + Slic3r::format(_u8L("On %1% layer(s) the hole's join is at the outer seam, beside the other "
                                             "joins, not where 'Internal seam offset: holes', the Rotating seam's "

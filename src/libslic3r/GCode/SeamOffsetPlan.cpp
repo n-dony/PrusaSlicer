@@ -444,7 +444,7 @@ Report make_report(
 
 SeamTable plan_object(
     const PrintObject &print_object,
-    const Settings &settings,
+    const SettingsOfLayer &settings_of,
     const Callbacks &callbacks,
     const std::function<void()> &throw_if_canceled,
     Report *report,
@@ -461,6 +461,9 @@ SeamTable plan_object(
         [&](const tbb::blocked_range<std::size_t> &range) {
             for (std::size_t i{range.begin()}; i < range.end(); ++i) {
                 throw_if_canceled();
+                const Settings settings{settings_of(i)};
+                if (!settings.enabled)
+                    continue;
                 const Layer &layer{*print_object.layers()[i]};
                 const Level main{main_level(print_object, i, prefer_clockwise)};
                 for (const Bead &bead : main.beads)

@@ -63,21 +63,26 @@ ObjectFrame object_frame_yaw(const Transform3d &trafo);
 // Object-frame angle (degrees) to bed angle (radians).
 double to_bed_angle_rad(double object_angle_deg, const ObjectFrame &frame);
 
-// Seam layer index per object layer (group or loop counting, spec 1.5).
-std::vector<std::size_t> layer_seam_indices(const PrintObject &print_object, const Params &params);
+// The parameters of every object layer: a height range can set them.
+std::vector<Params> params_of_layers(const PrintObject &print_object);
+
+// Seam layer index per object layer (group or loop counting, spec 1.5). `params` has one entry per layer. The
+// count runs from the bottom of the object, whatever the parameters of the layers below are.
+std::vector<std::size_t> layer_seam_indices(const PrintObject &print_object, const std::vector<Params> &params);
 
 bool has_external_sub_passes(const PrintObject &print_object);
 
 // [layer][pass] seam index of every present virtual pass in print order (nullopt = pass absent).
 // Loop mode: lower passes first, the main pass (last) gets the layer's layer_seam_indices() value.
 std::vector<std::vector<std::optional<std::size_t>>> layer_pass_seam_indices(
-    const PrintObject &print_object, const Params &params
+    const PrintObject &print_object, const std::vector<Params> &params
 );
 
 std::vector<std::vector<SeamPerimeterChoice>> get_object_seams(
     std::vector<std::vector<Perimeters::BoundedPerimeter>> &&perimeters,
     const std::vector<std::size_t> &seam_index,
-    const Params &params,
+    // Of every layer, as params_of_layers() gives them.
+    const std::vector<Params> &params,
     const ObjectFrame &frame,
     // Optional: also fill pass_choices[layer][pass][perimeter] (same perimeter order as the result; absent
     // passes empty) for every pass listed in pass_seam_index.

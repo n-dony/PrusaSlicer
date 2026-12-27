@@ -100,7 +100,6 @@ private:
     // Internal seam offset: the seams of every planned loop of the object, and what makes its report.
     Offset::SeamTable plan_seams(
         const PrintObject &print_object,
-        const Offset::Settings &settings,
         const std::function<void(void)> &throw_if_canceled,
         Offset::ReportWithout &report_without
     ) const;
@@ -111,7 +110,7 @@ private:
     // seams_per_object[layer] (the perimeter geometry is identical for all passes).
     std::map<const PrintObject *, std::vector<std::vector<std::vector<SeamChoice>>>> rotating_pass_seams;
     ObjectLayerPerimeters perimeters_per_layer;
-    // Final seams of the objects with the internal seam offset on.
+    // Final seams of the layers with the internal seam offset on.
     Offset::SeamTable planned_seams;
     std::vector<std::pair<const PrintObject *, Offset::ReportWithout>> reports;
 };

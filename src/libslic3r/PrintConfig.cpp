@@ -7643,6 +7643,19 @@ const std::vector<std::string>& height_range_object_keys()
         "external_perimeter_sublayers",
         // GCodeGenerator, which hands it to the cooling buffer with each layer.
         "combined_layers_cooling",
+        // The seams, which ask the layer of each loop: Seams::Placer, Seams::Offset::plan_object(),
+        // Seams::Rotating, and the continuous routes.
+        "staggered_inner_seams_mode",
+        "internal_seam_offset",
+        "internal_seam_offset_holes",
+        "seam_rotation_define_by",
+        "seam_rotation_count",
+        "seam_rotation_step",
+        "seam_rotation_start",
+        "seam_rotation_order",
+        "seam_rotation_drift",
+        "seam_rotation_hole_offset",
+        "seam_rotation_sublayers",
     };
     return keys;
 }

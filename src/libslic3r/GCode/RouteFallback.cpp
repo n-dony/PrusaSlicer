@@ -199,7 +199,7 @@ std::string route_error(const Print &print, const PrintObject &object)
     }
     if (!routed)
         return {};
-    if (!(object.config().internal_seam_offset.value >= 0.))
+    if (object.any_config([](const PrintObjectConfig &config) { return !(config.internal_seam_offset.value >= 0.); }))
         return invalid(_u8L("Internal seam offset"), _u8L("0 or more"));
     // The flat is what keeps the lowered nozzle clear; it surrounds the opening.
     for (const unsigned int extruder : half_height_extruders(print, object)) {

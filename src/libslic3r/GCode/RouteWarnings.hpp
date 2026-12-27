@@ -22,6 +22,7 @@ struct Report;
 struct WarningSettings
 {
     ContinuousRoute route{ContinuousRoute::HalfLoops};
+    // Of the object. Where the report has the choice of the layers of which an advice speaks, that one is named.
     InternalSeamOffsetHoles holes{isohAlternate};
     bool pressure_equalizer{false};
     bool spiral_vase{false};
