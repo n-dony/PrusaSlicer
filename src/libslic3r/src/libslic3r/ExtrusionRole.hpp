@@ -96,6 +96,8 @@ struct ExtrusionRole : public ExtrusionRoleModifiers
     bool is_external_perimeter() const { return this->is_perimeter() && this->is_external(); }
     bool is_first_internal_perimeter() const { return this->is_perimeter() && this->is_first_internal(); }
     bool is_second_internal_perimeter() const { return this->is_perimeter() && this->is_second_internal(); }
+    // Bridging part of any internal perimeter: the generic one (OverhangPerimeter) or the first / second internal one.
+    bool is_internal_overhang_perimeter() const { return this->is_perimeter() && this->is_bridge() && ! this->is_external(); }
     bool is_infill() const { return this->ExtrusionRoleModifiers::has(ExtrusionRoleModifier::Infill); }
     bool is_solid_infill() const { return this->is_infill() && this->ExtrusionRoleModifiers::has(ExtrusionRoleModifier::Solid); }
     bool is_sparse_infill() const { return this->is_infill() && ! this->ExtrusionRoleModifiers::has(ExtrusionRoleModifier::Solid); }
