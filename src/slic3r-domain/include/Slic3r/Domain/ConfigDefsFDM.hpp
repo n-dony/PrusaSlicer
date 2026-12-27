@@ -108,6 +108,12 @@ enum class ToolChangeOrderingType
     Cyclic,
 };
 
+enum class TemperatureOffsetLayers
+{
+    All,
+    SkipTopmost,
+};
+
 const ConfigDefinitions& get_defs_fdm();
 
 } // namespace Slic3r::Domain

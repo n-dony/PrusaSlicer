@@ -322,8 +322,9 @@ int GCodeGenerator::RegionTemperatureManager::get_temperature_offset(
     if (!config.get<bool>("enable_temperature_offsets"))
         return 0;
 
-    // temperature_offset_layers: 0 == All, 1 == SkipTopmost.
-    if (config.get<int>("temperature_offset_layers") == 1 && is_topmost_layer)
+    if (is_topmost_layer
+        && config.get<Domain::TemperatureOffsetLayers>("temperature_offset_layers")
+            == Domain::TemperatureOffsetLayers::SkipTopmost)
         return 0;
 
     // Bridging perimeters of any depth (external, first-internal, second-internal, generic)
@@ -3637,10 +3638,12 @@ std::string GCodeGenerator::_extrude(
         } else if (path_attr.role == ExtrusionRole::ExternalPerimeter) {
             speed = config.external_perimeter_speed.at(extruder_id).get_abs_value(perimeter_speed);
         } else if (path_attr.role == ExtrusionRole::FirstInternalPerimeter) {
-            const double first_internal_speed = m_print->config().get<double>("first_internal_perimeter_speed");
+            const double first_internal_speed =
+                config.first_internal_perimeter_speed.at(extruder_id).get_abs_value(perimeter_speed);
             speed = (first_internal_speed > 0) ? first_internal_speed : perimeter_speed;
         } else if (path_attr.role == ExtrusionRole::SecondInternalPerimeter) {
-            const double second_internal_speed = m_print->config().get<double>("second_internal_perimeter_speed");
+            const double second_internal_speed =
+                config.second_internal_perimeter_speed.at(extruder_id).get_abs_value(perimeter_speed);
             speed = (second_internal_speed > 0) ? second_internal_speed : perimeter_speed;
         } else if (path_attr.role.is_bridge()) {
             assert(path_attr.role.is_perimeter() || path_attr.role == ExtrusionRole::BridgeInfill);

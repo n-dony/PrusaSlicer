@@ -7,6 +7,7 @@
 #include "Slic3r/Biz/Config/ConfigLegacy.hpp"
 #include "Slic3r/Biz/Config/ConfigSerialize.hpp"
 #include "Slic3r/Biz/Config/3mf_legacy.hpp"
+#include "Slic3r/Biz/Config/Legacy/PrintConfig.hpp"
 #include "Slic3r/Biz/Algorithms/AABBMesh.hpp"
 #include "Slic3r/Biz/Algorithms/SlaPoints.hpp"
 #include "Slic3r/Biz/Algorithms/ZipArchive.hpp"
@@ -623,6 +624,158 @@ TEST_CASE("Legacy SLA 3MF support points follow a tilted and scaled instance", "
     for (const Domain::SLA::SupportPoint& point : loaded_points) {
         CHECK(mesh.squared_distance(point.pos.cast<double>()) < 1e-6);
     }
+}
+
+// The 2.9 test profile with the given settings changed or added, loaded as a 2.9.x config.
+static Domain::ConfigPackFDM load_2_9_config_with(const std::map<std::string, std::string>& settings)
+{
+    boost::nowide::ifstream input{(fs::path(TEST_DATA_DIR) / "test_fdm_single_extruder.ini").string()};
+    REQUIRE(bool(input));
+    std::string ini;
+    for (std::string line; std::getline(input, line);) {
+        if (!settings.contains(line.substr(0, line.find(" ="))))
+            ini += line + "\n";
+    }
+    for (const auto& [key, value] : settings)
+        ini += key + " = " + value + "\n";
+
+    TempFile tmp_file;
+    {
+        boost::nowide::ofstream output(tmp_file.get_path());
+        output << ini;
+    }
+    return std::get<Domain::ConfigPackFDM>(Biz::load_config_from_legacy_file(tmp_file.get_path()));
+}
+
+static const Domain::ConfigItem& print_item(const Domain::ConfigPackFDM& config, const std::string& key)
+{
+    INFO(key);
+    const Domain::ConfigItem* item{config.print.items.find(key)};
+    REQUIRE(item != nullptr);
+    return *item;
+}
+
+static void check_speed(
+    const Domain::ConfigItem& item,
+    const Domain::FloatOrPercentage& expected
+)
+{
+    INFO(item.name());
+    REQUIRE(item.holds_alternative<Domain::FloatOrPercentage>());
+    const auto speed{item.get<Domain::FloatOrPercentage>()};
+    REQUIRE(speed.is_percentage() == expected.is_percentage());
+    if (expected.is_percentage()) {
+        CHECK(speed.percentage().value == expected.percentage().value);
+    } else {
+        CHECK(speed.float_value() == expected.float_value());
+    }
+}
+
+TEST_CASE("2.9.x temperature offset layers are a keyword", "[config]")
+{
+    for (const std::string value : {"all", "skip_topmost"}) {
+        INFO(value);
+        const auto config{load_2_9_config_with({{"temperature_offset_layers", value}})};
+        const Domain::ConfigItem& item{print_item(config, "temperature_offset_layers")};
+        REQUIRE(item.holds_alternative<Domain::EnumWrapper>());
+        CHECK(item.get<Domain::EnumWrapper>().get_string() == value);
+    }
+}
+
+TEST_CASE("2.9.x internal perimeter speeds keep their percent sign", "[config]")
+{
+    const auto percents{load_2_9_config_with(
+        {{"first_internal_perimeter_speed", "100%"}, {"second_internal_perimeter_speed", "80%"}}
+    )};
+    check_speed(print_item(percents, "first_internal_perimeter_speed"), Domain::Percentage{100});
+    check_speed(print_item(percents, "second_internal_perimeter_speed"), Domain::Percentage{80});
+
+    const auto absolute{load_2_9_config_with(
+        {{"first_internal_perimeter_speed", "45"}, {"second_internal_perimeter_speed", "0"}}
+    )};
+    check_speed(print_item(absolute, "first_internal_perimeter_speed"), Domain::FloatOrPercentage{45.});
+    check_speed(print_item(absolute, "second_internal_perimeter_speed"), Domain::FloatOrPercentage{0.});
+}
+
+TEST_CASE("2.9.x settings renamed since are found under their new names", "[config]")
+{
+    const auto last{load_2_9_config_with({{"first_internal_perimeter_last", "1"}})};
+    CHECK(print_item(last, "swap_first_int_w_ext_perimeter").get<bool>());
+
+    for (const std::string value :
+         {"disabled", "bridge_infill_only", "bridge_infill_and_perims", "crosshatch_infill_only",
+          "crosshatch_infill_and_perims"}) {
+        INFO(value);
+        const auto config{load_2_9_config_with({{"two_pass_bridge_scope", value}})};
+        CHECK(print_item(config, "two_pass_bridge").get<bool>() == (value != "disabled"));
+    }
+}
+
+TEST_CASE("2.9.x settings arrive with their values", "[config]")
+{
+    std::map<std::string, std::string> settings{
+        {"bridge_anchor_length", "1.5"},
+        {"first_internal_perimeter_acceleration", "1100"},
+        {"second_internal_perimeter_acceleration", "1200"},
+        {"swap_first_int_w_ext_perimeter", "1"},
+        {"reverse_internal_perimeters", "1"},
+        {"reverse_internal_perimeters_at", "3"},
+        {"first_internal_perimeter_every_layers", "2"},
+        {"second_internal_perimeter_every_layers", "3"},
+        {"high_def_print", "1"},
+        {"two_pass_bridge", "1"},
+        {"enable_temperature_offsets", "1"},
+        {"seam_position", "rotating"},
+    };
+    const std::vector<std::string> offset_roles{
+        "external_perimeter", "first_internal_perimeter", "second_internal_perimeter", "perimeter",
+        "overhang_perimeter", "bridge", "infill", "solid_infill", "top_solid_infill", "gap_fill",
+        "ironing", "support_material"
+    };
+    for (size_t i = 0; i < offset_roles.size(); ++i)
+        settings[offset_roles[i] + "_temperature_offset"] = std::to_string(int(i) - 6);
+
+    const auto config{load_2_9_config_with(settings)};
+
+    CHECK(print_item(config, "bridge_anchor_length").get<double>() == 1.5);
+    CHECK(print_item(config, "first_internal_perimeter_acceleration").get<double>() == 1100.);
+    CHECK(print_item(config, "second_internal_perimeter_acceleration").get<double>() == 1200.);
+    CHECK(print_item(config, "swap_first_int_w_ext_perimeter").get<bool>());
+    CHECK(print_item(config, "reverse_internal_perimeters").get<bool>());
+    CHECK(print_item(config, "reverse_internal_perimeters_at").get<int>() == 3);
+    CHECK(print_item(config, "first_internal_perimeter_every_layers").get<int>() == 2);
+    CHECK(print_item(config, "second_internal_perimeter_every_layers").get<int>() == 3);
+    CHECK(print_item(config, "high_def_print").get<bool>());
+    CHECK(print_item(config, "enable_temperature_offsets").get<bool>());
+    for (size_t i = 0; i < offset_roles.size(); ++i)
+        CHECK(print_item(config, offset_roles[i] + "_temperature_offset").get<int>() == int(i) - 6);
+    // A value which does not exist here is replaced by the default, the config still loads.
+    CHECK(print_item(config, "seam_position").get<Domain::EnumWrapper>().get_string() == "aligned");
+    CHECK(print_item(config, "two_pass_bridge").get<bool>());
+}
+
+TEST_CASE("2.9.x object and height range settings arrive", "[config]")
+{
+    Slic3rLegacy::ConfigSubstitutionContext context{
+        Slic3rLegacy::ForwardCompatibilitySubstitutionRule::EnableSilent
+    };
+
+    Slic3rLegacy::DynamicPrintConfig object_config;
+    object_config.set_deserialize("two_pass_bridge_scope", "bridge_infill_only", context);
+    object_config.set_deserialize("first_internal_perimeter_speed", "40%", context);
+    Domain::ObjectSettings object;
+    Biz::fill_config_box_from_legacy(object_config, object);
+    REQUIRE(object.overrides.get("two_pass_bridge"));
+    CHECK(object.overrides.get("two_pass_bridge")->get<bool>());
+    REQUIRE(object.overrides.get("first_internal_perimeter_speed"));
+    check_speed(*object.overrides.get("first_internal_perimeter_speed"), Domain::Percentage{40});
+
+    Slic3rLegacy::DynamicPrintConfig range_config;
+    range_config.set_deserialize("second_internal_perimeter_speed", "55", context);
+    Domain::VolumeSettings range;
+    Biz::fill_config_box_from_legacy(range_config, range);
+    REQUIRE(range.overrides.get("second_internal_perimeter_speed"));
+    check_speed(*range.overrides.get("second_internal_perimeter_speed"), Domain::FloatOrPercentage{55.});
 }
 
 }

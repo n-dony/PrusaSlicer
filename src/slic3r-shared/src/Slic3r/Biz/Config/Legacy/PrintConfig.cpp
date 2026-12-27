@@ -1159,16 +1159,18 @@ void PrintConfigDef::init_fff_params()
     def->mode = comAdvanced;
     def->set_default_value(new ConfigOptionFloatOrPercent(50, true));
 
-    def = this->add("first_internal_perimeter_speed", coFloat);
+    def = this->add("first_internal_perimeter_speed", coFloatOrPercent);
     def->label = L("First internal perimeters");
     def->category = L("Speed");
     def->tooltip = L("This separate setting will affect the speed of the first internal perimeter, "
                    "the one printed right next to the external perimeter. "
-                   "Set to zero to use the perimeter speed.");
-    def->sidetext = L("mm/s");
+                   "If expressed as percentage (for example: 80%) it will be calculated "
+                   "on the perimeters speed setting above. Set to zero to use the perimeter speed.");
+    def->sidetext = L("mm/s or %");
+    def->ratio_over = "perimeter_speed";
     def->min = 0;
     def->mode = comAdvanced;
-    def->set_default_value(new ConfigOptionFloat(0));
+    def->set_default_value(new ConfigOptionFloatOrPercent(100, true));
 
     def = this->add("first_internal_perimeter_acceleration", coFloat);
     def->label = L("First internal perimeters");
@@ -1178,16 +1180,18 @@ void PrintConfigDef::init_fff_params()
     def->mode = comExpert;
     def->set_default_value(new ConfigOptionFloat(0));
 
-    def = this->add("second_internal_perimeter_speed", coFloat);
+    def = this->add("second_internal_perimeter_speed", coFloatOrPercent);
     def->label = L("Second internal perimeters");
     def->category = L("Speed");
     def->tooltip = L("This separate setting will affect the speed of the second internal perimeter, "
                    "counted inward from the external perimeter. "
-                   "Set to zero to use the perimeter speed.");
-    def->sidetext = L("mm/s");
+                   "If expressed as percentage (for example: 80%) it will be calculated "
+                   "on the perimeters speed setting above. Set to zero to use the perimeter speed.");
+    def->sidetext = L("mm/s or %");
+    def->ratio_over = "perimeter_speed";
     def->min = 0;
     def->mode = comAdvanced;
-    def->set_default_value(new ConfigOptionFloat(0));
+    def->set_default_value(new ConfigOptionFloatOrPercent(100, true));
 
     def = this->add("second_internal_perimeter_acceleration", coFloat);
     def->label = L("Second internal perimeters");
@@ -1867,14 +1871,17 @@ void PrintConfigDef::init_fff_params()
     def->mode = comExpert;
     def->set_default_value(new ConfigOptionBool(false));
 
-    def = this->add("temperature_offset_layers", coInt);
-    def->label = L("Temperature offset skip layers");
+    def = this->add("temperature_offset_layers", coEnum);
+    def->label = L("Apply temperature offsets to");
     def->category = L("Temperature");
-    def->tooltip = L("Number of layers to skip before applying temperature offsets. "
-                    "0 = apply from the first layer.");
-    def->min = 0;
+    def->tooltip = L("Control which layers receive temperature offsets. "
+                    "First layer is always excluded.");
     def->mode = comExpert;
-    def->set_default_value(new ConfigOptionInt(0));
+    def->set_enum<TemperatureOffsetLayers>({
+        { std::make_pair("all",          L("All layers (except first)")) },
+        { std::make_pair("skip_topmost", L("Skip topmost layer")) },
+    });
+    def->set_default_value(new ConfigOptionEnum<TemperatureOffsetLayers>(TemperatureOffsetLayers::All));
 
     def = this->add("external_perimeter_temperature_offset", coInt);
     def->label = L("External perimeter");
@@ -5475,6 +5482,11 @@ void PrintConfigDef::handle_legacy(t_config_option_key &opt_key, std::string &va
         } catch (boost::bad_lexical_cast &) {
             value = "0";
         }
+    } else if (opt_key == "first_internal_perimeter_last") {
+        opt_key = "swap_first_int_w_ext_perimeter";
+    } else if (opt_key == "two_pass_bridge_scope") {
+        opt_key = "two_pass_bridge";
+        value = value == "disabled" ? "0" : "1";
     } else if (opt_key == "gcode_flavor") {
         if (value == "makerbot")
             value = "makerware";

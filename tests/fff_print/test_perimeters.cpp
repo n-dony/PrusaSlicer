@@ -1,6 +1,8 @@
 #include <catch2/catch_test_macros.hpp>
 
+#include <map>
 #include <numeric>
+#include <set>
 #include <sstream>
 
 #include "libslic3r/ClipperUtils.hpp"
@@ -11,6 +13,10 @@
 #include "libslic3r/libslic3r.h"
 #include "Slic3r/Biz/GCodeReader/GCodeReader.hpp"
 #include "Slic3r/Biz/Algorithms/Polygon.hpp"
+#include "Slic3r/Biz/Config/ConfigLegacy.hpp"
+
+#include <boost/filesystem.hpp>
+#include <boost/nowide/fstream.hpp>
 
 #include "test_data.hpp"
 
@@ -761,4 +767,111 @@ SCENARIO("Fork: first_internal_perimeter_every_layers combine smoke test", "[Per
     THEN("G-code produced without crash") {
         REQUIRE(! gcode.empty());
     }
+}
+
+// Feedrates (mm/min) of the extrusion moves above the first layer, per ";TYPE:" block.
+static std::map<std::string, std::set<int>> feedrates_by_type(const std::string& gcode)
+{
+    std::map<std::string, std::set<int>> result;
+    std::string type;
+    GCodeReader parser;
+    parser.parse_buffer(gcode, [&](GCodeReader& self, const GCodeReader::GCodeLine& line) {
+        if (line.raw().starts_with(";TYPE:"))
+            type = line.raw().substr(6);
+        else if (line.extruding(self) && line.dist_XY(self) > 0 && self.z() > 0.5)
+            result[type].insert(int(std::lround(line.new_F(self))));
+    });
+    return result;
+}
+
+TEST_CASE("Fork: internal perimeter speeds in percent of the perimeter speed", "[Perimeters]")
+{
+    TestConfig config;
+    config.print.items.opt("skirts").set(0);
+    config.print.items.opt("perimeters").set(3);
+    config.print.items.opt("perimeter_speed").set(60.);
+    config.print.items.opt("first_internal_perimeter_speed").set(FloatOrPercentage{Percentage{50}});
+    config.print.items.opt("second_internal_perimeter_speed").set(FloatOrPercentage{Percentage{25}});
+    config.filament.at(0).items.opt("cooling").set(false);
+
+    const std::string gcode = Slic3r::Test::slice({ Slic3r::Test::TestMesh::cube_20x20x20 }, config);
+    auto feedrates = feedrates_by_type(gcode);
+    CHECK(feedrates["First internal perimeter"] == std::set<int>{1800});
+    CHECK(feedrates["Second internal perimeter"] == std::set<int>{900});
+}
+
+// Nozzle temperature in effect while extruding external perimeters, per layer height.
+static std::map<double, std::set<int>> external_temperatures(const std::string& gcode)
+{
+    std::map<double, std::set<int>> result;
+    std::string type;
+    int temperature{0};
+    GCodeReader parser;
+    parser.parse_buffer(gcode, [&](GCodeReader& self, const GCodeReader::GCodeLine& line) {
+        int value{0};
+        if (line.raw().starts_with(";TYPE:"))
+            type = line.raw().substr(6);
+        else if ((line.cmd_is("M104") || line.cmd_is("M109")) && line.has_value('S', value))
+            temperature = value;
+        else if (type == "External perimeter" && line.extruding(self) && line.dist_XY(self) > 0)
+            result[self.z()].insert(temperature);
+    });
+    return result;
+}
+
+// The value of the keyword as a 2.9.x config file is loaded.
+static Domain::ConfigItem item_from_2_9_config(const std::string& key, const std::string& value)
+{
+    const boost::filesystem::path path{
+        boost::filesystem::temp_directory_path() / boost::filesystem::unique_path("%%%%-%%%%.ini")};
+    {
+        boost::nowide::ofstream file{path.string()};
+        file << "printer_technology = FFF\n" << key << " = " << value << "\n";
+    }
+    const auto pack{Biz::load_config_from_legacy_file(path.string())};
+    boost::filesystem::remove(path);
+    return *std::get<Domain::ConfigPackFDM>(pack).print.items.find(key);
+}
+
+TEST_CASE("Fork: temperature offset layers, all or all but the topmost", "[Perimeters]")
+{
+    TestConfig config;
+    config.print.items.opt("skirts").set(0);
+    config.print.items.opt("enable_temperature_offsets").set(true);
+    config.print.items.opt("external_perimeter_temperature_offset").set(10);
+    config.filament.at(0).items.opt("temperature").set(200);
+    config.filament.at(0).items.opt("first_layer_temperature").set(200);
+
+    const auto slice = [&config](const std::string& layers) {
+        config.print.items.opt("temperature_offset_layers") =
+            item_from_2_9_config("temperature_offset_layers", layers);
+        return external_temperatures(
+            Slic3r::Test::slice({ Slic3r::Test::TestMesh::cube_20x20x20 }, config));
+    };
+
+    const auto all = slice("all");
+    REQUIRE(all.size() > 10);
+    CHECK(all.begin()->second == std::set<int>{200});
+    CHECK(std::next(all.rbegin())->second == std::set<int>{210});
+    CHECK(all.rbegin()->second == std::set<int>{210});
+
+    const auto skip_topmost = slice("skip_topmost");
+    REQUIRE(skip_topmost.size() > 10);
+    CHECK(std::next(skip_topmost.rbegin())->second == std::set<int>{210});
+    CHECK(skip_topmost.rbegin()->second == std::set<int>{200});
+}
+
+TEST_CASE("Fork: two_pass_bridge of the print settings splits the bridge", "[Perimeters]")
+{
+    TestConfig config;
+    config.print.items.opt("skirts").set(0);
+    config.print.items.opt("gcode_comments").set(true);
+
+    config.print.items.opt("two_pass_bridge").set(true);
+    const std::string two_pass = Slic3r::Test::slice({ Slic3r::Test::TestMesh::bridge }, config);
+    CHECK(two_pass.find("bridge foundation pass Z drop") != std::string::npos);
+
+    config.print.items.opt("two_pass_bridge").set(false);
+    const std::string one_pass = Slic3r::Test::slice({ Slic3r::Test::TestMesh::bridge }, config);
+    CHECK(one_pass.find("bridge foundation pass Z drop") == std::string::npos);
 }

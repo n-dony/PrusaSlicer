@@ -23,6 +23,12 @@ ExtrudeConfig::ExtrudeConfig(const Domain::ConfigView& config) :
     external_perimeter_speed{
         config.get<std::vector<Domain::FloatOrPercentage>>("external_perimeter_speed")
     },
+    first_internal_perimeter_speed{
+        config.get<std::vector<Domain::FloatOrPercentage>>("first_internal_perimeter_speed")
+    },
+    second_internal_perimeter_speed{
+        config.get<std::vector<Domain::FloatOrPercentage>>("second_internal_perimeter_speed")
+    },
     bridge_speed{config.get<std::vector<double>>("bridge_speed")},
     gap_fill_speed{config.get<std::vector<double>>("gap_fill_speed")},
     retract_speed{config.get<std::vector<double>>("retract_speed")},

@@ -5277,27 +5277,35 @@ void fdm_config_init_fn(ConfigDefinitions& defs)
     def->min = 0;
     def->init_fn = init_with(0.);
 
-    def = defs.add("first_internal_perimeter_speed", typeid(double));
+    def = defs.add("first_internal_perimeter_speed", typeid(FloatOrPercentage));
     def->location = Print;
+    def->overrides_in = Locations{ Tool, Object, Volume, MacroSlotOverrides };
     def->label = L("First internal perimeter speed");
     def->option_group = ConfigItemDef::OptionGroup::Print_Speed_MainStructure;
     def->category = ConfigItemDef::Category::Print_Speed;
-    def->gui_type = ConfigItemDef::GUIType::textfield;
-    def->tooltip = L("Speed for printing first internal perimeters. Set to zero to use perimeter speed.");
-    def->units = {L("mm/s")};
+    def->gui_type = ConfigItemDef::GUIType::unit_or_percentage;
+    def->tooltip = L("Speed for printing first internal perimeters. If expressed as percentage "
+                     "(for example: 80%) it will be calculated on the perimeters speed setting. "
+                     "Set to zero to use perimeter speed.");
+    def->units = {L("mm/s"), L("%")};
     def->min = 0;
-    def->init_fn = init_with(0.);
+    def->init_fn = init_with(FloatOrPercentage(Percentage{100.}));
+    def->ratio_over = "perimeter_speed";
 
-    def = defs.add("second_internal_perimeter_speed", typeid(double));
+    def = defs.add("second_internal_perimeter_speed", typeid(FloatOrPercentage));
     def->location = Print;
+    def->overrides_in = Locations{ Tool, Object, Volume, MacroSlotOverrides };
     def->label = L("Second internal perimeter speed");
     def->option_group = ConfigItemDef::OptionGroup::Print_Speed_MainStructure;
     def->category = ConfigItemDef::Category::Print_Speed;
-    def->gui_type = ConfigItemDef::GUIType::textfield;
-    def->tooltip = L("Speed for printing second internal perimeters. Set to zero to use perimeter speed.");
-    def->units = {L("mm/s")};
+    def->gui_type = ConfigItemDef::GUIType::unit_or_percentage;
+    def->tooltip = L("Speed for printing second internal perimeters. If expressed as percentage "
+                     "(for example: 80%) it will be calculated on the perimeters speed setting. "
+                     "Set to zero to use perimeter speed.");
+    def->units = {L("mm/s"), L("%")};
     def->min = 0;
-    def->init_fn = init_with(0.);
+    def->init_fn = init_with(FloatOrPercentage(Percentage{100.}));
+    def->ratio_over = "perimeter_speed";
 
     def = defs.add("first_internal_perimeter_acceleration", typeid(double));
     def->location = Print;
@@ -5382,7 +5390,8 @@ void fdm_config_init_fn(ConfigDefinitions& defs)
     def->init_fn = init_with(1);
 
     def = defs.add("two_pass_bridge", typeid(bool));
-    def->location = Object;
+    def->location = Print;
+    def->overrides_in = Locations{Object};
     def->label = L("Two-pass bridge");
     def->option_group = ConfigItemDef::OptionGroup::Print_WallsPerimeters_WallsQuality;
     def->category = ConfigItemDef::Category::Print_WallsPerimeters;
@@ -5399,15 +5408,17 @@ void fdm_config_init_fn(ConfigDefinitions& defs)
     def->tooltip = L("Enable temperature offsets applied per extrusion role during G-code emission.");
     def->init_fn = init_with(false);
 
-    def = defs.add("temperature_offset_layers", typeid(int));
+    def = defs.add("temperature_offset_layers", typeid(EnumWrapper));
     def->location = Print;
-    def->label = L("Temperature offset layers");
+    def->label = L("Apply temperature offsets to");
     def->option_group = ConfigItemDef::OptionGroup::Print_TemperatureOffsets_RoleOffsets;
     def->category = ConfigItemDef::Category::Print_TemperatureOffsets;
-    def->gui_type = ConfigItemDef::GUIType::spinbox;
-    def->tooltip = L("Number of layers over which to apply temperature offsets.");
-    def->units = {L("layers")};
-    def->init_fn = init_with(0);
+    def->gui_type = ConfigItemDef::GUIType::combobox;
+    def->tooltip = L("Control which layers receive temperature offsets. First layer is always excluded.");
+    def->init_fn = init_with(TemperatureOffsetLayers::All, {
+        {int(TemperatureOffsetLayers::All), "all", L("All layers (except first)")},
+        {int(TemperatureOffsetLayers::SkipTopmost), "skip_topmost", L("Skip topmost layer")},
+    });
 
     def = defs.add("external_perimeter_temperature_offset", typeid(int));
     def->location = Print;

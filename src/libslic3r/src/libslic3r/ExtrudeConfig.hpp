@@ -23,6 +23,8 @@ struct ExtrudeConfig
     std::vector<double> infill_speed{};
     std::vector<Domain::FloatOrPercentage> solid_infill_speed{};
     std::vector<Domain::FloatOrPercentage> external_perimeter_speed{};
+    std::vector<Domain::FloatOrPercentage> first_internal_perimeter_speed{};
+    std::vector<Domain::FloatOrPercentage> second_internal_perimeter_speed{};
     std::vector<double> bridge_speed{};
     std::vector<double> gap_fill_speed{};
     std::vector<double> retract_speed{};

@@ -705,6 +705,14 @@ inline bool has_compatible_layer_regions(const PrintRegionConfigView &config, co
                .at(extruder_id)
         == other_config.get<std::vector<Domain::FloatOrPercentage>>("external_perimeter_speed")
                .at(extruder_id)
+        && config.get<std::vector<Domain::FloatOrPercentage>>("first_internal_perimeter_speed")
+               .at(extruder_id)
+        == other_config.get<std::vector<Domain::FloatOrPercentage>>("first_internal_perimeter_speed")
+               .at(extruder_id)
+        && config.get<std::vector<Domain::FloatOrPercentage>>("second_internal_perimeter_speed")
+               .at(extruder_id)
+        == other_config.get<std::vector<Domain::FloatOrPercentage>>("second_internal_perimeter_speed")
+               .at(extruder_id)
         && (config.get<std::vector<bool>>("gap_fill_enabled").at(extruder_id) ?
                 config.get<std::vector<double>>("gap_fill_speed").at(extruder_id) :
                 0.)

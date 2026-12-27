@@ -1,6 +1,7 @@
 #include <catch2/catch_test_macros.hpp>
 
 #include <numeric>
+#include <set>
 #include <sstream>
 
 #include "Slic3r/Biz/Algorithms/Polygon.hpp"
@@ -414,4 +415,44 @@ TEST_CASE(
             tool_change.position_at_tool_change.y() == tool_change.previous_layer_last_extrusion.y()
         );
     }
+}
+
+TEST_CASE("Fork: internal perimeter speed of one volume", "[Multi]")
+{
+    TestConfig config;
+    config.print.items.opt("skirts").set(0);
+    config.print.items.opt("perimeters").set(3);
+    config.print.items.opt("perimeter_speed").set(60.);
+    config.filament.at(0).items.opt("cooling").set(false);
+
+    VolumeSettings slow;
+    slow.overrides.set("first_internal_perimeter_speed", FloatOrPercentage{Percentage{25}});
+
+    Domain::Model        model;
+    Domain::ModelObject* object = model.add_object();
+    object->name = "object.stl";
+    add_volume(object, Test::mesh(Test::TestMesh::cube_20x20x20));
+    Domain::ModelVolume *second = add_volume(object, Test::mesh(Test::TestMesh::cube_20x20x20));
+    translate(*second, 20., 0., 0.);
+    second->volume_settings = slow;
+    object->add_instance();
+    ensure_on_bed(*object);
+
+    // Feedrates of the first internal perimeter above the first layer.
+    std::istringstream gcode{slice_model(model, config)};
+    std::set<std::string> feedrates;
+    std::string feedrate;
+    bool first_internal{false};
+    int layer{0};
+    for (std::string line; std::getline(gcode, line);) {
+        if (line.starts_with(";LAYER_CHANGE"))
+            ++layer;
+        else if (line.starts_with(";TYPE:"))
+            first_internal = line == ";TYPE:First internal perimeter";
+        else if (line.starts_with("G1 F"))
+            feedrate = line.substr(3, line.find_first_of(" ;", 3) - 3);
+        else if (first_internal && layer > 1 && line.starts_with("G1 X") && line.find(" E") != std::string::npos)
+            feedrates.insert(feedrate);
+    }
+    CHECK(feedrates == std::set<std::string>{"F3600", "F900"});
 }
