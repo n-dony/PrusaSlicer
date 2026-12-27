@@ -252,8 +252,8 @@ void add_temperature_warnings(std::vector<std::string> &result, const Print &pri
         if (const auto [layers, first]{not_waited.counted()}; layers > 0)
             add(result, *object, Slic3r::format(_u8L("'Wait for temperature on region change': this G-code flavor has no "
                                                      "command which waits, so a temperature offset which is to be waited "
-                                                     "for is not sent on %1% layer(s), first at height %2% mm. Switch the "
-                                                     "wait off."),
+                                                     "for is not sent on %1% layer(s), first at height %2% mm, and the "
+                                                     "temperature sent before stays. Switch the wait off."),
                                                 layers, heights_text(first)));
         for (auto &[entry, range] : ranges) {
             if (range.second)
@@ -283,14 +283,21 @@ void add_temperature_warnings(std::vector<std::string> &result, const Print &pri
     std::sort(placed.begin(), placed.end(), [](const Placed &a, const Placed &b) { return a.z < b.z; });
 
     std::map<const PrintObject *, Heights> mixed;
+    auto before{placed.begin()}; // where the height printed before begins
     for (auto begin = placed.begin(); begin != placed.end();) {
         const auto end = std::find_if(begin, placed.end(),
             [z = begin->z](const Placed &other) { return other.z - z >= EPSILON; });
-        for (auto one = begin; one != end; ++one)
-            if (std::any_of(begin, end, [&one](const Placed &other) {
-                    return other.object != one->object && other.offsets != one->offsets;
-                }))
+        for (auto one = begin; one != end; ++one) {
+            const auto other_offsets = [&one](const Placed &other) {
+                return other.object != one->object && other.offsets != one->offsets;
+            };
+            // With layers of other heights the head comes from a layer of another object below this one.
+            if (std::any_of(begin, end, other_offsets) ||
+                (std::none_of(before, begin, [&one](const Placed &other) { return other.object == one->object; }) &&
+                 std::any_of(before, begin, other_offsets)))
                 mixed[one->object].zs.push_back(one->z);
+        }
+        before = begin;
         begin = end;
     }
     for (const PrintObject *object : print.objects()) {
@@ -305,9 +312,9 @@ void add_temperature_warnings(std::vector<std::string> &result, const Print &pri
             continue;
         const auto [count, first]{found->second.counted()};
         add(result, *object, Slic3r::format(_u8L("Temperature offsets: an object printed with this one has other "
-                                                 "offsets at the same height, so the nozzle changes temperature between "
-                                                 "them on %1% layer(s), first at height %2% mm. With 'Wait for "
-                                                 "temperature on region change' the head stands still each time."),
+                                                 "offsets, so the nozzle changes temperature between them on %1% "
+                                                 "layer(s), first at height %2% mm. With 'Wait for temperature on "
+                                                 "region change' the head stands still each time."),
                                             count, heights_text(first)));
     }
 }

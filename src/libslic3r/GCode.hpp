@@ -578,6 +578,10 @@ private:
     // At the start of a layer on which no object or support layer has offsets on: the nozzles which were left
     // at an offset go back, before the layer's custom G-code and the wipe tower.
     std::string return_temperatures(const ObjectsLayerToPrint &layers);
+    // Custom G-code which may set the temperature of a nozzle has the last word on it: a wait which is still due
+    // for the active nozzle is sent before it, not after. Returns that wait, if any, and the custom G-code.
+    // `active_stays` is false for the tool change G-code: the active nozzle is being left.
+    std::string before_custom_gcode(const std::string &gcode, bool active_stays = true);
     std::unique_ptr<GCodeFindReplace>   m_find_replace;
     std::unique_ptr<PressureEqualizer>  m_pressure_equalizer;
     std::unique_ptr<GCode::WipeTowerIntegration> m_wipe_tower;

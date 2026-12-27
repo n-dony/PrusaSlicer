@@ -33,6 +33,7 @@
 #include "Thread.hpp"
 #include "GCode.hpp"
 #include "libslic3r/GCode/RouteFallback.hpp"
+#include "libslic3r/GCode/TemperatureSettings.hpp"
 #include "libslic3r/GCode/WipeTower.hpp"
 #include "libslic3r/GCode/ConflictChecker.hpp"
 #include "Utils.hpp"
@@ -518,6 +519,19 @@ std::string Print::validate(std::vector<std::string>* warnings) const
                 return config.internal_seam_offset.percent && config.internal_seam_offset.value >= 100;
             }))
             return _u8L("Invalid value for Internal seam offset: a percentage must be below 100%.");
+    // The GUI does not let an offset beyond its limits be entered, but an edited project or profile may hold one.
+    for (const PrintObject *object : m_objects)
+        for (const char *key : GCode::TemperatureSettings::offset_keys) {
+            const ConfigOptionDef &def{*print_config_def.get(key)};
+            const auto beyond = [&def, key](const PrintObjectConfig &config) {
+                const int value{config.option<ConfigOptionInt>(key)->value};
+                return config.enable_temperature_offsets.value && (value < def.min || value > def.max);
+            };
+            // The layers of a raft take the settings of the object.
+            if (object->any_config(beyond) || (object->has_raft() && beyond(object->config())))
+                return Slic3r::format(_u8L("Invalid temperature offset: %1% (%2%) must be between %3% and %4% "
+                                           "degrees."), _u8L(def.label.c_str()), key, def.min, def.max);
+        }
     for (const PrintObject *object : m_objects)
         if (std::string error{GCode::Routes::route_error(*this, *object)}; !error.empty())
             return error;

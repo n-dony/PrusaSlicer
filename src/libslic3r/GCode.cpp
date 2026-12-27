@@ -136,15 +136,6 @@ namespace Slic3r {
         return ok;
     }
 
-    // The temperature of a nozzle without offset. First layer temperature should be used when on the first layer
-    // (obviously) and when "other layers" is set to zero (which means it should not be used).
-    static int base_temperature(const FullPrintConfig &config, const unsigned int extruder_id, const bool first_layer)
-    {
-        return first_layer || config.temperature.get_at(extruder_id) == 0
-            ? config.first_layer_temperature.get_at(extruder_id)
-            : config.temperature.get_at(extruder_id);
-    }
-
     std::string OozePrevention::pre_toolchange(GCodeGenerator &gcodegen)
     {
         std::string gcode;
@@ -180,13 +171,24 @@ namespace Slic3r {
 
     int OozePrevention::_get_temp(const GCodeGenerator &gcodegen) const
     {
-        return base_temperature(gcodegen.config(), gcodegen.writer().extruder()->id(),
-                                gcodegen.layer() == nullptr || gcodegen.layer()->id() == 0);
+        // First layer temperature should be used when on the first layer (obviously) and when
+        // "other layers" is set to zero (which means it should not be used).
+        return (gcodegen.layer() == nullptr || gcodegen.layer()->id() == 0
+             || gcodegen.config().temperature.get_at(gcodegen.writer().extruder()->id()) == 0)
+            ? gcodegen.config().first_layer_temperature.get_at(gcodegen.writer().extruder()->id())
+            : gcodegen.config().temperature.get_at(gcodegen.writer().extruder()->id());
     }
 
     const std::vector<std::string> ColorPrintColors::Colors = { "#C0392B", "#E67E22", "#F1C40F", "#27AE60", "#1ABC9C", "#2980B9", "#9B59B6" };
 
 #define EXTRUDER_CONFIG(OPT) m_config.OPT.get_at(m_writer.extruder()->id())
+
+// The first layer of an object, or of its raft. The number of a layer does not tell: the support layers are
+// numbered from the lowest one there is.
+static bool on_first_print_layer(const Layer &layer)
+{
+    return layer.print_z < layer.object()->slicing_parameters().first_print_layer_height + EPSILON;
+}
 
 int GCodeGenerator::RegionTemperatureManager::get_temperature_offset(
     ExtrusionRole role,
@@ -1507,7 +1509,7 @@ void GCodeGenerator::_do_export(Print& print, GCodeOutputStream &file, Thumbnail
                 // Set first layer bed and extruder temperatures, don't wait for it to reach the temperature.
                 this->_print_first_layer_bed_temperature(file, print, between_objects_gcode, initial_extruder_id, false);
                 this->_print_first_layer_extruder_temperatures(file, print, between_objects_gcode, initial_extruder_id, false);
-                file.writeln(between_objects_gcode);
+                file.writeln(this->before_custom_gcode(between_objects_gcode));
                 // User G-code may contain M104/M109; declare the cache stale so the next
                 // region extrusion re-evaluates rather than suppressing its temperature command.
                 m_temperature_manager.invalidate();
@@ -3017,9 +3019,9 @@ LayerResult GCodeGenerator::process_sub_level(
         config.set_key_value("layer_num",   new ConfigOptionInt(m_layer_index + 1));
         config.set_key_value("layer_z",     new ConfigOptionFloat(print_z));
         config.set_key_value("max_layer_z", new ConfigOptionFloat(m_max_layer_z));
-        gcode += this->placeholder_parser_process("before_layer_gcode",
+        gcode += this->before_custom_gcode(this->placeholder_parser_process("before_layer_gcode",
             print.config().before_layer_gcode.value, m_writer.extruder()->id(), &config)
-            + "\n";
+            + "\n");
         m_temperature_manager.invalidate();
     }
 
@@ -3045,9 +3047,9 @@ LayerResult GCodeGenerator::process_sub_level(
         config.set_key_value("layer_num", new ConfigOptionInt(m_layer_index));
         config.set_key_value("layer_z",   new ConfigOptionFloat(print_z));
         config.set_key_value("max_layer_z", new ConfigOptionFloat(m_max_layer_z));
-        gcode += this->placeholder_parser_process("layer_gcode",
+        gcode += this->before_custom_gcode(this->placeholder_parser_process("layer_gcode",
             print.config().layer_gcode.value, m_writer.extruder()->id(), &config)
-            + "\n";
+            + "\n");
         m_temperature_manager.invalidate();
     }
 
@@ -3074,7 +3076,7 @@ LayerResult GCodeGenerator::process_sub_level(
             // Emitted immediately before the first extrusion (GH #2672).
             m_pending_pre_extrusion_gcode = custom_gcode;
         else
-            gcode += custom_gcode;
+            gcode += this->before_custom_gcode(custom_gcode);
         m_temperature_manager.invalidate(); // user gcode may contain M104/M109
     }
     m_sub_levels_emitted = true;
@@ -3276,9 +3278,9 @@ LayerResult GCodeGenerator::process_layer(
         config.set_key_value("layer_num",   new ConfigOptionInt(m_layer_index + 1));
         config.set_key_value("layer_z",     new ConfigOptionFloat(print_z));
         config.set_key_value("max_layer_z", new ConfigOptionFloat(m_max_layer_z));
-        gcode += this->placeholder_parser_process("before_layer_gcode",
+        gcode += this->before_custom_gcode(this->placeholder_parser_process("before_layer_gcode",
             print.config().before_layer_gcode.value, m_writer.extruder()->id(), &config)
-            + "\n";
+            + "\n");
         // User G-code may contain M104/M109; declare the cache stale so the next
         // region extrusion re-evaluates rather than suppressing its temperature command.
         m_temperature_manager.invalidate();
@@ -3312,9 +3314,9 @@ LayerResult GCodeGenerator::process_layer(
         config.set_key_value("layer_num", new ConfigOptionInt(m_layer_index));
         config.set_key_value("layer_z",   new ConfigOptionFloat(print_z));
         config.set_key_value("max_layer_z", new ConfigOptionFloat(m_max_layer_z));
-        gcode += this->placeholder_parser_process("layer_gcode",
+        gcode += this->before_custom_gcode(this->placeholder_parser_process("layer_gcode",
             print.config().layer_gcode.value, m_writer.extruder()->id(), &config)
-            + "\n";
+            + "\n");
         // User G-code may contain M104/M109; declare the cache stale so the next
         // region extrusion re-evaluates rather than suppressing its temperature command.
         m_temperature_manager.invalidate();
@@ -3348,7 +3350,7 @@ LayerResult GCodeGenerator::process_layer(
             // We have a color change to do on this layer, but we want to do it immediately before the first extrusion instead of now, in order to fix GH #2672.
             m_pending_pre_extrusion_gcode = custom_gcode;
         } else {
-            gcode += custom_gcode;
+            gcode += this->before_custom_gcode(custom_gcode);
         }
         m_temperature_manager.invalidate(); // user gcode may contain M104/M109
     }
@@ -3377,7 +3379,8 @@ LayerResult GCodeGenerator::process_layer(
             assert(m_writer.extruder()->id() == extruder_id_for_custom_gcode);
             assert(m_pending_pre_extrusion_gcode.empty());
             // Now we have picked the right extruder, so we can emit the custom g-code.
-            gcode += ProcessLayer::emit_custom_gcode_per_print_z(*this, *layer_tools.custom_gcode, m_writer.extruder()->id(), first_extruder_id, print.config());
+            gcode += this->before_custom_gcode(ProcessLayer::emit_custom_gcode_per_print_z(*this,
+                *layer_tools.custom_gcode, m_writer.extruder()->id(), first_extruder_id, print.config()));
             m_temperature_manager.invalidate(); // user gcode may contain M104/M109
         }
 
@@ -4363,7 +4366,7 @@ std::string GCodeGenerator::_extrude(
 
     if (!m_pending_pre_extrusion_gcode.empty()) {
         // There is G-Code that is due to be inserted before an extrusion starts. Insert it.
-        gcode += m_pending_pre_extrusion_gcode;
+        gcode += this->before_custom_gcode(m_pending_pre_extrusion_gcode);
         m_pending_pre_extrusion_gcode.clear();
         m_temperature_manager.invalidate(); // color_change_gcode may contain M104/M109
     }
@@ -4397,7 +4400,9 @@ std::string GCodeGenerator::_extrude(
         const ExtrusionRole role{emit_modifiers.route ? emit_modifiers.route->temperature_role : path_attr.role};
         // The first layer of every object keeps its own temperature (also of objects printed one after the
         // other). Its settings are still those of the extrusion before the next one.
-        if (m_layer->id() != 0)
+        // Support layers are numbered from the lowest one there is, which may be high above the bed. Where the
+        // settings differ, it may follow lines of another object at their offset.
+        if (m_layer->id() != 0 || (m_temperature_settings_differ && !on_first_print_layer(*m_layer)))
             gcode += this->set_region_temperature(role, !emit_modifiers.route || emit_modifiers.route_start);
         else
             m_temperature_manager.settings_before = GCode::TemperatureSettings::from_config(m_config);
@@ -4921,7 +4926,16 @@ std::string GCodeGenerator::set_region_temperature(const ExtrusionRole role, con
 std::string GCodeGenerator::return_temperatures(const ObjectsLayerToPrint &layers)
 {
     using Nozzle = RegionTemperatureManager::Nozzle;
-    if (!m_config.autoemit_temperature_commands || m_writer.extruder() == nullptr ||
+    if (!m_config.autoemit_temperature_commands || m_writer.extruder() == nullptr)
+        return {};
+    // The first layer of an object, or of its raft.
+    const bool first_layer{std::all_of(layers.begin(), layers.end(), [](const ObjectLayerToPrint &layer_to_print) {
+        const Layer *layer{layer_to_print.layer()};
+        return layer == nullptr || on_first_print_layer(*layer);
+    })};
+    // A first layer has no offsets, so where settings differ a nozzle left at one goes back there too. Where they
+    // are the same all over the print, such a layer is as before.
+    if (!(first_layer && m_temperature_settings_differ) &&
         std::any_of(layers.begin(), layers.end(), [](const ObjectLayerToPrint &layer) {
             return (layer.object_layer && layer.object_layer->object_config().enable_temperature_offsets) ||
                 (layer.support_layer && layer.support_layer->object_config().enable_temperature_offsets);
@@ -4930,25 +4944,50 @@ std::string GCodeGenerator::return_temperatures(const ObjectsLayerToPrint &layer
 
     std::string gcode;
     const unsigned int current{m_writer.extruder()->id()};
-    // The first layer of an object, or of its raft. Its number does not tell: the support layers are numbered from
-    // the lowest one which there is.
-    const bool first_layer{std::all_of(layers.begin(), layers.end(), [](const ObjectLayerToPrint &layer_to_print) {
-        const Layer *layer{layer_to_print.layer()};
-        return layer == nullptr ||
-            layer->print_z < layer->object()->slicing_parameters().first_print_layer_height + EPSILON;
-    })};
     for (auto &[id, nozzle] : m_temperature_manager.nozzles) {
         if (nozzle.state != Nozzle::State::Away)
             continue;
         // A single nozzle takes the temperature of the filament which is in it.
         const unsigned int extruder_id{m_config.single_extruder_multi_material ? current : id};
-        const int base{base_temperature(m_config, extruder_id, first_layer)};
+        // A temperature of 0 asks for no command: never send one, it would switch the heater off. The nozzle stays
+        // as it is until a filament with a temperature is in it.
+        const int first{m_config.first_layer_temperature.get_at(extruder_id)};
+        const int base{first_layer && first > 0 ? first : m_config.temperature.get_at(extruder_id)};
+        if (base <= 0)
+            continue;
         gcode += m_writer.set_temperature(base, false, extruder_id);
         if (id == this->nozzle_of(current))
             m_temperature_manager.note_temperature_set(base);
         nozzle.state = nozzle.wait && !first_layer ? Nozzle::State::Returned : Nozzle::State::Clear;
     }
     return gcode;
+}
+
+std::string GCodeGenerator::before_custom_gcode(const std::string &gcode, const bool active_stays)
+{
+    using Nozzle = RegionTemperatureManager::Nozzle;
+    // Where the temperature settings are the same all over the print, no nozzle is ever due for anything.
+    if (!m_temperature_settings_differ || m_writer.extruder() == nullptr)
+        return gcode;
+    const GCode::CustomTemperatures sets{GCode::custom_temperatures(gcode, m_config.gcode_flavor)};
+    const unsigned int current{m_writer.extruder()->id()};
+
+    std::string wait;
+    auto &nozzles{m_temperature_manager.nozzles};
+    if (const auto found{nozzles.find(this->nozzle_of(current))};
+        active_stays && found != nozzles.end() && found->second.state == Nozzle::State::Returned &&
+        (sets.current || sets.named.count(current) > 0))
+        // Sent after the custom G-code it would override what that sets.
+        if (const int base{m_config.temperature.get_at(current)}; base > 0) {
+            wait = m_writer.set_temperature(base, true, current);
+            m_temperature_manager.note_temperature_set(base);
+            nozzles.erase(found);
+        }
+    // Another nozzle which it names is set anew.
+    for (const unsigned int tool : sets.named)
+        if (this->nozzle_of(tool) != this->nozzle_of(current))
+            nozzles.erase(this->nozzle_of(tool));
+    return wait + gcode;
 }
 
 std::string GCodeGenerator::set_extruder(unsigned int extruder_id, double print_z)
@@ -5032,7 +5071,8 @@ std::string GCodeGenerator::set_extruder(unsigned int extruder_id, double print_
         config.set_key_value("toolchange_z",      new ConfigOptionFloat(print_z));
         config.set_key_value("max_layer_z",       new ConfigOptionFloat(m_max_layer_z));
         toolchange_gcode_parsed = placeholder_parser_process("toolchange_gcode", toolchange_gcode, extruder_id, &config);
-        gcode += toolchange_gcode_parsed;
+        // The nozzle which is being left needs no wait any more; one which is named here is set anew.
+        gcode += this->before_custom_gcode(toolchange_gcode_parsed, false);
         check_add_eol(gcode);
     }
 
@@ -5087,7 +5127,8 @@ std::string GCodeGenerator::set_extruder(unsigned int extruder_id, double print_
         config.set_key_value("layer_z",   new ConfigOptionFloat(this->writer().get_position().z() - m_config.z_offset.value));
         config.set_key_value("max_layer_z", new ConfigOptionFloat(m_max_layer_z));
         config.set_key_value("filament_extruder_id", new ConfigOptionInt(int(extruder_id)));
-        gcode += this->placeholder_parser_process("start_filament_gcode", start_filament_gcode, extruder_id, &config);
+        gcode += this->before_custom_gcode(
+            this->placeholder_parser_process("start_filament_gcode", start_filament_gcode, extruder_id, &config));
         check_add_eol(gcode);
         // Custom G-code is opaque to us and may contain its own M104/M109.
         m_temperature_manager.invalidate();

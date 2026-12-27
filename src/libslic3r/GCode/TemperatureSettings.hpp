@@ -2,6 +2,8 @@
 #define slic3r_GCode_TemperatureSettings_hpp_
 
 #include <array>
+#include <set>
+#include <string>
 
 #include "libslic3r/PrintConfig.hpp"
 
@@ -35,6 +37,18 @@ struct TemperatureSettings
     // A continuous route waits before it starts only, and the three roles of its perimeters have different offsets.
     bool waits_between_perimeters() const;
 };
+
+// The nozzles whose temperature a piece of custom G-code may set.
+struct CustomTemperatures
+{
+    // That of the tool which is active where the G-code is inserted.
+    bool                   current{false};
+    // Those of the tools which it names, or selects itself.
+    std::set<unsigned int> named;
+};
+
+// M104 and M109, G10 and M568 of RepRapFirmware, and what may hide anything: a firmware macro.
+CustomTemperatures custom_temperatures(const std::string &gcode, GCodeFlavor flavor);
 
 // Whether two heights of the print, of one object or of two, have different temperature settings.
 bool temperature_settings_differ(const Print &print);

@@ -1,7 +1,10 @@
 #include "TemperatureSettings.hpp"
 
 #include <algorithm>
+#include <cctype>
+#include <cstdlib>
 #include <optional>
+#include <sstream>
 
 #include "libslic3r/Print.hpp"
 
@@ -51,6 +54,69 @@ bool TemperatureSettings::waits_between_perimeters() const
     // The first three offsets: external, first internal and second internal perimeter.
     return this->enabled && this->wait &&
         (this->offsets[0] != this->offsets[1] || this->offsets[1] != this->offsets[2]);
+}
+
+CustomTemperatures custom_temperatures(const std::string &gcode, const GCodeFlavor flavor)
+{
+    const bool reprap{flavor == gcfRepRapFirmware};
+    const auto is_digit = [](const char c) { return std::isdigit(static_cast<unsigned char>(c)) != 0; };
+    const auto upper = [](const char c) { return char(std::toupper(static_cast<unsigned char>(c))); };
+
+    CustomTemperatures result;
+    std::optional<unsigned int> selected; // by a tool change within this G-code
+    const auto set = [&result, &selected](const std::optional<unsigned int> named) {
+        if (const std::optional<unsigned int> tool{named ? named : selected})
+            result.named.insert(*tool);
+        else
+            result.current = true;
+    };
+    std::istringstream lines{gcode};
+    for (std::string line; std::getline(lines, line);) {
+        line.erase(std::min(line.find(';'), line.size()));
+        size_t at{line.find_first_not_of(" \t\r")};
+        // A line number.
+        if (at != std::string::npos && upper(line[at]) == 'N' && at + 1 < line.size() && is_digit(line[at + 1]))
+            at = line.find_first_not_of(" \t\r", line.find_first_of(" \t\r", at));
+        if (at == std::string::npos)
+            continue;
+        const char letter{upper(line[at])};
+        const bool code{(letter == 'G' || letter == 'M' || letter == 'T') && at + 1 < line.size() &&
+                        is_digit(line[at + 1])};
+        if (!code) {
+            // A firmware macro or a command of Klipper, which may name its heater.
+            const size_t heater{line.find("HEATER=extruder")};
+            std::optional<unsigned int> named;
+            if (heater != std::string::npos && heater + 15 < line.size() && is_digit(line[heater + 15]))
+                named = unsigned(std::atoi(line.c_str() + heater + 15));
+            set(named);
+            continue;
+        }
+        char *end{nullptr};
+        const long number{std::strtol(line.c_str() + at + 1, &end, 10)};
+        if (letter == 'T') {
+            selected = unsigned(number);
+            continue;
+        }
+        if (letter == 'M' && number == 98) {
+            set({}); // a macro file
+            continue;
+        }
+        if (!(letter == 'M' && (number == 104 || number == 109 || (reprap && number == 568))) &&
+            !(reprap && letter == 'G' && number == 10))
+            continue;
+        bool temperature{false};
+        std::optional<unsigned int> named;
+        for (const char *c = end; *c != 0; ++c) {
+            const char parameter{upper(*c)};
+            if (parameter == 'S' || parameter == 'R')
+                temperature = true;
+            else if (parameter == (reprap ? 'P' : 'T'))
+                named = unsigned(std::atoi(c + 1));
+        }
+        if (temperature)
+            set(named);
+    }
+    return result;
 }
 
 bool temperature_settings_differ(const Print &print)

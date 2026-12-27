@@ -1655,6 +1655,11 @@ TEST_CASE("Range temperature: the wait of the range holds when it is left", "[Ra
                     CHECK(command.rfind("M109", 0) == 0);
             }
     check_offsets(extrusions_of(ranged), 4., 6., {});
+    size_t inside{0};
+    for (const Chunk &chunk : chunks_of(ranged))
+        if (chunk.z > 2.0 + 1e-3 && chunk.z < 4.0 + 1e-3)
+            inside += temperature_commands(chunk).size();
+    CHECK(inside >= 10);
 }
 
 // Design 7.8, test 6.
@@ -2209,4 +2214,395 @@ TEST_CASE("Range settings: a height range in the height which shrinkage compensa
         sliced->apply();
         CHECK(sliced->print_object().is_step_done(posSlice) == (shrinkage == "0"));
     }
+}
+
+// ---- Review 048 ----
+
+namespace {
+
+// Whether a layer has a command which switches a heater off. The end G-code of the tests sets no temperature.
+bool sends_zero(const std::string &gcode)
+{
+    for (const Chunk &chunk : chunks_of(gcode))
+        for (const std::string &command : temperature_commands(chunk))
+            if (value_of(command, "S") == 0.)
+                return true;
+    return false;
+}
+
+// The chunk of the first layer of the second object of a sequential print: its first layer again.
+size_t second_first_layer(const std::vector<Chunk> &chunks)
+{
+    size_t found{0};
+    for (size_t i = 2; i < chunks.size(); ++i)
+        if (std::abs(chunks[i].z - 0.2) < 1e-3)
+            found = i;
+    return found;
+}
+
+// The index of the first line of the chunk which `wanted` picks; the number of lines without one.
+size_t line_of(const Chunk &chunk, const std::function<bool(const std::string &)> &wanted)
+{
+    return size_t(std::find_if(chunk.lines.begin(), chunk.lines.end(), wanted) - chunk.lines.begin());
+}
+
+bool is_extrusion_line(const std::string &line)
+{
+    const std::string move{command_of(line)};
+    return line.rfind("G1 ", 0) == 0 &&
+        (move.find(" X") != std::string::npos || move.find(" Y") != std::string::npos) &&
+        move.find(" E") != std::string::npos && move.find(" E-") == std::string::npos;
+}
+
+Chunk chunk_at(const std::string &gcode, const double z)
+{
+    for (const Chunk &chunk : chunks_of(gcode))
+        if (std::abs(chunk.z - z) < 1e-3)
+            return chunk;
+    return {};
+}
+
+const Items waited_range{{"enable_temperature_offsets", "1"}, {"temperature_wait_for_region_change", "1"}};
+
+const Items two_filaments{{"nozzle_diameter", "0.4,0.4"}, {"single_extruder_multi_material", "1"},
+    {"single_extruder_multi_material_priming", "0"}, {"support_material_extruder", "0"},
+    {"support_material_interface_extruder", "0"}};
+
+} // namespace
+
+// Finding 01.
+TEST_CASE("Range temperature: the return never switches a heater off", "[RangeSettings][Temperature]")
+{
+    SECTION("first layer temperature 0, objects one after the other") {
+        auto sliced = place_two_cubes(with(all_offsets, {{"complete_objects", "1"}, {"first_layer_temperature", "0"},
+            {"end_gcode", ";END"}}), {}, {}, 3., 3.);
+        set_range(*sliced, 1., 3., offsets_on);
+        sliced->apply();
+        const std::string gcode{Test::gcode(sliced->print)};
+        CHECK_FALSE(sends_zero(gcode));
+        const std::vector<Chunk> chunks{chunks_of(gcode)};
+        const size_t second{second_first_layer(chunks)};
+        REQUIRE(second > 1);
+        // The temperature of the other layers takes its place.
+        CHECK(temperature_commands(chunks[second]) == std::vector<std::string>{"M104 S200"});
+    }
+    SECTION("single nozzle, a filament without a temperature is in it") {
+        const std::string without = GENERATE("both temperatures", "other layers");
+        CAPTURE(without);
+        const Items print{with(with(all_offsets, two_filaments), {{"temperature", "200,0"},
+            {"first_layer_temperature", without == "both temperatures" ? "210,0" : "210,230"}, {"wipe_tower", "1"},
+            {"infill_extruder", "2"}, {"end_gcode", ";END"}})};
+        // The first layer above the range begins with the second filament.
+        const std::string gcode{gcode_with_range(print, 2., 4.2, offsets_on)};
+        const std::vector<Extruded> extrusions{extrusions_of(gcode, true)};
+        const auto first_above{std::find_if(extrusions.begin(), extrusions.end(),
+                                            [](const Extruded &e) { return e.z > 4.3; })};
+        REQUIRE(first_above != extrusions.end());
+        REQUIRE(first_above->tool == 1);
+        CHECK_FALSE(sends_zero(gcode));
+        for (const Chunk &chunk : chunks_of(gcode))
+            for (const std::string &command : temperature_commands(chunk)) {
+                CAPTURE(chunk.z, command);
+                CHECK(value_of(command, "S") != 230.);
+            }
+        // The return comes once the filament with a temperature is loaded.
+        CHECK(temperatures_where(extrusions, [](const Extruded &e) {
+            return e.tool == 0 && e.role != "Wipe tower" && e.z > 4.3;
+        }) == std::set<int>{200});
+    }
+}
+
+// Finding 02.
+TEST_CASE("Range temperature: the wait for a return does not override a temperature of custom G-code",
+          "[RangeSettings][Temperature]")
+{
+    const std::string how = GENERATE("custom", "layer", "macro", "colour change");
+    CAPTURE(how);
+    const std::string at_height{"{if layer_z > 4.1 and layer_z < 4.3}"};
+    Items print{all_offsets};
+    if (how == "layer")
+        print.emplace_back("layer_gcode", at_height + "M104 S230{endif}");
+    if (how == "macro")
+        print.emplace_back("layer_gcode", at_height + "SET_HEATER_TEMPERATURE HEATER=extruder TARGET=230{endif}");
+    if (how == "colour change")
+        print.emplace_back("color_change_gcode", "M600\nM104 S230");
+    auto sliced = place_cube(print);
+    set_range(*sliced, 2., 4., waited_range);
+    if (how == "custom")
+        sliced->model.custom_gcode_per_print_z().gcodes.push_back({4.2, CustomGCode::Custom, 1, "", "M104 S230"});
+    if (how == "colour change")
+        sliced->model.custom_gcode_per_print_z().gcodes.push_back(
+            {4.2, CustomGCode::ColorChange, 1, "#FF0000", ""});
+    sliced->apply();
+    const std::string gcode{Test::gcode(sliced->print)};
+
+    const Chunk above{chunk_at(gcode, 4.2)};
+    std::vector<std::string> expected{"M104 S200", "M109 S200"};
+    if (how != "macro")
+        expected.emplace_back("M104 S230");
+    CHECK(temperature_commands(above) == expected);
+    const size_t wait{line_of(above, [](const std::string &line) { return command_of(line) == "M109 S200"; })};
+    REQUIRE(wait < above.lines.size());
+    if (how == "macro")
+        CHECK(wait < line_of(above, [](const std::string &line) { return line.rfind("SET_HEATER", 0) == 0; }));
+    else
+        CHECK(temperatures_where(extrusions_of(gcode), [](const Extruded &e) { return e.z > 4.1; }) ==
+              std::set<int>{230});
+}
+
+TEST_CASE("Range temperature: custom G-code without a temperature leaves the wait at the first extrusion",
+          "[RangeSettings][Temperature]")
+{
+    const std::string how = GENERATE("layer", "colour change");
+    CAPTURE(how);
+    Items print{all_offsets};
+    // G10 is a retraction here, and a comment sets nothing.
+    if (how == "layer")
+        print.emplace_back("layer_gcode", "G92 E0 ; LAYER_GCODE\nG10 S1\nG11\nM117 M109 S1\n;M104 S230");
+    auto sliced = place_cube(print);
+    set_range(*sliced, 2., 4., waited_range);
+    if (how == "colour change")
+        sliced->model.custom_gcode_per_print_z().gcodes.push_back(
+            {4.2, CustomGCode::ColorChange, 1, "#FF0000", ""});
+    sliced->apply();
+    const std::string gcode{Test::gcode(sliced->print)};
+
+    const Chunk above{chunk_at(gcode, 4.2)};
+    CHECK(temperature_commands(above) == std::vector<std::string>{"M104 S200", "M109 S200"});
+    const size_t wait{line_of(above, [](const std::string &line) { return command_of(line) == "M109 S200"; })};
+    const size_t first{line_of(above, is_extrusion_line)};
+    const size_t before{line_of(above, [&how](const std::string &line) {
+        return how == "layer" ? line == "G92 E0 ; LAYER_GCODE" : command_of(line) == "M600";
+    })};
+    REQUIRE(first < above.lines.size());
+    REQUIRE(before < above.lines.size());
+    CHECK(wait < first);
+    // The layer G-code stands before the wait; the colour change is written with the first extrusion, after it.
+    if (how == "layer")
+        CHECK(before < wait);
+    CHECK(temperatures_where(extrusions_of(gcode), [](const Extruded &e) { return e.z > 4.1; }) ==
+          std::set<int>{200});
+}
+
+TEST_CASE("Range temperature: custom G-code for a parked nozzle takes the wait which is due for it",
+          "[RangeSettings][Temperature]")
+{
+    auto sliced = place_cube(with(all_offsets, {{"nozzle_diameter", "0.4,0.4"}, {"temperature", "200,230"},
+        {"first_layer_temperature", "210,235"}}));
+    set_range(*sliced, 2., 4., with(waited_range, {{"infill_extruder", "2"}}));
+    set_range(*sliced, 4.6, 5.6, {{"infill_extruder", "2"}});
+    sliced->model.custom_gcode_per_print_z().gcodes.push_back({4.4, CustomGCode::Custom, 1, "", "M104 S240 T1"});
+    sliced->apply();
+    const std::string gcode{Test::gcode(sliced->print)};
+
+    for (const Chunk &chunk : chunks_of(gcode))
+        if (chunk.z > 4.5)
+            for (const std::string &command : temperature_commands(chunk)) {
+                CAPTURE(chunk.z, command);
+                CHECK(value_of(command, "T") != 1.);
+            }
+    CHECK(temperatures_where(extrusions_of(gcode), [](const Extruded &e) { return e.tool == 1 && e.z > 4.5; }) ==
+          std::set<int>{240});
+}
+
+// Finding 04.
+TEST_CASE("Range temperature: an offset outside its limits is refused", "[RangeSettings][Temperature]")
+{
+    const std::string where = GENERATE("range", "object", "print");
+    CAPTURE(where);
+    for (const std::string value : {"-500", "-51", "-50", "50", "51", "500"}) {
+        CAPTURE(value);
+        const Items offset{{"gap_fill_temperature_offset", value}};
+        auto sliced = place_cube(where == "print" ? with(offset, offsets_on) : Items{});
+        if (where == "object") {
+            sliced->object().config.set_deserialize_strict("gap_fill_temperature_offset", value);
+            sliced->object().config.set_deserialize_strict("enable_temperature_offsets", "1");
+        }
+        if (where == "range")
+            set_range(*sliced, 2., 4., with(offset, offsets_on));
+        sliced->apply();
+        const std::string error{sliced->print.validate()};
+        INFO(error);
+        CHECK(Test::contains(error, "temperature offset") == (value != "-50" && value != "50"));
+    }
+    // An offset which is not in force is not sent, and refused by no one.
+    auto sliced = place_cube({{"gap_fill_temperature_offset", "500"}});
+    CHECK(sliced->print.validate().empty());
+}
+
+// Finding 05.
+TEST_CASE("Range temperature: a single nozzle without a wipe tower", "[RangeSettings][Temperature]")
+{
+    const std::string wait = GENERATE("0", "1");
+    const std::string filament_gcode = GENERATE("", "M104 S240");
+    CAPTURE(wait, filament_gcode);
+    // Two objects, each of its own filament: the first with offsets, the second without.
+    auto sliced = place_two_cubes(with(with(all_offsets, two_filaments), {{"temperature", "200,220"},
+        {"first_layer_temperature", "210,230"}, {"wipe_tower", "0"},
+        {"start_filament_gcode", "\"; first\";\"" + (filament_gcode.empty() ? std::string("; second") : filament_gcode) +
+            "\""}}), with(offsets_on, {{"temperature_wait_for_region_change", wait}}),
+        {{"perimeter_extruder", "2"}, {"infill_extruder", "2"}, {"solid_infill_extruder", "2"}}, 4., 4.);
+    const std::string gcode{Test::gcode(sliced->print)};
+    const std::vector<Extruded> extrusions{extrusions_of(gcode, true)};
+    std::vector<std::string> commands;
+    for (const Chunk &chunk : chunks_of(gcode))
+        if (chunk.z > 0.3)
+            for (const std::string &command : temperature_commands(chunk))
+                commands.push_back(command);
+    // Nothing is sent twice: the tool change leaves the nozzle at the base of its filament.
+    CHECK(std::adjacent_find(commands.begin(), commands.end()) == commands.end());
+    for (const Extruded &extruded : extrusions) {
+        if (extruded.z < 0.5)
+            continue;
+        CAPTURE(extruded.z, extruded.role, extruded.object, extruded.tool);
+        if (of_object(extruded, "first"))
+            CHECK(extruded.temperature == 200 + offset_of(role_offsets, extruded.role));
+        else
+            CHECK(extruded.temperature == (filament_gcode.empty() ? 220 : 240));
+    }
+    CHECK((std::find(commands.begin(), commands.end(), "M109 S220") != commands.end()) == (wait == "1"));
+}
+
+TEST_CASE("Range temperature: a single nozzle with a wipe tower and two filament temperatures",
+          "[RangeSettings][Temperature]")
+{
+    const Items print{with(with(all_offsets, two_filaments), {{"temperature", "200,220"},
+        {"first_layer_temperature", "210,230"}, {"wipe_tower", "1"}, {"infill_extruder", "2"}})};
+    const std::vector<Extruded> extrusions{extrusions_of(gcode_with_range(print, 2., 4., waited_range), true)};
+    size_t checked{0};
+    for (const Extruded &extruded : extrusions) {
+        if (extruded.z < 0.3)
+            continue;
+        CAPTURE(extruded.z, extruded.role, extruded.tool);
+        const int base{extruded.tool == 0 ? 200 : 220};
+        const bool in_range{extruded.z > 2.0 + 1e-3 && extruded.z < 4.0 + 1e-3};
+        if (extruded.role != "Wipe tower") {
+            ++checked;
+            CHECK(extruded.temperature == base + (in_range ? offset_of(role_offsets, extruded.role) : 0));
+        } else if (!in_range && extruded.z > 4.1) {
+            CHECK((extruded.temperature == 200 || extruded.temperature == 220));
+        }
+    }
+    CHECK(checked > 1000);
+}
+
+TEST_CASE("Range temperature: skirt, brim and spiral vase with offsets of a height range",
+          "[RangeSettings][Temperature]")
+{
+    SECTION("skirt and brim") {
+        const std::string gcode{gcode_with_range(with(all_offsets, {{"skirts", "2"}, {"skirt_height", "30"},
+            {"brim_width", "5"}}), 2., 4., waited_range)};
+        const std::vector<Extruded> extrusions{extrusions_of(gcode)};
+        const auto skirt_at = [&extrusions](const double from, const double to) {
+            return temperatures_where(extrusions, [&](const Extruded &e) {
+                return e.role == "Skirt/Brim" && e.z > from && e.z < to;
+            });
+        };
+        CHECK(skirt_at(0., 0.3) == std::set<int>{210});
+        CHECK(skirt_at(0.3, 7.) == std::set<int>{200});
+        check_offsets(extrusions, 2., 4., role_offsets);
+    }
+    SECTION("spiral vase") {
+        const std::vector<Extruded> extrusions{extrusions_of(gcode_with_range(with(all_offsets, {{"spiral_vase", "1"},
+            {"perimeters", "1"}, {"top_solid_layers", "0"}, {"fill_density", "0"}}), 2., 4., offsets_on))};
+        const auto external = [&extrusions](const double from, const double to) {
+            return temperatures_where(extrusions, [&](const Extruded &e) {
+                return e.role == "External perimeter" && e.z > from && e.z < to;
+            });
+        };
+        CHECK(external(0.5, 1.9) == std::set<int>{200});
+        CHECK(external(2.3, 3.9) == std::set<int>{190});
+        CHECK(external(4.3, 7.) == std::set<int>{200});
+    }
+}
+
+// Finding 03.
+TEST_CASE("Range temperature: objects with layers at different heights are warned about",
+          "[RangeSettings][Temperature]")
+{
+    auto sliced = place_two_cubes(offsets_on, {{"external_perimeter_temperature_offset", "-5"}},
+        {{"external_perimeter_temperature_offset", "-8"}, {"layer_height", "0.14"}}, 4., 4.);
+    const std::vector<std::string> warnings{export_warnings(sliced->print)};
+    REQUIRE(warnings.size() == 2);
+    const auto first{std::find_if(warnings.begin(), warnings.end(),
+        [](const std::string &warning) { return Test::contains(warning, "first\n"); })};
+    REQUIRE(first != warnings.end());
+    // Every layer of the first object but its first one follows one of the second.
+    CHECK(Test::contains(*first, "on 19 layer(s), first at height 0.40 mm"));
+}
+
+// Finding 06.
+TEST_CASE("Range temperature: a first layer is not printed at an offset left on another nozzle",
+          "[RangeSettings][Temperature]")
+{
+    auto sliced = place_two_cubes(with(with(all_offsets, offsets_on), {{"complete_objects", "1"},
+        {"nozzle_diameter", "0.4,0.4"}, {"temperature", "200,200"}, {"first_layer_temperature", "210,210"},
+        {"between_objects_gcode", "M104 S210 T0 ; between"}}), {{"infill_extruder", "2"}},
+        {{"solid_infill_extruder", "2"}, {"external_perimeter_temperature_offset", "-5"}}, 3., 3.);
+    const std::string gcode{Test::gcode(sliced->print)};
+    const std::vector<Chunk> chunks{chunks_of(gcode)};
+    const size_t second{second_first_layer(chunks)};
+    REQUIRE(second > 1);
+    const std::vector<Extruded> extrusions{extrusions_of(gcode)};
+    // The second nozzle was left at the offset of its infill, and prints on the first layer of the next object.
+    REQUIRE(temperatures_where(extrusions, [second](const Extruded &e) {
+        return e.tool == 1 && e.chunk < second && e.role == "Internal infill";
+    }) == std::set<int>{208});
+    CHECK(temperatures_where(extrusions, [second](const Extruded &e) { return e.tool == 1 && e.chunk == second; }) ==
+          std::set<int>{210});
+}
+
+TEST_CASE("Range temperature: the lowest support layer above the bed is no first layer",
+          "[RangeSettings][Temperature]")
+{
+    // A cube with offsets, and a slab on a leg on a wider slab: the supports of the second stand on its lower slab.
+    TriangleMesh table{make_cube(50., 40., 1.)};
+    TriangleMesh leg{make_cube(6., 20., 6.)};
+    leg.translate(10.f, 10.f, 1.f);
+    TriangleMesh top{make_cube(30., 20., 1.)};
+    top.translate(10.f, 10.f, 7.f);
+    table.merge(leg);
+    table.merge(top);
+    auto sliced = std::make_unique<Sliced>();
+    sliced->config = DynamicPrintConfig::full_print_config();
+    for (const auto &[key, value] : with(temp_print, with(all_offsets, {{"support_material_extruder", "0"},
+             {"support_material_interface_extruder", "0"}, {"support_material_buildplate_only", "0"}})))
+        sliced->config.set_deserialize_strict(key, value);
+    Test::init_print(std::vector<TriangleMesh>{make_cube(20., 20., 8.), table}, sliced->print, sliced->model,
+                     sliced->config);
+    sliced->model.objects[0]->name = "first";
+    sliced->model.objects[0]->config.set_deserialize_strict("enable_temperature_offsets", "1");
+    sliced->model.objects[1]->name = "second";
+    sliced->model.objects[1]->config.set_deserialize_strict("support_material", "1");
+    sliced->apply();
+    const std::string gcode{Test::gcode(sliced->print)};
+
+    const PrintObject &object{*sliced->print.objects()[1]};
+    REQUIRE_FALSE(object.support_layers().empty());
+    const SupportLayer &lowest{*object.support_layers().front()};
+    REQUIRE(lowest.id() == 0);
+    REQUIRE(lowest.print_z > 1.);
+    const std::vector<Extruded> extrusions{extrusions_of(gcode)};
+    const auto at_lowest = [&lowest](const Extruded &e) { return std::abs(e.z - lowest.print_z) < 1e-3; };
+    // On that height the first object is printed before the support.
+    const auto cube{std::find_if(extrusions.begin(), extrusions.end(),
+        [&](const Extruded &e) { return at_lowest(e) && of_object(e, "first"); })};
+    const auto support{std::find_if(extrusions.begin(), extrusions.end(),
+        [&](const Extruded &e) { return at_lowest(e) && of_object(e, "second") && e.role.rfind("Support", 0) == 0; })};
+    REQUIRE(cube != extrusions.end());
+    REQUIRE(support != extrusions.end());
+    REQUIRE(cube < support);
+    CHECK(temperatures_where(extrusions, [&](const Extruded &e) {
+        return at_lowest(e) && of_object(e, "second");
+    }) == std::set<int>{200});
+}
+
+TEST_CASE("Range temperature: the warning of a flavor without a waiting command says what stays",
+          "[RangeSettings][Temperature]")
+{
+    auto sliced = place_cube(with(offsets_on, {{"external_perimeter_temperature_offset", "-5"},
+        {"temperature_wait_for_region_change", "1"}, {"gcode_flavor", "makerware"}}));
+    const std::vector<std::string> warnings{export_warnings(sliced->print)};
+    REQUIRE(warnings.size() == 1);
+    CHECK(Test::contains(warnings.front(), "the temperature sent before stays"));
 }
