@@ -83,9 +83,9 @@ struct Sliced
 enum class Lands { Before, First, Last };
 
 // The wall of a square: its loops, innermost first, and its lines for the bead models.
-std::pair<std::vector<LoopLine>, BeadWall> square_wall(const WallOf &wall_of)
+std::pair<std::vector<LoopLine>, BeadWall> square_wall(const WallOf &wall_of, const double layer = LayerHeight)
 {
-    BeadWall wall{{}, LayerHeight, 0., 0.};
+    BeadWall wall{{}, layer, 0., 0.};
     std::vector<LoopLine> loops(wall_of.spacings.size());
     double inset{0.};
     for (std::size_t i = 0; i < wall_of.spacings.size(); ++i) {
@@ -95,7 +95,7 @@ std::pair<std::vector<LoopLine>, BeadWall> square_wall(const WallOf &wall_of)
         // The outer face, and in a thin wall the face of the hole.
         const bool face{i == 0 || (wall_of.thin && i + 1 == wall_of.spacings.size())};
         const ExtrusionAttributes attributes{face ? ExtrusionRole::ExternalPerimeter : ExtrusionRole::Perimeter,
-            ExtrusionFlow{LayerHeight * spacing, float(spacing + LayerHeight * (1. - PI / 4.)), float(LayerHeight)}};
+            ExtrusionFlow{layer * spacing, float(spacing + layer * (1. - PI / 4.)), float(layer)}};
         // Counter-clockwise from the middle of the lower side.
         const std::vector<Vec2d> square{
             {0., -half}, {half, -half}, {half, half}, {-half, half}, {-half, -half}, {0., -half}};
@@ -107,13 +107,13 @@ std::pair<std::vector<LoopLine>, BeadWall> square_wall(const WallOf &wall_of)
 }
 
 // The moves of a path for the bead models.
-std::vector<BeadMove> moves_of(const std::vector<Sample> &samples)
+std::vector<BeadMove> moves_of(const std::vector<Sample> &samples, const double layer = LayerHeight)
 {
     std::vector<BeadMove> moves;
     for (std::size_t i = 1; i < samples.size(); ++i) {
         const Sample &from{samples[i - 1]}, &to{samples[i]};
-        moves.push_back({from.point.x(), from.point.y(), from.z * LayerHeight, to.point.x(), to.point.y(),
-            to.z * LayerHeight, to.section});
+        moves.push_back({from.point.x(), from.point.y(), from.z * layer, to.point.x(), to.point.y(),
+            to.z * layer, to.section});
     }
     return moves;
 }
@@ -758,9 +758,10 @@ struct Crossing
 };
 
 // A thin wall of the square in the crossing order, as build() lays it from the plan of half_height_crossing().
-std::optional<Crossing> crossing_slice(const WallOf &wall_of, const Joint &joint, const double min_flow = 0.15)
+std::optional<Crossing> crossing_slice(const WallOf &wall_of, const Joint &joint, const double min_flow = 0.15,
+    const double layer = LayerHeight)
 {
-    auto [loops, wall]{square_wall(wall_of)};
+    auto [loops, wall]{square_wall(wall_of, layer)};
     Request request{{}, 0., {joint.link, 0.75, joint.ramp, 0., joint.steepness, joint.flow}};
     for (const LoopLine &loop : loops)
         request.lengths.push_back(loop.arc.back());
@@ -773,7 +774,7 @@ std::optional<Crossing> crossing_slice(const WallOf &wall_of, const Joint &joint
         result.spacing[i] = Flow::rounded_rectangle_extrusion_spacing(attributes.width, attributes.height);
     }
     crossing = {result.section[2], result.section[1], result.section[0], result.spacing[2], result.spacing[1],
-        result.spacing[0], loops[2].attributes.front().width, LayerHeight, NozzleFlatDiameter};
+        result.spacing[0], loops[2].attributes.front().width, layer, NozzleFlatDiameter};
     const std::optional<CrossingSpan> span{crossing_span(crossing, request.shape, min_flow)};
     if (!span)
         return std::nullopt;
@@ -805,6 +806,7 @@ struct CrossingCase
     WallOf wall;
     Joint joint;
     double min_flow{0.15};
+    double layer{LayerHeight};
 };
 
 struct CrossingReading
@@ -817,11 +819,12 @@ std::vector<CrossingReading> read_crossings(const std::vector<CrossingCase> &cas
 {
     std::vector<CrossingReading> result(cases.size());
     tbb::parallel_for(std::size_t(0), cases.size(), [&](const std::size_t i) {
-        const std::optional<Crossing> crossing{crossing_slice(cases[i].wall, cases[i].joint, cases[i].min_flow)};
+        const std::optional<Crossing> crossing{
+            crossing_slice(cases[i].wall, cases[i].joint, cases[i].min_flow, cases[i].layer)};
         if (!crossing)
             return;
         result[i].first_piece = has_first_piece(crossing->sliced.built);
-        const std::vector<BeadMove> moves{moves_of(crossing->sliced.built.samples)};
+        const std::vector<BeadMove> moves{moves_of(crossing->sliced.built.samples, cases[i].layer)};
         result[i].readings = Readings{plan_model(moves, crossing->sliced.wall), older_model(moves, crossing->sliced.wall)};
     });
     return result;
@@ -830,8 +833,8 @@ std::vector<CrossingReading> read_crossings(const std::vector<CrossingCase> &cas
 std::string crossing_name(const CrossingCase &tested)
 {
     char name[160];
-    std::snprintf(name, sizeof(name), "%s, link %g, ramp %g, steepness %g, joint flow %g", tested.wall.name,
-        tested.joint.link, tested.joint.ramp, tested.joint.steepness, tested.min_flow);
+    std::snprintf(name, sizeof(name), "%s, link %g, ramp %g, steepness %g, joint flow %g, layer %g", tested.wall.name,
+        tested.joint.link, tested.joint.ramp, tested.joint.steepness, tested.min_flow, tested.layer);
     return name;
 }
 
@@ -1070,6 +1073,24 @@ TEST_CASE("Crossing order: the outer and the hole's line get all their plastic a
         INFO("outer line " << worst_e << " at s " << at_e << ", hole's line " << worst_h << " at s " << at_h);
         CHECK(worst_e >= 1. - 0.001);
         CHECK(worst_h >= 1. - 0.001);
+
+        // The split between the internal and the hole's line above is DESIGN-03's own rule, as the path's flows are:
+        // it checks sums, not where the plastic is. Where the rule splits, from where the first piece leaves the outer
+        // line to where it is on the hole's line, the bead models say that, here over any 0.1 mm of wall.
+        const std::vector<BeadMove> moves{moves_of(crossing->sliced.built.samples)};
+        BeadWall short_pieces{crossing->sliced.wall};
+        short_pieces.from = SeamX + span.xs;
+        short_pieces.to = SeamX + span.d1;
+        short_pieces.fill_window = 0.1;
+        for (const bool plan : {true, false}) {
+            const BeadReading reading{plan ? plan_model(moves, short_pieces) : older_model(moves, short_pieces)};
+            const BeadReading::Line &hole{reading.fill.back()};
+            WARN(wall.name << ", " << (plan ? "plan" : "older") << " model: the hole's line over any 0.1 mm, lower "
+                           << percent(hole.lower) << ", upper " << percent(hole.upper));
+            INFO((plan ? "plan model" : "older model"));
+            CHECK(hole.lower >= 0.99);
+            CHECK(hole.upper >= 0.99);
+        }
     }
 }
 
@@ -1211,6 +1232,34 @@ TEST_CASE("Crossing order: one crossing at one height, inside the internal's str
     }
 }
 
+// Every line filled to 99 %, but for the cases of `short_of_99`, by name, which have 98 %: so no case under 99 %
+// passes unnoticed.
+void check_fill(const std::vector<CrossingCase> &cases, const std::vector<std::string> &short_of_99)
+{
+    const std::vector<CrossingReading> readings{read_crossings(cases)};
+    std::size_t named{0};
+    for (std::size_t i = 0; i < cases.size(); ++i) {
+        const std::string name{crossing_name(cases[i])};
+        INFO(name);
+        REQUIRE(readings[i].readings.has_value());
+        REQUIRE(readings[i].first_piece);
+        double lowest{0.};
+        const std::string where{lowest_fill(*readings[i].readings, lowest)};
+        double outer_bump{0.}, hole_bump{0.}, dent{0.};
+        for (const BeadReading *reading : {&readings[i].readings->plan, &readings[i].readings->older}) {
+            outer_bump = std::max(outer_bump, reading->low.bump);
+            hole_bump = std::max(hole_bump, reading->high.bump);
+            dent = std::max({dent, reading->low.dent, reading->high.dent});
+        }
+        WARN(name << ": lowest fill " << percent(lowest) << " (" << where << "), bumps " << outer_bump << " and "
+                  << hole_bump << ", dent " << dent);
+        const bool known{std::find(short_of_99.begin(), short_of_99.end(), name) != short_of_99.end()};
+        named += known;
+        CHECK(lowest >= (known ? 0.98 : 0.99));
+    }
+    CHECK(named == short_of_99.size());
+}
+
 TEST_CASE("Crossing order: other settings keep the lines filled to 98 %", "[Routes][JointFlow][CrossingOrder]")
 {
     std::vector<CrossingCase> cases;
@@ -1219,6 +1268,41 @@ TEST_CASE("Crossing order: other settings keep the lines filled to 98 %", "[Rout
             cases.push_back({wall, joint});
         cases.push_back({wall, {}, 0.10});
     }
+    check_fill(cases, // under 99 %: 98.92, 98.99, 98.68 and 98.67 %
+        {
+            "thin 3, link 5, ramp 2, steepness 12, joint flow 0.15, layer 0.15",
+            "thin 3x.64, link 6, ramp 3, steepness 12, joint flow 0.15, layer 0.15",
+            "thin 3x.64, link 5, ramp 2, steepness 12, joint flow 0.15, layer 0.15",
+            "thin 3x.64, link 5, ramp 3, steepness 6, joint flow 0.15, layer 0.15",
+        });
+}
+
+TEST_CASE("Crossing order: a least flow of 20 % keeps the lines filled to 98 %", "[Routes][JointFlow][CrossingOrder]")
+{
+    std::vector<CrossingCase> cases;
+    for (const WallOf &wall : CrossingWalls)
+        cases.push_back({wall, {}, 0.20});
+    check_fill(cases, {"thin 3x.64, link 5, ramp 3, steepness 12, joint flow 0.2, layer 0.15"}); // 98.7 %
+}
+
+// Fails for the walls .42/.64/.42 (97.7 %) and three of .64 (97.0 %): the setting allows 25 %, the lines do not stay
+// filled to 98 % with it.
+TEST_CASE("Crossing order: a least flow of 25 % keeps the lines filled to 98 %", "[Routes][JointFlow][CrossingOrder]")
+{
+    std::vector<CrossingCase> cases;
+    std::vector<std::string> short_of_99;
+    for (const WallOf &wall : CrossingWalls) {
+        cases.push_back({wall, {}, 0.25});
+        short_of_99.push_back(crossing_name(cases.back()));
+    }
+    check_fill(cases, short_of_99);
+}
+
+TEST_CASE("Crossing order: every line is filled at the joint with 0.2 mm layers", "[Routes][JointFlow][CrossingOrder]")
+{
+    std::vector<CrossingCase> cases;
+    for (const WallOf &wall : CrossingWalls)
+        cases.push_back({wall, {}, 0.15, 0.2});
     const std::vector<CrossingReading> readings{read_crossings(cases)};
     for (std::size_t i = 0; i < cases.size(); ++i) {
         INFO(crossing_name(cases[i]));
@@ -1226,8 +1310,20 @@ TEST_CASE("Crossing order: other settings keep the lines filled to 98 %", "[Rout
         REQUIRE(readings[i].first_piece);
         double lowest{0.};
         const std::string where{lowest_fill(*readings[i].readings, lowest)};
-        WARN(crossing_name(cases[i]) << ": lowest fill " << percent(lowest) << " (" << where << ")");
-        CHECK(lowest >= 0.98);
+        WARN(cases[i].wall.name << ", 0.2 mm layers: lowest fill " << percent(lowest) << " (" << where << ")");
+        CHECK(lowest >= 0.99);
+        const double bump{std::string_view{cases[i].wall.name} == ThinBroad.name ? 0.07 : 0.04};
+        for (const bool plan : {true, false}) {
+            INFO((plan ? "plan model" : "older model"));
+            const BeadReading &reading{plan ? readings[i].readings->plan : readings[i].readings->older};
+            WARN(cases[i].wall.name << ", 0.2 mm layers, " << (plan ? "plan" : "older") << ": outer face bump "
+                                    << reading.low.bump << ", dent " << reading.low.dent << "; hole face bump "
+                                    << reading.high.bump << ", dent " << reading.high.dent);
+            for (const BeadReading::Face &face : {reading.low, reading.high}) {
+                CHECK(face.bump <= bump + 1e-9);
+                CHECK(face.dent <= 0.01);
+            }
+        }
     }
 }
 
@@ -1275,7 +1371,8 @@ struct Bent
     std::optional<CrossingUnfit> unfit;
 };
 
-std::optional<Bent> bent_slice(const WallOf &wall_of, const Outline &edge)
+// `facet`: mm, the length of the sides of the internal's line, as a sliced circle has them; 0: 1440 round the wall.
+std::optional<Bent> bent_slice(const WallOf &wall_of, const Outline &edge, const double facet = 0.)
 {
     const double s_e{wall_of.spacings[0]}, s_i{wall_of.spacings[1]}, s_h{wall_of.spacings[2]};
     const std::array<double, 3> spacing{s_h, s_i, s_e};
@@ -1286,11 +1383,24 @@ std::optional<Bent> bent_slice(const WallOf &wall_of, const Outline &edge)
         const ExtrusionAttributes attributes{line == 1 ? ExtrusionRole::Perimeter : ExtrusionRole::ExternalPerimeter,
             ExtrusionFlow{LayerHeight * spacing[line], float(spacing[line] + LayerHeight * (1. - PI / 4.)),
                 float(LayerHeight)}};
-        constexpr int Points{1440};
+        double round_internal{0.};
+        for (int i = 0; i < 1440; ++i) {
+            const auto [from, from_normal]{edge(i / 1440.)};
+            const auto [to, to_normal]{edge((i + 1) % 1440 / 1440.)};
+            round_internal += (to + out[1] * to_normal - from - out[1] * from_normal).norm();
+        }
+        const int Points{facet > 0. ? int(std::lround(round_internal / facet)) : 1440};
+        // Offsets of the edge's polygon with mitred corners, as a slice has them: the sides of two lines are their
+        // spacings apart, however coarse the polygon.
+        const auto corner = [&edge, Points](const int i) { return edge(double((i + Points) % Points) / Points).first; };
+        const auto outwards = [&corner](const int side) {
+            const Vec2d along{corner(side + 1) - corner(side)};
+            return Vec2d{along.y(), -along.x()}.normalized();
+        };
         std::vector<Vec2d> points;
         for (int i = 0; i <= Points; ++i) {
-            const auto [point, normal]{edge(double(i % Points) / Points)};
-            points.push_back(point + out[line] * normal);
+            const Vec2d before{outwards(i - 1)}, after{outwards(i)};
+            points.push_back(corner(i) + out[line] * (before + after) / (1. + before.dot(after)));
         }
         result.loops.push_back(make_loop_line(points, std::vector<ExtrusionAttributes>(Points, attributes)));
         request.lengths.push_back(result.loops.back().arc.back());
@@ -1311,41 +1421,37 @@ std::optional<Bent> bent_slice(const WallOf &wall_of, const Outline &edge)
     result.built = std::move(*built);
     result.lines = {LayerHeight * s_e, LayerHeight * s_i, LayerHeight * s_h, s_e, s_i, s_h, *span};
 
-    // A point in the wall's coordinates: mm along the internal, mm from it towards the hole, and its curvature there.
-    // Against the internal's line with many more vertices than the builder's: inside a bend the nearest place on a
-    // polyline jumps at its vertices by the distance times the turn there, which would read as uneven plastic.
-    constexpr int Fine{36000};
-    std::vector<Vec2d> fine;
-    for (int i = 0; i <= Fine; ++i) {
-        const auto [point, normal]{edge(double(i % Fine) / Fine)};
-        fine.push_back(point + out[1] * normal);
+    // A point in the wall's coordinates: mm along the internal, mm from it towards the hole, and the length of a line
+    // there per mm of the internal. The lines are taken as offsets of the internal with mitred corners, which they are
+    // on a ring however coarse; so the reading has no steps at the corners.
+    const LoopLine &internal{result.loops[1]};
+    const std::size_t count{internal.attributes.size()};
+    std::vector<Vec2d> normals, mitres; // towards the hole, of each side and of each corner
+    for (std::size_t i = 0; i < count; ++i) {
+        const Vec2d along{internal.points[i + 1] - internal.points[i]};
+        normals.push_back(Vec2d{-along.y(), along.x()}.normalized());
     }
-    std::vector<double> fine_arc{0.};
-    for (std::size_t i = 1; i < fine.size(); ++i)
-        fine_arc.push_back(fine_arc.back() + (fine[i] - fine[i - 1]).norm());
-    const auto turn = [&fine](const std::size_t vertex) {
-        const std::size_t i{vertex % Fine}, before{(vertex + Fine - 1) % Fine};
-        const Vec2d in{fine[before + 1] - fine[before]};
-        const Vec2d out_of{fine[i + 1] - fine[i]};
-        return std::atan2(cross2(in, out_of), in.dot(out_of));
-    };
+    for (std::size_t i = 0; i < count; ++i) {
+        const Vec2d &before{normals[(i + count - 1) % count]}, &after{normals[i]};
+        mitres.push_back((before + after) / (1. + before.dot(after)));
+    }
     const auto unrolled = [&](const Vec2d &point) {
-        double nearest{1e18};
-        std::array<double, 3> at{};
-        for (std::size_t i = 0; i < Fine; ++i) {
-            const Vec2d a{fine[i]}, along{fine[i + 1] - a};
-            const double length{along.norm()};
-            const double u{std::clamp((point - a).dot(along) / (length * length), 0., 1.)};
-            const double distance{(point - a - u * along).norm()};
-            if (distance < nearest) {
-                nearest = distance;
-                at = {fine_arc[i] + u * length, cross2(along, Vec2d{point - a}) >= 0. ? distance : -distance,
-                    (turn(i) + turn(i + 1)) / 2. / length};
+        std::array<double, 3> at{0., 1e18, 1.};
+        for (std::size_t i = 0; i < count; ++i) {
+            const Vec2d a{internal.points[i]};
+            const double y{normals[i].dot(point - a)};
+            if (std::abs(y) >= std::abs(at[1]))
+                continue;
+            const Vec2d from{a + y * mitres[i]}, beside{internal.points[i + 1] + y * mitres[(i + 1) % count] - from};
+            const double u{(point - from).dot(beside) / beside.squaredNorm()};
+            if (u >= -1e-6 && u <= 1. + 1e-6) {
+                const double length{internal.arc[i + 1] - internal.arc[i]};
+                at = {internal.arc[i] + u * length, y, beside.norm() / length};
             }
         }
         return at;
     };
-    const double lap{fine_arc.back()};
+    const double lap{internal.arc.back()};
     const double seam_at{unrolled(point_at(result.loops[2], seam))[0]};
 
     std::vector<std::array<double, 3>> places;
@@ -1365,9 +1471,9 @@ std::optional<Bent> bent_slice(const WallOf &wall_of, const Outline &edge)
         const double unrolled_length{Vec2d{s1 - s0, y1 - y0}.norm()};
         if (unrolled_length < 1e-6)
             continue;
-        // The plastic per mm of the internal: a line off it by y towards the hole is shorter by the curvature.
+        // The plastic per mm of the internal: a line off it towards the hole is shorter at a corner.
         const double amount{to.section * (to.point - from.point).norm() /
-            (1. - (places[i - 1][2] + places[i][2]) / 2. * (y0 + y1) / 2.)};
+            ((places[i - 1][2] + places[i][2]) / 2.)};
         // The wall is a ring: what is laid on it shows one lap earlier and later too. The bead models need the moves
         // some mm past what is read.
         for (const double turn_back : {-lap, 0., lap})
@@ -1408,6 +1514,7 @@ TEST_CASE("Crossing order: the lines of round and oval walls get their own plast
         std::string name;
         WallOf wall;
         Outline edge;
+        double facet{0.};
     };
     std::vector<BentCase> cases;
     for (const WallOf &wall : {Pot, Thin3}) {
@@ -1415,11 +1522,16 @@ TEST_CASE("Crossing order: the lines of round and oval walls get their own plast
             cases.push_back({std::string{wall.name} + ", hole of radius " + std::to_string(int(radius)), wall,
                 round_hole(radius)});
         cases.push_back({std::string{wall.name} + ", oval hole 14 x 8", wall, oval_hole(14., 8.)});
+        for (const double radius : {6., 30.})
+            for (const double facet : {0.5, 1.})
+                cases.push_back({std::string{wall.name} + ", hole of radius " + std::to_string(int(radius)) +
+                        (facet < 1. ? ", sides of 0.5 mm" : ", sides of 1 mm"),
+                    wall, round_hole(radius), facet});
     }
     std::vector<std::optional<Bent>> bent(cases.size());
     std::vector<std::optional<Readings>> readings(cases.size());
     tbb::parallel_for(std::size_t(0), cases.size(), [&](const std::size_t i) {
-        bent[i] = bent_slice(cases[i].wall, cases[i].edge);
+        bent[i] = bent_slice(cases[i].wall, cases[i].edge, cases[i].facet);
         if (bent[i])
             readings[i] = Readings{plan_model(bent[i]->moves, bent[i]->wall), older_model(bent[i]->moves, bent[i]->wall)};
     });

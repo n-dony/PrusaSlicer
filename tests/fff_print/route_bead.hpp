@@ -36,6 +36,7 @@ struct BeadWall
     std::vector<BeadLine> lines; // by rising y
     double layer;                // mm
     double from, to;             // mm of wall which are read
+    double fill_window{0.};      // mm of wall of a fill value; 0: the usual 0.3
 };
 
 struct BeadReading
@@ -219,7 +220,7 @@ inline BeadReading read(const Grid &grid, const BeadWall &wall)
                 for (std::size_t c = 0; c < columns.size(); ++c)
                     volume[c] += std::clamp(grid.at(columns[c], j) - level * half, 0., half) * share * grid.dy;
             }
-            const std::vector<double> fill{means(volume, window(Window))};
+            const std::vector<double> fill{means(volume, window(wall.fill_window > 0. ? wall.fill_window : Window))};
             lowest[level] = *std::min_element(fill.begin(), fill.end()) / (line.width * half);
         }
         reading.fill.push_back({lowest[0], lowest[1]});

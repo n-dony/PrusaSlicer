@@ -2267,6 +2267,15 @@ TEST_CASE("Crossing order: a larger least flow gives a shorter joint", "[Routes]
 TEST_CASE("Crossing order: what a wall is refused for before it is laid", "[Routes][HalfHeight][CrossingOrder]")
 {
     const Shape shape{shape_with(3.)};
+    // Three lines 0.45 mm wide fit at 0.15 mm layers, with 0.01 mm to spare, and not at 0.2 mm.
+    for (const auto &[layer, fits] : {std::pair{0.15, true}, std::pair{0.2, false}}) {
+        INFO("layer " << layer);
+        const double wide{0.45};
+        const double apart{Flow::rounded_rectangle_extrusion_spacing(float(wide), float(layer))};
+        CHECK(crossing_span({layer * apart, layer * apart, layer * apart, apart, apart, apart, wide, layer,
+            NozzleFlatDiameter}, shape, 0.15).has_value() == fits);
+    }
+
     // A flat of 1.6 mm may not go down beside the outer line of .42 lines.
     CHECK_FALSE(crossing_span(crossing_wall(0.42, 0.42, 0.42, 1.6), shape, 0.15).has_value());
     CHECK(crossing_span(crossing_wall(0.42, 0.42, 0.42), shape, 0.15).has_value());

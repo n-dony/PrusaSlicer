@@ -14,8 +14,12 @@
 
 #include "libslic3r/AABBTreeLines.hpp"
 #include "libslic3r/ClipperUtils.hpp"
+#include "libslic3r/Flow.hpp"
 #include "libslic3r/GCode/RouteChoice.hpp"
+#include "libslic3r/GCode/RouteDefaults.hpp"
 #include "libslic3r/GCode/RouteFallback.hpp"
+#include "libslic3r/GCode/RouteGeometry.hpp"
+#include "libslic3r/GCode/RouteHalfHeight.hpp"
 #include "libslic3r/Line.hpp"
 #include "libslic3r/Model.hpp"
 #include "libslic3r/Tesselate.hpp"
@@ -786,5 +790,68 @@ TEST_CASE("Routes fallback: an internal seam offset below 0 in a height range st
         const std::string error{sliced.print.validate()};
         INFO(error);
         CHECK(Test::contains(error, "Internal seam offset") == (value == "-1"));
+    }
+}
+
+// The crossing order of a thin wall starts its hole's line low and lays the internal's thread beside it: neither may
+// hang out by more than half. A round wall of three lines, upright and leaning so far inwards that the hole's line does.
+TEST_CASE("Crossing order: a wall which hangs out on the hole side does not take it", "[Routes][HalfHeight][CrossingOrder]")
+{
+    for (const double lean : {0., -62.}) {
+        CAPTURE(lean);
+        const auto sliced{process({{"layer_height", "0.15"}, {"first_layer_height", "0.15"},
+            {"external_perimeter_extrusion_width", "0.5"}, {"perimeter_extrusion_width", "0.5"},
+            {"perimeter_generator", "arachne"}}, cone(lean, 1.44, 1.5))};
+        const Layer &layer{*object_of(*sliced).layers()[5]};
+
+        const ExtrusionLoop *outer{nullptr}, *internal{nullptr}, *hole{nullptr};
+        std::size_t lines{0};
+        for (const LayerRegion *region : layer.regions())
+            for (const ExtrusionEntity *island : region->perimeters().entities)
+                for (const ExtrusionEntity *entity :
+                     dynamic_cast<const ExtrusionEntityCollection &>(*island).entities) {
+                    const auto *loop{dynamic_cast<const ExtrusionLoop *>(entity)};
+                    REQUIRE(loop != nullptr);
+                    ++lines;
+                    if (loop->paths.front().attributes().perimeter_index == std::uint16_t{0})
+                        (loop->is_clockwise() ? hole : outer) = loop;
+                    else
+                        internal = loop;
+                }
+        REQUIRE(lines == 3);
+        REQUIRE((outer != nullptr && internal != nullptr && hole != nullptr));
+
+        // As the planner will: the hole's line first, all going round the same way.
+        std::vector<LoopLine> loops;
+        for (const ExtrusionLoop *loop : {hole, internal, outer}) {
+            std::vector<Vec2d> points;
+            std::vector<ExtrusionAttributes> attributes;
+            for (const ExtrusionPath &path : loop->paths)
+                for (std::size_t i = points.empty() ? 0 : 1; i < path.polyline.size(); ++i) {
+                    if (!points.empty())
+                        attributes.push_back(path.attributes());
+                    points.push_back(unscaled(path.polyline.points[i]));
+                }
+            if (loop->is_clockwise()) {
+                std::reverse(points.begin(), points.end());
+                std::reverse(attributes.begin(), attributes.end());
+            }
+            loops.push_back(make_loop_line(points, attributes));
+        }
+        const auto first = [&loops](const std::size_t line) { return loops[line].attributes.front(); };
+        const auto spacing_of = [&first](const std::size_t line) {
+            return double(Flow::rounded_rectangle_extrusion_spacing(first(line).width, first(line).height));
+        };
+        const Shape shape{5., 3.75, 3., 0., 12.};
+        const std::optional<CrossingSpan> span{crossing_span({first(2).mm3_per_mm, first(1).mm3_per_mm,
+            first(0).mm3_per_mm, spacing_of(2), spacing_of(1), spacing_of(0), first(2).width, first(2).height,
+            NozzleFlatDiameter}, shape, 0.15)};
+        REQUIRE(span.has_value());
+
+        const bool hangs{hangs_past_half(*hole, layer) || hangs_past_half(*internal, layer)};
+        CHECK(hangs == (lean != 0.));
+        CHECK_FALSE(hangs_past_half(*outer, layer));
+        const std::optional<CrossingUnfit> unfit{crossing_unfit(loops, *span, shape, 0., hangs)};
+        CHECK(unfit == (lean != 0. ? std::optional{CrossingUnfit::HangsOut} : std::nullopt));
     }
 }
