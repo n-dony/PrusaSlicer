@@ -1385,3 +1385,69 @@ TEST_CASE("Routes limits: a late step past the hidden limit behind a painted sea
         check_counted(report.beyond_at_paint, again, 0.4, needed, true);
     }
 }
+
+// The join at the infill start moves a seam before the steps are searched.
+TEST_CASE("Routes limits: the seam limit holds for the whole way from where the seam setting puts it",
+    "[Routes][Limits][Join]")
+{
+    // As "a seam moves no further than its limit", from a seam which has gone 1 mm before.
+    const std::vector<LoopLine> loops{fin_loops(5.)};
+    const double seam{fin_top(5.)};
+    Beyond beyond;
+    const std::optional<HalfHeightSteps> free{steps_with(loops, seam, {}, beyond)};
+    REQUIRE(free.has_value());
+    const double way{free->moved.seam};
+    REQUIRE(way > 5.);
+    const double forwards{free->seam > seam ? 1. : -1.};
+    const auto from = [&](const double gone, const double limit) {
+        bool painted{false};
+        return half_height_steps(loops, 1, Links, seam, false, false, std::nullopt, {}, painted, {limit}, &beyond, gone);
+    };
+
+    // Gone the other way: a move which by itself is past the limit is within it.
+    const std::optional<HalfHeightSteps> back{from(-forwards, way - 0.5)};
+    REQUIRE(back.has_value());
+    CHECK(back->moved.seam == Approx(way).margin(0.05));
+    CHECK(std::abs(-forwards + back->seam - seam) <= way - 0.5 + 1e-9);
+    // Gone this way: the same move is past it, and another place must be within it for the whole way.
+    const std::optional<HalfHeightSteps> on{from(forwards, way + 0.5)};
+    if (on)
+        CHECK(std::abs(forwards + on->seam - seam) <= way + 0.5 + 1e-9);
+    else
+        CHECK(beyond.seam == Approx(way + 1.).margin(0.05));
+    // No place within it: what would be needed is the whole way.
+    CHECK_FALSE(from(forwards, way - 1.5).has_value());
+    CHECK(beyond.seam == Approx(way + 1.).margin(0.05));
+
+    // The modes which read the offset.
+    const std::vector<LoopLine> triangle{triangle_loops()};
+    for (const Mode &mode : Modes) {
+        INFO(mode.name);
+        // The seam on a corner.
+        const double at{42.5}, offset{60.};
+        const MovedPath unlimited{moved_path(mode, triangle, at, offset, {})};
+        REQUIRE(unlimited.built.has_value());
+        const double moved_by{unlimited.moved.seam};
+        REQUIRE(moved_by > 1.5);
+        const double sign{unlimited.seam > at ? 1. : -1.};
+        const auto moved_from = [&](const double gone, const double limit) {
+            Request request{{}, offset, Links};
+            for (const LoopLine &loop : triangle)
+                request.lengths.push_back(loop.arc.back());
+            MovedPath result;
+            result.seam = at;
+            Plan plan;
+            bool painted{false};
+            Refusal refusal{Refusal::None};
+            result.built = move_steps(triangle, mode.plan, mode.together, request, result.seam, false, plan,
+                result.moved, painted, refusal, {limit}, &result.beyond, gone);
+            return result;
+        };
+        const MovedPath back_of{moved_from(-sign, moved_by - 0.5)};
+        REQUIRE(back_of.built.has_value());
+        CHECK(back_of.moved.seam == Approx(moved_by).margin(0.05));
+        const MovedPath refused{moved_from(sign, moved_by - 1.5)};
+        CHECK_FALSE(refused.built.has_value());
+        CHECK(refused.beyond.seam == Approx(moved_by + 1.).margin(0.05));
+    }
+}

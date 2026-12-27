@@ -110,7 +110,8 @@ std::optional<HalfHeightSteps> half_height_steps(
     const std::vector<BadPlace> &bad,
     bool &painted,
     const MoveLimits &limits,
-    Beyond *beyond
+    Beyond *beyond,
+    const double seam_gone
 )
 {
     Beyond none;
@@ -163,10 +164,10 @@ std::optional<HalfHeightSteps> half_height_steps(
                 past.hidden = refused;
                 return std::nullopt;
             }
-            const std::optional<double> allowed{
-                within(room_within(limits.seam, 0.), *found, moved, 0, external / 2.)};
+            const std::optional<double> allowed{within(
+                room_within(limits.seam, seam_gone), *found, moved, 0, external / 2., seam_gone != 0.)};
             if (!allowed) {
-                past.seam = std::abs(*found);
+                past.seam = std::abs(seam_gone + *found);
                 return std::nullopt;
             }
             move = *allowed;
@@ -285,7 +286,8 @@ std::optional<Built> move_steps(
     bool &painted,
     Refusal &refusal,
     const MoveLimits &limits,
-    Beyond *beyond
+    Beyond *beyond,
+    const double seam_gone
 )
 {
     Beyond none;
@@ -297,7 +299,7 @@ std::optional<Built> move_steps(
     const double external{finder.length(top)};
     constexpr std::size_t None{std::numeric_limits<std::size_t>::max()};
     // How far each step has gone in all, mm of the external: one may be moved in more than one round.
-    double seam_way{0.}, hole_way{0.}, offset_way{0.};
+    double seam_way{seam_gone}, hole_way{0.}, offset_way{0.};
     std::vector<double> inner_way(count, 0.);
 
     // Plans and builds; `failed`: the link which could not be followed, or None.
@@ -317,7 +319,7 @@ std::optional<Built> move_steps(
     for (std::size_t round = 0; round <= 2 * count; ++round) {
         std::size_t failed;
         if (std::optional<Built> built{built_of(request, seam, plan, failed, refusal)}) {
-            moved.seam = std::abs(seam_way);
+            moved.seam = std::abs(seam_way - seam_gone);
             moved.hole = std::abs(hole_way);
             moved.inner = std::abs(offset_way);
             for (const double way : inner_way)

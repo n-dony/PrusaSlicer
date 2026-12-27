@@ -62,7 +62,9 @@ struct BadPlace
 // `limits`: a step whose nearest place is further from its normal one than this has none. Those between inner lines
 // and the late step off the external count as hidden; the step onto the hole's external as a seam, with the way by
 // which the steps before it and a seam moved forwards carry it along, but at a painted seam it has no limit.
-// `beyond`, if given, is set to what had no place for its limit.
+// `beyond`, if given, is set to what had no place for its limit. `seam_gone`: the signed way by which the seam at
+// `seam` has been moved before, mm of the external: the limit of the seam holds for the whole way, which is also what
+// `beyond` says; `moved` says what was moved here.
 std::optional<HalfHeightSteps> half_height_steps(
     const std::vector<LoopLine> &lines,
     std::size_t all_round,
@@ -74,7 +76,8 @@ std::optional<HalfHeightSteps> half_height_steps(
     const std::vector<BadPlace> &bad,
     bool &painted,
     const MoveLimits &limits = {},
-    Beyond *beyond = nullptr
+    Beyond *beyond = nullptr,
+    double seam_gone = 0.
 );
 
 // The modes which read the offset: each step which build() refuses moves to the nearest place, both ways, where it
@@ -84,6 +87,7 @@ std::optional<HalfHeightSteps> half_height_steps(
 // seam (of the external: `seam_painted`; of a hole: request.thin->painted) is not moved. Nothing is returned if a
 // step has no place; `refusal` is then what build() or the plan said last. `limits` and `beyond` as above, of the
 // whole way of each step over all rounds; in Half height + half loops with that of the crossings outside it.
+// `seam_gone` as above.
 std::optional<Built> move_steps(
     const std::vector<LoopLine> &lines,
     const std::function<PlanResult(const Request &)> &plan_of,
@@ -96,7 +100,8 @@ std::optional<Built> move_steps(
     bool &painted,
     Refusal &refusal,
     const MoveLimits &limits = {},
-    Beyond *beyond = nullptr
+    Beyond *beyond = nullptr,
+    double seam_gone = 0.
 );
 
 } // namespace Slic3r::GCode::Routes
