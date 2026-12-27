@@ -1229,6 +1229,69 @@ TEST_CASE("Routes join: a part which cannot join does not keep another from it",
     }
 }
 
+TEST_CASE("Routes join: each layer lays the same walls with and without the join", "[Routes][Join]")
+{
+    // Parts with lines after the paths, with a step limit, and with a ring of solid infill.
+    const auto volumes = [](const std::string &gcode) {
+        std::map<int, double> result;
+        for (const GcodeLine &line : parse(gcode))
+            if (is_wall(line))
+                result[line.layer] += line.e;
+        return result;
+    };
+    const Items items{{"fill_pattern", "rectilinear"}, {"continuous_route_max_step_move", "10"}};
+    for (const std::string &route : half_heights)
+        for (const std::string &generator : generators)
+            for (int part = 0; part < 4; ++part) {
+                INFO(route << ", " << generator << ", part " << part);
+                const auto mesh = [part]() {
+                    return part == 0 ? finned() : part == 1 ? necked() : part == 2 ? widening(10., 14., 4.) : framed();
+                };
+                const auto off{slice_mesh(config_with(joined(route, generator, false, items)), mesh())};
+                const auto on{slice_mesh(config_with(joined(route, generator, true, items)), mesh())};
+                const auto without{volumes(off->gcode)}, with{volumes(on->gcode)};
+                for (const auto &[layer, volume] : without) {
+                    INFO("layer " << layer);
+                    CHECK(with.at(layer) == Approx(volume).epsilon(0.005));
+                }
+            }
+}
+
+TEST_CASE("Routes join: what does not fit and infill which starts off the wall are counted", "[Routes][Join]")
+{
+    SECTION("a path which does not fit at the join") {
+        // At the corners of a small triangle a link does not fit everywhere.
+        const Items items{{"fill_pattern", "rectilinear"}, {"continuous_route_max_step_move", "3"}};
+        const auto triangle = []() { return prism({{0., 0.}, {14., 0.}, {7., 12.}}, 2.); };
+        const auto off{slice_mesh(config_with(joined("half_height", "classic", false, items)), triangle())};
+        const auto on{slice_mesh(config_with(joined("half_height", "classic", true, items)), triangle())};
+        const Planned planned{on->print};
+        const Report &report{only_report(planned.planner, on->print.objects().front())};
+        CHECK(report.join_unfit.layers > 0);
+        // Such a layer is as without the join.
+        const auto without{external_joints(off->gcode)}, with{external_joints(on->gcode)};
+        std::size_t same{0};
+        for (std::size_t layer = 1; layer < layers_of(*on); ++layer)
+            same += with.at(int(layer)) == without.at(int(layer));
+        CHECK(same >= report.join_unfit.layers);
+    }
+    SECTION("no infill beside the wall") {
+        // Infill in the middle only, far from the wall.
+        const Change middle{[](ModelObject &object) {
+            const BoundingBoxf3 bounds{object.raw_mesh_bounding_box()};
+            TriangleMesh mesh{make_cube(8., 8., bounds.size().z() + 2.)};
+            mesh.translate(float(bounds.center().x() - 4.), float(bounds.center().y() - 4.), float(bounds.min.z() - 1.));
+            ModelVolume *volume{object.add_volume(std::move(mesh), ModelVolumeType::PARAMETER_MODIFIER)};
+            volume->config.set_deserialize_strict("fill_density", "30%");
+        }};
+        const Items items{{"fill_density", "0%"}, {"top_solid_layers", "0"}, {"bottom_solid_layers", "0"}};
+        const auto on{processed(joined("half_height", "classic", true, items), box(30., 30.), middle)};
+        const Planned planned{on->print};
+        const Report &report{only_report(planned.planner, on->print.objects().front())};
+        CHECK(report.join_far.layers > 0);
+    }
+}
+
 TEST_CASE("Routes join: the join follows a fill with a fixed order", "[Routes][Join]")
 {
     const Items items{{"top_solid_layers", "1"}, {"top_fill_pattern", "monotoniclines"}};
