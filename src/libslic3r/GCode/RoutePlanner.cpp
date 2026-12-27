@@ -1587,13 +1587,14 @@ Outcome plan_wall(
                 joined = nullptr;
             }
         }
-        if (!joined) {
-            findings.join_unfit = true;
+        if (!joined)
             result.path_lost = true;
-        }
     }
     if (!found)
         found = attempt(seam.point, 0.);
+    // A wall which has no path either way is told as such and no more.
+    if (join != nullptr && !join->tries.empty() && !joined && !found->no_offset && found->path.built)
+        findings.join_unfit = true;
     // STEP-07: the path starts where the nozzle arrives. The seam and the end stay; if that cannot be built, the
     // plain form is.
     if (join != nullptr && join->arrival && menu == ContinuousRoute::HalfHeight && !found->no_offset &&

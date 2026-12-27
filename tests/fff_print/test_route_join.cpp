@@ -1117,3 +1117,18 @@ TEST_CASE("Routes join: one thread and many give the same G-code", "[Routes][Joi
     CHECK(body_of(single->gcode) == body_of(many->gcode));
 }
 
+
+TEST_CASE("Routes join: a wall which has no path at all is not told as one which does not fit at the join",
+    "[Routes][Join]")
+{
+    for (const std::string &route : half_heights) {
+        INFO(route);
+        // Too short round for the links, with or without the join.
+        const auto on{processed(joined(route, "classic", true), cylinder_of(3.))};
+        const Planned planned{on->print};
+        const Report &report{only_report(planned.planner, on->print.objects().front())};
+        REQUIRE(report.normal.count(Reason::NoRoom) == 1);
+        CHECK(report.routed_layers == 0);
+        CHECK(report.join_unfit.layers == 0);
+    }
+}
