@@ -31,6 +31,7 @@
 #include "libslic3r/GCode/GCodeWriter.hpp"
 #include "libslic3r/GCode/LabelObjects.hpp"
 #include "libslic3r/GCode/PressureEqualizer.hpp"
+#include "libslic3r/GCode/RouteCooling.hpp"
 #include "libslic3r/GCode/RoutePlanner.hpp"
 #include "libslic3r/GCode/RetractWhenCrossingPerimeters.hpp"
 #include "libslic3r/GCode/SmoothPath.hpp"
@@ -318,14 +319,17 @@ private:
         const Point &first_point,
         const bool first_layer
     );
-    // The speeds (mm/s) of a continuous route, one for each element of its path, and its acceleration (0:
-    // none is sent).
+    // How an element of the path of a continuous route is printed: as its line is without a route. On a link the
+    // lower values of its two lines, and the temperature of the external if that is one of them.
     struct RouteMotion {
-        std::vector<double> speeds;
-        unsigned            acceleration;
+        double                      speed;            // mm/s
+        unsigned                    acceleration;     // 0: none is sent
+        ExtrusionRole               temperature_role; // whose temperature offset it has
+        float                       cooling_share; // as GCode/RouteCooling.hpp has it
     };
     // `slowed`: the bends of its links (D27) or its ramp (Z jerk) lowered the speed somewhere.
-    RouteMotion route_motion(const GCode::Routes::Route &route, bool &slowed) const;
+    // One for each element of the path.
+    std::vector<RouteMotion> route_motion(const GCode::Routes::Route &route, bool &slowed) const;
 
     std::string extrude_smooth_path(
         const GCode::SmoothPath &smooth_path,
@@ -333,7 +337,7 @@ private:
         const std::string_view description,
         const double speed,
         const std::size_t wipe_offset = 0,
-        const std::optional<RouteMotion> &route = std::nullopt,
+        const std::vector<RouteMotion> &route = {}, // empty: no route
         const bool lower_half_start = false, // the head is taken down at its start
         const bool half = false              // one of the two halves of a line
     );
@@ -583,7 +587,7 @@ private:
         bool emit_bridge_fan_start = true;
         bool emit_bridge_fan_end   = true;
 
-        // Set for the elements of a continuous route: they share acceleration, temperature and cooling tag.
+        // Set for the elements of a continuous route: nothing in it may stop the head.
         std::optional<RouteMotion> route{};
         // The first element of a route: the head goes to the start height of its path before it extrudes.
         bool route_start{false};

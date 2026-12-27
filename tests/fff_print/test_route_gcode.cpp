@@ -26,9 +26,10 @@ using Catch::Approx;
 
 namespace {
 
-// The F values (mm/min) of the walls of one instance, one per layer above the first. Fails if a wall
-// is not one unbroken extrusion.
-std::vector<double> route_feedrates(const Sliced &sliced, const std::vector<GcodeLine> &lines)
+// The F values (mm/min) at which the walls of one instance start, one per layer above the first. Fails if a wall
+// is not one unbroken extrusion, or, for a wall of one speed, if it changes.
+std::vector<double> route_feedrates(const Sliced &sliced, const std::vector<GcodeLine> &lines,
+    const bool one_speed = false)
 {
     std::vector<double> feedrates;
     const std::size_t layers{sliced.print.objects().front()->layers().size()};
@@ -40,9 +41,9 @@ std::vector<double> route_feedrates(const Sliced &sliced, const std::vector<Gcod
             const Breaks breaks{breaks_in(lines, range)};
             REQUIRE(breaks.travels == 0);
             REQUIRE(breaks.retractions == 0);
-            REQUIRE(breaks.accelerations == 0);
-            REQUIRE(breaks.temperatures == 0);
-            REQUIRE(breaks.speed_changes == 0);
+            REQUIRE(breaks.waits == 0);
+            if (one_speed)
+                REQUIRE(breaks.speed_changes == 0);
             feedrates.push_back(lines[range.first].f);
         }
     }
@@ -51,7 +52,7 @@ std::vector<double> route_feedrates(const Sliced &sliced, const std::vector<Gcod
 
 void check_feedrate(const Sliced &sliced, const std::vector<GcodeLine> &lines, const double feedrate)
 {
-    for (const double f : route_feedrates(sliced, lines))
+    for (const double f : route_feedrates(sliced, lines, true))
         REQUIRE(f == Approx(feedrate).margin(0.01));
 }
 
@@ -77,8 +78,7 @@ std::vector<double> check_bend_limit(const Sliced &sliced, const double accelera
             const Breaks breaks{breaks_in(lines, range)};
             REQUIRE(breaks.travels == 0);
             REQUIRE(breaks.retractions == 0);
-            REQUIRE(breaks.accelerations == 0);
-            REQUIRE(breaks.temperatures == 0);
+            REQUIRE(breaks.waits == 0);
             double low{1e9}, high{0.};
             std::size_t unknown{0};
             for (std::size_t i = range.first; i <= range.last; ++i) {
@@ -311,7 +311,203 @@ namespace {
 
 } // namespace
 
-TEST_CASE("Routes G-code: a wall is one unbroken extrusion with one speed", "[Routes][Gcode]")
+namespace {
+
+// What the lines of one role have, by the length printed: speed (mm/s), acceleration, temperature.
+struct RoleLengths
+{
+    std::map<int, double> speeds, accelerations, temperatures;
+    double total{0.};
+    double share(const std::map<int, double> &of, const int value) const
+    {
+        const auto found{of.find(value)};
+        return found == of.end() ? 0. : found->second / total;
+    }
+    double highest() const { return speeds.empty() ? 0. : speeds.rbegin()->first; }
+};
+
+std::map<std::string, RoleLengths> by_role(const std::vector<GcodeLine> &lines)
+{
+    std::map<std::string, RoleLengths> result;
+    for (std::size_t i = 1; i < lines.size(); ++i) {
+        const GcodeLine &line{lines[i]};
+        if (line.layer < 1 || !is_wall(line))
+            continue;
+        const double length{std::hypot(line.x - lines[i - 1].x, line.y - lines[i - 1].y)};
+        RoleLengths &role{result[line.type]};
+        role.total += length;
+        role.speeds[int(std::lround(line.f / 60.))] += length;
+        role.accelerations[int(line.acceleration)] += length;
+        role.temperatures[int(line.temperature)] += length;
+    }
+    return result;
+}
+
+const std::vector<std::string> all_routes{"half_loops", "one_crossing", "half_height", "half_height_half_loops"};
+
+struct OfRole { const char *type; int speed, acceleration, temperature; };
+const std::vector<OfRole> of_roles{{"External perimeter", 30, 800, 190}, {"First internal perimeter", 50, 1200, 205},
+    {"Second internal perimeter", 70, 1500, 210}};
+const Items distinct{{"first_internal_perimeter_speed", "50"}, {"second_internal_perimeter_speed", "70"}};
+
+} // namespace
+
+TEST_CASE("Routes G-code: every role keeps its speed, acceleration and temperature in a route", "[Routes][Gcode]")
+{
+    for (const std::string generator : {"classic", "arachne"})
+        for (const std::string &route : all_routes)
+            for (const bool wait : {false, true}) {
+                INFO(generator << ", " << route << ", wait " << wait);
+                const auto sliced{slice(config_with(with(distinct, {{"perimeter_generator", generator},
+                    {"continuous_route", route}, {"temperature_wait_for_region_change", wait ? "1" : "0"}})), 20.)};
+                const std::vector<GcodeLine> lines{parse(sliced->gcode)};
+                const auto roles{by_role(lines)};
+                REQUIRE(roles.size() == 3);
+                for (const OfRole &expected : of_roles) {
+                    INFO(expected.type);
+                    const RoleLengths &found{roles.at(expected.type)};
+                    // The rest is links, ramp and end beads, which have the lower values of their two lines.
+                    CHECK(found.share(found.speeds, expected.speed) > 0.75);
+                    CHECK(found.highest() == expected.speed);
+                    CHECK(found.share(found.accelerations, expected.acceleration) > 0.85);
+                    CHECK(found.accelerations.rbegin()->first == expected.acceleration);
+                    CHECK(found.share(found.temperatures, expected.temperature) > 0.85);
+                }
+                const RoleLengths &external{roles.at("External perimeter")};
+                CHECK(external.share(external.accelerations, 800) == Approx(1.));
+                CHECK(external.share(external.temperatures, 190) == Approx(1.));
+                for (std::size_t layer = 1; layer < sliced->print.objects().front()->layers().size(); ++layer)
+                    for (const WallRange &range : wall_ranges(lines, int(layer), centres_of(sliced->print))) {
+                        const Breaks breaks{breaks_in(lines, range)};
+                        CHECK(breaks.travels == 0);
+                        CHECK(breaks.retractions == 0);
+                        CHECK(breaks.waits == 0);
+                    }
+                CHECK(sliced->gcode.find(";_") == std::string::npos);
+            }
+}
+
+TEST_CASE("Routes G-code: percentages, small perimeters, volumetric limits and automatic speed in a route",
+          "[Routes][Gcode]")
+{
+    const std::vector<Items> settings{
+        {{"external_perimeter_speed", "40%"}, {"perimeter_speed", "80"}, {"first_internal_perimeter_speed", "75%"},
+         {"second_internal_perimeter_speed", "100%"}},
+        // All three lines, or the two inner ones of the second cylinder, are small.
+        {{"small_perimeter_speed", "22"}},
+        // 0.45 x 0.2 mm is about 0.08 mm2: limits 70 and 50, not 30.
+        {{"max_volumetric_speed", "3.2"}},
+        {{"external_perimeter_speed", "0"}, {"first_internal_perimeter_speed", "0"},
+         {"second_internal_perimeter_speed", "0"}, {"perimeter_speed", "0"}, {"small_perimeter_speed", "0"},
+         {"max_print_speed", "60"}, {"max_volumetric_speed", "4"}},
+    };
+    for (const Items &of : settings)
+        for (const double radius : {6., 7., 15.})
+            for (const std::string &route : all_routes) {
+                INFO(of.front().first << ", radius " << radius << ", " << route);
+                // No bend limits anything at this acceleration.
+                const Items items{with(with(distinct, of), {{"default_acceleration", "0"},
+                    {"machine_max_acceleration_extruding", "0"}, {"machine_max_jerk_z", "0"}})};
+                const auto routed{by_role(parse(slice(config_with(with(items, {{"continuous_route", route}})), radius)->gcode))};
+                const auto off{by_role(parse(slice(config_with(with(items, {{"continuous_route", "off"}})), radius)->gcode))};
+                for (const auto &[type, normal] : off) {
+                    INFO(type << ": " << normal.highest() << " mm/s without a route");
+                    REQUIRE(normal.speeds.size() == 1);
+                    CHECK(routed.at(type).highest() == normal.highest());
+                    CHECK(routed.at(type).share(routed.at(type).speeds, int(normal.highest())) > 0.6);
+                }
+            }
+}
+
+TEST_CASE("Routes G-code: the cooling slowdown reaches the layer time of a normal print", "[Routes][Gcode]")
+{
+    // The time the walls of each layer above the first take at their set speeds, s.
+    const auto wall_times = [](const std::string &gcode) {
+        std::map<int, double> times;
+        const std::vector<GcodeLine> lines{parse(gcode)};
+        for (std::size_t i = 1; i < lines.size(); ++i)
+            if (lines[i].layer > 0 && is_wall(lines[i]))
+                times[lines[i].layer] += 60. * std::hypot(lines[i].x - lines[i - 1].x, lines[i].y - lines[i - 1].y) /
+                    lines[i].f;
+        return times;
+    };
+    // The three lines take about 9 s at 30, 50 and 70 mm/s, 25 s with the external at 10 mm/s and the others as many
+    // times faster as they are, and 37 s with all of them at 10 mm/s.
+    for (const std::string logic : {"uniform_cooling", "consistent_surface", "proportional"})
+        for (const std::string &route : all_routes)
+            for (const bool equalizer : {false, true})
+                for (const std::string below : {"20", "33"}) {
+                    INFO(logic << ", " << route << ", equalizer " << equalizer << ", below " << below);
+                    Items items{with(distinct, {{"cooling_slowdown_logic", logic}, {"cooling", "1"},
+                        {"slowdown_below_layer_time", below}, {"fan_below_layer_time", "10"}, {"min_print_speed", "10"},
+                        {"machine_max_jerk_z", "0"}})}; // the ramp has no limit of its own
+                    if (equalizer)
+                        items = with(items, {{"max_volumetric_extrusion_rate_slope_positive", "50"},
+                            {"max_volumetric_extrusion_rate_slope_negative", "50"}, {"use_relative_e_distances", "1"},
+                            {"layer_gcode", "G92 E0"}});
+                    const auto routed{slice(config_with(with(items, {{"continuous_route", route}})), 20.)};
+                    const auto off{slice(config_with(with(items, {{"continuous_route", "off"}})), 20.)};
+                    const std::map<int, double> of_route{wall_times(routed->gcode)}, normal{wall_times(off->gcode)};
+                    REQUIRE(of_route.size() == normal.size());
+                    for (const auto &[layer, time] : of_route) {
+                        INFO("layer " << layer << ": " << time << " s, " << normal.at(layer) << " s without a route");
+                        // Travels are not counted, and the slowdown is content with 95 %.
+                        CHECK(time > 0.93 * std::stod(below));
+                        CHECK(time > 0.95 * normal.at(layer));
+                    }
+                    const std::map<std::string, int> own{{"External perimeter", 30}, {"First internal perimeter", 50},
+                        {"Second internal perimeter", 70}};
+                    std::size_t too_slow{0}, too_fast{0};
+                    for (const GcodeLine &line : parse(routed->gcode))
+                        if (line.layer > 0 && is_wall(line)) {
+                            too_slow += line.f < 10. * 60. - 1.;
+                            too_fast += line.f > own.at(line.type) * 60. + 1.;
+                        }
+                    CHECK(too_slow == 0);
+                    CHECK(too_fast == 0);
+                }
+}
+
+TEST_CASE("Routes G-code: a mild cooling slowdown keeps the roles apart", "[Routes][Gcode]")
+{
+    for (const std::string logic : {"uniform_cooling", "consistent_surface", "proportional"})
+        for (const std::string &route : all_routes)
+            for (const bool equalizer : {false, true})
+                for (const std::string below : {"12", "600"}) {
+                    INFO(logic << ", " << route << ", equalizer " << equalizer << ", below " << below);
+                    Items items{with(distinct, {{"continuous_route", route}, {"cooling_slowdown_logic", logic},
+                        {"fan_below_layer_time", "10"}, {"min_print_speed", "10"}, {"default_acceleration", "0"},
+                        {"machine_max_acceleration_extruding", "0"}, {"machine_max_jerk_z", "0"}})};
+                    if (equalizer)
+                        items = with(items, {{"max_volumetric_extrusion_rate_slope_positive", "50"},
+                            {"max_volumetric_extrusion_rate_slope_negative", "50"}, {"use_relative_e_distances", "1"},
+                            {"layer_gcode", "G92 E0"}});
+                    const auto cooled{slice(config_with(with(items, {{"cooling", "1"}, {"slowdown_below_layer_time", below}})), 20.)};
+                    const auto roles{by_role(parse(cooled->gcode))};
+                    const double external{roles.at("External perimeter").highest()};
+                    const double first{roles.at("First internal perimeter").highest()};
+                    const double second{roles.at("Second internal perimeter").highest()};
+                    INFO("external " << external << ", first " << first << ", second " << second);
+                    CHECK(external <= 30.);
+                    CHECK(first <= 50.);
+                    CHECK(second <= 70.);
+                    // Every layer takes about 9 s before. A mild slowdown leaves the lines apart, one which nothing
+                    // satisfies takes them all to the lowest speed, as in a normal print.
+                    if (below == "600") {
+                        CHECK(external == Approx(10.).margin(0.1));
+                        CHECK(first == Approx(10.).margin(0.1));
+                        CHECK(second == Approx(10.).margin(0.1));
+                    } else {
+                        CHECK(first > 1.3 * external);
+                        if (logic == "uniform_cooling" && !equalizer)
+                            CHECK(second > 1.2 * first);
+                        CHECK(std::set<double>{external, first, second}.size() == 3);
+                    }
+                    CHECK(cooled->gcode.find(";_") == std::string::npos);
+                }
+}
+
+TEST_CASE("Routes G-code: a wall is one unbroken extrusion", "[Routes][Gcode]")
 {
     for (const std::string generator : {"classic", "arachne"}) {
         for (const bool relative : {false, true}) {
@@ -328,8 +524,7 @@ TEST_CASE("Routes G-code: a wall is one unbroken extrusion with one speed", "[Ro
             const std::vector<Vec2d> centres{centres_of(sliced->print)};
             const std::size_t layers{sliced->print.objects().front()->layers().size()};
 
-            // The lowest speed, that of the external.
-            check_feedrate(*sliced, lines, 30. * 60.);
+            route_feedrates(*sliced, lines);
 
             std::size_t move_inwards{0};
             for (const GcodeLine &line : lines)
@@ -344,8 +539,6 @@ TEST_CASE("Routes G-code: a wall is one unbroken extrusion with one speed", "[Ro
                 const std::vector<WallRange> ranges{wall_ranges(lines, int(layer), centres)};
                 for (std::size_t instance = 0; instance < ranges.size(); ++instance) {
                     const WallRange &range{ranges[instance]};
-                    CHECK(lines[range.first].acceleration == 800.);
-                    CHECK(lines[range.first].temperature == 190.);
                     CHECK(extruded_volume(lines, range, sliced->config) ==
                           Approx(volume_of(*route)).epsilon(0.005));
                     // The preview shows the real roles.
@@ -400,26 +593,6 @@ TEST_CASE("Routes G-code: the width shown inside a route is that of the bead", "
         CHECK(checked > 100);
         CHECK(narrow > 0);
         CHECK(wrong == 0);
-    }
-}
-
-TEST_CASE("Routes G-code: the cooling slowdown slows the whole wall evenly", "[Routes][Gcode]")
-{
-    for (const std::string logic : {"uniform_cooling", "consistent_surface", "proportional"}) {
-        for (const std::string generator : {"classic", "arachne"}) {
-            INFO(logic << ", " << generator);
-            const auto sliced{slice(config_with({
-                {"perimeter_generator", generator},
-                {"cooling", "1"},
-                {"slowdown_below_layer_time", "60"},
-                {"fan_below_layer_time", "60"},
-                {"min_print_speed", "5"},
-                {"cooling_slowdown_logic", logic},
-            }))};
-            for (const double f : route_feedrates(*sliced, parse(sliced->gcode)))
-                CHECK(f < 30. * 60.);
-            CHECK(sliced->gcode.find(";_") == std::string::npos);
-        }
     }
 }
 
@@ -527,39 +700,6 @@ TEST_CASE("Routes G-code: the export counts the layers it slows", "[Routes][Gcod
         const Report &report{only_report(generator.routes(), object)};
         CHECK(report.routed_layers == layers - 1);
         CHECK(report.slowed_layers == (fast ? layers - 1 : 0));
-    }
-}
-
-TEST_CASE("Routes G-code: the speed of a route is the lowest its loops would have", "[Routes][Gcode]")
-{
-    SECTION("any role") {
-        const auto sliced{slice(config_with({{"second_internal_perimeter_speed", "20"}}))};
-        check_feedrate(*sliced, parse(sliced->gcode), 20. * 60.);
-    }
-    SECTION("small perimeter speed of the inner loops only") {
-        // The external is longer than a small perimeter, the two internals are not.
-        const auto sliced{slice(config_with({{"small_perimeter_speed", "15"}}), 7.)};
-        check_feedrate(*sliced, parse(sliced->gcode), 15. * 60.);
-    }
-    SECTION("volumetric limit") {
-        const auto sliced{slice(config_with({{"max_volumetric_speed", "1.5"}}))};
-        const Planned planned{sliced->print};
-        const Route *route{route_of(sliced->print, planned.planner, 1)};
-        REQUIRE(route != nullptr);
-        check_feedrate(*sliced, parse(sliced->gcode), 60. * 1.5 / route->max_mm3_per_mm);
-    }
-    SECTION("speed 0: automatic") {
-        const auto sliced{slice(config_with({
-            {"external_perimeter_speed", "0"},
-            {"first_internal_perimeter_speed", "0"},
-            {"second_internal_perimeter_speed", "0"},
-            {"perimeter_speed", "0"},
-            {"max_volumetric_speed", "2"},
-        }))};
-        const Planned planned{sliced->print};
-        const Route *route{route_of(sliced->print, planned.planner, 1)};
-        REQUIRE(route != nullptr);
-        check_feedrate(*sliced, parse(sliced->gcode), 60. * 2. / route->max_mm3_per_mm);
     }
 }
 

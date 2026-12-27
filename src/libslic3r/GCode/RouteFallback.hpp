@@ -42,12 +42,14 @@ std::optional<Reason> reason_of(
     WallIssue issue, const std::vector<const ExtrusionLoop *> &externals, const Layer &layer
 );
 
-// Why this wall is printed normally, asked before it is planned. `region` is that of its island.
-// `path`: the wall whose path takes the lines of `wall` along, at its own speed; nullptr: `wall` itself.
-// Called from several threads, for different layers.
-std::optional<Reason> wall_refusal(
-    const Wall &wall, const Layer &layer, const PrintRegion &region, const Wall *path = nullptr
-);
+// Why this wall is printed normally, asked before it is planned. No other setting refuses it: dynamic overhang
+// speed and fan act inside a route. Called from several threads, for different layers.
+std::optional<Reason> wall_refusal(const Wall &wall, const Layer &layer);
+
+// Whether an outer line of this wall hangs over: dynamic overhang speed would slow it by OverhangSlowdownTolerance
+// of its own speed or more, or dynamic fan raise its fan, for more than MaxOverhangLength in one stretch.
+// False with both options off. `region` is that of its island. For a warning only.
+bool outer_line_hangs_over(const Wall &wall, const Layer &layer, const PrintRegion &region);
 
 // Asked by Print::validate(), per object: the error of a region with a route on which has a setting outside its
 // limits, or of one with a Half height and a nozzle flat which is not above the nozzle diameter; empty: none.

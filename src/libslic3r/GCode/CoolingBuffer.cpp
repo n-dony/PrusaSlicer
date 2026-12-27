@@ -26,6 +26,7 @@
 #include <cstring>
 
 #include "../GCode.hpp"
+#include "libslic3r/GCode/RouteCooling.hpp"
 #include "libslic3r/GCode/CoolingBuffer.hpp"
 #include "libslic3r/Extruder.hpp"
 #include "libslic3r/GCode/GCodeWriter.hpp"
@@ -182,11 +183,22 @@ struct CoolingLine
     int     fan_speed;
     // If marked with the "slowdown" flag, the line has been slowed down.
     bool    slowdown;
+    // Plain for all but the elements of a continuous route.
+    float   share{GCode::Routes::NoCoolingShare};
     // Set only for external and internal perimeters. The external perimeter has value 0, the first internal perimeter has 1, and so on.
     std::optional<uint16_t> perimeter_index;
 
     // Individual G-code segments within this CoolingLine block (for EXTRUDE_SET_SPEED blocks).
     std::vector<GCodeMoveSegment> move_segments;
+
+    // The speed by which the non-proportional slowdown compares the lines: the fast ones first, down to a common one.
+    // The lines of a continuous route count with that of the fastest of them, so that they keep their proportions.
+    float compared_feedrate() const { return feedrate / share; }
+
+    // The speed after a slowdown to the compared speed `compared`, which is below that of the line.
+    float slowed_to(const float compared, const float min_print_speed) const {
+        return share == GCode::Routes::NoCoolingShare ? compared : std::min(feedrate, std::max(compared * share, min_print_speed));
+    }
 
     inline float time() const { return this->adjustable_time + this->non_adjustable_time; }
 
@@ -395,7 +407,7 @@ struct PerExtruderAdjustments
         std::sort(lines.begin(), lines.end(), [](const CoolingLine &l1, const CoolingLine &l2) {
             bool adj1 = l1.adjustable();
             bool adj2 = l2.adjustable();
-            return (adj1 == adj2) ? l1.feedrate > l2.feedrate : adj1;
+            return (adj1 == adj2) ? l1.compared_feedrate() > l2.compared_feedrate() : adj1;
         });
         for (n_lines_adjustable = 0; 
             n_lines_adjustable < lines.size() && this->lines[n_lines_adjustable].adjustable();
@@ -414,9 +426,9 @@ struct PerExtruderAdjustments
         assert(this->min_print_speed < min_feedrate + EPSILON);
         for (size_t i = 0; i < n_lines_adjustable; ++i) {
             const CoolingLine &line = lines[i];
-            if (line.adjustable(additional_slowdown_features) && line.feedrate > min_feedrate) {
+            if (line.adjustable(additional_slowdown_features) && line.compared_feedrate() > min_feedrate) {
                 assert(min_feedrate > 0);
-                time_stretch += line.adjustable_time * (line.feedrate / min_feedrate - 1.f);
+                time_stretch += line.adjustable_time * (line.feedrate / line.slowed_to(min_feedrate, this->min_print_speed) - 1.f);
             }
         }
 
@@ -430,10 +442,11 @@ struct PerExtruderAdjustments
         assert(this->min_print_speed < min_feedrate + EPSILON);
         for (size_t i = 0; i < n_lines_adjustable; ++ i) {
             CoolingLine &line = lines[i];
-            if (line.adjustable(additional_slowdown_features) && line.feedrate > min_feedrate) {
+            if (line.adjustable(additional_slowdown_features) && line.compared_feedrate() > min_feedrate) {
                 assert(min_feedrate > 0);
-                line.adjustable_time *= std::max(1.f, line.feedrate / min_feedrate);
-                line.feedrate = min_feedrate;
+                const float new_feedrate = line.slowed_to(min_feedrate, this->min_print_speed);
+                line.adjustable_time *= std::max(1.f, line.feedrate / new_feedrate);
+                line.feedrate = new_feedrate;
                 line.slowdown = true;
             }
         }
@@ -508,6 +521,28 @@ float new_feedrate_to_reach_time_stretch(
     std::vector<PerExtruderAdjustments*>::const_iterator it_begin, std::vector<PerExtruderAdjustments*>::const_iterator it_end, 
     float min_feedrate, float time_stretch, const AdjustableFeatureType additional_slowdown_features, size_t max_iter = 20)
 {
+    // The lines of a continuous route run at a share of the speed looked for, which the formula below does not know.
+    float highest = min_feedrate;
+    bool  shares  = false;
+    for (auto it = it_begin; it != it_end; ++ it)
+        for (size_t i = 0; i < (*it)->n_lines_adjustable; ++i)
+            if (const CoolingLine &line = (*it)->lines[i]; line.adjustable(additional_slowdown_features)) {
+                highest = std::max(highest, line.compared_feedrate());
+                shares  = shares || line.share != GCode::Routes::NoCoolingShare;
+            }
+    if (shares) {
+        // The time grows as the speed falls, and is enough at min_feedrate.
+        float low = min_feedrate;
+        for (size_t iter = 0; iter < 2 * max_iter; ++ iter) {
+            const float middle = 0.5f * (low + highest);
+            float stretch = 0.f;
+            for (auto it = it_begin; it != it_end; ++ it)
+                stretch += (*it)->time_stretch_when_slowing_down_to_feedrate(middle, additional_slowdown_features);
+            (stretch >= time_stretch ? low : highest) = middle;
+        }
+        return low;
+    }
+
 	float new_feedrate = min_feedrate;
     for (size_t iter = 0; iter < max_iter; ++ iter) {
         float nomin = 0;
@@ -825,6 +860,8 @@ std::vector<PerExtruderAdjustments> CoolingBuffer::parse_layer_gcode(const std::
                 }
             }
 
+            line.share = GCode::Routes::cooling_share_from(sline);
+
             if (wipe)
                 line.type |= CoolingLine::TYPE_WIPE;
             if (boost::contains(sline, ";_EXTRUDE_SET_SPEED") && ! wipe) {
@@ -1101,8 +1138,8 @@ static inline float extruder_range_slow_down_non_proportional(
         adj->idx_line_begin = 0;
         adj->idx_line_end   = 0;
         assert(adj->idx_line_begin < adj->n_lines_adjustable);
-        if (adj->lines[adj->idx_line_begin].feedrate > feedrate)
-            feedrate = adj->lines[adj->idx_line_begin].feedrate;
+        if (adj->lines[adj->idx_line_begin].compared_feedrate() > feedrate)
+            feedrate = adj->lines[adj->idx_line_begin].compared_feedrate();
     }
     assert(feedrate > 0.f);
     // Sort by min_print_speed, maximum speed first.
@@ -1113,14 +1150,14 @@ static inline float extruder_range_slow_down_non_proportional(
         // For each extruder, find the span of lines with a feedrate close to feedrate.
         for (PerExtruderAdjustments *adj : by_min_print_speed) {
             for (adj->idx_line_end = adj->idx_line_begin;
-                adj->idx_line_end < adj->n_lines_adjustable && adj->lines[adj->idx_line_end].feedrate > feedrate - EPSILON;
+                adj->idx_line_end < adj->n_lines_adjustable && adj->lines[adj->idx_line_end].compared_feedrate() > feedrate - EPSILON;
                  ++ adj->idx_line_end) ;
         }
         // Find the next highest adjustable feedrate among the extruders.
         float feedrate_next = 0.f;
         for (PerExtruderAdjustments *adj : by_min_print_speed)
-            if (adj->idx_line_end < adj->n_lines_adjustable && adj->lines[adj->idx_line_end].feedrate > feedrate_next)
-                feedrate_next = adj->lines[adj->idx_line_end].feedrate;
+            if (adj->idx_line_end < adj->n_lines_adjustable && adj->lines[adj->idx_line_end].compared_feedrate() > feedrate_next)
+                feedrate_next = adj->lines[adj->idx_line_end].compared_feedrate();
         // Slow down, limited by max(feedrate_next, min_print_speed).
         for (auto adj = by_min_print_speed.begin(); adj != by_min_print_speed.end();) {
             // Slow down at most by time_stretch.
@@ -1580,6 +1617,8 @@ std::string CoolingBuffer::apply_layer_cooldown(
 
                     if (line->type & CoolingLine::TYPE_WIPE)
                         boost::replace_all(comment, ";_WIPE", "");
+                    if (const size_t tag = comment.find(GCode::Routes::CoolingShareTag); tag != std::string::npos)
+                        comment.erase(tag, std::min(comment.find_first_of(";\n", tag + 1), comment.size()) - tag);
                     new_gcode += comment;
                 } else {
                     // Just attach the rest of the source line.

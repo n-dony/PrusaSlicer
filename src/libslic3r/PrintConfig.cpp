@@ -3529,7 +3529,7 @@ void PrintConfigDef::init_fff_params()
                      "value has no effect: Half loops and One crossing start opposite the seam, both Half heights at "
                      "the seam.\n"
                      "Printed normally: the first layer (also on a raft), walls with a single perimeter, bridges and "
-                     "overhangs (also where dynamic overhang speed or fan would act), perimeters that do not run side by "
+                     "walls whose outer perimeter is outside the layer below, perimeters that do not run side by "
                      "side all the way round (not so in Half height, see above), thin walls with no internal perimeter between their two external ones, "
                      "and walls without room for the transitions or with a corner they cannot follow.\n"
                      "Combined perimeters, external perimeter sub-layers, spiral vase and fuzzy skin do not work with a "

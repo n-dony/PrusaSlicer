@@ -588,7 +588,8 @@ TEST_CASE("The path carries height and flow per point and starts each element wh
     REQUIRE(path[1].path.size() == 2);
     CHECK(path[0].path_attributes.role == ExtrusionRole::Perimeter);
     CHECK(path[1].path_attributes.role == ExtrusionRole::ExternalPerimeter);
-    CHECK_FALSE(path[1].path_attributes.overhang_attributes.has_value());
+    CHECK_FALSE(path[0].path_attributes.overhang_attributes.has_value());
+    CHECK(path[1].path_attributes.overhang_attributes == outer.overhang_attributes);
 
     CHECK(path[0].path[0].point == Point::new_scale(0., 0.));
     CHECK(path[1].path[0].point == path[0].path.back().point);
@@ -603,6 +604,31 @@ TEST_CASE("The path carries height and flow per point and starts each element wh
     CHECK(path[1].path[1].height_fraction == Approx(0.75f));
     // Never 0: every move stays an extrusion.
     CHECK(path[1].path[1].e_fraction == Approx(float(MinFlowFraction)));
+}
+
+TEST_CASE("An element of the path ends where the overhang of its loop changes", "[Routes][Geometry]")
+{
+    const auto hanging = [](const float distance) {
+        ExtrusionAttributes result{attributes(0.4, ExtrusionRole::ExternalPerimeter)};
+        result.overhang_attributes = OverhangAttributes{distance, distance, 0.f};
+        return result;
+    };
+    LoopLine loop;
+    loop.attributes = {hanging(0.f), hanging(0.f), hanging(0.2f), hanging(0.1f)};
+    const double full{loop.attributes.front().mm3_per_mm};
+    std::vector<Sample> samples{{{0., 0.}, 0., full, 1., 0, 0}};
+    for (std::size_t i = 0; i < 4; ++i)
+        samples.push_back({{i + 1., 0.}, i + 1., full, 1., 0, i});
+    // The last one stands for pieces of the loop of which one hangs over more than its own.
+    samples.back().overhang = OverhangAttributes{0.3f, 0.3f, 0.f};
+    std::vector<Limit> limits;
+    const GCode::SmoothPath path{to_smooth_path(samples, {loop}, LayerHeight, &limits)};
+    REQUIRE(path.size() == 3);
+    REQUIRE(limits.size() == 3);
+    CHECK(path[0].path.size() == 3);
+    CHECK(path[0].path_attributes.overhang_attributes->start_distance_from_prev_layer == 0.f);
+    CHECK(path[1].path_attributes.overhang_attributes->start_distance_from_prev_layer == 0.2f);
+    CHECK(path[2].path_attributes.overhang_attributes->start_distance_from_prev_layer == 0.3f);
 }
 
 namespace {

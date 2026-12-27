@@ -236,6 +236,7 @@ set(SLIC3R_SOURCES
     GCode/RouteFallback.hpp
     GCode/RouteClearance.cpp
     GCode/RouteClearance.hpp
+    GCode/RouteCooling.hpp
     GCode/RouteMaterial.cpp
     GCode/RouteMaterial.hpp
     GCode/RouteWarnings.cpp

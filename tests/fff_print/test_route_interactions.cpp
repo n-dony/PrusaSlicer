@@ -487,9 +487,8 @@ const Route *route_at(const Output &out, const double z, int instance)
     return nullptr;
 }
 
-// The wall of this instance on this layer is one route: one unbroken extrusion, no acceleration or
-// temperature command inside, within the height of its layer and, if `steady`, slowed only on its links and
-// its ramp.
+// The wall of this instance on this layer is one route: one unbroken extrusion, no stop inside, within the
+// height of its layer and, if `steady`, each line slowed only on the links and the ramp.
 void check_route(const Output &out, const int layer, const RouteUnderTest &route, const int instance = 0,
                  const bool steady = true)
 {
@@ -499,8 +498,7 @@ void check_route(const Output &out, const int layer, const RouteUnderTest &route
         return;
     const Run &run{out.walls.at({layer, instance}).front()};
     const RT::Breaks breaks{RT::breaks_in(out.lines, {run.first, run.last, false})};
-    CHECK(breaks.accelerations == 0);
-    CHECK(breaks.temperatures == 0);
+    CHECK(breaks.waits == 0);
     const double top{out.z[layer]};
     if (steady) {
         const Route *planned{route_at(out, top, instance)};
@@ -815,7 +813,7 @@ TEST_CASE("Routes interactions: a route is slowed only at its links and ramp aft
     }
 }
 
-TEST_CASE("Routes interactions: no temperature command inside a route", "[Routes][Interactions]")
+TEST_CASE("Routes interactions: each line of a route has its temperature, without a wait", "[Routes][Interactions]")
 {
     for (const Case &c : cases()) {
         for (const bool wait : {false, true}) {
@@ -832,12 +830,24 @@ TEST_CASE("Routes interactions: no temperature command inside a route", "[Routes
                     if (runs_on(out, layer) == 1) {
                         INFO("layer " << layer);
                         const bool skipped{layers == "skip_topmost" && layer + 1 == out.layers()};
-                        CHECK(out.lines[out.walls.at({layer, 0}).front().first].temperature ==
-                              (skipped ? 200. : 190.));
+                        std::map<std::string, std::set<double>> temperatures;
+                        const Run &run{out.walls.at({layer, 0}).front()};
+                        for (std::size_t i = run.first; i <= run.last; ++i)
+                            if (RT::is_wall(out.lines[i]))
+                                temperatures[out.lines[i].type].insert(out.lines[i].temperature);
+                        CHECK(temperatures.at("External perimeter") == std::set<double>{skipped ? 200. : 190.});
+                        if (const auto first{temperatures.find("First internal perimeter")}; first != temperatures.end())
+                            CHECK(*first->second.rbegin() == (skipped ? 200. : 205.));
+                        if (const auto second{temperatures.find("Second internal perimeter")}; second != temperatures.end())
+                            CHECK(*second->second.rbegin() == (skipped ? 200. : 210.));
                     }
                 // The setting acts: infill changes the temperature between the walls.
                 if (!c.part->thin)
                     CHECK(out.has(wait ? "M109 S208" : "M104 S208"));
+                std::string warnings;
+                for (const std::string &warning : route_warnings_of(out))
+                    warnings += warning;
+                CHECK(has(warnings, "Wait for temperature on region change") == wait);
             }
         }
     }
@@ -929,27 +939,172 @@ TEST_CASE("Routes interactions: dynamic overhang speed and fan", "[Routes][Inter
                         CHECK(out.lines[i].text.rfind("M106", 0) != 0);
         }
 
-        // A 45 degree cone, solid or 1.7 mm thick: routed without the options, normal with them.
+        // A 45 degree cone, solid or 1.7 mm thick, is routed with and without the options.
         const AddVolumes overhanging{mesh_volume(cone(45., c.part->thin ? 1.7 : 0.))};
-        const Output plain{run_slicer(config_of(c), overhanging)};
-        check_routes(plain, *c.route);
-        const Output refused{run_slicer(config_of(c, dynamic_overhang), overhanging)};
-        const Output off{run_slicer(off_of(c, dynamic_overhang), overhanging)};
-        const auto all = [](int) { return true; };
-        CHECK(moves_of(refused, all) == moves_of(off, all));
+        check_routes(run_slicer(config_of(c), overhanging), *c.route);
+        check_routes(run_slicer(config_of(c, dynamic_overhang), overhanging), *c.route, false);
+    }
+}
+
+namespace {
+
+// A round solid which leans by `angle` degrees towards +X: its wall hangs over on one side only.
+AddVolumes leaning(const double angle)
+{
+    TriangleMesh mesh{make_cylinder(10., 2.)};
+    Transform3d shear{Transform3d::Identity()};
+    shear(0, 2) = std::tan(angle * PI / 180.);
+    mesh.transform(shear);
+    return mesh_volume(mesh);
+}
+
+// A piece of an extrusion of an external line at the height of its layer, and the fan in effect there.
+struct ExternalPiece
+{
+    Vec2d a, b;
+    double speed, fan; // mm/s, %; -1: no fan command yet
+    bool flat;         // Z does not change
+};
+std::map<int, std::vector<ExternalPiece>> external_pieces(const Output &out)
+{
+    std::map<int, std::vector<ExternalPiece>> result;
+    double fan{0.};
+    for (std::size_t i = 1; i < out.lines.size(); ++i) {
+        const RT::GcodeLine &line{out.lines[i]};
+        const RT::GcodeLine &from{out.lines[i - 1]};
+        if (line.text.rfind("M106 S", 0) == 0)
+            fan = std::stod(line.text.substr(6)) / 2.55;
+        else if (line.text.rfind("M107", 0) == 0)
+            fan = 0.;
+        if (line.kind == RT::MoveKind::Extrusion && line.type == "External perimeter" && line.layer > 0 &&
+            std::abs(line.z - out.z[line.layer]) < 1e-3)
+            result[line.layer].push_back({{from.x, from.y}, {line.x, line.y}, line.f / 60., fan,
+                std::abs(from.z - line.z) < 1e-6});
+    }
+    return result;
+}
+
+// Of the external line of `off`, which has the speed and the fan of the settings, the mm which hang over, and how
+// many of them the route prints at the same speed and fan, or faster, or with less fan.
+struct Compared
+{
+    double overhang{0.}, same_speed{0.}, faster{0.}, same_fan{0.}, less_fan{0.}, missing{0.};
+};
+Compared compare_overhangs(const Output &routed, const Output &off, const double route_speed)
+{
+    Compared result;
+    const auto pieces{external_pieces(routed)};
+    for (const auto &[layer, normal] : external_pieces(off))
+        for (const ExternalPiece &piece : normal) {
+            const double length{(piece.b - piece.a).norm()};
+            if (piece.speed > 0.9 * route_speed)
+                continue;
+            result.overhang += length;
+            const Vec2d middle{(piece.a + piece.b) / 2.};
+            // The external line of the route there; on its narrowed end and its ramp it passes twice.
+            double speed{0.}, fan{100.};
+            bool found{false};
+            for (const ExternalPiece &of_route : pieces.at(layer)) {
+                const Vec2d way{of_route.b - of_route.a};
+                const double u{way.squaredNorm() > 0. ?
+                    std::clamp((middle - of_route.a).dot(way) / way.squaredNorm(), 0., 1.) : 0.};
+                if ((of_route.a + way * u - middle).norm() > 0.01)
+                    continue;
+                found = true;
+                speed = std::max(speed, of_route.speed);
+                fan = std::min(fan, of_route.fan);
+            }
+            if (!found) {
+                result.missing += length;
+                continue;
+            }
+            const double expected{std::min(piece.speed, route_speed)};
+            result.same_speed += std::abs(speed - expected) < 0.05 ? length : 0.;
+            result.faster += speed > expected + 0.05 ? length : 0.;
+            result.same_fan += std::abs(fan - piece.fan) < 1. ? length : 0.;
+            // The fan falls only in steps of more than 3 %.
+            result.less_fan += fan < piece.fan - 4. ? length : 0.;
+        }
+    return result;
+}
+
+} // namespace
+
+TEST_CASE("Routes interactions: overhanging stretches of a route have the speed and fan of a normal print",
+          "[Routes][Interactions]")
+{
+    const Items options{{"enable_dynamic_overhang_speeds", "1"}, {"overhang_speed_0", "6"}, {"overhang_speed_1", "9"},
+        {"overhang_speed_2", "12"}, {"overhang_speed_3", "50%"}, {"enable_dynamic_fan_speeds", "1"},
+        {"overhang_fan_speed_0", "100"}, {"overhang_fan_speed_1", "90"}, {"overhang_fan_speed_2", "80"},
+        {"overhang_fan_speed_3", "60"}};
+    for (const Case &c : cases()) {
+        if (c.part->thin)
+            continue;
+        INFO(c.name());
+        const AddVolumes solid{leaning(35.)};
+        const Output off{run_slicer(off_of(c, options), solid)};
+        const Output out{run_slicer(config_of(c, options), solid)};
+        check_routes(out, *c.route, false);
+        const Compared compared{compare_overhangs(out, off, 30.)};
+        INFO("mm overhanging " << compared.overhang << ", same speed " << compared.same_speed << ", faster "
+             << compared.faster << ", same fan " << compared.same_fan << ", less fan " << compared.less_fan
+             << ", not found " << compared.missing);
+        CHECK(compared.overhang > 100.);
+        // The rest is on the links, where the path is not on the line or is slowed for another reason.
+        CHECK(compared.same_speed > 0.9 * compared.overhang);
+        CHECK(compared.same_fan > 0.9 * compared.overhang);
+        CHECK(compared.faster < 0.01 * compared.overhang);
+        CHECK(compared.less_fan < 0.01 * compared.overhang);
+        // Nowhere is the external line above its speed; where nothing hangs over it has that.
+        double highest{0.};
+        for (const auto &[key, runs] : out.walls)
+            if (key.first > 0)
+                for (const Run &run : runs)
+                    for (std::size_t i = run.first; i <= run.last; ++i)
+                        if (RT::is_wall(out.lines[i]) && out.lines[i].type == "External perimeter")
+                            highest = std::max(highest, out.lines[i].f / 60.);
+        CHECK(highest == Approx(30.).margin(0.01));
+        CHECK_FALSE(out.has(";_"));
+
+        // Where the outer line is laid before its inner neighbour, that is said.
+        std::string warnings;
+        for (const std::string &warning : route_warnings_of(out))
+            warnings += warning;
+        INFO(warnings);
+        CHECK(has(warnings, "hangs over") == !c.route->lowered);
+        CHECK_FALSE(has(warnings, "printed normally"));
+        const auto upright{run_slicer(config_of(c, options), *c.part)};
+        for (const std::string &warning : route_warnings_of(upright))
+            CHECK_FALSE(has(warning, "hangs over"));
+    }
+}
+
+TEST_CASE("Routes interactions: overhang attributes do not move or thin a route", "[Routes][Interactions]")
+{
+    // The same places and plastic with a speed of overhangs which slows nothing, and with one which does.
+    for (const Case &c : cases()) {
+        INFO(c.name());
+        const AddVolumes overhanging{mesh_volume(cone(45., c.part->thin ? 1.7 : 0.))};
+        const auto with_speed = [&](const std::string &speed) {
+            const Output out{run_slicer(config_of(c, {{"enable_dynamic_overhang_speeds", "1"},
+                {"overhang_speed_0", speed}, {"overhang_speed_1", speed}, {"overhang_speed_2", speed},
+                {"overhang_speed_3", speed}}), overhanging)};
+            return moves_of(out, [](const int layer) { return layer > 0; });
+        };
+        CHECK(with_speed("10") == with_speed("200"));
     }
 }
 
 namespace {
 
 // Nothing hangs over in a tube. A 1.7 mm wall is one route, a 6 mm wall two: its contour and its hole.
-void check_tubes_routed(const Items &items, const std::vector<const char *> &generators = {"classic", "arachne"})
+void check_tubes_routed(const Items &items)
 {
     for (const RouteUnderTest &route : built_routes) {
         for (const double wall : {1.7, 6.}) {
             if (wall < 2. && !route.thin_walls)
                 continue;
-            for (const char *generator : generators) {
+            for (const char *generator : {"classic", "arachne"}) {
                 INFO(route.name << ", " << generator << ", wall " << wall);
                 const Output out{run_slicer(
                     config_of(route.name, generator, items), SeamOffsetTest::ring(wall, 15., 1.6))};
@@ -978,9 +1133,7 @@ TEST_CASE("Routes interactions: dynamic fan speed leaves a vertical hole routed"
 {
     Items fan{dynamic_overhang};
     fan.erase(fan.begin()); // the speed option
-    // Classic only. Arachne's hole line lies a hair off the one below, which raises the computed fan a little,
-    // and any raised fan keeps a wall out of the route: it prints normally, with the overhang warning.
-    check_tubes_routed(fan, {"classic"});
+    check_tubes_routed(fan);
 }
 
 TEST_CASE("Routes interactions: an offset of 0 changes nothing and is warned about", "[Routes][Interactions]")

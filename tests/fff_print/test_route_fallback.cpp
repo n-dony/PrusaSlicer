@@ -126,72 +126,39 @@ TEST_CASE("Routes fallback: a 45 degree cone and the dynamic overhang options", 
     for (const std::string generator : {"classic", "arachne"}) {
         INFO(generator);
         const Items base{{"perimeter_generator", generator}};
-        // Half of the bead hangs over: no bridge role, and the centre line stays on the layer below.
-        check_all_routed(*process(base, cone(45.)));
-        check_all_refused(*process(with(base, speed_on), cone(45.)), Reason::Overhang);
-        check_all_refused(*process(with(base, fan_on), cone(45.)), Reason::Overhang);
-        check_all_refused(*process(with(with(base, speed_on), fan_on), cone(45.)), Reason::Overhang);
+        // Half of the bead hangs over: no bridge role, and the centre line stays on the layer below. The options
+        // slow and fan the route (GCodeGenerator); they never keep a wall out of it.
+        for (const Items &options : {Items{}, speed_on, fan_on, with(speed_on, fan_on)}) {
+            check_all_routed(*process(with(base, options), cone(45.)));
+            check_all_routed(*process(with(base, options), make_cylinder(10., 2.)));
+            // Real geometry does.
+            check_all_refused(*process(with(base, options), cone(60.)), Reason::Overhang);
+        }
     }
 }
 
-TEST_CASE("Routes fallback: only an overhang speed or fan that acts refuses a wall", "[Routes][Fallback]")
-{
-    // With one of the options on every perimeter path has overhang attributes: a plain cylinder.
-    for (const std::string generator : {"classic", "arachne"}) {
-        INFO(generator);
-        const Items base{{"perimeter_generator", generator}};
-        check_all_routed(*process(with(base, speed_on), make_cylinder(10., 2.)));
-        check_all_routed(*process(with(base, fan_on), make_cylinder(10., 2.)));
-        check_all_routed(*process(with(with(base, speed_on), fan_on), make_cylinder(10., 2.)));
-    }
-    SECTION("sharp corners of vertical walls act on nothing") {
-        const auto routed_with = [](const Items &items) {
-            const auto sliced{process(items, make_cube(20., 20., 2.))};
-            const Planned planned{sliced->print};
-            return routed_layers(*sliced, planned.planner);
-        };
-        const std::set<std::size_t> without{routed_with({})};
-        CHECK_FALSE(without.empty());
-        CHECK(routed_with(with(speed_on, fan_on)) == without);
-    }
-    SECTION("fan values of 0 raise no fan") {
-        check_all_routed(*process({{"enable_dynamic_fan_speeds", "1"}}, cone(45.)));
-    }
-    SECTION("an overhang speed above the route's speed slows nothing") {
-        check_all_routed(*process(with(speed_on, {{"external_perimeter_speed", "10"}}), cone(45.)));
-    }
-    SECTION("percentages are of the external speed") {
-        const Items percent{{"overhang_speed_0", "50%"}, {"overhang_speed_1", "50%"},
-                            {"overhang_speed_2", "50%"}, {"overhang_speed_3", "50%"}};
-        check_all_refused(*process(with(speed_on, percent), cone(45.)), Reason::Overhang);
-    }
-    SECTION("automatic speeds are taken at their limit") {
-        const Items automatic{{"external_perimeter_speed", "0"}, {"first_internal_perimeter_speed", "0"},
-                              {"second_internal_perimeter_speed", "0"}, {"perimeter_speed", "0"},
-                              {"max_print_speed", "100"}};
-        check_all_refused(*process(with(speed_on, automatic), cone(45.)), Reason::Overhang);
-        check_all_routed(*process(with(speed_on, automatic), make_cylinder(10., 2.)));
-    }
-}
-
-TEST_CASE("Routes fallback: an overhang slowdown below 5 percent of the route speed refuses nothing",
+TEST_CASE("Routes fallback: overhanging walls of which the outer line comes first are counted",
           "[Routes][Fallback]")
 {
-    // The external of the 45 degree cone lies far enough out to be printed at the overhang speed itself
-    // when all four of them are equal. The route speed is that of the external, 30 mm/s: 28.6 is 4.7 %
-    // slower, 28.4 is 5.3 % slower.
-    const auto speeds = [](const std::string &value) {
-        return with(speed_on, {{"overhang_speed_0", value}, {"overhang_speed_1", value},
-                               {"overhang_speed_2", value}, {"overhang_speed_3", value}});
+    const auto counted = [](const Items &items, const TriangleMesh &mesh) {
+        const auto sliced{process(items, mesh)};
+        const Planned planned{sliced->print};
+        const Report &report{only_report(planned.planner, &object_of(*sliced))};
+        CHECK(report.routed_layers == object_of(*sliced).layers().size() - 1);
+        CHECK((report.overhang_layers == 0 || report.overhang_layers == report.routed_layers));
+        CHECK(report.overhang_z == Approx(report.overhang_layers == 0 ? 0. : 0.4));
+        return report.overhang_layers > 0;
     };
-    for (const std::string generator : {"classic", "arachne"}) {
-        INFO(generator);
-        const Items base{{"perimeter_generator", generator}};
-        check_all_routed(*process(with(base, speeds("28.6")), cone(45.)));
-        check_all_refused(*process(with(base, speeds("28.4")), cone(45.)), Reason::Overhang);
-        // The fan has no such allowance: with it raised, the small slowdown does not help.
-        check_all_refused(*process(with(with(base, speeds("28.6")), fan_on), cone(45.)), Reason::Overhang);
-    }
+    for (const std::string generator : {"classic", "arachne"})
+        for (const std::string route : {"half_loops", "one_crossing", "half_height", "half_height_half_loops"}) {
+            INFO(generator << ", " << route);
+            const Items base{{"perimeter_generator", generator}, {"continuous_route", route}};
+            const bool outer_first{route == "half_loops" || route == "one_crossing"};
+            CHECK(counted(with(base, speed_on), cone(45.)) == outer_first);
+            CHECK(counted(with(base, fan_on), cone(45.)) == outer_first);
+            CHECK_FALSE(counted(with(base, with(speed_on, fan_on)), make_cylinder(10., 2.)));
+            CHECK_FALSE(counted(base, cone(45.)));
+        }
 }
 
 TEST_CASE("Routes fallback: an external centre line outside the layer below", "[Routes][Fallback]")
@@ -376,9 +343,9 @@ TEST_CASE("Routes fallback: refused walls are left to today's code", "[Routes][F
                               {"second_internal_perimeter_every_layers", "2"}};
         CHECK(body(combining, make_cylinder(10., 2.)) == body(with(combining, off), make_cylinder(10., 2.)));
     }
-    SECTION("every wall of an overhanging object") {
+    SECTION("every wall outside the layer below") {
         const Items dynamic{with(speed_on, fan_on)};
-        CHECK(body(dynamic, cone(45.)) == body(with(dynamic, off), cone(45.)));
+        CHECK(body(dynamic, cone(60.)) == body(with(dynamic, off), cone(60.)));
     }
     SECTION("fuzzy skin") {
         // The random numbers of fuzzy skin start anew with each slice of a fresh process only, so the

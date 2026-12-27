@@ -3693,7 +3693,7 @@ std::string GCodeGenerator::extrude_smooth_path(
     const std::string_view description,
     const double speed,
     const std::size_t wipe_offset,
-    const std::optional<RouteMotion> &route,
+    const std::vector<RouteMotion> &route,
     const bool lower_half_start,
     const bool half
 ) {
@@ -3702,7 +3702,6 @@ std::string GCodeGenerator::extrude_smooth_path(
     // Extrude along the smooth path.
     bool          is_bridge_extruded = false;
     EmitModifiers emit_modifiers     = EmitModifiers::create_with_disabled_emits();
-    emit_modifiers.route             = route;
     emit_modifiers.half_line         = half;
     for (auto el_it = smooth_path.begin(); el_it != smooth_path.end(); ++el_it) {
         const auto next_el_it = next(el_it);
@@ -3728,12 +3727,13 @@ std::string GCodeGenerator::extrude_smooth_path(
             emit_modifiers.emit_fan_speed_reset = true;
         }
 
-        emit_modifiers.route_start = route.has_value() && el_it == smooth_path.begin();
+        emit_modifiers.route_start = !route.empty() && el_it == smooth_path.begin();
         emit_modifiers.lower_half_start = lower_half_start && el_it == smooth_path.begin();
-        // A continuous route has a speed of its own for each element.
-        const double element_speed{route ? route->speeds[std::size_t(el_it - smooth_path.begin())] : speed};
+        if (!route.empty())
+            emit_modifiers.route = route[std::size_t(el_it - smooth_path.begin())];
 
-        gcode += this->_extrude(el_it->path_attributes, el_it->path, description, element_speed, emit_modifiers);
+        gcode += this->_extrude(el_it->path_attributes, el_it->path, description,
+            route.empty() ? speed : emit_modifiers.route->speed, emit_modifiers);
     }
 
     // reset acceleration
@@ -3829,7 +3829,7 @@ std::string GCodeGenerator::extrude_perimeters(
         // no move inwards.
         if (const GCode::Routes::Route *route{m_routes.find(perimeter.extrusion_entity)}) {
             bool slowed{false};
-            const RouteMotion motion{this->route_motion(*route, slowed)};
+            const std::vector<RouteMotion> motion{this->route_motion(*route, slowed)};
             if (slowed)
                 m_routes.count_slowed(perimeter.extrusion_entity);
             gcode += this->extrude_smooth_path(perimeter.smooth_path, false, comment_perimeter, -1.0, 0, motion);
@@ -3850,7 +3850,7 @@ std::string GCodeGenerator::extrude_perimeters(
         const bool lower_half{perimeter.part == GCode::Routes::Part::Lower};
         const bool goes_down{lower_half && !(index > 0 && joins(index - 1))};
         gcode += this->extrude_smooth_path(perimeter.smooth_path, perimeter.extrusion_entity->is_loop(),
-            comment_perimeter, speed, perimeter.wipe_offset, std::nullopt, goes_down,
+            comment_perimeter, speed, perimeter.wipe_offset, {}, goes_down,
             perimeter.part != GCode::Routes::Part::Whole);
         // Straight up again, before any wipe or travel.
         if (lower_half && !joins(index))
@@ -4105,71 +4105,116 @@ double GCodeGenerator::acceleration_of_role(const ExtrusionRole role) const
     return acceleration;
 }
 
-GCodeGenerator::RouteMotion GCodeGenerator::route_motion(const GCode::Routes::Route &route, bool &slowed) const
+std::vector<GCodeGenerator::RouteMotion> GCodeGenerator::route_motion(const GCode::Routes::Route &route, bool &slowed) const
 {
-    // D8: the lowest of the speeds the loops of the wall would have on their own.
-    double speed{std::numeric_limits<double>::max()};
-    for (std::size_t i = 0; i < route.members.size(); ++i) {
-        const ExtrusionLoop *loop{route.members[i]};
-        // STEP-43: a line which is beside its neighbour where the path steps only counts as a small perimeter
-        // only if the external is one.
-        const bool at_steps_only{i + route.all_round < route.members.size()};
-        const bool small_perimeter{
-            (at_steps_only ? route.members.back() : loop)->length() <= SMALL_PERIMETER_LENGTH};
-        for (const ExtrusionPath &path : loop->paths) {
-            double own{small_perimeter ? m_config.small_perimeter_speed.get_abs_value(m_config.perimeter_speed) :
-                                         this->speed_of_role(path.role())};
-            if (m_volumetric_speed != 0. && own == 0)
-                own = m_volumetric_speed / path.mm3_per_mm();
-            speed = std::min(speed, cap_speed(own, m_config, m_writer.extruder()->id(), path.attributes()));
+    const unsigned extruder{m_writer.extruder()->id()};
+    const auto automatic = [this](const double speed, const double mm3_per_mm) {
+        return speed == 0. && m_volumetric_speed != 0. ? m_volumetric_speed / mm3_per_mm : speed;
+    };
+
+    // What each loop has without a route, by its index in the path.
+    struct Line
+    {
+        ExtrusionRole role;
+        double set;            // the speed of the settings, 0: automatic
+        double typical;        // with the volumetric limits, the mean over its length
+        unsigned acceleration; // 0: none is sent
+    };
+    std::vector<Line> lines;
+    double fastest{0.};
+    for (const std::vector<const ExtrusionLoop *> *loops : {&route.members, &route.joined})
+        for (const ExtrusionLoop *loop : *loops) {
+            const ExtrusionRole role{loop->paths.front().role()};
+            Line line{role, loop->length() <= SMALL_PERIMETER_LENGTH ?
+                m_config.small_perimeter_speed.get_abs_value(m_config.perimeter_speed) : this->speed_of_role(role), 0.,
+                static_cast<unsigned int>(floor(this->acceleration_of_role(role) + 0.5))};
+            for (const ExtrusionPath &path : loop->paths)
+                line.typical += path.length() / loop->length() *
+                    cap_speed(automatic(line.set, path.mm3_per_mm()), m_config, extruder, path.attributes());
+            fastest = std::max(fastest, line.typical);
+            lines.push_back(line);
         }
-    }
 
-    // D9: that of the external perimeter. A route is never on a first layer.
-    const unsigned sent{static_cast<unsigned int>(
-        floor(this->acceleration_of_role(ExtrusionRole::ExternalPerimeter) + 0.5))};
-
-    // D27. The bends are taken at what the printer gets: GCodeWriter lowers an acceleration to its
-    // limit. If none is sent, the machine's own one applies.
-    double bend_acceleration{double(sent)};
-    if (sent == 0) {
-        const std::vector<double> &machine{m_config.machine_max_acceleration_extruding.values};
-        bend_acceleration = machine.empty() ? 0. : std::round(machine.front());
-    } else if (const unsigned highest{m_writer.print_acceleration_limit()}; highest > 0) {
-        bend_acceleration = std::min(sent, highest);
-    }
-
-    // STEP-35: the route runs at `speed`, and only its links, its end beads and its ramp are slowed; the
-    // firmware brakes before them. A ramp starts the Z axis at once: on it, the speed needs no more than the
-    // Z jerk of the printer. The ramp length is the owner's and stays.
+    // STEP-35: the links, the end beads and the ramp are slowed; the firmware brakes before them. A ramp starts the Z
+    // axis at once: on it, the speed needs no more than the Z jerk of the printer. The ramp length is the owner's and
+    // stays.
     const std::vector<double> &z_jerk{m_config.machine_max_jerk_z.values};
     const double jerk{z_jerk.empty() ? 0. : z_jerk.front()};
+    const std::vector<double> &machine{m_config.machine_max_acceleration_extruding.values};
     assert(route.limits.empty() || route.limits.size() == route.path.size());
-    std::vector<double> speeds(route.path.size(), speed);
     slowed = false;
-    for (std::size_t i = 0; i < route.limits.size(); ++i) {
-        const GCode::Routes::Limit &limit{route.limits[i]};
-        if (bend_acceleration > 0)
-            speeds[i] = std::min(speeds[i], std::sqrt(bend_acceleration * limit.bend)); // no link: infinite
-        if (limit.climbs && jerk > 0)
-            speeds[i] = std::min(speeds[i], jerk / route.steepest_rise);
-        // A pick-up of a small loop is slowed at its steps: no longer link and no lower steepness would help there.
-        slowed = slowed || (!limit.pickup && speeds[i] < speed);
-    }
-    // The section of a move is that of its element times its flow, which is above 1 on the steps of a small loop
-    // which is narrower than the line beside it. A small loop limits the speed of the route by nothing else.
+    std::vector<RouteMotion> result;
     for (std::size_t i = 0; i < route.path.size(); ++i) {
         const GCode::SmoothPathElement &element{route.path[i]};
+        // The line of the element and, on a link, the two it goes between.
+        std::vector<std::size_t> of;
+        if (!route.limits.empty()) {
+            of.push_back(route.limits[i].loop);
+            if (const auto &between{route.limits[i].between})
+                of.insert(of.end(), {between->first, between->second});
+        } else {
+            const auto same{std::find_if(lines.begin(), lines.end(),
+                [&element](const Line &line) { return line.role == element.path_attributes.role; })};
+            of.push_back(same == lines.end() ? 0 : std::size_t(same - lines.begin()));
+        }
+
+        // The element with a whole bead, also where it has half a one: no half is faster than its whole line.
+        ExtrusionAttributes whole{element.path_attributes};
+        whole.mm3_per_mm *= route.members.front()->paths.front().height() / whole.height;
+        double own{std::numeric_limits<double>::max()}, typical{own};
+        unsigned acceleration{std::numeric_limits<unsigned>::max()};
+        ExtrusionRole temperature_role{lines[of.front()].role};
+        for (const std::size_t index : of) {
+            const Line &line{lines[index]};
+            own = std::min(own, automatic(line.set, whole.mm3_per_mm));
+            typical = std::min(typical, line.typical);
+            acceleration = std::min(acceleration, line.acceleration);
+            if (line.role.is_external_perimeter())
+                temperature_role = line.role;
+        }
+        double speed{cap_speed(own, m_config, extruder, whole)};
+
+        if (!route.limits.empty()) {
+            const GCode::Routes::Limit &limit{route.limits[i]};
+            const double unlimited{speed};
+            // D27. The bends are taken at what the printer gets: GCodeWriter lowers an acceleration to its limit. If
+            // none is sent, the machine's own one applies.
+            double bend_acceleration{double(acceleration)};
+            if (acceleration == 0)
+                bend_acceleration = machine.empty() ? 0. : std::round(machine.front());
+            else if (const unsigned highest{m_writer.print_acceleration_limit()}; highest > 0)
+                bend_acceleration = std::min(acceleration, highest);
+            if (bend_acceleration > 0)
+                speed = std::min(speed, std::sqrt(bend_acceleration * limit.bend)); // no link: infinite
+            if (limit.climbs && jerk > 0)
+                speed = std::min(speed, jerk / route.steepest_rise);
+            // A pick-up of a small loop is slowed at its steps: no longer link and no lower steepness would help.
+            slowed = slowed || (!limit.pickup && speed < unlimited);
+        }
+
+        // The section of a move is that of its element times its flow, which is above 1 on the steps of a small loop
+        // which is narrower than the line beside it.
         float flow{0.f};
         for (std::size_t k = 1; k < element.path.size(); ++k)
             flow = std::max(flow, element.path[k].e_fraction);
         ExtrusionAttributes largest{element.path_attributes};
         largest.mm3_per_mm *= flow;
         if (largest.mm3_per_mm > 0.)
-            speeds[i] = cap_speed(speeds[i], m_config, m_writer.extruder()->id(), largest);
-    }
+            speed = cap_speed(speed, m_config, extruder, largest);
 
-    return {std::move(speeds), sent};
+        // Where the wall hangs over, no faster than its line would be printed there without a route. The fan follows
+        // in _extrude().
+        if (m_config.enable_dynamic_overhang_speeds.value && whole.overhang_attributes) {
+            const double reference{cap_speed(automatic(m_config.get_abs_value("external_perimeter_speed"),
+                whole.mm3_per_mm), m_config, extruder, whole)};
+            speed = std::min(speed, double(ExtrusionProcessor::calculate_overhang_speed(whole, m_config, extruder,
+                float(reference), float(automatic(lines[of.front()].set, whole.mm3_per_mm)), std::nullopt).print_speed));
+        }
+
+        result.push_back({speed, acceleration, temperature_role,
+            fastest > 0. ? float(typical / fastest) : GCode::Routes::NoCoolingShare});
+    }
+    return result;
 }
 
 std::string GCodeGenerator::_extrude(
@@ -4252,7 +4297,7 @@ std::string GCodeGenerator::_extrude(
 
     // adjust acceleration
     if (emit_modifiers.route) {
-        // One for the whole route, chosen by route_motion(); 0 sends nothing.
+        // Chosen by route_motion(); 0 sends nothing. The firmware does not stop for it.
         gcode += m_writer.set_print_acceleration(emit_modifiers.route->acceleration);
     } else if (m_config.default_acceleration.value > 0) {
         gcode += m_writer.set_print_acceleration((unsigned int)floor(this->acceleration_of_role(path_attr.role) + 0.5));
@@ -4271,11 +4316,13 @@ std::string GCodeGenerator::_extrude(
     const double line_mm3_per_mm{(emit_modifiers.half_line ? 2. : 1.) * path_attr.mm3_per_mm};
     if (m_volumetric_speed != 0. && speed == 0)
         speed = m_volumetric_speed / line_mm3_per_mm;
+    // So do the volumetric limits.
+    ExtrusionAttributes line_attributes{path_attr};
+    line_attributes.mm3_per_mm = line_mm3_per_mm;
 
     if (m_config.enable_temperature_offsets && m_config.autoemit_temperature_commands && m_writer.extruder() && m_layer != nullptr && m_layer->id() != 0) {
-        // D10: a continuous route has the offset of the external perimeter all along.
         const int offset = m_temperature_manager.get_temperature_offset(
-            emit_modifiers.route ? ExtrusionRole::ExternalPerimeter : path_attr.role,
+            emit_modifiers.route ? emit_modifiers.route->temperature_role : path_attr.role,
             m_config, m_layer_index, m_is_topmost_object_layer);
         // m_layer->id() != 0 ensures we skip the first layer of every object (including
         // objects printed sequentially after the first), not just the global first layer.
@@ -4286,7 +4333,9 @@ std::string GCodeGenerator::_extrude(
         if (base_temp > 0) {
             const int target_temp = std::max(0, base_temp + offset);
             if (m_temperature_manager.needs_temperature_change(target_temp, m_config.temperature_change_threshold.value)) {
-                const std::string temp_gcode = m_writer.set_temperature(static_cast<unsigned int>(target_temp), m_config.temperature_wait_for_region_change);
+                // Inside a route nothing waits: the head would stand on the wall.
+                const bool wait = m_config.temperature_wait_for_region_change && (!emit_modifiers.route || emit_modifiers.route_start);
+                const std::string temp_gcode = m_writer.set_temperature(static_cast<unsigned int>(target_temp), wait);
                 if (!temp_gcode.empty()) {
                     gcode += temp_gcode;
                     m_temperature_manager.note_temperature_set(target_temp);
@@ -4323,18 +4372,19 @@ std::string GCodeGenerator::_extrude(
             external_perimeter_reference_speed = m_volumetric_speed / line_mm3_per_mm;
         }
 
-        external_perimeter_reference_speed = cap_speed(external_perimeter_reference_speed, m_config, m_writer.extruder()->id(), path_attr);
+        external_perimeter_reference_speed = cap_speed(external_perimeter_reference_speed, m_config, m_writer.extruder()->id(), line_attributes);
         dynamic_print_and_fan_speeds       = ExtrusionProcessor::calculate_overhang_speed(path_attr, this->m_config, m_writer.extruder()->id(),
                                                                                     float(external_perimeter_reference_speed), float(speed),
                                                                                     m_current_dynamic_fan_speed);
     }
 
-    if (dynamic_print_and_fan_speeds.print_speed > -1) {
+    // route_motion() has slowed the elements of a route already.
+    if (dynamic_print_and_fan_speeds.print_speed > -1 && !emit_modifiers.route) {
         speed = dynamic_print_and_fan_speeds.print_speed;
     }
 
     // cap speed with max_volumetric_speed anyway (even if user is not using autospeed)
-    speed = cap_speed(speed, m_config, m_writer.extruder()->id(), path_attr);
+    speed = cap_speed(speed, m_config, m_writer.extruder()->id(), line_attributes);
 
     double F = speed * 60;  // convert mm/sec to mm/min
 
@@ -4391,8 +4441,7 @@ std::string GCodeGenerator::_extrude(
             cooling_marker_setspeed_comments = ";_EXTRUDE_SET_SPEED";
         }
 
-        // D11: a continuous route counts as external perimeter, so any slowdown of it is even.
-        if (path_attr.role.is_external_perimeter() || emit_modifiers.route) {
+        if (path_attr.role.is_external_perimeter()) {
             cooling_marker_setspeed_comments += ";_EXTERNAL_PERIMETER";
         } else if (path_attr.role.is_perimeter()) {
             // The numbered tag carries the perimeter depth, so it already distinguishes the first
@@ -4405,6 +4454,10 @@ std::string GCodeGenerator::_extrude(
             }
         }
     }
+
+    // The slowdown keeps the speeds of the lines of a route apart.
+    if (m_enable_cooling_markers && emit_modifiers.route)
+        cooling_marker_setspeed_comments += GCode::Routes::cooling_share_tag(emit_modifiers.route->cooling_share);
 
     // F is mm per minute.
     gcode += m_writer.set_speed(F, "", cooling_marker_setspeed_comments);

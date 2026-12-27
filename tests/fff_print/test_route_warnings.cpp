@@ -64,7 +64,7 @@ TEST_CASE("Routes warnings: each reason has its line with layers, first height a
         {Reason::BadValue, {"outside its limits", "Curve steepness: 6 to 20."}},
         {Reason::TwoExternalsOnly, {"two external perimeters", "internal perimeter between them"}},
         {Reason::NotNested, {"all the way round"}},
-        {Reason::Overhang, {"overhang or a bridge", "dynamic overhang speed or fan"}},
+        {Reason::Overhang, {"bridge", "outside the layer below"}},
         {Reason::NoRoom, {"no room", "'Continuous route: link length'"}},
         {Reason::Corner, {"corner", "'Continuous route: link length'"}},
         {Reason::Combined, {"combined over layers", "'Combine first internal perimeter every'",
@@ -109,6 +109,20 @@ TEST_CASE("Routes warnings: how much is routed, and no 'some walls' without a ro
     CHECK(has(text, some_walls));
     CHECK_FALSE(has(text, all_walls));
     CHECK(has(text, "A route is printed on 9 layer(s)."));
+    CHECK(lines_of(text) == 4);
+}
+
+TEST_CASE("Routes warnings: an overhanging wall of which the outer line comes first", "[Routes][Warnings]")
+{
+    Report report;
+    report.routed_layers = 9;
+    report.overhang_layers = 4;
+    report.overhang_z = 0.6;
+    const std::string text{warning_text("part", report, settings_of(ContinuousRoute::OneCrossing))};
+    INFO(text);
+    CHECK(has(text, "Continuous route: please note."));
+    CHECK(has(text, "On 4 layer(s), first at height 0.6 mm, the wall hangs over"));
+    CHECK(has(text, "The route is kept."));
     CHECK(lines_of(text) == 4);
 }
 
@@ -211,7 +225,7 @@ TEST_CASE("Routes warnings: a path given up beside another one is told", "[Route
     INFO(text);
     CHECK(has(text, "Two walls come so close on 3 layer(s), first at height 0.4 mm"));
     CHECK(has(text, "One of the two has no path there"));
-    CHECK(has(text, "two halves"));
+    CHECK(has(text, "in two halves"));
     CHECK_FALSE(has(text, "printed normally"));
     CHECK(lines_of(text) == 4);
 }

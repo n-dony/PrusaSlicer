@@ -505,8 +505,7 @@ bool check_route(
     const RT::Breaks breaks{RT::breaks_in(lines, {stretch.front().line, stretch.back().line, false})};
     CHECK(breaks.travels == 0);
     CHECK(breaks.retractions == 0);
-    CHECK(breaks.accelerations == 0);
-    CHECK(breaks.temperatures == 0);
+    CHECK(breaks.waits == 0);
     std::vector<std::pair<Vec2d, double>> speeds;
     for (const Move &move : stretch)
         speeds.emplace_back(move.to, lines[move.line].f);

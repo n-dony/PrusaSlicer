@@ -532,9 +532,7 @@ TEST_CASE("One crossing G-code: a thin wall is one unbroken extrusion", "[Routes
             const Breaks breaks{breaks_in(lines, range)};
             CHECK(breaks.travels == 0);
             CHECK(breaks.retractions == 0);
-            CHECK(breaks.accelerations == 0);
-            CHECK(breaks.temperatures == 0);
-            CHECK(breaks.speed_changes == 0);
+            CHECK(breaks.waits == 0);
             CHECK(extruded_volume(lines, range, sliced->config) ==
                   Approx(RouteTest::volume_of(*route)).epsilon(0.005));
         }
@@ -672,12 +670,7 @@ TEST_CASE("One crossing G-code: a wall is one unbroken extrusion", "[Routes][One
                 const Breaks breaks{breaks_in(lines, range)};
                 CHECK(breaks.travels == 0);
                 CHECK(breaks.retractions == 0);
-                CHECK(breaks.accelerations == 0);
-                CHECK(breaks.temperatures == 0);
-                CHECK(breaks.speed_changes == 0);
-                CHECK(lines[range.first].f == Approx(30. * 60.));
-                CHECK(lines[range.first].acceleration == 800.);
-                CHECK(lines[range.first].temperature == 190.);
+                CHECK(breaks.waits == 0);
                 CHECK(extruded_volume(lines, range, sliced->config) ==
                       Approx(RouteTest::volume_of(*route)).epsilon(0.005));
                 // The path starts and ends at two places, both printed as planned.

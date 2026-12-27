@@ -3,7 +3,6 @@
 #include <algorithm>
 #include <cmath>
 #include <cstddef>
-#include <limits>
 #include <utility>
 
 #include "libslic3r/AABBTreeLines.hpp"
@@ -103,95 +102,13 @@ bool leaves_layer_below(const std::vector<const ExtrusionLoop *> &lines, const L
     return false;
 }
 
-// The speed GCodeGenerator::speed_of_role() gives a perimeter; 0: automatic.
-double speed_of(const FullPrintConfig &config, const ExtrusionRole role)
+// The lines of a wall with a visible face: the reference external and, in a thin wall, the hole's.
+std::vector<const ExtrusionLoop *> externals_of(const Wall &wall)
 {
-    if (role == ExtrusionRole::ExternalPerimeter)
-        return config.get_abs_value("external_perimeter_speed");
-    if (role == ExtrusionRole::FirstInternalPerimeter)
-        return config.get_abs_value("first_internal_perimeter_speed");
-    if (role == ExtrusionRole::SecondInternalPerimeter)
-        return config.get_abs_value("second_internal_perimeter_speed");
-    return config.get_abs_value("perimeter_speed");
-}
-
-// The speed of a route before the limit of its bends (D8): never below the speed it is printed at.
-// An automatic speed is taken at its highest, max_print_speed; 0: there is no limit to take.
-double speed_before_bends(const Wall &wall, const FullPrintConfig &config, const int extruder)
-{
-    double speed{std::numeric_limits<double>::max()};
-    for (std::size_t i = 0; i < wall.loops.size(); ++i) {
-        const ExtrusionLoop *loop{wall.loops[i]};
-        // STEP-43: a line which is beside its neighbour where the path steps only is short where it is on its
-        // own shape. It counts as a small perimeter only if the external is one.
-        const bool at_steps_only{i + wall.all_round < wall.loops.size()};
-        const bool small_perimeter{(at_steps_only ? wall.loops.back() : loop)->length() <= SMALL_PERIMETER_LENGTH};
-        for (const ExtrusionPath &path : loop->paths) {
-            double own{small_perimeter ? config.small_perimeter_speed.get_abs_value(config.perimeter_speed) :
-                                         speed_of(config, path.role())};
-            if (own == 0.)
-                own = config.max_print_speed.value;
-            speed = std::min(speed, cap_speed(own, config, extruder, path.attributes()));
-        }
-    }
-    return speed;
-}
-
-// D12: dynamic overhang speed would slow a loop by OverhangSlowdownTolerance of the route's speed or
-// more, or dynamic fan would raise its fan, for more than MaxOverhangLength in one stretch. A route does
-// neither.
-bool overhang_speed_or_fan_acts(
-    const Wall &wall, const Layer &layer, const PrintRegion &region, const Wall &path
-)
-{
-    const PrintConfig &print_config{layer.object()->print()->config()};
-    const int extruder{region.config().perimeter_extruder.value - 1};
-    if (!region.config().enable_dynamic_overhang_speeds.value &&
-        !print_config.enable_dynamic_fan_speeds.get_at(extruder))
-        return false;
-
-    FullPrintConfig config;
-    config.apply(print_config, true);
-    config.apply(layer.object()->config(), true);
-    config.apply(region.config(), true);
-
-    const double speed{speed_before_bends(path, config, extruder)};
-    if (!(speed > 0.))
-        return true; // nothing to compare with
-    // What percentages of the overhang speeds are of. An automatic one is not known before the export:
-    // the route's speed, which is not above it, refuses rather too much than too little.
-    double reference{config.get_abs_value("external_perimeter_speed")};
-    if (reference == 0.)
-        reference = speed;
-
-    for (const ExtrusionLoop *loop : wall.loops) {
-        std::vector<std::pair<double, bool>> pieces;
-        for (const ExtrusionPath &path : loop->paths) {
-            bool acts{false};
-            // The mere presence of the attributes means nothing: with one of the options on, every
-            // perimeter above the first layer has them.
-            if (path.attributes().overhang_attributes) {
-                ExtrusionAttributes attributes{path.attributes()};
-                OverhangAttributes &overhang{*attributes.overhang_attributes};
-                overhang.start_distance_from_prev_layer -= float(OverhangNoise);
-                overhang.end_distance_from_prev_layer -= float(OverhangNoise);
-                overhang.proximity_to_curled_lines =
-                    std::max(0.f, overhang.proximity_to_curled_lines - float(OverhangNoise) / attributes.width);
-                const ExtrusionProcessor::OverhangSpeeds result{ExtrusionProcessor::calculate_overhang_speed(
-                    attributes, config, extruder, float(cap_speed(reference, config, extruder, attributes)),
-                    float(speed), std::nullopt)};
-                // -1: that option is off. The fan of a supported line is 0 here, and G-code takes whole
-                // percents.
-                acts = (result.print_speed >= 0.f &&
-                           result.print_speed <= float(speed * (1. - OverhangSlowdownTolerance))) ||
-                    int(result.fan_speed) > 0;
-            }
-            pieces.emplace_back(unscaled(path.length()), acts);
-        }
-        if (longest_marked_stretch(pieces) > MaxOverhangLength)
-            return true;
-    }
-    return false;
+    std::vector<const ExtrusionLoop *> externals{wall.loops.back()};
+    if (wall.two_externals)
+        externals.push_back(wall.loops.front());
+    return externals;
 }
 
 // The extruders which may print the perimeters of the regions with a Half height, 0-based.
@@ -315,15 +232,9 @@ std::optional<Reason> reason_of(
     return std::nullopt;
 }
 
-std::optional<Reason> wall_refusal(
-    const Wall &wall, const Layer &layer, const PrintRegion &region, const Wall *path
-)
+std::optional<Reason> wall_refusal(const Wall &wall, const Layer &layer)
 {
-    // Those with a visible face: the reference external and, in a thin wall, the hole's.
-    std::vector<const ExtrusionLoop *> externals{wall.loops.back()};
-    if (wall.two_externals)
-        externals.push_back(wall.loops.front());
-
+    const std::vector<const ExtrusionLoop *> externals{externals_of(wall)};
     if (has_fuzzy_skin(externals, layer))
         return Reason::FuzzySkin;
 
@@ -334,11 +245,58 @@ std::optional<Reason> wall_refusal(
                 return Reason::Overhang;
     if (leaves_layer_below(externals, layer))
         return Reason::Overhang;
-
-    // D12.
-    if (overhang_speed_or_fan_acts(wall, layer, region, path != nullptr ? *path : wall))
-        return Reason::Overhang;
     return std::nullopt;
+}
+
+bool outer_line_hangs_over(const Wall &wall, const Layer &layer, const PrintRegion &region)
+{
+    const PrintConfig &print_config{layer.object()->print()->config()};
+    const int extruder{region.config().perimeter_extruder.value - 1};
+    if (!region.config().enable_dynamic_overhang_speeds.value &&
+        !print_config.enable_dynamic_fan_speeds.get_at(extruder))
+        return false; // the paths have no overhang attributes
+
+    FullPrintConfig config;
+    config.apply(print_config, true);
+    config.apply(layer.object()->config(), true);
+    config.apply(region.config(), true);
+
+    // What percentages of the overhang speeds are of. An automatic speed is not known before the export and is taken
+    // at its highest.
+    const auto known = [&config](const double speed) { return speed == 0. ? config.max_print_speed.value : speed; };
+    const double reference{known(config.get_abs_value("external_perimeter_speed"))};
+
+    for (const ExtrusionLoop *loop : externals_of(wall)) {
+        const double own{known(loop->length() <= SMALL_PERIMETER_LENGTH ?
+            config.small_perimeter_speed.get_abs_value(config.perimeter_speed) :
+            config.get_abs_value("external_perimeter_speed"))};
+        std::vector<std::pair<double, bool>> pieces;
+        for (const ExtrusionPath &path : loop->paths) {
+            bool acts{false};
+            // The mere presence of the attributes means nothing: with one of the options on, every
+            // perimeter above the first layer has them.
+            if (path.attributes().overhang_attributes) {
+                ExtrusionAttributes attributes{path.attributes()};
+                const double speed{cap_speed(own, config, extruder, attributes)};
+                OverhangAttributes &overhang{*attributes.overhang_attributes};
+                overhang.start_distance_from_prev_layer -= float(OverhangNoise);
+                overhang.end_distance_from_prev_layer -= float(OverhangNoise);
+                overhang.proximity_to_curled_lines = 0.f; // of lines beside it, not of what is under it
+                const ExtrusionProcessor::OverhangSpeeds result{ExtrusionProcessor::calculate_overhang_speed(
+                    attributes, config, extruder, float(cap_speed(reference, config, extruder, attributes)),
+                    float(speed), std::nullopt)};
+                // -1: that option is off. The fan of a supported line is 0 here, and G-code takes whole
+                // percents.
+                acts = (result.print_speed >= 0.f &&
+                           result.print_speed <= float(speed * (1. - OverhangSlowdownTolerance))) ||
+                    int(result.fan_speed) > 0;
+            }
+            pieces.emplace_back(unscaled(path.length()), acts);
+        }
+        if (longest_marked_stretch(pieces) > MaxOverhangLength)
+            return true;
+    }
+    return false;
 }
 
 } // namespace Slic3r::GCode::Routes

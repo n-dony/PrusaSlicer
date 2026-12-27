@@ -8,6 +8,7 @@
 #include <cstddef>
 #include <initializer_list>
 #include <limits>
+#include <map>
 #include <memory>
 #include <sstream>
 #include <stdexcept>
@@ -263,7 +264,7 @@ inline std::vector<Vec2d> centres_of(const Print &print)
 // What must not happen inside one unbroken extrusion.
 struct Breaks
 {
-    std::size_t travels{0}, retractions{0}, accelerations{0}, temperatures{0}, speed_changes{0};
+    std::size_t travels{0}, retractions{0}, waits{0}, speed_changes{0};
 };
 
 inline Breaks breaks_in(const std::vector<GcodeLine> &lines, const WallRange &range)
@@ -273,8 +274,9 @@ inline Breaks breaks_in(const std::vector<GcodeLine> &lines, const WallRange &ra
         const GcodeLine &line{lines[i]};
         breaks.travels += line.kind == MoveKind::Travel;
         breaks.retractions += line.kind == MoveKind::Retraction;
-        breaks.accelerations += line.kind == MoveKind::Acceleration;
-        breaks.temperatures += line.kind == MoveKind::Temperature;
+        // M204 and M104 do not stop the head.
+        breaks.waits += line.text.rfind("M109", 0) == 0 || line.text.rfind("G4", 0) == 0 ||
+            line.text.rfind("M400", 0) == 0;
         breaks.speed_changes += std::abs(line.f - lines[range.first].f) > 0.01;
     }
     return breaks;
@@ -308,23 +310,23 @@ inline std::string body_of(const std::string &gcode)
     return gcode.substr(begin, gcode.find("; prusaslicer_config = begin") - begin);
 }
 
-// STEP-35: a route runs at one speed and is slowed only on its links and its ramp. `moves`: the end (in the
-// object) and the F of each extrusion of one wall, in print order. Returns how many of them end off the path of
-// `route`, or are not at the highest F of the wall although their part of the path is on no link and does not
+// STEP-35: each line of a route runs at one speed and is slowed only on the links and the ramp. `moves`: the end (in
+// the object) and the F of each extrusion of one wall, in print order. Returns how many of them end off the path of
+// `route`, or are not at the highest F of their line although their part of the path is on no link and does not
 // climb.
 inline std::size_t slowed_off_limits(const std::vector<std::pair<Vec2d, double>> &moves, const Route &route)
 {
-    // The points of the path: whether the segment ending there may be slowed.
-    std::vector<std::pair<Vec2d, bool>> path;
+    // The points of the path: whether the segment ending there may be slowed, and its line.
+    struct At { Vec2d first; bool second; std::size_t loop; };
+    std::vector<At> path;
     for (std::size_t i = 0; i < route.path.size(); ++i) {
         const bool limited{!route.limits.empty() &&
             (route.limits[i].bend < std::numeric_limits<double>::infinity() || route.limits[i].climbs)};
         for (std::size_t j = i == 0 ? 0 : 1; j < route.path[i].path.size(); ++j)
-            path.emplace_back(unscaled(route.path[i].path[j].point), limited);
+            path.push_back({unscaled(route.path[i].path[j].point), limited,
+                route.limits.empty() ? 0 : route.limits[i].loop});
     }
-    double top{0.};
-    for (const auto &[point, f] : moves)
-        top = std::max(top, f);
+    std::map<std::size_t, std::vector<double>> speeds; // of each line where nothing limits it
     std::size_t wrong{0}, next{1};
     for (const auto &[point, f] : moves) {
         std::size_t at{next};
@@ -337,9 +339,14 @@ inline std::size_t slowed_off_limits(const std::vector<std::pair<Vec2d, double>>
         // Several points of the path may have become one move: it may be slow if one of them may.
         bool limited{false};
         for (std::size_t k = next; k <= at; ++k)
-            limited = limited || path[k].second;
-        wrong += !limited && f < top - 0.01;
+            limited = limited || path[k].second || path[k].loop != path[at].loop;
+        if (!limited)
+            speeds[path[at].loop].push_back(f);
         next = at + 1;
+    }
+    for (const auto &[loop, of] : speeds) {
+        const double top{*std::max_element(of.begin(), of.end())};
+        wrong += std::count_if(of.begin(), of.end(), [top](const double f) { return f < top - 0.01; });
     }
     return wrong;
 }
