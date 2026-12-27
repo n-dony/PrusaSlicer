@@ -1517,6 +1517,7 @@ void TabPrint::build()
         optgroup->append_single_option_line("continuous_route_max_seam_move");
         optgroup->append_single_option_line("continuous_route_max_step_move");
         optgroup->append_single_option_line("continuous_route_max_overhang");
+        optgroup->append_single_option_line("continuous_route_join_at_infill");
 
         optgroup = page->new_optgroup(L("Scarf seam"));
         const std::string scarf_seam_path{"seam-position_151069#"};

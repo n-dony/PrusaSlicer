@@ -915,6 +915,7 @@ PRINT_CONFIG_CLASS_DEFINE(
     ((ConfigOptionFloat,                continuous_route_max_seam_move))
     ((ConfigOptionFloat,                continuous_route_max_step_move))
     ((ConfigOptionPercent,              continuous_route_max_overhang))
+    ((ConfigOptionBool,                 continuous_route_join_at_infill))
     ((ConfigOptionBool,                 extra_perimeters))
     ((ConfigOptionBool,                 extra_perimeters_on_overhangs))
     ((ConfigOptionFloat,                fill_angle))

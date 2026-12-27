@@ -36,6 +36,7 @@ const std::vector<std::pair<std::string, std::string>> route_defaults = {
     {"continuous_route_max_seam_move", "0"},
     {"continuous_route_max_step_move", "0"},
     {"continuous_route_max_overhang", "75%"},
+    {"continuous_route_join_at_infill", "0"},
 };
 
 // Key and a value that is not the default.
@@ -51,6 +52,7 @@ const std::vector<std::pair<std::string, std::string>> route_changes = {
     {"continuous_route_max_seam_move", "12.5"},
     {"continuous_route_max_step_move", "30"},
     {"continuous_route_max_overhang", "90%"},
+    {"continuous_route_join_at_infill", "1"},
 };
 
 std::vector<std::string> route_keys()

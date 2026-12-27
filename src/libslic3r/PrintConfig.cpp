@@ -3652,6 +3652,17 @@ void PrintConfigDef::init_fff_params()
     def->mode = comExpert;
     def->set_default_value(new ConfigOptionPercent(GCode::Routes::DefaultMaxOverhangPercent));
 
+    def = this->add("continuous_route_join_at_infill", coBool);
+    def->label = L("Continuous route: join where the infill starts");
+    def->category = L("Layers and Perimeters");
+    def->tooltip = L("Both Half heights only. The place where the walls start, step and end, the visible seam included, "
+                     "follows the infill: the path ends where this layer's infill starts, so the nozzle need not travel "
+                     "between them. The seam setting then holds only for layers without infill and for the other walls "
+                     "of a part with holes. The seam moves by no more than 'Continuous route: seam move limit' allows, "
+                     "and a painted seam never moves.");
+    def->mode = comAdvanced;
+    def->set_default_value(new ConfigOptionBool(false));
+
     def = this->add("continuous_route_protection", coEnum);
     def->label = L("Continuous route: joint protection");
     def->category = L("Layers and Perimeters");

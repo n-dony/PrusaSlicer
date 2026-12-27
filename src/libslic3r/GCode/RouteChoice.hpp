@@ -30,13 +30,15 @@ struct WallChoice
         taper_percent{DefaultCrossingTaperPercent}, steepness{DefaultSigmoidSteepness};
     MoveLimits limits{};
     double max_overhang_percent{DefaultMaxOverhangPercent};
+    // Both Half heights: the join of one wall of an island goes where its infill starts (RouteJoin).
+    bool join_at_infill{false};
 
     bool operator==(const WallChoice &other) const
     {
         return route == other.route && protection == other.protection && link == other.link &&
             overlap_percent == other.overlap_percent && ramp == other.ramp && taper_percent == other.taper_percent &&
             steepness == other.steepness && limits == other.limits &&
-            max_overhang_percent == other.max_overhang_percent;
+            max_overhang_percent == other.max_overhang_percent && join_at_infill == other.join_at_infill;
     }
     bool operator!=(const WallChoice &other) const { return !(*this == other); }
 };
