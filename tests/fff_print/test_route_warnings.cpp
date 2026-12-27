@@ -764,3 +764,47 @@ TEST_CASE("Routes warnings: the holes setting of the layers at fault is the one 
     CHECK_FALSE(has(other, "use Alternate or Opposite for"));
     CHECK_FALSE(has(other, "On a thin wall, 'Same as outer' for"));
 }
+
+// The join at the infill start: nothing where the walls join, which is what was asked for; else why not.
+TEST_CASE("Routes warnings: what kept walls from joining the infill is told", "[Routes][Warnings][Join]")
+{
+    const WarningSettings settings{settings_of(ContinuousRoute::HalfHeight)};
+    Report report;
+    report.routed_layers = 9;
+    report.join_moved = {9, 0.4, 30.};
+    report.join_short = 5;
+    report.join_clamped = 1;
+    CHECK(warning_text("part", report, settings).empty());
+
+    const auto check = [&](const Report &of, const std::string &line) {
+        const std::string text{warning_text("part", of, settings)};
+        INFO(text);
+        CHECK(has(text, "Continuous route: please note."));
+        CHECK(has(text, "\n" + line));
+        CHECK(lines_of(text) == 4);
+    };
+    Report limit{report};
+    limit.join_beyond = {3, 0.4, 10.21};
+    check(limit,
+        "On 3 layer(s), first at height 0.4 mm, the walls do not join where the infill starts, or where the nozzle "
+        "arrives on a layer without infill: the seam would have to move by up to 10.3 mm, more than 'Continuous "
+        "route: seam move limit' allows. It stays where the seam setting puts it.");
+    Report unfit{report};
+    unfit.join_unfit = {2, 1.2};
+    check(unfit,
+        "On 2 layer(s), first at height 1.2 mm, the path does not fit where the walls are to join the infill. The "
+        "seam stays where the seam setting puts it.");
+    Report painted{report};
+    painted.join_painted = {2, 1.2};
+    check(painted,
+        "On 2 layer(s), first at height 1.2 mm, the walls do not join the infill: the seam stays where it was "
+        "painted.");
+    Report far{report};
+    far.join_far = {4, 0.6};
+    check(far, "On 4 layer(s), first at height 0.6 mm, no infill starts beside a wall: the nozzle travels to it.");
+    Report apart{report};
+    apart.join_apart = {4, 0.6};
+    check(apart,
+        "On 4 layer(s), first at height 0.6 mm, other lines are printed between the path and the infill, or another "
+        "wall has to come last: the nozzle travels to the infill.");
+}
