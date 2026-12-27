@@ -569,20 +569,42 @@ struct Points
     }
 };
 
+using Overhang = std::optional<OverhangAttributes>;
+
+// The one of two overhangs which slows and fans more, for a segment which stands for both.
+Overhang most_of(const Overhang &a, const Overhang &b)
+{
+    if (!a || !b)
+        return a ? a : b;
+    return OverhangAttributes{
+        std::max(a->start_distance_from_prev_layer, b->start_distance_from_prev_layer),
+        std::max(a->end_distance_from_prev_layer, b->end_distance_from_prev_layer),
+        std::max(a->proximity_to_curled_lines, b->proximity_to_curled_lines)};
+}
+
+Overhang overhang_of(const Sample &sample, const std::vector<LoopLine> &loops)
+{
+    return sample.overhang ? sample.overhang : loops[sample.loop].attributes[sample.segment].overhang_attributes;
+}
+
 // What merge_short() collects of a segment. Its bend is that of its longest part: a sliver of a link merged
 // into the straight side behind it must not slow that side, and the other way round.
 struct Span
 {
     double length{0.}, volume{0.};
     double longest{0.}, bend{std::numeric_limits<double>::infinity()};
+    Overhang overhang{};
+    std::optional<std::pair<std::size_t, std::size_t>> between{};
 
     void add(const Span &other)
     {
         length += other.length;
         volume += other.volume;
+        overhang = most_of(overhang, other.overhang);
         if (other.longest > longest) {
             longest = other.longest;
             bend = other.bend;
+            between = other.between;
         }
     }
 };
@@ -590,8 +612,9 @@ struct Span
 // Merges the segments shorter than MinLinkStep in or next to a link with a neighbour, so that the
 // rounding of G-code cannot bend them into a kink. Of the two ends the one held less goes, two corners
 // both stay. The last point of an element of one height is held like a corner: a segment never takes the
-// height of another element. What is merged keeps its volume.
-std::vector<Sample> merge_short(const Points &points)
+// height of another element. What is merged keeps its volume and takes the speed and fan of its most
+// overhanging piece.
+std::vector<Sample> merge_short(const Points &points, const std::vector<LoopLine> &loops)
 {
     std::vector<Sample> samples{points.samples.front()};
     std::vector<Mark> marks{points.marks.front()};
@@ -603,7 +626,7 @@ std::vector<Sample> merge_short(const Points &points)
         if (i + 1 < points.samples.size() && points.samples[i + 1].height != sample.height)
             mark.keep = Keep::Corner;
         const double step{(sample.point - points.samples[i - 1].point).norm()};
-        span.add({step, step * sample.section, step, sample.bend});
+        span.add({step, step * sample.section, step, sample.bend, overhang_of(sample, loops), sample.between});
         bool dropped{false};
         while ((marks.back().link || mark.link) && (sample.point - samples.back().point).norm() < MinLinkStep) {
             if (mark.keep != Keep::Corner && mark.keep <= marks.back().keep) {
@@ -622,6 +645,8 @@ std::vector<Sample> merge_short(const Points &points)
         samples.push_back(sample);
         samples.back().section = span.volume / span.length;
         samples.back().bend = span.bend;
+        samples.back().overhang = span.overhang;
+        samples.back().between = span.between;
         marks.push_back(mark);
         pieces.push_back(span);
         span = {};
@@ -870,6 +895,19 @@ std::vector<double> needed_on_ramp(
     return needed;
 }
 
+// The most the loop hangs over between two places of a scarf, whose vertices may be left out.
+Overhang overhang_between(const Scarf &scarf, const double begin, const double end)
+{
+    const Ring &ring{*scarf.external};
+    Overhang most;
+    for (double x = begin; x < end - ArcTolerance;) {
+        const double next{std::min(end, x + ring.to_vertex(scarf.from + x, 1))};
+        most = most_of(most, ring.attributes(scarf.from + (x + next) / 2.).overhang_attributes);
+        x = next;
+    }
+    return most;
+}
+
 // The points of a scarf; the one at x = 0 is there already. The wall coordinate goes from t0 to t1.
 void follow_scarf(Points &points, const Scarf &scarf, const std::size_t loop, const double t0, const double t1)
 {
@@ -925,7 +963,8 @@ void follow_scarf(Points &points, const Scarf &scarf, const std::size_t loop, co
                                                                     Keep::No};
         points.add({ring.point(scarf.from + x), t0 + (t1 - t0) * x / scarf.length,
                        scarf.flow(middle) * ring.attributes(scarf.from + middle).mm3_per_mm, scarf.z(x), loop,
-                       ring.segment(scarf.from + middle), 1.},
+                       ring.segment(scarf.from + middle), 1., std::numeric_limits<double>::infinity(), {}, false,
+                       overhang_between(scarf, all[i - 1], x)},
             {x <= flat_from || x >= over_from, keep});
         // A corner within the shortest segment before this place has taken it, with its height too: the piece
         // behind the ramp would else climb the last micron and be as slow as the ramp.
@@ -1671,7 +1710,7 @@ std::optional<Built> build(
                 i == 0 || i + 1 == way.stations.size() ? Keep::LinkEnd : Keep::No};
             points.add({start + (end - start) * weight, link.at + (u - 0.5) * span, section * height, bead.z,
                 left ? link.to : link.from, left ? target.segment(on_target(step)) : source.segment(on_source(step)),
-                height, bend, across}, {true, keep});
+                height, bend, across, false, {}, std::pair{link.from, link.to}}, {true, keep});
             u_before = u;
         }
         built.tightest_bend = std::min(built.tightest_bend, bend);
@@ -1712,7 +1751,7 @@ std::optional<Built> build(
     if (points.samples.size() < 2)
         return std::nullopt;
     points.marks.front().keep = points.marks.back().keep = Keep::Corner;
-    built.samples = merge_short(points);
+    built.samples = merge_short(points, loops);
     // After the merging, which gives a segment the mean section of its pieces.
     for (Sample &sample : built.samples)
         if (sample.across)
@@ -1741,16 +1780,18 @@ SmoothPath to_smooth_path(
         // A half bead of Half height.
         attributes.height *= float(sample.height);
         attributes.mm3_per_mm *= sample.height;
+        attributes.overhang_attributes = overhang_of(sample, loops);
         // The nozzle is at (height_fraction - 1) * element height from the top of the layer.
         const auto height_fraction = [&](const double z) {
             return float(1. - (1. - z) * layer_height / attributes.height);
         };
         const Sample &previous{samples[i - 1]};
-        const Limit limit{sample.bend, sample.z > previous.z + ClimbTolerance, sample.pickup};
+        const Limit limit{sample.bend, sample.z > previous.z + ClimbTolerance, sample.pickup, sample.loop,
+            sample.between};
         if (path.empty() || sample.loop != loop || attributes.width != path.back().path_attributes.width ||
             attributes.height != path.back().path_attributes.height ||
+            !(attributes.overhang_attributes == path.back().path_attributes.overhang_attributes) ||
             (limits != nullptr && !(limit == limits->back()))) {
-            attributes.overhang_attributes.reset();
             path.push_back({attributes, {}});
             if (limits != nullptr)
                 limits->push_back(limit);

@@ -45,7 +45,7 @@ namespace {
 // What plan_wall() notes of a route; it counts once the route is kept.
 struct RouteNotes
 {
-    bool lined_up{}, strict_unmet{}, hole_join{}, outer_only{};
+    bool lined_up{}, strict_unmet{}, hole_join{}, outer_only{}, overhang{};
 };
 
 // What one layer adds to the report of its object, of the islands which take one route.
@@ -69,6 +69,7 @@ struct Findings
     bool painted{};
     bool covered{};  // as Report::covered_layers
     bool other_extruder{}; // as Report::other_extruder_layers
+    bool overhang{};       // as Report::overhang_layers
     // Of STEP-55: small loops which were to be joined and were not, and those which were.
     std::map<LoopIssue, std::size_t> unjoined;
     std::size_t joined_loops{};
@@ -246,12 +247,12 @@ SeamStart seam_start(
 
 // STEP-44: a loop which is beside its neighbour where the path steps only is not joined if it brings a refusal of
 // its own; what is further in goes with it.
-void drop_refused(Wall &wall, const Layer &layer, const PrintRegion &region)
+void drop_refused(Wall &wall, const Layer &layer)
 {
     for (std::size_t members = wall.all_round + 1; members <= wall.loops.size(); ++members) {
         Wall longer{wall};
         longer.loops.erase(longer.loops.begin(), longer.loops.end() - members);
-        if (wall_refusal(longer, layer, region)) {
+        if (wall_refusal(longer, layer)) {
             wall.loops.erase(wall.loops.begin(), wall.loops.end() - (members - 1));
             return;
         }
@@ -582,8 +583,7 @@ struct SmallLoop
 {
     const ExtrusionLoop *loop;
     PickupShape shape;
-    ContinuousRoute route;     // of its island
-    const PrintRegion *region; // of its island
+    ContinuousRoute route; // of its island
 };
 
 // The small loops of an island which are to be joined. Those which cannot be, whatever the path is, are counted.
@@ -637,7 +637,7 @@ std::vector<SmallLoop> small_loops_to_join(
         else if (!holds(free, line))
             ++unjoined[LoopIssue::NotBeside]; // only beside a wall which is printed as it is
         else
-            loops.push_back({loop, shape, route, &holder.region()});
+            loops.push_back({loop, shape, route});
     }
     return loops;
 }
@@ -723,13 +723,10 @@ void join_small_loops(
             ++result.findings[small.route].unjoined[LoopIssue::NotBeside];
             continue;
         }
-        // It is printed at the speed of the path, which takes no notice of the speed and fan of overhangs.
-        Wall alone, taking;
+        Wall alone;
         alone.loops = {small.loop};
         alone.all_round = 1;
-        taking.loops = result.routes[*path].members;
-        taking.all_round = result.routes[*path].all_round;
-        if (wall_refusal(alone, layer, *small.region, &taking)) {
+        if (wall_refusal(alone, layer)) {
             ++result.findings[small.route].unjoined[LoopIssue::Overhang];
             continue;
         }
@@ -859,8 +856,9 @@ void order_group(
                     with_path.push_back(member);
             append(with_path, route.joined);
         }
-    // A wall which gives up its path is printed as separate lines: its inner perimeters in halves, its outer one
-    // whole after the paths, and that of the other side of a thin wall after everything.
+    // A wall which gives up its path is printed as separate lines: its inner perimeters as every line in no path
+    // (below), its outer one whole after the paths, and that of the other side of a thin wall after everything.
+    std::vector<const ExtrusionEntity *> inner_given_up;
     for (const std::size_t i : choice.given_up) {
         const Route &route{result.routes[of_group[i]]};
         Findings &findings{result.findings[route.mode]};
@@ -869,7 +867,7 @@ void order_group(
             if (is_outer_line(*member))
                 result.unscarfed.push_back(member);
             else
-                halved.push_back(member);
+                inner_given_up.push_back(member);
         if (route.members.size() > 1 && is_outer_line(*route.members.front())) {
             hole_last.push_back(route.members.front());
             findings.other_side = true;
@@ -881,11 +879,16 @@ void order_group(
     // once after the paths. A filler which was to be joined and could not be is printed once at the end.
     std::vector<const ExtrusionEntity *> once, fillers;
     for (const OrderedIsland *island : islands) {
-        bool separate{false};
-        for (const ExtrusionEntity *line : island->separate) {
-            if (std::find(routed.begin(), routed.end(), line) != routed.end())
-                continue;
-            separate = true;
+        std::vector<const ExtrusionEntity *> in_no_path;
+        for (const ExtrusionEntity *line : island->separate)
+            if (std::find(routed.begin(), routed.end(), line) == routed.end())
+                in_no_path.push_back(line);
+        const bool separate{!in_no_path.empty()};
+        if (island->lines != nullptr)
+            for (const ExtrusionEntity *line : island->lines->entities)
+                if (std::find(inner_given_up.begin(), inner_given_up.end(), line) != inner_given_up.end())
+                    in_no_path.push_back(line);
+        for (const ExtrusionEntity *line : in_no_path) {
             if (checks.unjoined == UnjoinedLines::IfNeeded && is_filler(*line))
                 (small_loops_of(layer, *island->holder, *line) == RouteSmallLoops::Halves ? halved : fillers)
                     .push_back(line);
@@ -1121,6 +1124,7 @@ void count_routes(const std::vector<bool> &given_up, LayerResult &result)
         findings.lined_up = findings.lined_up || notes.lined_up;
         findings.strict_unmet = findings.strict_unmet || notes.strict_unmet;
         findings.hole_join = findings.hole_join || notes.hole_join;
+        findings.overhang = findings.overhang || notes.overhang;
         if (notes.outer_only)
             findings.reasons.insert(Reason::OuterOnly); // D16
         findings.moved.inner = std::max(findings.moved.inner, moved.inner);
@@ -1293,7 +1297,7 @@ Outcome plan_wall(
     // the way round first.
     Wall all_round{wall};
     all_round.loops.erase(all_round.loops.begin(), all_round.loops.end() - wall.all_round);
-    if (const std::optional<Reason> reason{wall_refusal(all_round, layer, region)}) {
+    if (const std::optional<Reason> reason{wall_refusal(all_round, layer)}) {
         findings.reasons.insert(*reason);
         return Outcome::Refused;
     }
@@ -1307,7 +1311,7 @@ Outcome plan_wall(
             findings.reasons.insert(*reason);
             return Outcome::Refused;
         }
-    drop_refused(wall, layer, region);
+    drop_refused(wall, layer);
     const SeamStart seam{
         seam_start(layer, region, *wall.loops.back(), seam_placer, prefer_clockwise_movements)};
 
@@ -1400,6 +1404,8 @@ Outcome plan_wall(
         menu == ContinuousRoute::HalfHeight &&
             (hole_join_asked_elsewhere(request) || rotating_asks_elsewhere(request, config)),
         wall.inner_left_out,
+        // In both Half heights the lower halves of the inner lines are there before the outer line.
+        !halves && outer_line_hangs_over(wall, layer, region),
     });
     return Outcome::Routed;
 }
@@ -1568,7 +1574,7 @@ LayerResult plan_layer(
             // other external waits until all lowered moves of the island are done.
             for (Wall &wall : searches[i].walls) {
                 if (!wall.two_externals || std::any_of(wall.loops.begin(), wall.loops.end(), is_thin) ||
-                    is_fuzzy({wall.loops.front(), wall.loops.back()}) || wall_refusal(wall, layer, region))
+                    is_fuzzy({wall.loops.front(), wall.loops.back()}) || wall_refusal(wall, layer))
                     continue;
                 walls_of[i].hole_last.push_back(wall.loops.front());
                 findings_of(i).other_side = true;
@@ -1609,7 +1615,7 @@ LayerResult plan_layer(
             // Half height: what refuses the wall by itself, an overhang above all, is what is said, and the wall
             // is kept as it is.
             if (const std::optional<Reason> reason{halves_without_path(i) ?
-                    wall_refusal(wall, layer, region) : std::nullopt}) {
+                    wall_refusal(wall, layer) : std::nullopt}) {
                 findings_of(i).reasons.insert(*reason);
                 keep(wall.loops);
             } else {
@@ -1692,6 +1698,8 @@ void add_layer(Report &report, const Findings &found, const Layer &layer, const 
         report.covered_z = z;
     if (found.other_extruder && report.other_extruder_layers++ == 0)
         report.other_extruder_z = z;
+    if (found.overhang && report.overhang_layers++ == 0)
+        report.overhang_z = z;
     for (const auto &[issue, loops] : found.unjoined) {
         Report::UnjoinedLoops &unjoined{report.unjoined[issue]};
         if (unjoined.layers++ == 0)

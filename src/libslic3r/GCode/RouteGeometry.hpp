@@ -46,18 +46,27 @@ struct Sample
     std::optional<double> across;
     // The segment ending here belongs to a pick-up (RoutePickup): a step of it or the small loop it takes along.
     bool pickup{false};
+    // How far the segment ending here hangs over, where it stands for pieces of its loop which differ: the most of
+    // them. Not set: that of its segment of the loop.
+    std::optional<OverhangAttributes> overhang{};
+    // The two loops of the link or pick-up step the segment ending here belongs to; not set: it is on its loop.
+    std::optional<std::pair<std::size_t, std::size_t>> between{};
 };
 
-// What limits the speed of one element of the path of a route besides the speed of the route (STEP-35).
+// What limits the speed of one element of the path of a route besides the speed of its line (STEP-35).
 struct Limit
 {
     // mm, of its link or end bead; infinity: it is on neither.
     double bend{std::numeric_limits<double>::infinity()};
     bool climbs{false}; // on the ramp: Z rises
     bool pickup{false}; // of a small loop which is taken along (RoutePickup), or a step to or from it
+    // The loop the element has its attributes from, as Sample::loop. An element never has two: not compared.
+    std::size_t loop{0};
+    // As Sample::between: the element is no faster than either line.
+    std::optional<std::pair<std::size_t, std::size_t>> between{};
     bool operator==(const Limit &other) const
     {
-        return bend == other.bend && climbs == other.climbs && pickup == other.pickup;
+        return bend == other.bend && climbs == other.climbs && pickup == other.pickup && between == other.between;
     }
 };
 
@@ -177,8 +186,8 @@ private:
     std::unique_ptr<Data> m_data;
 };
 
-// One element per stretch of one loop, width and height, with the attributes of that loop and without
-// its overhang attributes. The first point of an element repeats the last point of the previous one.
+// One element per stretch of one loop, width, height and overhang, with the attributes of that loop. The first point
+// of an element repeats the last point of the previous one.
 // With `limits`, an element also ends where what limits its speed changes, and (*limits)[i] is that of
 // element i.
 SmoothPath to_smooth_path(

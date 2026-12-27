@@ -29,6 +29,8 @@ struct WarningSettings
     UnjoinedLines unjoined{UnjoinedLinesPrinted};
     // STEP-50: the object has walls of several routes, so the warning names its own.
     bool name_route{false};
+    // The temperature offsets of the perimeters differ and are to be waited for.
+    bool temperature_wait{false};
 };
 
 // The warning of one object; empty: there is nothing to say.

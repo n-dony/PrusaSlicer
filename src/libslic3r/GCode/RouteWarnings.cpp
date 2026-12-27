@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <functional>
 #include <utility>
 
 #include "libslic3r/GCode/RouteChoice.hpp"
@@ -53,7 +54,7 @@ std::string reason_text(const Reason reason)
         return _u8L("The perimeters do not follow each other all the way round on %1% layer(s), "
                     "first at height %2% mm.");
     case Reason::Overhang:
-        return _u8L("The wall is on an overhang or a bridge, or dynamic overhang speed or fan would act on it, "
+        return _u8L("The wall is on a bridge, or its outer perimeter is outside the layer below for more than 1 mm, "
                     "on %1% layer(s), first at height %2% mm.");
     case Reason::NoRoom:
         return _u8L("There is no room for the links and joints on %1% layer(s), first at height %2% mm.");
@@ -113,7 +114,7 @@ std::string loop_issue_text(const LoopIssue issue)
         return _u8L("they have no straight piece of about 0.6 mm beside the line of the path");
     case LoopIssue::StepInTheWay: return _u8L("a change of perimeter of the path or another small loop is in the way");
     case LoopIssue::Overhang:
-        return _u8L("they are on a bridge or an overhang, or dynamic overhang speed or fan would act on them");
+        return _u8L("they are on a bridge, or outside the layer below");
     }
     return {};
 }
@@ -286,9 +287,9 @@ std::string warning_text(const std::string &object_name, const Report &report, c
     if (report.touching_layers > 0)
         lines += "\n" + Slic3r::format(_u8L("Two walls come so close on %1% layer(s), first at height %2% mm, that "
                                             "the second path would run with the lowered nozzle beside the first "
-                                            "wall, already finished. One of the two has no path there: its inner "
-                                            "perimeters are printed as separate lines in two halves, before and "
-                                            "after the other path."),
+                                            "wall, already finished. One of the two has no path there: its "
+                                            "perimeters are printed on their own, once, after the other path; an "
+                                            "inner one with a path beside it in two halves, before and after it."),
                             report.touching_layers, report.touching_z);
     if (report.other_side_layers > 0)
         lines += "\n" + Slic3r::format(_u8L("A thin wall is not one path on %1% layer(s), first at height %2% mm. "
@@ -334,6 +335,13 @@ std::string warning_text(const std::string &object_name, const Report &report, c
                                             "prints comes too close to the lowered nozzle. The walls beside it are "
                                             "printed normally there."),
                             report.other_extruder_layers, report.other_extruder_z);
+    // Both Half heights lay the lower halves of the inner perimeters first.
+    if (report.overhang_layers > 0)
+        lines += "\n" + Slic3r::format(_u8L("On %1% layer(s), first at height %2% mm, the wall hangs over and this route "
+                                            "prints a part of its outer perimeter before the inner one beside it, "
+                                            "which would hold it. The route is kept. Half height prints half of the "
+                                            "inner perimeters first."),
+                            report.overhang_layers, report.overhang_z);
     if (report.lined_up_layers > 0)
         lines += "\n" + Slic3r::format(_u8L("The route is kept although all its joints line up on %1% layer(s)."),
                             report.lined_up_layers) +
@@ -366,6 +374,11 @@ std::string warning_text(const std::string &object_name, const Report &report, c
         lines += "\n" + Slic3r::format(_u8L("Pressure equalizer is on: the speed is no longer steady inside the "
                                             "route on %1% layer(s)."),
                             report.routed_layers);
+    if (settings.temperature_wait && report.routed_layers > 0)
+        lines += "\n" + Slic3r::format(_u8L("'Wait for temperature on region change' is on: a route waits before it starts, "
+                                            "but not where it changes perimeter, as the head would stand on the wall "
+                                            "(%1% layer(s))."),
+                            report.routed_layers);
     // How much is routed is no reason to warn by itself.
     if (close.empty() && lines.empty())
         return {};
@@ -386,6 +399,13 @@ std::vector<std::string> route_warnings(const Print &print, const Planner &plann
     const bool pressure_equalizer{config.max_volumetric_extrusion_rate_slope_positive.value > 0 ||
         config.max_volumetric_extrusion_rate_slope_negative.value > 0};
 
+    const std::vector<int> offsets{config.external_perimeter_temperature_offset.value,
+        config.first_internal_perimeter_temperature_offset.value,
+        config.second_internal_perimeter_temperature_offset.value};
+    const bool temperature_wait{config.temperature_wait_for_region_change.value &&
+        config.enable_temperature_offsets.value && config.autoemit_temperature_commands.value &&
+        std::adjacent_find(offsets.begin(), offsets.end(), std::not_equal_to<>{}) != offsets.end()};
+
     std::vector<std::string> result;
     for (const PrintObject *object : print.objects()) {
         if (!any_route(*object))
@@ -393,7 +413,8 @@ std::vector<std::string> route_warnings(const Print &print, const Planner &plann
         const auto add = [&](const ContinuousRoute route, const Report &report, const bool name_route) {
             std::string text{warning_text(object->model_object()->name, report,
                 {route, object->config().internal_seam_offset_holes.value, pressure_equalizer,
-                    config.spiral_vase.value, Planner::unjoined_lines, name_route})};
+                    config.spiral_vase.value, Planner::unjoined_lines, name_route,
+                    temperature_wait})};
             if (!text.empty())
                 result.push_back(std::move(text));
         };

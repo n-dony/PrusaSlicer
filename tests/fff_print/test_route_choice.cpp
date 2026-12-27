@@ -1043,8 +1043,7 @@ TEST_CASE("Routes choice: a small loop is taken along by the path beside it", "[
                     CHECK(report.joined_loops == 0);
                     CHECK(report.unjoined.at(LoopIssue::StepInTheWay).loops == layers.size() - 1);
                     CHECK(Test::contains(said, "could not be joined and are printed once, after the wall: a change"));
-                    CHECK(sliced->gcode.substr(0, sliced->gcode.find("; prusaslicer_config")) ==
-                        after->gcode.substr(0, after->gcode.find("; prusaslicer_config")));
+                    CHECK(body_of(sliced->gcode) == body_of(after->gcode)); // the first line has the time
                     continue;
                 }
                 CHECK(report.joined_loops == layers.size() - 1);
@@ -1146,9 +1145,9 @@ TEST_CASE("Routes choice: a slow small perimeter speed does not slow the path wh
                 double fastest{0.};
                 for (const WallMove &move : moves.at(int(i)))
                     fastest = std::max(fastest, move.f / 60.);
-                // That of the external, the slowest member.
-                CHECK(fastest == Approx(30.));
-                CHECK(printed_as(moves.at(int(i)), *route->joined.front()).fastest == Approx(30.));
+                // The path has the speeds of its own lines, the small loop its own.
+                CHECK(fastest >= 30.);
+                CHECK(printed_as(moves.at(int(i)), *route->joined.front()).fastest == Approx(5.));
             }
         }
     }
@@ -1252,7 +1251,7 @@ TEST_CASE("Routes choice: every reason for which a small loop is not joined is n
         {LoopIssue::NoStraightPiece, "they have no straight piece of about 0.6 mm beside the line of the path"},
         {LoopIssue::StepInTheWay, "a change of perimeter of the path or another small loop is in the way"},
         {LoopIssue::Overhang,
-            "they are on a bridge or an overhang, or dynamic overhang speed or fan would act on them"}};
+            "they are on a bridge, or outside the layer below"}};
     const std::string room{"Another seam position or a shorter 'Continuous route: link length' can make room."};
     for (const auto &[issue, text] : issues) {
         INFO(text);

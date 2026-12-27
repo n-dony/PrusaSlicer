@@ -57,7 +57,7 @@ enum class LoopIssue {
     NotBeside,       // no inner line of a path is beside it, or lines of two paths are, or it has no path at all
     NoStraightPiece, // nowhere is it beside the line for long enough
     StepInTheWay,    // a step of the path, its start or end, or another small loop is there
-    Overhang,        // a bridge, an overhang, another height, or dynamic overhang speed or fan
+    Overhang,        // a bridge, a line outside the layer below, or another height
 };
 
 // A wall without room for its links and joints (Reason::NoRoom): the length of its outer perimeter and the
@@ -139,6 +139,10 @@ struct Report
     // comes too close to their lowered moves: which of the two is finished first cannot be told. And the first z.
     std::size_t other_extruder_layers{};
     double other_extruder_z{};
+    // Half loops and One crossing: layers with a route on a wall whose outer perimeter hangs over so far that the
+    // dynamic overhang speed or fan acts on it, a part of it being laid before its inner neighbour; and the first z.
+    std::size_t overhang_layers{};
+    double overhang_z{};
 };
 
 // The reports of one object, by route: an object with height ranges or modifiers can have several.

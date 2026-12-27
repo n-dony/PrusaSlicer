@@ -407,6 +407,10 @@ void cut(
         sample.segment = segment;
         sample.bend = bend;
         sample.across.reset();
+        sample.overhang.reset();
+        sample.between.reset();
+        if (!std::isinf(bend)) // a step
+            sample.between = std::pair{host.loop, number};
         sample.pickup = true;
         detour.push_back(sample);
     };

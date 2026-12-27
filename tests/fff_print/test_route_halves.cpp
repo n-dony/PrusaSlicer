@@ -2,6 +2,7 @@
 
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/catch_approx.hpp>
+#include <catch2/generators/catch_generators.hpp>
 
 #include <algorithm>
 #include <cmath>
@@ -16,6 +17,7 @@
 #include <vector>
 
 #include "libslic3r/GCode.hpp"
+#include "libslic3r/GCode/RouteWalls.hpp"
 #include "libslic3r/GCode/RouteOrder.hpp"
 #include "libslic3r/GCode/RoutePlanner.hpp"
 #include "libslic3r/GCode/RouteWarnings.hpp"
@@ -475,8 +477,13 @@ TEST_CASE("Routes halves: of two walls which touch one is printed as separate li
             for (const ExtrusionEntity *line : island_of(sliced->print, layer).entities)
                 lines += unscaled(line->length());
             CHECK(length_of(*paths.front()) > lines / 2.);
-            // The inner perimeters of the other wall are in two halves.
-            CHECK(halved_lines(planned, sliced->print, layer) >= asked.loops - 1);
+            // An inner perimeter of the other wall is in two halves if the path lies beside it (STEP-47), else whole.
+            const std::vector<const ExtrusionEntity *> path{
+                paths.front()->members.begin(), paths.front()->members.end()};
+            for (const ExtrusionEntity *line : island_of(sliced->print, layer).entities)
+                if (std::find(path.begin(), path.end(), line) == path.end() && !is_outer_line(*line))
+                    CHECK(planned.planner.in_halves(line) == !lines_beside({line}, path, 0.2).empty());
+            CHECK(halved_lines(planned, sliced->print, layer) >= 1);
         }
         const Report &report{planned.planner.reports().begin()->second.begin()->second};
         CHECK(report.touching_layers == layers - 1);
@@ -513,6 +520,12 @@ TEST_CASE("Routes halves: walls of two parts of a layer which nearly touch are p
         for (std::size_t layer = 1; layer < layers; ++layer) {
             INFO("layer " << layer);
             CHECK(paths_on(sliced->print, planned.planner, layer).size() == 1);
+            // STEP-47 holds for the wall which gives up its path too: between its inner perimeter and the path of the
+            // other wall is its own outer one, so nothing is laid against it and it is printed once.
+            for (const LayerRegion *region : sliced->print.objects().front()->layers()[layer]->regions())
+                for (const ExtrusionEntity *entity : region->perimeters().entities)
+                    for (const ExtrusionEntity *line : dynamic_cast<const ExtrusionEntityCollection &>(*entity).entities)
+                        CHECK_FALSE(planned.planner.in_halves(line));
         }
         const Report &report{planned.planner.reports().begin()->second.begin()->second};
         CHECK(report.touching_layers == (asked.given_up ? layers - 1 : 0));
@@ -633,17 +646,25 @@ TEST_CASE("Routes halves: a short loop which is joined does not slow the path", 
     for (const Run &run : runs_of(sliced->gcode))
         if (run.layer > 0 && !run.lowered() && !run.full()) {
             ++paths;
-            CHECK(run.fastest == Approx(1800.)); // that of the outer perimeter, not of small ones
+            CHECK(run.fastest == Approx(2100.)); // that of the first internal, not of small ones
         }
     CHECK(paths == sliced->print.objects().front()->layers().size() - 1);
 }
 
-// With a speed of 0 the slicer reckons it from the section of the line. A half is not to run twice as fast.
-TEST_CASE("Routes halves: with automatic speed a half runs at the speed of the whole line", "[Routes][Halves]")
+// With a speed of 0 the slicer reckons it from the section of the line, and the volumetric limits lower one that is
+// set. A half is not to run faster for either.
+TEST_CASE("Routes halves: with automatic speed or a volumetric limit a half runs at the speed of the whole line",
+          "[Routes][Halves]")
 {
-    const Items automatic{{"seam_position", "rear"}, {"perimeter_speed", "0"}, {"small_perimeter_speed", "0"},
+    const bool limited{GENERATE(false, true)};
+    INFO((limited ? "volumetric limit" : "automatic speed"));
+    // About 0.09 mm2: the limit is near 45 mm/s, the speed set is 80.
+    const Items limit{{"seam_position", "rear"}, {"perimeter_speed", "80"}, {"small_perimeter_speed", "80"},
+        {"external_perimeter_speed", "80"}, {"first_internal_perimeter_speed", "80"},
+        {"second_internal_perimeter_speed", "80"}, {"max_volumetric_speed", "4"}};
+    const Items automatic{limited ? limit : Items{{"seam_position", "rear"}, {"perimeter_speed", "0"}, {"small_perimeter_speed", "0"},
         {"external_perimeter_speed", "0"}, {"first_internal_perimeter_speed", "0"},
-        {"second_internal_perimeter_speed", "0"}, {"max_print_speed", "80"}, {"max_volumetric_speed", "0"}};
+        {"second_internal_perimeter_speed", "0"}, {"max_print_speed", "80"}, {"max_volumetric_speed", "0"}}};
     Items off_items{automatic};
     off_items.emplace_back("continuous_route", "off");
     const auto sliced{slice_mesh(half_height(automatic), neck())};
@@ -657,7 +678,10 @@ TEST_CASE("Routes halves: with automatic speed a half runs at the speed of the w
         for (const Run &run : control.at(layer))
             if (run.type == split)
                 whole = std::max(whole, run.fastest);
-        REQUIRE(whole == Approx(80. * 60.));
+        if (limited)
+            REQUIRE((whole > 30. * 60. && whole < 60. * 60.));
+        else
+            REQUIRE(whole == Approx(80. * 60.));
         std::size_t halves{0};
         for (const Run &run : layers.at(layer)) {
             INFO(run.type << " of " << run.length << " mm from " << run.low << " to " << run.high);
@@ -1459,7 +1483,8 @@ TEST_CASE("Routes halves: lines in a shared order keep the settings of their are
         for (const Run &run : runs)
             if (layer > 0)
                 speeds.insert(int(std::lround(run.fastest / 60.)));
-    CHECK(speeds == std::set<int>{17, 18, 19, 30});
+    // Beside it, a path has the speeds of its own lines, up to 40 mm/s for the second internal.
+    CHECK(speeds == std::set<int>{17, 18, 19, 40});
 }
 
 TEST_CASE("Routes halves: beside an area of another extruder nothing is lowered", "[Routes][Halves][Areas]")
@@ -1635,16 +1660,16 @@ TEST_CASE("Routes halves: two small loops beside each other are not joined to tw
         }
 }
 
-// Finding 3: a joined loop runs at the speed of the path, not at its own slow one.
-TEST_CASE("Routes halves: dynamic overhang speed is asked at the speed of the path", "[Routes][Halves][Join]")
+// A joined loop runs at its own speed; the overhang speed slows it there and does not keep it out.
+TEST_CASE("Routes halves: dynamic overhang speed does not keep a small loop out of the path", "[Routes][Halves][Join]")
 {
     for (const bool overhangs : {false, true}) {
         INFO((overhangs ? "overhang" : "supported"));
-        // The overhang speed is above that of a small perimeter and below that of the path.
+        // The overhang speed is below that of a small perimeter.
         const auto sliced{only_processed(half_height({{"continuous_route_small_loops", "u_turn"}, {"gap_fill_enabled", "0"},
             {"seam_position", "rear"}, {"small_perimeter_speed", "10"}, {"enable_dynamic_overhang_speeds", "1"},
-            {"overhang_speed_0", "20"}, {"overhang_speed_1", "20"}, {"overhang_speed_2", "20"},
-            {"overhang_speed_3", "20"}}), ring_of(20., 15.867))};
+            {"overhang_speed_0", "5"}, {"overhang_speed_1", "5"}, {"overhang_speed_2", "5"},
+            {"overhang_speed_3", "5"}}), ring_of(20., 15.867))};
         auto &island{const_cast<ExtrusionEntityCollection &>(island_of(sliced->print, 2))};
         double outer{0.};
         const ExtrusionPath *like{nullptr};
@@ -1662,9 +1687,21 @@ TEST_CASE("Routes halves: dynamic overhang speed is asked at the speed of the pa
         loop.paths = {ExtrusionPath{line, attributes}};
         island.append(loop);
         const Planned planned{sliced->print};
-        CHECK((planned.planner.find(island.entities.back()) == nullptr) == overhangs);
+        CHECK(planned.planner.find(island.entities.back()) != nullptr);
         const Report &report{only_report(planned.planner, sliced->print.objects().front())};
-        CHECK(report.unjoined.count(LoopIssue::Overhang) == (overhangs ? 1 : 0));
+        CHECK(report.unjoined.count(LoopIssue::Overhang) == 0);
+        // Only the small loop has the overhang speed, else that of a small perimeter; the path goes on at its own.
+        std::set<double> speeds;
+        double z{0.};
+        GCodeReader reader;
+        reader.parse_buffer(Test::gcode(sliced->print), [&](GCodeReader &self, const GCodeReader::GCodeLine &line) {
+            z = line.new_Z(self);
+            if (line.extruding(self) && line.dist_XY(self) > 0. && z > 0.41 && z < 0.61)
+                speeds.insert(std::round(line.new_F(self) / 60.));
+        });
+        CHECK((speeds.count(5.) != 0) == overhangs);
+        CHECK((speeds.count(10.) != 0) == !overhangs);
+        CHECK(*speeds.rbegin() > 20.);
     }
 }
 
