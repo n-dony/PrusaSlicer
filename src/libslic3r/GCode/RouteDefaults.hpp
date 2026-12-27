@@ -57,6 +57,14 @@ constexpr double JointLastStepBehindReserve{0.03};
 // mm: a route with shorter links is built without any of this. On them it would push a face further out, or leave a
 // line less full, than without it. The shares and lags at 0 (JointMaxPlaceLag aside) build any route without it.
 constexpr double JointRuleMinLink{3.};
+// The end of a path on a face (audit 2026-12-27-049). Half height ends on the hole's external of a thin wall: its end
+// bead narrowed there to a thread of 1 % on the face itself, with the retraction on it. Where an end bead lies on a face,
+// its plastic stops at this share of the line, the nozzle goes at most this far (mm) outside the middle of the line, and
+// then, without a stop and without plastic, this far (mm) on along the wall and onto the middle of the line inside, where
+// it retracts.
+constexpr double FaceEndFlow{0.05};
+constexpr double FaceEndOutside{0.1};
+constexpr double FaceEndRetreat{2.5};
 // D4, percent: full flow at internal crossings. Awaiting owner; print P3 compares.
 constexpr double DefaultCrossingTaperPercent = 0.;
 // D5: k of the sigmoid, the default of the prototype's --steepness.

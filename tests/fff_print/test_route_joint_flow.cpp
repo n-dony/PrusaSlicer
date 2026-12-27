@@ -80,7 +80,9 @@ std::optional<Sliced> slice(const WallOf &wall_of, const Joint &joint)
         const double spacing{wall_of.spacings[i]};
         inset += i == 0 ? 0. : (wall_of.spacings[i - 1] + spacing) / 2.;
         const double half{HalfSide - inset};
-        const ExtrusionAttributes attributes{i == 0 ? ExtrusionRole::ExternalPerimeter : ExtrusionRole::Perimeter,
+        // The outer face, and in a thin wall the face of the hole.
+        const bool face{i == 0 || (wall_of.thin && i + 1 == wall_of.spacings.size())};
+        const ExtrusionAttributes attributes{face ? ExtrusionRole::ExternalPerimeter : ExtrusionRole::Perimeter,
             ExtrusionFlow{LayerHeight * spacing, float(spacing + LayerHeight * (1. - PI / 4.)), float(LayerHeight)}};
         // Counter-clockwise from the middle of the lower side.
         const std::vector<Vec2d> square{
@@ -184,8 +186,12 @@ TEST_CASE("Joint flow: every line of a straight wall is filled at the joints", "
             REQUIRE(reading.fill.size() == cases[i].wall.spacings.size());
             for (std::size_t line = 0; line < reading.fill.size(); ++line) {
                 INFO("line " << line << " from the outer one");
-                CHECK(reading.fill[line].lower >= 0.99);
-                CHECK(reading.fill[line].upper >= 0.99);
+                // The hole of a thin wall: its end stops where 5 % of a line are left and stays near the middle of the
+                // line (audit 2026-12-27-049), which costs up to 1.2 % there (98.8 %, plan model).
+                const bool hole{cases[i].wall.thin && line + 1 == reading.fill.size() &&
+                    cases[i].joint.mode == Mode::HalfHeight};
+                CHECK(reading.fill[line].lower >= (hole ? 0.9875 : 0.99));
+                CHECK(reading.fill[line].upper >= (hole ? 0.9875 : 0.99));
             }
         }
     }
@@ -205,87 +211,25 @@ TEST_CASE("Joint flow: the faces of the pot wall stay even", "[Routes][JointFlow
     }
 }
 
-TEST_CASE("Joint flow: with links below 3 mm every line and face is as before the rule", "[Routes][JointFlow]")
+TEST_CASE("Joint flow: with links below 3 mm the path is that without the rule", "[Routes][JointFlow]")
 {
-    // Read from the path of d100534fbb, before the rule, by the same models: per line from the outer one the fill of
-    // the lower and the upper half, then bump and dent of the outer face and of the inner one.
-    struct Before
-    {
-        Case tested;
-        std::vector<double> plan, older;
-    };
-    const std::vector<Before> before{
-        {{Pot, {1}},
-            {0.9717, 0.9715, 0.9893, 0.8726, 0.9998, 0.9998, 0.0800, 0.0075, 0.2200, 0.0002},
-            {0.9989, 0.9899, 0.9951, 0.9750, 1.0000, 1.0000, 0.2142, 0.0075, 0.3133, -0.0000}},
-        {{Pot, {2}},
-            {0.9677, 0.9662, 0.9818, 0.8690, 0.9998, 0.9998, 0.0585, 0.0075, 0.1450, 0.0002},
-            {1.0000, 0.9899, 0.9992, 0.9874, 1.0000, 1.0000, 0.0600, 0.0075, 0.1425, -0.0000}},
-        {{Pot, {2.9}},
-            {0.9680, 0.9668, 0.9785, 0.8884, 0.9999, 0.9999, 0.0450, 0.0075, 0.1064, 0.0001},
-            {0.9995, 0.9899, 0.9979, 0.9927, 1.0000, 1.0000, 0.0358, 0.0075, 0.0992, -0.0000}},
-        {{Thick2, {1}},
-            {0.9713, 0.9703, 0.9881, 0.8775, 0.0550, 0.0076, 0.0825, 0.0215},
-            {0.9990, 0.9899, 0.9908, 0.9804, 0.0825, 0.0075, 0.0667, 0.0083}},
-        {{Thick2, {2}},
-            {0.9672, 0.9661, 0.9733, 0.9068, 0.0375, 0.0075, 0.0465, 0.0155},
-            {1.0000, 0.9899, 0.9974, 0.9863, 0.0300, 0.0075, 0.0267, 0.0033}},
-        {{Thick2, {2.9}},
-            {0.9676, 0.9666, 0.9703, 0.9339, 0.0275, 0.0076, 0.0300, 0.0100},
-            {0.9972, 0.9899, 0.9975, 0.9907, 0.0217, 0.0075, 0.0192, 0.0033}},
-        {{Thick5, {1}},
-            {0.9724, 0.9713, 1.0000, 0.9086, 1.0000, 0.9997, 1.0000, 0.9994, 0.9703, 0.9703, 0.0804, 0.0076, 0.1600,
-             0.0125},
-            {1.0000, 0.9899, 1.0000, 0.9769, 1.0000, 1.0000, 1.0000, 1.0000, 0.9941, 0.9885, 0.2325, 0.0075, 0.2383,
-             0.0083}},
-        {{Thick5, {2}},
-            {0.9672, 0.9661, 1.0000, 0.9153, 1.0000, 0.9994, 1.0000, 0.9993, 0.9648, 0.9632, 0.0550, 0.0075, 0.1016,
-             0.0150},
-            {1.0000, 0.9899, 1.0000, 0.9872, 1.0000, 1.0000, 1.0000, 1.0000, 0.9996, 0.9972, 0.1217, 0.0075, 0.1175,
-             0.0025}},
-        {{Thick5, {2.9}},
-            {0.9689, 0.9680, 1.0000, 0.9404, 0.9981, 0.9967, 0.9998, 0.9982, 0.9684, 0.9630, 0.0400, 0.0076, 0.0725,
-             0.0150},
-            {1.0000, 0.9899, 1.0000, 0.9931, 1.0000, 1.0000, 1.0000, 1.0000, 0.9977, 0.9957, 0.0567, 0.0075, 0.0792,
-             0.0025}},
-        {{Thin4, {1}},
-            {0.9713, 0.9703, 1.0000, 0.9085, 0.9933, 0.9933, 0.9913, 0.9912, 0.0672, 0.0076, 0.1892, 0.0026},
-            {0.9998, 0.9899, 1.0000, 0.9769, 0.9935, 0.9874, 1.0000, 1.0000, 0.2192, 0.0075, 0.2550, 0.0000}},
-        {{Thin4, {2}},
-            {0.9672, 0.9661, 1.0000, 0.9153, 0.9806, 0.9805, 0.9816, 0.9800, 0.0459, 0.0075, 0.1222, 0.0075},
-            {1.0000, 0.9899, 1.0000, 0.9872, 0.9989, 0.9967, 1.0000, 1.0000, 0.0592, 0.0075, 0.1100, 0.0000}},
-        {{Thin4, {2.9}},
-            {0.9689, 0.9680, 1.0000, 0.9404, 0.9768, 0.9768, 0.9837, 0.9807, 0.0350, 0.0076, 0.0885, 0.0050},
-            {0.9993, 0.9899, 1.0000, 0.9931, 0.9965, 0.9936, 1.0000, 1.0000, 0.0342, 0.0075, 0.0733, 0.0000}},
-        {{Pot, {2., 1.}},
-            {0.9205, 0.9199, 0.9844, 0.8679, 0.9998, 0.9998, 0.0585, 0.0211, 0.1445, 0.0002},
-            {1.0000, 0.9704, 0.9992, 0.9874, 1.0000, 1.0000, 0.0600, 0.0233, 0.1425, -0.0000}},
-    };
-    std::vector<Case> cases;
-    for (const Before &row : before)
-        cases.push_back(row.tested);
-    REQUIRE(!cases.empty());
-    const std::vector<std::optional<Readings>> readings{read_all(cases)};
-    for (std::size_t i = 0; i < before.size(); ++i) {
-        INFO(name_of(cases[i]));
-        REQUIRE(readings[i].has_value());
-        for (const bool plan : {true, false}) {
-            INFO((plan ? "plan model" : "older model"));
-            const BeadReading &reading{plan ? readings[i]->plan : readings[i]->older};
-            const std::vector<double> &was{plan ? before[i].plan : before[i].older};
-            const std::size_t lines{reading.fill.size()};
-            REQUIRE(was.size() == 2 * lines + 4);
-            for (std::size_t line = 0; line < lines; ++line) {
-                INFO("line " << line << " from the outer one");
-                CHECK(reading.fill[line].lower >= was[2 * line] - 0.001);
-                CHECK(reading.fill[line].upper >= was[2 * line + 1] - 0.001);
+    for (const WallOf &wall : {Pot, Thick2, Thick5, Thin4})
+        for (const double link : {1., 2., 2.9}) {
+            Joint without{link};
+            without.flow = false;
+            INFO(name_of({wall, without}));
+            const std::optional<Sliced> with_rule{slice(wall, {link})}, plain{slice(wall, without)};
+            REQUIRE(with_rule.has_value());
+            REQUIRE(plain.has_value());
+            REQUIRE(with_rule->built.samples.size() == plain->built.samples.size());
+            std::size_t different{0};
+            for (std::size_t i = 0; i < plain->built.samples.size(); ++i) {
+                const Sample &one{with_rule->built.samples[i]}, &other{plain->built.samples[i]};
+                different += one.point != other.point || one.section != other.section || one.z != other.z ||
+                    one.height != other.height;
             }
-            CHECK(reading.low.bump <= was[2 * lines] + 0.001);
-            CHECK(reading.low.dent <= was[2 * lines + 1] + 0.001);
-            CHECK(reading.high.bump <= was[2 * lines + 2] + 0.001);
-            CHECK(reading.high.dent <= was[2 * lines + 3] + 0.001);
+            CHECK(different == 0);
         }
-    }
 }
 
 namespace {
@@ -421,8 +365,10 @@ TEST_CASE("Joint flow: each link and end bead goes across later than its plastic
                     const double u{(sample.t - place) / span + 0.5};
                     const double missing{start ? 1. - across(u, lag) : across(u, lag)};
                     INFO((start ? "start" : "end") << " bead at u " << u);
+                    // On the face of a hole the end bead stays near the middle of its line.
+                    const bool on_face{!start && wall.thin && mode == Mode::HalfHeight};
                     CHECK(std::abs(inset_of(sample.point) - line_inset(*sliced, loop)) ==
-                        Approx(missing / 2. * spacing).margin(1e-5));
+                        Approx(on_face ? std::min(0.1, missing / 2. * spacing) : missing / 2. * spacing).margin(1e-5));
                     // A bend radius is taken along the loop of the bead, whose length the span stands for.
                     CHECK(sample.bend == Approx(radius).epsilon(0.1));
                     ++beads;
@@ -625,4 +571,66 @@ TEST_CASE("Joint flow: One crossing's parallel links leave each line as full as 
             }
         }
     }
+}
+
+// Audit 2026-12-27-049: the end of a path on a face. No part of the flow rule: it holds with any link.
+TEST_CASE("Half height: only an end bead on a face stops short of a thread and is left inwards",
+    "[Routes][HalfHeight]")
+{
+    const std::vector<std::pair<WallOf, Mode>> walls{{Pot, Mode::HalfHeight}, {Thin4, Mode::HalfHeight},
+        {Thick2, Mode::HalfHeight}, {Thick3, Mode::HalfHeight}, {Pot, Mode::HalfLoops}, {Thick3, Mode::OneCrossing},
+        {Thin4, Mode::OneCrossing}};
+    for (const auto &[wall, mode] : walls)
+        for (const double link : {2., 5.}) {
+            const Case tested{wall, {link, 3., 12., mode}};
+            INFO(name_of(tested));
+            const std::optional<Sliced> sliced{slice(wall, tested.joint)};
+            REQUIRE(sliced.has_value());
+            // Only Half height ends on a face: on the external of the hole of a thin wall.
+            const bool face{wall.thin && mode == Mode::HalfHeight};
+            const std::size_t loop{sliced->plan.links.back().to};
+            CHECK((face ? loop == 0 : sliced->built.retreat.empty()));
+            const Link *const shared{shares_place(*sliced, mode, false)};
+            REQUIRE(shared != nullptr);
+            const double span{span_of(*sliced, *shared, link)};
+            const double spacing{sliced->wall.lines[sliced->loops.size() - 1 - loop].width};
+            std::vector<const Sample *> bead;
+            for (const Sample &sample : sliced->built.samples)
+                if (!sample.between && sample.loop == loop && sample.t > sliced->plan.end - span / 2. + 1e-6)
+                    bead.push_back(&sample);
+            REQUIRE(bead.size() > 3);
+            const double aside{std::abs(inset_of(bead.back()->point) - line_inset(*sliced, loop))};
+            const double share{bead.back()->section / mm3_of(*sliced, loop)};
+            if (!face) {
+                CHECK(aside > 0.45 * spacing);
+                CHECK(share < 0.03);
+                continue;
+            }
+            CHECK(share >= 0.05);
+            CHECK(share < 0.2);
+            CHECK(aside == Approx(0.1).margin(1e-6));
+            for (const Sample *sample : bead) {
+                CHECK(sample->section >= 0.05 * mm3_of(*sliced, loop));
+                CHECK(std::abs(inset_of(sample->point) - line_inset(*sliced, loop)) <= 0.1 + 1e-6);
+            }
+            // 2.5 mm along the wall, onto the middle of the line inside.
+            REQUIRE(!sliced->built.retreat.empty());
+            Vec2d at{bead.back()->point};
+            double way{0.};
+            for (const Vec2d &point : sliced->built.retreat) {
+                way += (point - at).norm();
+                at = point;
+            }
+            CHECK(way == Approx(2.5).margin(0.2));
+            CHECK(inset_of(at) == Approx(line_inset(*sliced, 1)).margin(1e-3));
+        }
+
+    // The same where the hole's line hangs over all round and is written as an overhang.
+    std::optional<Sliced> hanging{slice(Pot, {})};
+    REQUIRE(hanging.has_value());
+    for (ExtrusionAttributes &attributes : hanging->loops.front().attributes)
+        attributes.role = ExtrusionRole::OverhangPerimeter;
+    const std::optional<Built> built{build(hanging->loops, hanging->plan, {5., 0.75, 3., 0., 12.}, 0.)};
+    REQUIRE(built.has_value());
+    CHECK(!built->retreat.empty());
 }

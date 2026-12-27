@@ -1465,6 +1465,8 @@ Outcome plan_wall(
     route.all_round = std::min(wall.all_round, wall.loops.size());
     route.moved = moves.moved;
     route.mode = menu;
+    for (const Vec2d &point : built->retreat)
+        route.retreat.push_back(Point{scaled<coord_t>(point)});
     const auto first{std::find_if(island.entities.begin(), island.entities.end(), [&wall](const ExtrusionEntity *entity) {
         return std::find(wall.loops.begin(), wall.loops.end(), entity) != wall.loops.end();
     })};

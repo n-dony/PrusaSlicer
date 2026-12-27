@@ -50,6 +50,9 @@ struct Route
     // STEP-54: the small loops the path takes along. They are no members of the wall: they decide neither its speed
     // nor what is beside it, and like the members they print nothing of their own.
     std::vector<const ExtrusionLoop *> joined{};
+    // Where the path ends on a face (Half height, a thin wall): the nozzle goes on to these points without plastic, over
+    // the finished wall, and retracts at the last.
+    Points retreat{};
 };
 
 // Why a small loop which was to be joined to a path is not (STEP-55).

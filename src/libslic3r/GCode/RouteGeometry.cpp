@@ -1078,11 +1078,13 @@ enum class End { Start, Finish };
 // the link leaves room for it: half of what is missing to a full bead beside the loop, mitred at the
 // corners of the model. `centre` is the wall coordinate of the middle of the ramp, `bead` that of the
 // level it is on. The bead curves like a link, half as far to the side: its samples have the tightest bend
-// of that curve (STEP-35), which is returned.
+// of that curve (STEP-35), which is returned. `off`: of an end bead which lies on a face. It stops before it is a thread
+// and stays near the middle of its loop, and `off` gets the way from its end onto the other loop (RouteDefaults,
+// FaceEndFlow).
 double ramp(
     Points &points, const Trace &way, const End end, const Ring &ring, const std::size_t loop,
     const Ring &walked, const double centre, const double span, const Shape &shape, const Bead bead,
-    const JointRule &rule
+    const JointRule &rule, std::vector<Vec2d> *off
 )
 {
     const Sides middle{sides(way, way.stations[way.stations.size() / 2])};
@@ -1115,6 +1117,8 @@ double ramp(
 
     double u_before{0.};
     bool after_corner{false}; // the last point is the mitre of a corner
+    // Of the last point: its place on the loop and how far it is from it.
+    double end_arc{0.}, end_aside{0.};
     for (std::size_t i = 0; i < way.stations.size(); ++i) {
         const Station &step{way.stations[i]};
         const double arc{arc_of(step)};
@@ -1123,9 +1127,14 @@ double ramp(
             sigmoid(behind(u, lag_share(place_lag, step.spacing, shape.link)), shape.steepness)};
         const double across{sigmoid((u_before + u) / 2., shape.steepness)};
         u_before = u;
+        if (off != nullptr && 1. - across < FaceEndFlow)
+            break;
         const ExtrusionAttributes &attributes{ring.attributes(arc)};
         const double missing{end == End::Start ? 1. - place : place};
-        const Ring::Beside beside{ring.beside(arc, away * missing / 2. * spacing(attributes))};
+        double aside{missing / 2. * spacing(attributes)};
+        if (off != nullptr)
+            aside = std::min(aside, FaceEndOutside);
+        const Ring::Beside beside{ring.beside(arc, away * aside)};
         // Inside a corner the mitre moves back as the distance grows, and the loop stands still while the
         // ramp goes on. So at a corner and next after it, only a point that goes mostly forwards along the
         // loop is taken, and the path does not turn back.
@@ -1141,6 +1150,17 @@ double ramp(
             i == 0 || i + 1 == way.stations.size() ? Keep::LinkEnd : Keep::No};
         points.add({beside.point, centre + (u - 0.5) * span, share * bead.height * attributes.mm3_per_mm, bead.z,
             loop, ring.segment(arc), bead.height, bend}, {true, keep});
+        end_arc = arc;
+        end_aside = aside;
+    }
+    if (off != nullptr) {
+        // The other loop lies the other way, a line spacing from this one.
+        constexpr int Pieces{5};
+        for (int i = 1; i <= Pieces; ++i) {
+            const double done{double(i) / Pieces};
+            off->push_back(
+                ring.beside(end_arc + done * FaceEndRetreat, away * (end_aside * (1. - done) - pitch * done)).point);
+        }
     }
     return bend;
 }
@@ -1702,12 +1722,18 @@ std::optional<Built> build(
     const auto add_ramp = [&](const std::size_t index, const End end) {
         const Link &link{plan.links[index]};
         const std::size_t on{end == End::Start ? link.from : link.to};
+        // The end of the path lies on a face where its loop is an outer perimeter, or the hole of a thin wall, also
+        // one which hangs over all round and is written as an overhang: today Half height's last line in a thin wall.
+        const bool face{end == End::Finish &&
+            ((halves && on == 0 && is_hole_joint(link, loops.size())) ||
+                std::any_of(loops[on].attributes.begin(), loops[on].attributes.end(),
+                    [](const ExtrusionAttributes &attributes) { return attributes.role.is_external(); }))};
         const double span{span_between(shape.link, link)};
         // Half height ends on the upper level, or on a thin wall's hole at full height (half_height()).
         const Bead bead{bead_of(!halves ? Level::Full :
             end == End::Start ? Level::Lower : plan.links.back().level_after)};
         const double bend{ramp(points, ways[index], end, rings[on], on, rings[walks[index]],
-            end == End::Start ? plan.start : plan.end, span, shape, bead, rule)};
+            end == End::Start ? plan.start : plan.end, span, shape, bead, rule, face ? &built.retreat : nullptr)};
         built.tightest_bend = std::min(built.tightest_bend, bend);
         return span;
     };

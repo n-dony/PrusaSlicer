@@ -2303,9 +2303,11 @@ TEST_CASE("Routes G-code: Half height prints the hole's line of a thin wall last
             CHECK(written <= widest + 0.002);
             CHECK(length > 2. * PI * hole - 0.5);
             CHECK(length < 2. * PI * hole + 6.);
-            // It ends there with the narrowed bead, beside the line, towards the face.
+            // It ends there with the narrowed bead, beside the line, towards the face, but no more than 0.1 mm from the
+            // middle of the line (0.03: of a polygon, whose chords lie inside its corners).
             const Move &last{moves[end - 1]};
-            CHECK(radius(last.to) < hole - 0.1);
+            CHECK(radius(last.to) < hole - 0.05);
+            CHECK(radius(last.to) > hole - 0.13);
             CHECK(last.width < 0.2);
 
             // The hole's line has one full bead of plastic all round, also where it begins and ends: its start
@@ -2768,4 +2770,103 @@ TEST_CASE("Routes G-code: no move of a route passes the volumetric limit, the ex
         }
         CHECK(at_the_limit > 0);
     }
+}
+
+// Audit 2026-12-27-049: the narrowing end of Half height on the hole of a thin wall was a thread on the hole face, with
+// the retraction there.
+TEST_CASE("Routes G-code: a path which ends on a hole face stops short of a thread and leaves it before it retracts",
+    "[Routes][Gcode][HalfHeight]")
+{
+    for (const bool wipe : {false, true})
+        for (const auto &[inner, generator] : {std::pair{8.7, "arachne"}, std::pair{8.3, "classic"}}) {
+            INFO(generator << ", inner radius " << inner << ", wipe " << wipe);
+            const auto sliced{slice_mesh(half_height_with(with(travel_items(false, true, wipe),
+                {{"seam_position", "rear"}, {"perimeter_generator", generator}, {"gap_fill_enabled", "0"}})),
+                ring_mesh(10., inner))};
+            const std::vector<GcodeLine> lines{parse(sliced->gcode)};
+
+            // The centre of the ring, from the box of what is extruded.
+            Vec2d low{1e9, 1e9}, high{-1e9, -1e9};
+            for (const GcodeLine &line : lines)
+                if (line.kind == MoveKind::Extrusion && line.layer >= 1) {
+                    low = low.cwiseMin(Vec2d{line.x, line.y});
+                    high = high.cwiseMax(Vec2d{line.x, line.y});
+                }
+            const Vec2d centre{(low + high) / 2.};
+            const auto radius = [&](const GcodeLine &line) { return (Vec2d{line.x, line.y} - centre).norm(); };
+            const auto length = [&](const std::size_t i) {
+                return std::hypot(lines[i].x - lines[i - 1].x, lines[i].y - lines[i - 1].y);
+            };
+
+            // The routes: unbroken runs of extrusion which go below the height of their layer.
+            double layer_z{0.};
+            std::size_t first{0}, last{0}, routes{0};
+            bool lowered{false};
+            for (std::size_t i = 1; i < lines.size(); ++i) {
+                const GcodeLine &line{lines[i]};
+                if (line.text.rfind(";Z:", 0) == 0)
+                    layer_z = std::stod(line.text.substr(3));
+                if (line.kind == MoveKind::Extrusion) {
+                    if (first == 0)
+                        first = i;
+                    lowered |= line.layer >= 1 && line.z < layer_z - 0.05;
+                    last = i;
+                }
+                if ((line.kind != MoveKind::Travel && line.kind != MoveKind::Retraction) || first == 0)
+                    continue;
+                if (lowered) {
+                    ++routes;
+                    INFO("path ending in layer " << lines[last].layer << ": " << lines[last].text);
+                    // The hole's line: the middle radius and filament per mm of the last 100 mm.
+                    std::vector<double> radii, flows;
+                    double back{0.};
+                    for (std::size_t j = last; j > first && back < 100.; --j) {
+                        back += length(j);
+                        if (length(j) > 0.05) {
+                            radii.push_back(radius(lines[j]));
+                            flows.push_back(lines[j].e / length(j));
+                        }
+                    }
+                    REQUIRE(radii.size() > 20);
+                    std::sort(radii.begin(), radii.end());
+                    std::sort(flows.begin(), flows.end());
+                    const double hole{radii[radii.size() / 2]}, full{flows[flows.size() / 2]};
+                    CHECK(hole < inner + 0.4);
+                    // The plastic stops at 5 % of the line ...
+                    std::size_t tip{last};
+                    while (length(tip) < 0.05)
+                        --tip;
+                    CHECK(lines[tip].e / length(tip) >= 0.04 * full);
+                    CHECK(lines[tip].e / length(tip) <= 0.2 * full);
+                    // ... with the nozzle no more than 0.1 mm outside the middle of the line, toward the centre.
+                    double behind{0.};
+                    for (std::size_t j = last; j > first && behind < 6.; --j) {
+                        behind += length(j);
+                        // 0.03: the middle radius is of a polygon, whose chords lie inside its corners.
+                        CHECK(radius(lines[j]) >= hole - 0.1 - 0.03);
+                    }
+                    // Then without a stop inwards, over the wall, and only there the retraction: no wipe back.
+                    double away{0.};
+                    std::size_t end{last}, moves{0};
+                    std::size_t j{last + 1};
+                    for (; j < lines.size() && lines[j].kind != MoveKind::Retraction; ++j) {
+                        if (lines[j].kind != MoveKind::Travel)
+                            continue;
+                        REQUIRE(lines[j].e == 0.);
+                        CHECK(lines[j].z == Approx(lines[last].z).margin(1e-6));
+                        away += std::hypot(lines[j].x - lines[end].x, lines[j].y - lines[end].y);
+                        end = j;
+                        ++moves;
+                    }
+                    REQUIRE(moves > 0);
+                    CHECK(away >= 2.);
+                    CHECK(away <= 3.);
+                    CHECK(radius(lines[end]) >= hole + 0.3);
+                    CHECK(radius(lines[end]) <= hole + 0.8);
+                }
+                first = 0;
+                lowered = false;
+            }
+            CHECK(routes == layers_of(*sliced) - 1);
+        }
 }

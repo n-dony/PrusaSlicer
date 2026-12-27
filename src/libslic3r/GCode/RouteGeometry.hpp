@@ -76,6 +76,9 @@ struct Built
     double tightest_bend; // mm
     // The steepest climb of the path, in layer heights per mm of path; 0: it stays at one height.
     double steepest_rise{0.};
+    // Where the nozzle goes on to from the last sample, without plastic, at the layer's height (RouteDefaults,
+    // FaceEndRetreat). Empty: the path does not end on a face.
+    std::vector<Vec2d> retreat{};
 };
 
 // Logistic curve of steepness k, scaled to go from 0 at u <= 0 to 1 at u >= 1.

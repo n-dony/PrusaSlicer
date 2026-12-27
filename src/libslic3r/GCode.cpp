@@ -3919,6 +3919,16 @@ std::string GCodeGenerator::extrude_perimeters(
             // A route ends at the height of its layer. Should one not, the head must not wipe or travel
             // from below it.
             gcode += m_writer.travel_to_z(m_last_layer_z, "back to the height of the layer");
+            // A path which ends on a face is left inwards without plastic and without a stop, and pulled back only
+            // there. No wipe: it would go back along the path, to the face.
+            if (!route->retreat.empty()) {
+                for (const Point &point : route->retreat) {
+                    gcode += m_writer.travel_to_xy(this->point_to_gcode(point), "off the face");
+                    this->last_position = point;
+                }
+                m_wipe.reset_path();
+                gcode += this->retract_and_wipe();
+            }
             for (const std::vector<const ExtrusionLoop *> *loops : {&route->members, &route->joined})
                 for (const ExtrusionLoop *loop : *loops)
                     this->m_travel_obstacle_tracker.mark_extruded(

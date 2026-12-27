@@ -1307,15 +1307,18 @@ TEST_CASE("A half_height path of a thin wall goes onto the hole's line once and 
         double swept{0.};
         for (auto sample{std::next(on_hole)}; sample < built->samples.end(); ++sample)
             swept += (sample->point - std::prev(sample)->point).norm();
-        // A lap, half of the link onto it, and half of the narrowed bead behind the lap.
-        CHECK(swept == Approx(loops.front().arc.back() + request.shape.link / 2.).margin(0.5));
+        // A lap, half of the link onto it, and half of the narrowed bead behind the lap, which stops where 5 % of a line
+        // are left, 1.3 mm short of its full length (audit 2026-12-27-049).
+        CHECK(swept == Approx(loops.front().arc.back() + request.shape.link / 2. - 1.3).margin(0.3));
 
-        // It ends with the narrowed bead, beside the lap, towards the hole's face (the smaller circle).
+        // It ends with the narrowed bead, beside the lap, towards the hole's face (the smaller circle), but no more
+        // than 0.1 mm from the middle of the line.
         const double radius{loops.front().points.front().norm()};
-        CHECK(built->samples.back().point.norm() < radius - spacing() / 3.);
-        CHECK(built->samples.back().section < 0.1 * loops.front().attributes.front().mm3_per_mm);
+        CHECK(built->samples.back().point.norm() == Approx(radius - 0.1).margin(0.02));
+        CHECK(built->samples.back().section >= 0.05 * loops.front().attributes.front().mm3_per_mm);
+        CHECK(built->samples.back().section < 0.2 * loops.front().attributes.front().mm3_per_mm);
         // The narrowed bead is that of the hole's line, not the half bead of an internal: as high as the line,
-        // and on average half of its full bead, which is what the start of the lap leaves of it.
+        // and in all half of its full bead over its length, which is what the start of the lap leaves of it.
         double narrowed{0.}, narrowed_length{0.};
         for (std::size_t i = 1; i < built->samples.size(); ++i) {
             const Sample &sample{built->samples[i]};
@@ -1327,7 +1330,8 @@ TEST_CASE("A half_height path of a thin wall goes onto the hole's line once and 
             CHECK(sample.height == 1.);
         }
         CHECK(narrowed_length > 2.);
-        CHECK(narrowed / narrowed_length == Approx(0.5 * loops.front().attributes.front().mm3_per_mm).epsilon(0.05));
+        CHECK(narrowed ==
+            Approx(0.5 * request.shape.link * loops.front().attributes.front().mm3_per_mm).epsilon(0.05));
 
         // One link onto it: the plastic goes from the half bead of the internal to the full one of the hole,
         // half a bead high on the internal's side of the middle and full beyond it.
