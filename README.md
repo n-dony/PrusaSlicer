@@ -93,7 +93,7 @@ The fork lives at <https://github.com/n-dony/PrusaSlicer>.
 
 | Branch | Contents |
 |---|---|
-| `master` | PrusaSlicer 2.9.7 + all fork features |
+| `master` | PrusaSlicer 2.9.8 + all fork features |
 | `port/v3-fork-features-onto-alpha14` | PrusaSlicer 3.0.0-alpha14 + the first-generation fork features (see that branch's README) |
 
 **Build.** Follow the upstream guides for your platform, which list the dependencies: [Linux](doc/How%20to%20build%20-%20Linux%20et%20al.md), [macOS](doc/How%20to%20build%20-%20Mac%20OS.md), [Windows](doc/How%20to%20build%20-%20Windows.md). The Linux guide's recipe, after building `deps/`, is:
@@ -105,7 +105,7 @@ cmake .. -DSLIC3R_STATIC=1 -DSLIC3R_GTK=3 -DSLIC3R_PCH=OFF \
 make -j4
 ```
 
-**Gentoo.** Live ebuilds are available in the overlay: `media-gfx/prusaslicer-2.9999` (2.9.7 branch) and `media-gfx/prusaslicer-3.9999` (v3 branch).
+**Gentoo.** Live ebuilds are available in the overlay: `media-gfx/prusaslicer-2.9999` (2.9.8 branch) and `media-gfx/prusaslicer-3.9999` (v3 branch).
 
 ## Status and honesty
 
