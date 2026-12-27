@@ -10,6 +10,7 @@
 #include "libslic3r/AABBTreeLines.hpp"
 #include "libslic3r/Flow.hpp"
 #include "libslic3r/GCode/ExtrusionOrder.hpp"
+#include "libslic3r/GCode/RouteClearance.hpp"
 #include "libslic3r/GCode/RouteDefaults.hpp"
 #include "libslic3r/Line.hpp"
 #include "libslic3r/libslic3r.h"
@@ -1021,6 +1022,8 @@ struct Scarf
     double fade_lag{0.}, reserve{0.};
     // And the flat from the ramp to behind_to with this much more.
     double behind_to{0.}, behind{0.};
+    // Of the crossing order of a thin wall: the extra plastic from the low link on. Without it that of the ramp.
+    std::optional<double> lap_reserve{};
 
     double z(const double x) const { return std::min(1., 0.5 + 0.5 * x / ramp); }
 
@@ -1028,13 +1031,14 @@ struct Scarf
     double flow(const double x) const
     {
         const double lap{external->length()};
+        const double on_lap{lap_reserve.value_or(reserve)};
         if (x < ramp)
             return (1. + reserve) * (1. + x / ramp) / 2.;
         if (late && x >= lap + ramp)
             return MinFlowFraction;
         // What the ramp left open, fade_lag mm later than it was left; the two are cut at the same places.
         if (x >= lap)
-            return (1. + reserve) * std::clamp(1. - (x - lap - fade_lag) / ramp, 0., 1.) / 2.;
+            return (1. + on_lap) * std::clamp(1. - (x - lap - fade_lag) / ramp, 0., 1.) / 2.;
         if (x <= over.front().first)
             return x < behind_to ? 1. + behind : 1.;
         const auto after{std::lower_bound(over.begin(), over.end(), x,
@@ -1044,7 +1048,7 @@ struct Scarf
         const double u{b.first > a.first ? a.second + (b.second - a.second) * (x - a.first) / (b.first - a.first) :
                                           b.second};
         // The link laid this share of the lower half here.
-        return (1. + reserve) * (1. - sigmoid(u, steepness) / 2.);
+        return (1. + on_lap) * (1. - sigmoid(u, steepness) / 2.);
     }
 };
 
@@ -1333,6 +1337,12 @@ std::vector<double> step_centres(const std::vector<Ring> &rings, const Plan &pla
 // and off it again or ends there.
 bool is_buildable(const Plan &plan, const std::size_t loops)
 {
+    // The crossing order of a thin wall (follow_crossing()): its own links, from the internal to the outer line, across
+    // to the hole's and back.
+    if (plan.crossing)
+        return loops == 3 && plan.first_loop == 1 && plan.first_level == Level::Lower && plan.end_ramps && !plan.lands &&
+            plan.links.size() == 3 && plan.links[0].from == 1 && plan.links[0].to == 2 && plan.links[1].from == 2 &&
+            plan.links[1].to == 0 && plan.links[2].from == 0 && plan.links[2].to == 1;
     const bool halves{plan.first_level != Level::Full};
     if (plan.first_loop >= loops || (halves && (plan.first_level != Level::Lower || !plan.end_ramps)))
         return false;
@@ -1362,6 +1372,394 @@ bool is_buildable(const Plan &plan, const std::size_t loops)
     }
     const bool on_hole{loops >= 3 && loop == 0 && level == Level::Full};
     return plan.end >= at && (!halves || level == Level::Upper || on_hole);
+}
+
+// The crossing order of a thin wall (CrossingSpan): the places of its three lines beside each other. s: mm along the
+// internal from where the outer line's second passage begins. Lines: 0 the hole's, 1 the internal, 2 the outer one.
+class Partners
+{
+public:
+    // `outer_arc`: the place of s = 0 on the outer line.
+    Partners(const std::vector<Ring> &rings, const double outer_arc) : m_rings{rings}
+    {
+        m_start[2] = outer_arc;
+        m_start[1] = rings[1].nearest(rings[2].point(outer_arc));
+        m_start[0] = rings[0].nearest(rings[1].point(m_start[1]));
+    }
+
+    // One lap of the wall, in s.
+    double lap() const { return m_rings[1].length(); }
+
+    // mm of line `line` from its place at s = 0 to its place at s.
+    double way(const std::size_t line, const double s) const
+    {
+        const double laps{std::floor(s / this->lap() + 0.5)};
+        return laps * m_rings[line].length() + (s - laps * this->lap());
+    }
+
+    // The inverse: s at the place `way` mm along line `line` from its place at s = 0.
+    double along(const std::size_t line, const double way) const
+    {
+        const double length{m_rings[line].length()};
+        const double laps{std::floor(way / length + 0.5)};
+        return laps * this->lap() + (way - laps * length);
+    }
+
+    double arc_at(const std::size_t line, const double way) const { return m_start[line] + way; }
+    double arc(const std::size_t line, const double s) const { return this->arc_at(line, this->way(line, s)); }
+
+private:
+    const std::vector<Ring> &m_rings;
+    std::array<double, 3> m_start{};
+};
+
+// The ends of the pieces of a stretch from `begin` to `end`: at those of `first`, at those of `others` which leave
+// them MinLinkStep of room, and between two of these in even pieces of at most `step`.
+std::vector<double> piece_ends(const double begin, const double end, const std::vector<double> &first,
+    const std::vector<double> &others, const double step)
+{
+    std::vector<double> cuts{begin, end};
+    for (const std::vector<double> *wanted : {&first, &others})
+        for (const double cut : *wanted)
+            if (cut > begin && cut < end &&
+                std::all_of(cuts.begin(), cuts.end(), [cut](const double kept) { return std::abs(kept - cut) >= MinLinkStep; }))
+                cuts.push_back(cut);
+    std::sort(cuts.begin(), cuts.end());
+    std::vector<double> ends;
+    for (std::size_t i = 1; i < cuts.size(); ++i) {
+        const double from{cuts[i - 1]}, to{cuts[i]};
+        const int count{std::max(1, int(std::ceil((to - from) / step - ArcTolerance)))};
+        for (int k = 1; k < count; ++k)
+            ends.push_back(from + (to - from) * k / count);
+        ends.push_back(to);
+    }
+    return ends;
+}
+
+// The integral of `value` from `begin` to `end`.
+template<typename Value> double integral(const double begin, const double end, const Value &value)
+{
+    // mm: the step of the sum.
+    constexpr double Step{0.02};
+    const int count{std::max(1, int(std::ceil((end - begin) / Step - ArcTolerance)))};
+    const double step{(end - begin) / count};
+    double sum{0.};
+    for (int i = 0; i < count; ++i)
+        sum += value(begin + (i + 0.5) * step) * step;
+    return sum;
+}
+
+// The crossing order of a thin wall from the end of the link onto the outer line on (DESIGN-01): that line's ramp, lap
+// and second passage, the first piece of the internal across to the hole's line, that line's ramp and lap, the step off
+// it and the internal's upper half, where the path ends. `from`: arc on the outer line where the link onto it ended, at
+// wall coordinate `t`. `over`: as Scarf::over. Returns the tightest bend of its steps.
+double follow_crossing(Points &points, const std::vector<Ring> &rings, const Plan &plan, const Shape &shape,
+    const JointRule &rule, const std::vector<std::pair<double, double>> &over, const double from, const double t,
+    const std::optional<Stretch> &over_start)
+{
+    const CrossingSpan &span{*plan.crossing};
+    const Partners partners{rings, from};
+    const double lap{partners.lap()};
+    const Ring &hole{rings[0]}, &internal{rings[1]}, &outer{rings[2]};
+    const double ramp{shape.ramp}, steepness{shape.steepness};
+    const double k1{shape.link + CrossingStepExtra}, k3{span.x1 - span.x0};
+    const double e{span.fade_lag};
+    const double least{span.thread - CrossingThreadMargin};
+    const double reserve{1. + CrossingReserve};
+    const auto wall = [&](const double s) {
+        return span.place + on_external(s, outer.length(), internal.length(), internal.length());
+    };
+
+    // The lines at s: their attributes, plastic and spacing, and the places across the wall, from the internal's middle
+    // towards the hole.
+    const auto attributes = [&](const std::size_t line, const double s) -> const ExtrusionAttributes & {
+        return rings[line].attributes(partners.arc(line, s));
+    };
+    const auto section = [&](const std::size_t line, const double s) { return attributes(line, s).mm3_per_mm; };
+    const auto spacing_at = [&](const std::size_t line, const double s) { return spacing(attributes(line, s)); };
+    const auto outer_y = [&](const double s) { return -(spacing_at(2, s) + spacing_at(1, s)) / 2.; };
+    const auto hole_y = [&](const double s) { return (spacing_at(1, s) + spacing_at(0, s)) / 2.; };
+    // Where the first piece starts down: far enough from the outer line.
+    const auto low_y = [&](const double s) {
+        const double gap{clearance(span.flat, attributes(2, s).width) - spacing_at(2, s) / 2.};
+        return std::min(gap - spacing_at(1, s) / 2., hole_y(s));
+    };
+    const auto across = [&](const double s, const double y) {
+        const Vec2d middle{internal.point(partners.arc(1, s))};
+        if (y == 0.)
+            return middle;
+        const std::size_t line{y > 0. ? std::size_t{0} : std::size_t{2}};
+        const Vec2d partner{rings[line].point(partners.arc(line, s))};
+        return Vec2d{middle + (partner - middle) * (y / (y > 0. ? hole_y(s) : outer_y(s)))};
+    };
+    // What of the outer line's second passage is left to lay at s, of the hole's fade over its own start, and the
+    // thread of the first piece.
+    const auto outer_fade = [&](const double s) {
+        return section(2, s) / 2. * std::clamp(1. - (s - e) / ramp, 0., 1.);
+    };
+    const auto hole_fade = [&](const double s) {
+        return section(0, s) / 2. * std::clamp(1. - (s - e - span.d1) / ramp, 0., 1.);
+    };
+    const auto thread = [&](const double s) {
+        return span.thread * section(0, s) * std::clamp((s - span.xs) / CrossingThreadGrow, 0., 1.);
+    };
+    // The hole's ramp.
+    const auto hole_height = [&](const double s) { return 0.5 + 0.5 * std::clamp((s - span.d1) / ramp, 0., 1.); };
+
+    // The first piece of the internal, up to where it is on the hole's line: its place, its plastic per mm of wall and
+    // its nozzle.
+    struct First
+    {
+        double y, internal, hole, outer, z;
+    };
+    const auto first = [&](const double s) {
+        if (s <= span.d0) {
+            const double y0{outer_y(s)};
+            const double y{y0 + (low_y(s) - y0) * sigmoid((s - span.xs) / k1, CrossingStepSteepness)};
+            // Never less than the least flow while the nozzle is on the outer line.
+            return First{y, thread(s), 0., std::max(outer_fade(s), least * section(0, s) - thread(s)), 1.};
+        }
+        const double u{std::clamp((s - span.d0) / (span.d1 - span.d0), 0., 1.)};
+        const double down{sigmoid(u, CrossingDescentSteepness)};
+        const double y0{low_y(s)};
+        return First{y0 + (hole_y(s) - y0) * down, thread(s) * (1. - down), section(0, s) / 2. * down, 0., 1. - u / 2.};
+    };
+
+    // What the first piece and the hole's ramp lay on the internal's strip and on the hole's (DESIGN-03): a bead spreads
+    // evenly to both sides until the room there holds it; on the internal's strip the upper half is free, on the hole's
+    // the layer, on the outer line's nothing.
+    constexpr double TableStep{0.05};
+    const auto spread_at = [&](const double s) {
+        if (s >= span.d1)
+            return std::pair{0., double(section(0, s)) * hole_height(s)};
+        const First at{first(s)};
+        const double amount{at.internal + at.hole};
+        const double height{attributes(1, s).height};
+        const double half{spacing_at(1, s) / 2.};
+        const auto on = [&](const double width) {
+            return std::pair{
+                std::max(0., std::min(at.y + width, half) - std::max(at.y - width, -half)) *
+                    std::max(0., at.z - 0.5) * height,
+                std::max(0., std::min(at.y + width, half + spacing_at(0, s)) - std::max(at.y - width, half)) * at.z *
+                    height};
+        };
+        double low{0.}, high{1.2};
+        for (int i = 0; i < 40; ++i) {
+            const double middle{(low + high) / 2.};
+            const auto [on_internal, on_hole]{on(middle)};
+            (on_internal + on_hole < amount ? low : high) = middle;
+        }
+        return on(high);
+    };
+    std::vector<std::pair<double, double>> table; // on the internal and on the hole, from xs on
+    for (double s = span.xs; s < span.h1 + TableStep; s += TableStep)
+        table.push_back(spread_at(std::min(s, span.h1)));
+    const auto spread = [&](const double s) {
+        const double place{(s - span.xs) / TableStep};
+        if (place <= 0. || s > span.h1)
+            return std::pair{0., 0.};
+        const std::size_t i{std::min(std::size_t(place), table.size() - 2)};
+        const double share{std::min(1., place - double(i))};
+        return std::pair{table[i].first + share * (table[i + 1].first - table[i].first),
+            table[i].second + share * (table[i + 1].second - table[i].second)};
+    };
+
+    // Lays the pieces which end at `ends`, from `begin` on; `state` gives the sample at the end of a piece of the
+    // middle `middle`, `plastic` the mm3 of a piece.
+    const auto lay = [&](const double begin, const std::vector<double> &ends, const std::vector<double> &corners,
+                         const bool link, const auto &state, const auto &plastic) {
+        double at{begin};
+        for (const double end : ends) {
+            Sample sample{state(end, (at + end) / 2.)};
+            const double length{(sample.point - points.samples.back().point).norm()};
+            if (length > ArcTolerance) {
+                sample.section = plastic(at, end) / length;
+                const bool corner{std::any_of(corners.begin(), corners.end(),
+                    [end](const double cut) { return std::abs(cut - end) < ArcTolerance; })};
+                points.add(sample, {link, corner ? Keep::Corner : Keep::No});
+                at = end;
+            }
+        }
+    };
+    double tightest{std::numeric_limits<double>::infinity()};
+    // The bend of a step of `length` mm along `line` from s, `distance` mm beside it, towards `towards`; it `grows` if
+    // the path leaves the line.
+    const auto bend_of = [&](const std::size_t line, const double s, const double length, const double distance,
+                             const Vec2d &towards, const bool grows, const double steep, const double lag) {
+        const Ring &ring{rings[line]};
+        const double arc{partners.arc(line, s)};
+        const double side{cross2(ring.direction(arc), Vec2d{towards - ring.point(arc)}) >= 0. ? 1. : -1.};
+        const double bend{bend_radius(ring, arc, length, distance, side, grows, length, steep, lag)};
+        tightest = std::min(tightest, bend);
+        return bend;
+    };
+    const auto sample_on = [&](const std::size_t line, const double arc, const Vec2d &point, const double s,
+                               const double z, const double height, const double bend,
+                               const std::optional<std::pair<std::size_t, std::size_t>> between) {
+        return Sample{point, wall(s), 0., z, line, rings[line].segment(arc), height, bend, {}, false, {}, between};
+    };
+
+    // The outer line: its ramp, lap and second passage up to where the first piece leaves it.
+    const Scarf scarf{&outer, from, ramp, outer.length() + partners.way(2, span.xs), over, steepness, false, e,
+        rule.reserve, ramp + rule.behind_length, rule.behind, CrossingReserve};
+    follow_scarf(points, scarf, 2, t, wall(span.xs));
+
+    // The places, in s, where the pieces of the first piece and of the hole's ramp end. The later passes over these
+    // stretches are cut there too: then what each leaves out of a piece is what was laid there.
+    const double on_outer{e + ramp}; // where the outer line's fade is over
+    const std::vector<double> first_ends{piece_ends(span.xs, span.d1,
+        {span.xs + CrossingThreadGrow, on_outer, span.d0}, {}, LinkStep)};
+    const std::vector<double> ramp_ends{piece_ends(span.d1, span.h1, {}, {}, LinkStep)};
+
+    // The first piece of the internal.
+    const double onto{bend_of(2, span.xs, k1, low_y(span.xs) - outer_y(span.xs), across(span.xs, 0.), true,
+        CrossingStepSteepness, 0.)};
+    const double down{bend_of(0, span.d0, span.d1 - span.d0, hole_y(span.d0) - low_y(span.d0), across(span.d0, 0.), false,
+        CrossingDescentSteepness, 0.)};
+    lay(span.xs, first_ends, {span.d0, span.d1}, true,
+        [&](const double s, const double middle) {
+            const std::size_t line{middle < (span.xs + span.d1) / 2. ? std::size_t{2} : std::size_t{0}};
+            const First at{first(s)};
+            return sample_on(line, partners.arc(line, middle), across(s, at.y), s, at.z, middle < on_outer ? 1. : 0.5,
+                middle < span.d0 ? onto : down, std::pair<std::size_t, std::size_t>{2, 0});
+        },
+        [&](const double a, const double b) {
+            return integral(a, b, [&](const double s) {
+                const First at{first(s)};
+                return reserve * (at.internal + at.hole + at.outer);
+            });
+        });
+
+    // The vertices of a line between two ways along it, as ways; `corners`: those at which it turns.
+    const auto vertices = [&](const std::size_t line, const double begin, const double end, std::vector<double> &sharp) {
+        const Ring &ring{rings[line]};
+        std::vector<double> ways;
+        for (double way = begin + ring.to_vertex(partners.arc_at(line, begin), 1); way < end - ArcTolerance;
+             way += ring.to_vertex(partners.arc_at(line, way), 1))
+            (ring.at_sharp_vertex(partners.arc_at(line, way)) ? sharp : ways).push_back(way);
+        return ways;
+    };
+
+    // The hole's line: its ramp, and its lap over its own start.
+    {
+        const double begin{partners.way(0, span.d1)}, end{hole.length() + partners.way(0, span.x0)};
+        const auto way_of = [&](const double s) { return partners.way(0, s); };
+        const auto again = [&](const double s) { return hole.length() + partners.way(0, s); };
+        std::vector<double> first_cuts{way_of(span.h1), again(span.xs), again(span.d1 - 0.5), again(span.d1),
+            again(std::min(span.x0, span.d1 + e)), again(std::min(span.x0, span.d1 + e + ramp))};
+        std::vector<double> corners{first_cuts};
+        for (const std::vector<double> *stations : {&first_ends, &ramp_ends})
+            for (const double s : *stations)
+                first_cuts.push_back(again(s));
+        std::vector<double> sharp;
+        std::vector<double> others{vertices(0, begin, end, sharp)};
+        first_cuts.insert(first_cuts.end(), sharp.begin(), sharp.end());
+        corners.insert(corners.end(), sharp.begin(), sharp.end());
+        // Short pieces on the ramp, and on to the step off.
+        for (const double s : ramp_ends)
+            others.push_back(way_of(s));
+        for (double way = again(span.h1) + LinkStep; way < end; way += LinkStep)
+            others.push_back(way);
+        corners.push_back(end);
+        lay(begin, piece_ends(begin, end, first_cuts, others, std::numeric_limits<double>::infinity()), corners, false,
+            [&](const double way, const double middle) {
+                const double s{partners.along(0, way)}, inside{partners.along(0, middle)};
+                const double z{hole_height(s)};
+                const double arc{partners.arc_at(0, way)};
+                return sample_on(0, partners.arc_at(0, middle), hole.point(arc), s, z,
+                    inside < span.h1 ? hole_height(inside) : 1., std::numeric_limits<double>::infinity(), {});
+            },
+            [&](const double a, const double b) {
+                return integral(a, b, [&](const double way) {
+                    const double s{partners.along(0, way)};
+                    const double again_at{s - lap};
+                    const double full{section(0, s)};
+                    const double amount{again_at > span.d1 ? hole_fade(again_at) :
+                        again_at > span.xs              ? full - spread(again_at).second :
+                                                           full * hole_height(s)};
+                    return amount * (s < span.h1 || again_at > span.d1 - 0.5 ? reserve : 1.);
+                });
+            });
+    }
+
+    // The step off the hole's line onto the internal: the hole's fade narrows, the internal's half bead arrives.
+    const double back_lag{lag_share(CrossingBackLag, hole_y(span.x0), k3)};
+    const double half{span.x0 + k3 / 2.};
+    const std::vector<double> back_ends{piece_ends(span.x0, span.x1, {half}, ramp_ends, LinkStep)};
+    {
+        const double bend{bend_of(0, span.x0, k3, hole_y(span.x0), across(span.x0, 0.), true, steepness, back_lag)};
+        lay(span.x0, back_ends, {span.x1}, true,
+            [&](const double s, const double middle) {
+                const double u{(s - span.x0) / k3};
+                const std::size_t line{middle < half ? std::size_t{0} : std::size_t{1}};
+                const double y{hole_y(s) * (1. - sigmoid(behind(std::min(1., u), back_lag), steepness))};
+                return sample_on(line, partners.arc(line, middle), across(s, y), lap + s, 1., middle < half ? 1. : 0.5,
+                    bend, std::pair<std::size_t, std::size_t>{0, 1});
+            },
+            [&](const double a, const double b) {
+                return integral(a, b, [&](const double s) {
+                    return reserve * (hole_fade(s) + section(1, s) / 2. * sigmoid((s - span.x0) / k3, steepness));
+                });
+            });
+    }
+
+    // The internal's upper half: a lap, over the thread.
+    {
+        const double begin{partners.way(1, span.x1)}, end{internal.length() + partners.way(1, span.x0)};
+        const auto again = [&](const double s) { return internal.length() + partners.way(1, s); };
+        std::vector<double> first_cuts{again(0.), again(span.xs), again(span.d1)};
+        for (const double s : first_ends)
+            first_cuts.push_back(again(s));
+        std::vector<double> sharp;
+        std::vector<double> others{vertices(1, begin, end, sharp)};
+        first_cuts.insert(first_cuts.end(), sharp.begin(), sharp.end());
+        if (over_start) {
+            // Where the lap passes the start bead.
+            const double start{internal.shortest(partners.arc(1, 0.), over_start->from)};
+            for (const double cut : {again(start), again(start + over_start->length)})
+                first_cuts.push_back(cut);
+        }
+        std::vector<double> corners{sharp};
+        corners.push_back(end);
+        lay(begin, piece_ends(begin, end, first_cuts, others, std::numeric_limits<double>::infinity()), corners, false,
+            [&](const double way, const double middle) {
+                const double arc{partners.arc_at(1, way)};
+                return sample_on(1, partners.arc_at(1, middle), internal.point(arc), lap + partners.along(1, way), 1., 0.5,
+                    std::numeric_limits<double>::infinity(), {});
+            },
+            [&](const double a, const double b) {
+                return integral(a, b, [&](const double way) {
+                    const double s{partners.along(1, way)};
+                    const double again_at{s - lap};
+                    double amount{section(1, s) / 2. - spread(again_at).first};
+                    if (again_at > 0.)
+                        amount *= reserve;
+                    if (over_start && over_start->holds(internal, partners.arc_at(1, way)))
+                        amount *= 1. + over_start->extra;
+                    return amount;
+                });
+            });
+    }
+
+    // Its end narrows to nothing beside its own start, inside the wall.
+    {
+        const double bend{bend_of(1, span.x0, k3, spacing_at(1, span.x0) / 2., across(span.x0, outer_y(span.x0)), true,
+            steepness, back_lag)};
+        lay(span.x0, back_ends, {span.x1}, true,
+            [&](const double s, const double middle) {
+                const double u{(s - span.x0) / k3};
+                const double y{-spacing_at(1, s) / 2. * sigmoid(behind(std::min(1., u), back_lag), steepness)};
+                return sample_on(1, partners.arc(1, middle), across(s, y), 2. * lap + s, 1., 0.5, bend, {});
+            },
+            [&](const double a, const double b) {
+                return integral(a, b, [&](const double s) {
+                    const double full{section(1, s)};
+                    return reserve *
+                        std::max(MinFlowFraction * full, full / 2. * (1. - sigmoid((s - span.x0) / k3, steepness)));
+                });
+            });
+    }
+    return tightest;
 }
 
 } // namespace
@@ -1699,6 +2097,9 @@ std::optional<Built> build(
     // Half height: where on the reference external the link onto it did end, which is where the ramp starts.
     std::optional<double> ramp_from;
     for (const Link &link : plan.links) {
+        // The crossing order: only the link onto the outer line, the rest is follow_crossing()'s.
+        if (plan.crossing && !ways.empty())
+            break;
         const auto same_joint = [&link](const Link &other) {
             return link.kind == LinkKind::Joint && other.kind == LinkKind::Joint &&
                 std::minmax(link.from, link.to) == std::minmax(other.from, other.to);
@@ -1772,9 +2173,11 @@ std::optional<Built> build(
             if (!starts_beside)
                 return std::nullopt;
         }
-        ends_beside = ramp_link(plan, End::Finish, length);
-        if (!ends_beside)
-            return std::nullopt;
+        if (!plan.crossing) {
+            ends_beside = ramp_link(plan, End::Finish, length);
+            if (!ends_beside)
+                return std::nullopt;
+        }
     }
 
     Built built{{}, std::numeric_limits<double>::infinity()};
@@ -1879,6 +2282,13 @@ std::optional<Built> build(
     }
 
     for (std::size_t index = 0; index < plan.links.size(); ++index) {
+        if (plan.crossing && index > 0) {
+            if (over.empty())
+                return std::nullopt;
+            built.tightest_bend = std::min(built.tightest_bend,
+                follow_crossing(points, rings, plan, shape, rule, over, from, t, over_start));
+            break;
+        }
         const Link &link{plan.links[index]};
         const Trace &way{ways[index]};
         const std::size_t walked{walks[index]};
@@ -2064,21 +2474,24 @@ std::optional<Built> build(
         }
     }
 
-    const double last{plan.links.empty() ? place(loop, plan.end) :
-                                           centre_of(loop, plan.links.size() - 1, plan.end)};
-    // The path ends on the loop at the place of the end, or where its end ramp starts there.
-    double to{last}, behind{0.}, to_t{plan.end};
-    if (ends_beside) {
-        const Link &link{plan.links[*ends_beside]};
-        const Trace &way{ways[*ends_beside]};
-        to = rings[loop].wrap(sides(way, way.stations.front()).to_arc);
-        behind = half_way(rings[loop], way, false, last, false);
-        to_t -= span_between(shape.link, link) / 2.;
+    // The crossing order has its end with it.
+    if (!plan.crossing) {
+        const double last{plan.links.empty() ? place(loop, plan.end) :
+                                               centre_of(loop, plan.links.size() - 1, plan.end)};
+        // The path ends on the loop at the place of the end, or where its end ramp starts there.
+        double to{last}, behind{0.}, to_t{plan.end};
+        if (ends_beside) {
+            const Link &link{plan.links[*ends_beside]};
+            const Trace &way{ways[*ends_beside]};
+            to = rings[loop].wrap(sides(way, way.stations.front()).to_arc);
+            behind = half_way(rings[loop], way, false, last, false);
+            to_t -= span_between(shape.link, link) / 2.;
+        }
+        if (!follow_to(plan.end, last, to, behind, to_t, plan.lands))
+            return std::nullopt;
+        if (ends_beside)
+            add_ramp(*ends_beside, End::Finish);
     }
-    if (!follow_to(plan.end, last, to, behind, to_t, plan.lands))
-        return std::nullopt;
-    if (ends_beside)
-        add_ramp(*ends_beside, End::Finish);
     if (points.samples.size() < 2)
         return std::nullopt;
     points.marks.front().keep = points.marks.back().keep = Keep::Corner;
