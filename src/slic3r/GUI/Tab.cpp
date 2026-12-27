@@ -1508,10 +1508,12 @@ void TabPrint::build()
         optgroup = page->new_optgroup(L("Continuous route"));
         optgroup->append_single_option_line("continuous_route");
         optgroup->append_single_option_line("continuous_route_small_loops");
+        optgroup->append_single_option_line("continuous_route_thin_wall_order");
         optgroup->append_single_option_line("continuous_route_protection");
         optgroup->append_single_option_line("continuous_route_link_length");
         optgroup->append_single_option_line("continuous_route_overlap");
         optgroup->append_single_option_line("continuous_route_ramp_length");
+        optgroup->append_single_option_line("continuous_route_min_joint_flow");
         optgroup->append_single_option_line("continuous_route_crossing_taper");
         optgroup->append_single_option_line("continuous_route_steepness");
         optgroup->append_single_option_line("continuous_route_max_seam_move");

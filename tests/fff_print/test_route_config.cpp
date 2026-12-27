@@ -37,6 +37,8 @@ const std::vector<std::pair<std::string, std::string>> route_defaults = {
     {"continuous_route_max_step_move", "0"},
     {"continuous_route_max_overhang", "75%"},
     {"continuous_route_join_at_infill", "0"},
+    {"continuous_route_thin_wall_order", "hole_last"},
+    {"continuous_route_min_joint_flow", "15%"},
 };
 
 // Key and a value that is not the default.
@@ -53,6 +55,8 @@ const std::vector<std::pair<std::string, std::string>> route_changes = {
     {"continuous_route_max_step_move", "30"},
     {"continuous_route_max_overhang", "90%"},
     {"continuous_route_join_at_infill", "1"},
+    {"continuous_route_thin_wall_order", "crossing"},
+    {"continuous_route_min_joint_flow", "20%"},
 };
 
 std::vector<std::string> route_keys()
@@ -157,6 +161,22 @@ TEST_CASE("Route small loop values", "[Routes][Config]")
     }
 }
 
+TEST_CASE("Route thin wall order values", "[Routes][Config][CrossingOrder]")
+{
+    require_route_keys();
+    // In the order of the enum values.
+    const std::vector<std::string> values{"hole_last", "crossing"};
+    for (std::size_t i = 0; i < values.size(); ++i) {
+        INFO(values[i]);
+        DynamicPrintConfig cfg = DynamicPrintConfig::full_print_config();
+        cfg.set_deserialize_strict("continuous_route_thin_wall_order", values[i]);
+        CHECK(cfg.option("continuous_route_thin_wall_order")->getInt() == int(i));
+        DynamicPrintConfig back = DynamicPrintConfig::full_print_config();
+        REQUIRE_NOTHROW(back.load_from_ini_string(to_ini(cfg), ForwardCompatibilitySubstitutionRule::Disable));
+        CHECK(back.opt_serialize("continuous_route_thin_wall_order") == values[i]);
+    }
+}
+
 TEST_CASE("Route keys are print options", "[Routes][Config]")
 {
     const std::vector<std::string> &options = Preset::print_options();
@@ -215,6 +235,7 @@ TEST_CASE("Route values are validated", "[Routes][Config]")
         {"continuous_route_max_seam_move", {"-1", "-0.01"}},
         {"continuous_route_max_step_move", {"-1", "-0.01"}},
         {"continuous_route_max_overhang", {"-1%", "0%", "49%", "101%"}},
+        {"continuous_route_min_joint_flow", {"-1%", "0%", "9%", "26%", "101%"}},
     };
     for (const auto &[key, values] : rejected)
         for (const std::string &value : values) {
@@ -234,6 +255,7 @@ TEST_CASE("Route values are validated", "[Routes][Config]")
         {"continuous_route_max_seam_move", {"0", "0.5", "50", "1000"}},
         {"continuous_route_max_step_move", {"0", "0.5", "50", "1000"}},
         {"continuous_route_max_overhang", {"50%", "75%", "100%"}},
+        {"continuous_route_min_joint_flow", {"10%", "15%", "25%"}},
     };
     for (const auto &[key, values] : accepted)
         for (const std::string &value : values) {

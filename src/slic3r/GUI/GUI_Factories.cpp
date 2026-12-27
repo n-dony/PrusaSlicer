@@ -90,7 +90,8 @@ static SettingsFactory::Bundle FREQ_SETTINGS_BUNDLE_FFF =
 {
     { L("Layers and Perimeters"), { "layer_height" , "perimeters", "top_solid_layers", "bottom_solid_layers" } },
     { L("Infill")               , { "fill_density", "fill_pattern" } },
-    { L("Continuous route")     , { "continuous_route", "continuous_route_small_loops" } }, // not a category
+    { L("Continuous route")     , { "continuous_route", "continuous_route_small_loops",
+                                    "continuous_route_thin_wall_order" } }, // not a category
     { L("Support material")     , { "support_material", "support_material_auto", "support_material_threshold",
                                     "support_material_pattern", "support_material_interface_pattern", "support_material_buildplate_only",
                                     "support_material_spacing" } },

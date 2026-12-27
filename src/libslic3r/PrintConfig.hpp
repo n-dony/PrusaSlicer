@@ -152,6 +152,9 @@ inline bool prints_half_heights(const ContinuousRoute route)
     return route == ContinuousRoute::HalfHeight || route == ContinuousRoute::HalfHeightHalfLoops;
 }
 enum class RouteProtection { NoOpening, Strict };
+// Half height, a thin wall of three lines: the order of its path. HoleLast: the line of the hole last. Crossing: the
+// hole's line part way, from low to full height, and the path ends inside the wall.
+enum class RouteThinWallOrder { HoleLast, Crossing };
 // STEP-51: how a small loop beside a route is printed: a closed inner line with no room inside it.
 enum class RouteSmallLoops { After, UTurn, Crossing, CrossingHalf, Halves };
 // Whether the loop is to be joined to the path beside it.
@@ -377,6 +380,7 @@ CONFIG_OPTION_ENUM_DECLARE_STATIC_MAPS(InternalSeamOffsetHoles)
 CONFIG_OPTION_ENUM_DECLARE_STATIC_MAPS(ContinuousRoute)
 CONFIG_OPTION_ENUM_DECLARE_STATIC_MAPS(RouteProtection)
 CONFIG_OPTION_ENUM_DECLARE_STATIC_MAPS(RouteSmallLoops)
+CONFIG_OPTION_ENUM_DECLARE_STATIC_MAPS(RouteThinWallOrder)
 CONFIG_OPTION_ENUM_DECLARE_STATIC_MAPS(ScarfSeamPlacement)
 CONFIG_OPTION_ENUM_DECLARE_STATIC_MAPS(SLADisplayOrientation)
 CONFIG_OPTION_ENUM_DECLARE_STATIC_MAPS(SLAPillarConnectionMode)
@@ -911,9 +915,11 @@ PRINT_CONFIG_CLASS_DEFINE(
     ((ConfigOptionFloat,                continuous_route_link_length))
     ((ConfigOptionPercent,              continuous_route_overlap))
     ((ConfigOptionFloat,                continuous_route_ramp_length))
+    ((ConfigOptionPercent,              continuous_route_min_joint_flow))
     ((ConfigOptionPercent,              continuous_route_crossing_taper))
     ((ConfigOptionFloat,                continuous_route_steepness))
     ((ConfigOptionEnum<RouteSmallLoops>, continuous_route_small_loops))
+    ((ConfigOptionEnum<RouteThinWallOrder>, continuous_route_thin_wall_order))
     ((ConfigOptionFloat,                continuous_route_max_seam_move))
     ((ConfigOptionFloat,                continuous_route_max_step_move))
     ((ConfigOptionPercent,              continuous_route_max_overhang))

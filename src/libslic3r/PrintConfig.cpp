@@ -265,6 +265,12 @@ static const t_config_enum_values s_keys_map_RouteSmallLoops {
 };
 CONFIG_OPTION_ENUM_DEFINE_STATIC_MAPS(RouteSmallLoops)
 
+static const t_config_enum_values s_keys_map_RouteThinWallOrder {
+    { "hole_last",      int(RouteThinWallOrder::HoleLast) },
+    { "crossing",       int(RouteThinWallOrder::Crossing) }
+};
+CONFIG_OPTION_ENUM_DEFINE_STATIC_MAPS(RouteThinWallOrder)
+
 static const t_config_enum_values s_keys_map_ScarfSeamPlacement {
     { "nowhere",        static_cast<int>(ScarfSeamPlacement::nowhere) },
     { "contours",       static_cast<int>(ScarfSeamPlacement::countours) },
@@ -3624,6 +3630,22 @@ void PrintConfigDef::init_fff_params()
     def->mode = comAdvanced;
     def->set_default_value(new ConfigOptionEnum<RouteSmallLoops>(RouteSmallLoops::After));
 
+    def = this->add("continuous_route_thin_wall_order", coEnum);
+    def->label = L("Continuous route: thin wall order");
+    def->category = L("Layers and Perimeters");
+    def->tooltip = L("Half height only, for a thin wall of three lines: the outer perimeter, one inner perimeter and "
+                     "the perimeter of the hole.\n"
+                     "Hole last: the line of the hole is printed last, and the path ends on the face of the hole.\n"
+                     "Hole part way (crossing): the line of the hole starts low part way along the wall and the path "
+                     "ends inside the wall. It needs about 27 mm of wall without a sharp corner behind the outer seam "
+                     "and a hole of about 5 mm radius or more. A wall without them is printed with the hole last.");
+    def->set_enum<RouteThinWallOrder>({
+        { "hole_last",      L("Hole last") },
+        { "crossing",       L("Hole part way (crossing)") }
+    });
+    def->mode = comAdvanced;
+    def->set_default_value(new ConfigOptionEnum<RouteThinWallOrder>(RouteThinWallOrder::HoleLast));
+
     def = this->add("continuous_route_max_seam_move", coFloat);
     def->label = L("Continuous route: seam move limit");
     def->category = L("Layers and Perimeters");
@@ -3740,6 +3762,18 @@ void PrintConfigDef::init_fff_params()
     def->min = GCode::Routes::MinRampLength;
     def->mode = comAdvanced;
     def->set_default_value(new ConfigOptionFloat(GCode::Routes::DefaultRampLength));
+
+    def = this->add("continuous_route_min_joint_flow", coPercent);
+    def->label = L("Continuous route: minimum joint flow");
+    def->category = L("Layers and Perimeters");
+    def->tooltip = L("Thin wall order 'Hole part way (crossing)' only: the least plastic of a piece of the joint, as a "
+                     "share of a full line of the hole. Smaller: a thinner piece at the joint and a longer joint. On "
+                     "wide lines, about 0.6 mm, values above 15 % fill less well. 10 to 25 %.");
+    def->sidetext = L("%");
+    def->min = GCode::Routes::LeastJointFlowPercent;
+    def->max = GCode::Routes::MostJointFlowPercent;
+    def->mode = comAdvanced;
+    def->set_default_value(new ConfigOptionPercent(GCode::Routes::DefaultJointFlowPercent));
 
     def = this->add("continuous_route_crossing_taper", coPercent);
     def->label = L("Continuous route: crossing taper");
@@ -6824,6 +6858,9 @@ std::string validate(const FullPrintConfig &cfg)
         (cfg.continuous_route_ramp_length.value < GCode::Routes::MinRampLength &&
             prints_half_heights(cfg.continuous_route.value)))
         return "Invalid value for --continuous-route-ramp-length: at least 1 mm";
+    if (!(cfg.continuous_route_min_joint_flow.value >= GCode::Routes::LeastJointFlowPercent &&
+            cfg.continuous_route_min_joint_flow.value <= GCode::Routes::MostJointFlowPercent))
+        return "Invalid value for --continuous-route-min-joint-flow: 10% to 25%";
     if (cfg.continuous_route_crossing_taper.value < 0 || cfg.continuous_route_crossing_taper.value > 100)
         return "Invalid value for --continuous-route-crossing-taper: 0% to 100%";
     if (cfg.continuous_route_steepness.value < GCode::Routes::MinSigmoidSteepness ||

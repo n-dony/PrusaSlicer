@@ -254,7 +254,8 @@ TEST_CASE("Routes choice: choice_from() reads each value", "[Routes][Choice]")
         {"continuous_route_ramp_length", "4"}, {"continuous_route_crossing_taper", "40%"},
         {"continuous_route_steepness", "8"}, {"continuous_route_max_seam_move", "12.5"},
         {"continuous_route_max_step_move", "30"}, {"continuous_route_max_overhang", "90%"},
-        {"continuous_route_join_at_infill", "1"}})};
+        {"continuous_route_join_at_infill", "1"}, {"continuous_route_thin_wall_order", "crossing"},
+        {"continuous_route_min_joint_flow", "20%"}})};
     CHECK(all.route == ContinuousRoute::OneCrossing);
     CHECK(all.join_at_infill);
     CHECK_FALSE(defaults.join_at_infill);
@@ -268,6 +269,10 @@ TEST_CASE("Routes choice: choice_from() reads each value", "[Routes][Choice]")
     CHECK(all.limits.hidden == Approx(30.));
     CHECK(all.max_overhang_percent == Approx(90.));
     CHECK(defaults.max_overhang_percent == Approx(75.));
+    CHECK(all.thin_wall_order == RouteThinWallOrder::Crossing);
+    CHECK(defaults.thin_wall_order == RouteThinWallOrder::HoleLast);
+    CHECK(all.min_joint_flow_percent == Approx(20.));
+    CHECK(defaults.min_joint_flow_percent == Approx(15.));
     // 0: no limit.
     CHECK(defaults.limits.seam == std::numeric_limits<double>::infinity());
     CHECK(defaults.limits.hidden == std::numeric_limits<double>::infinity());
@@ -278,7 +283,8 @@ TEST_CASE("Routes choice: choice_from() reads each value", "[Routes][Choice]")
              {"continuous_route_ramp_length", "4"}, {"continuous_route_crossing_taper", "40%"},
              {"continuous_route_steepness", "8"}, {"continuous_route_max_seam_move", "12.5"},
              {"continuous_route_max_step_move", "30"}, {"continuous_route_max_overhang", "90%"},
-             {"continuous_route_join_at_infill", "1"}}) {
+             {"continuous_route_join_at_infill", "1"}, {"continuous_route_thin_wall_order", "crossing"},
+             {"continuous_route_min_joint_flow", "20%"}}) {
         INFO(key);
         CHECK_FALSE(choice_with({{key, value}}) == defaults);
     }
@@ -413,6 +419,64 @@ TEST_CASE("Routes choice: a modifier over one of two islands changes that one on
             REQUIRE(routes.size() == 1);
             // The one on the right, the object being centred.
             CHECK(unscaled(routes.front()->members.back()->first_point()).x() > 0.);
+        }
+    }
+}
+
+TEST_CASE("Routes choice: a height range and a modifier choose the thin wall order", "[Routes][Choice][CrossingOrder]")
+{
+    const Items crossing{{"continuous_route_thin_wall_order", "crossing"}, {"continuous_route_min_joint_flow", "20%"}};
+    // The settings the walls of a layer take.
+    const auto choices_on = [](const PrintObject &object, const std::size_t layer_index) {
+        std::vector<WallChoice> result;
+        const Layer &layer{*object.layers()[layer_index]};
+        for (const LayerRegion *region : layer.regions())
+            for (const ExtrusionEntity *entity : region->perimeters().entities)
+                if (const auto *island{dynamic_cast<const ExtrusionEntityCollection *>(entity)})
+                    result.push_back(choice_of(layer, *region, *island));
+        return result;
+    };
+    const auto is_crossing = [](const WallChoice &choice) {
+        return choice.thin_wall_order == RouteThinWallOrder::Crossing && choice.min_joint_flow_percent == 20.;
+    };
+    const auto is_hole_last = [](const WallChoice &choice) {
+        return choice.thin_wall_order == RouteThinWallOrder::HoleLast && choice.min_joint_flow_percent == 15.;
+    };
+    for (const std::string &generator : generators) {
+        INFO(generator);
+        const auto ranged{sliced_with(base(generator, "half_height"), cylinder(), [&](ModelObject &object) {
+            add_range(object, 1., 3., crossing);
+        })};
+        const PrintObject &object{object_of(*ranged)};
+        std::size_t inside{0}, outside{0};
+        for (std::size_t i = 0; i < object.layers().size(); ++i) {
+            INFO("layer " << i);
+            const std::vector<WallChoice> choices{choices_on(object, i)};
+            REQUIRE(choices.size() == 1);
+            if (is_in(*object.layers()[i], 1., 3.)) {
+                ++inside;
+                CHECK(is_crossing(choices.front()));
+            } else {
+                ++outside;
+                CHECK(is_hole_last(choices.front()));
+            }
+        }
+        CHECK(inside > 0);
+        CHECK(outside > 0);
+
+        // A modifier over the larger part of the wall decides for it, one over the smaller part does not.
+        for (const auto &[from, wins] :
+                 {std::pair{-11., true}, std::pair{10. * std::cos(0.3 * PI), false}, std::pair{10. * std::cos(0.7 * PI), true}}) {
+            INFO("modifier from x = " << from);
+            const auto modified{sliced_with(base(generator, "half_height"), cylinder(2.), [&, from = from](ModelObject &of) {
+                add_modifier(of, from, crossing);
+            })};
+            for (std::size_t i = 1; i < object_of(*modified).layers().size(); ++i) {
+                INFO("layer " << i);
+                const std::vector<WallChoice> choices{choices_on(object_of(*modified), i)};
+                REQUIRE(choices.size() == 1);
+                CHECK((wins ? is_crossing(choices.front()) : is_hole_last(choices.front())));
+            }
         }
     }
 }

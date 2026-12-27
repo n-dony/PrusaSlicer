@@ -965,6 +965,8 @@ bool PrintObject::invalidate_state_by_config_options(
             || opt_key == "continuous_route_max_step_move"
             || opt_key == "continuous_route_max_overhang"
             || opt_key == "continuous_route_join_at_infill"
+            || opt_key == "continuous_route_thin_wall_order"
+            || opt_key == "continuous_route_min_joint_flow"
             || opt_key == "scarf_seam_placement"
             || opt_key == "scarf_seam_only_on_smooth"
             || opt_key == "scarf_seam_start_height"

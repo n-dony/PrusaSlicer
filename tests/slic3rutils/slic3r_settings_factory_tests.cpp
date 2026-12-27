@@ -29,7 +29,8 @@ TEST_CASE("Frequent settings: a height range has an entry for the continuous rou
     const SettingsFactory::Bundle bundle{SettingsFactory::frequent_settings(ptFFF, true)};
     REQUIRE(bundle.count("Continuous route") == 1);
     const std::vector<std::string> &options{bundle.at("Continuous route")};
-    CHECK(options == std::vector<std::string>{"continuous_route", "continuous_route_small_loops"});
+    CHECK(options == std::vector<std::string>{"continuous_route", "continuous_route_small_loops",
+        "continuous_route_thin_wall_order"});
 
     // Settings a height range can have, and which can be shown in the list of objects.
     const t_config_option_keys of_region{PrintRegionConfig{}.keys()};
