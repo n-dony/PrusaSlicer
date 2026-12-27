@@ -497,3 +497,36 @@ SCENARIO("Fan group: levels of one print_z share one fan value", "[Cooling]")
         }
     }
 }
+
+SCENARIO("Fork: support layers are cooled with their object layer, as upstream", "[Cooling]")
+{
+    // A support layer between two object layers is buffered and written with the next object layer. Upstream
+    // cools the two as one layer: one fan value from their summed time and the number of the object layer.
+    auto config = DynamicPrintConfig::full_print_config_with({
+        { "cooling",                   "1" },
+        { "fan_always_on",             "0" },
+        { "min_fan_speed",             "40" },
+        { "max_fan_speed",             "100" },
+        { "slowdown_below_layer_time", "1" },
+        { "fan_below_layer_time",      "60" },
+        { "min_print_speed",           "10" },
+        { "disable_fan_first_layers",  "0" },
+        { "full_fan_speed_layer",      "6" },
+    });
+    const std::string support = ";LAYER_CHANGE\nG1 F3000;_EXTRUDE_SET_SPEED\nG1 X100 E1\n;_EXTRUDE_END\nM204 P3000\n";
+    std::string object = ";LAYER_CHANGE\nG1 F3000;_EXTRUDE_SET_SPEED\n";
+    for (int i = 0; i < 10; ++ i)
+        object += (i % 2 == 0) ? "G1 X0 E1\n" : "G1 X100 E1\n";
+    object += ";_EXTRUDE_END\nM204 P3000\n";
+
+    GCodeGenerator one_gcodegen;
+    const std::string as_one_layer = make_cooling_buffer(one_gcodegen, config)->process_layer(support + object, 3, true);
+    REQUIRE(fan_values(as_one_layer).size() == 1);
+
+    GCodeGenerator gcodegen;
+    auto buffer = make_cooling_buffer(gcodegen, config);
+    std::string out = buffer->process_layer(support, 1, false);
+    out += buffer->process_layer(object, 3, true);
+
+    CHECK(out == as_one_layer);
+}

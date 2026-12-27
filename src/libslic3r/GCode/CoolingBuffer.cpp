@@ -732,6 +732,17 @@ std::string CoolingBuffer::process_layer(std::string &&gcode, size_t layer_id, b
             this->calculate_layer_slowdown(all_adj);
         }
 
+        // Fan levels per chunk only for a combine group (deferred sub-layers) or a fan group. Without one the
+        // buffered chunks, a support layer and its object layer, are cooled as one layer as upstream does:
+        // apply_layer_cooldown then takes their summed time and this layer's id.
+        const bool has_group = m_sub_layers_end > 0 ||
+            std::any_of(m_layer_fan_groups.begin(), m_layer_fan_groups.end(), [](size_t group) { return group != 0; });
+        if (! has_group) {
+            m_layer_starts.clear();
+            m_layer_ids.clear();
+            m_layer_fan_groups.clear();
+        }
+
         out = this->apply_layer_cooldown(m_gcode, layer_id, all_adj);
         m_gcode.clear();
         m_sub_layers_end = 0;
@@ -1305,8 +1316,8 @@ std::string CoolingBuffer::apply_layer_cooldown(
     // time after slowdown — never the combine group's total, so a fast sub-layer of a
     // combine group gets its own (higher) fan and the thick group top its own. A
     // single-layer flush has one entry and degenerates to the previous behavior. If
-    // m_layer_starts is empty (unexpected), fall back to one segment covering the
-    // whole buffered text with its total time and the chunk's layer id.
+    // m_layer_starts is empty (no combine or fan group, see process_layer), one segment
+    // covers the whole buffered text with its total time and the flushing layer's id.
     std::vector<float>   layer_times;
     std::vector<size_t>  fan_layer_ids;
     if (m_layer_starts.empty()) {
