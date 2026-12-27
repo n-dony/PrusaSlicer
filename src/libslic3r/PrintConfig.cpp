@@ -3590,6 +3590,8 @@ void PrintConfigDef::init_fff_params()
     def = this->add("continuous_route_max_seam_move", coFloat);
     def->label = L("Continuous route: seam move limit");
     def->category = L("Layers and Perimeters");
+    def->tooltip = L("How far the visible seam may be moved for a path. 0 = no limit. A wall which would need more has "
+                     "no path there, and a warning says so. A painted seam is never moved.");
     def->sidetext = L("mm");
     def->min = 0;
     def->mode = comAdvanced;
@@ -3598,6 +3600,9 @@ void PrintConfigDef::init_fff_params()
     def = this->add("continuous_route_max_step_move", coFloat);
     def->label = L("Continuous route: hidden step limit");
     def->category = L("Layers and Perimeters");
+    def->tooltip = L("How far a change between inner perimeters may be moved for a path, counted from its normal place. "
+                     "0 = no limit. In Half height a line which would need more is left out of the path; in the other "
+                     "modes its wall has no path there. A warning says so.");
     def->sidetext = L("mm");
     def->min = 0;
     def->mode = comAdvanced;
