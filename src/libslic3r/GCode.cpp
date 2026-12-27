@@ -4292,12 +4292,14 @@ std::string GCodeGenerator::_extrude(
         comment += description;
         comment += description_bridge;
         comment += " point";
-        const Vec3crd from{to_3d(*this->last_position, scaled(this->m_last_layer_z + m_bridge_pass_z_offset))};
+        // Kept in float like m_last_layer_z, so that without an offset Z is rounded exactly as upstream does.
+        const float travel_z = m_last_layer_z + float(m_bridge_pass_z_offset);
+        const Vec3crd from{to_3d(*this->last_position, scaled(travel_z))};
         // A route or the lower half of a line is travelled to at the height of its layer and goes down only
         // when it is there (below): a travel that ends lower may get there on a slant.
         const double height_fraction{
             emit_modifiers.route || emit_modifiers.lower_half_start ? 1. : path.front().height_fraction};
-        const Vec3crd to{to_3d(path.front().point, scaled(this->m_last_layer_z + m_bridge_pass_z_offset + (height_fraction - 1.0) * path_attr.height))};
+        const Vec3crd to{to_3d(path.front().point, scaled(travel_z + (height_fraction - 1.0) * path_attr.height))};
         const std::string travel_gcode{this->travel_to(from, to, path_attr.role, comment, [this](){
             return m_writer.multiple_extruders ? "" : m_label_objects.maybe_change_instance(m_writer);
         })};
