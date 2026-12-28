@@ -97,6 +97,19 @@ bool any_join(const PrintObject &object)
         [](const PrintRegion &region) { return region.config().continuous_route_join_at_infill.value; });
 }
 
+bool holds_seam(const WallChoice &choice)
+{
+    return prints_half_heights(choice.route) && choice.join_at_infill &&
+        choice.seam_without_infill == RouteSeamWithoutInfill::LayerBelow;
+}
+
+bool any_held_seam(const PrintObject &object)
+{
+    const auto regions{object.all_regions()};
+    return std::any_of(regions.begin(), regions.end(),
+        [](const PrintRegion &region) { return holds_seam(choice_from(region.config())); });
+}
+
 const PrintRegion &deciding_region(
     const Layer &layer, const LayerRegion &holder, const std::vector<const ExtrusionEntity *> &lines
 )

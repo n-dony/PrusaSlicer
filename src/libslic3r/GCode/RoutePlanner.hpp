@@ -289,8 +289,12 @@ public:
     // For tests only: when set, init() hands it the starts of the infill, so that a test can set them.
     inline static std::function<void(std::unordered_map<const ExtrusionEntityCollection *, ExtrusionOrder::InfillStart> &)>
         change_infill_starts_for_test{};
-    // For tests only: when set, init() hands it the held seams of each layer which joins, so that a test can set them.
+    // For tests only: when set, init() hands it the held seams of each layer which joins, so that a test can set them;
+    // where they are taken from the layer below, those are the estimates.
     inline static std::function<void(const PrintObject &, std::size_t layer, HeldSeams &)> change_held_for_test{};
+    // 'Same as the layer below': how many times the layers whose held seams were estimated wrongly are planned again
+    // together, before the rest is finished one layer after another. A test sets 0.
+    inline static int held_rounds{3};
     // How init() has lines in no path printed (STEP-47). Changed by tests and measurements only.
     inline static UnjoinedLines unjoined_lines{UnjoinedLinesPrinted};
 

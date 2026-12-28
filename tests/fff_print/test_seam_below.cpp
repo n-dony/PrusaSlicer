@@ -14,6 +14,8 @@
 #include <utility>
 #include <vector>
 
+#include <oneapi/tbb/global_control.h>
+
 #include "libslic3r/ExtrusionEntity.hpp"
 #include "libslic3r/GCode/HoleWalls.hpp"
 #include "libslic3r/GCode/RouteDefaults.hpp"
@@ -622,4 +624,477 @@ TEST_CASE("Seam below: a thin wall in the crossing order stays in it at a held p
         CHECK((*paths.front()->seam - at_angle(*paths.front()->members.back(), 0.7 * double(layer))).norm() < 0.05);
     }
     check_same_plastic(*free, without.planner, *held, with.planner);
+}
+
+// ---- From layer to layer ----
+
+namespace {
+
+struct SeamAt
+{
+    bool hole;
+    Vec2d at; // local to the object
+};
+
+// Where the paths of one layer of an object have their seams.
+std::vector<SeamAt> seams_on(
+    const Sliced &sliced, const Planner &planner, const std::size_t layer, const std::size_t object = 0)
+{
+    std::vector<SeamAt> result;
+    for (const LayerRegion *region : sliced.print.objects()[object]->layers()[layer]->regions())
+        for (const ExtrusionEntity *entity : region->perimeters().entities)
+            if (const auto *island{dynamic_cast<const ExtrusionEntityCollection *>(entity)})
+                for (const ExtrusionEntity *line : island->entities)
+                    if (const Route *route{planner.find(line)};
+                        route != nullptr && route->members.back() == line && route->seam)
+                        result.push_back({route->members.back()->is_clockwise(), *route->seam});
+    return result;
+}
+
+// How far `seam` is from the nearest one of its kind among `below`, mm.
+double from_below(const SeamAt &seam, const std::vector<SeamAt> &below)
+{
+    double result{1000.};
+    for (const SeamAt &other : below)
+        if (other.hole == seam.hole)
+            result = std::min(result, (other.at - seam.at).norm());
+    return result;
+}
+
+// The farthest seam of a layer from the layer below.
+double step_of(const Sliced &sliced, const Planner &planner, const std::size_t layer, const std::size_t object = 0)
+{
+    const std::vector<SeamAt> seams{seams_on(sliced, planner, layer, object)};
+    REQUIRE(!seams.empty());
+    const std::vector<SeamAt> below{seams_on(sliced, planner, layer - 1, object)};
+    double result{0.};
+    for (const SeamAt &seam : seams)
+        result = std::max(result, from_below(seam, below));
+    return result;
+}
+
+void check_same_seams(const std::vector<SeamAt> &was, const std::vector<SeamAt> &is, const double within = 0.01)
+{
+    REQUIRE(was.size() == is.size());
+    for (const SeamAt &seam : is)
+        CHECK(from_below(seam, was) <= within);
+}
+
+const Items rotating{{"seam_position", "rotating"}, {"seam_rotation_count", "8"}};
+const Items no_infill{{"fill_density", "0%"}, {"top_solid_layers", "0"}, {"bottom_solid_layers", "0"}};
+
+// The join on, a rotating seam and the given choice for the seam on layers without infill.
+Items layered(const std::string &generator, const Items &more = {}, const std::string &choice = "layer_below",
+    const std::string &route = "half_height")
+{
+    Items items{rotating};
+    items.emplace_back("continuous_route_seam_without_infill", choice);
+    items.insert(items.end(), more.begin(), more.end());
+    return joined(route, generator, true, items);
+}
+
+Items plus(Items items, const Items &more)
+{
+    items.insert(items.end(), more.begin(), more.end());
+    return items;
+}
+
+// Slabs one on another, each from the z of the one before to its own, as one mesh.
+TriangleMesh slabs(const std::vector<std::pair<Vec3d, Vec3d>> &corners)
+{
+    TriangleMesh result;
+    for (const auto &[low, high] : corners) {
+        const Vec3d size{high - low};
+        TriangleMesh slab{make_cube(size.x(), size.y(), size.z())};
+        slab.translate(low.cast<float>());
+        result.merge(slab);
+    }
+    return result;
+}
+
+} // namespace
+
+TEST_CASE("Seam below: above the infill the seam goes straight up", "[Routes][SeamBelow][Layers]")
+{
+    for (const std::string &generator : generators)
+        for (const std::string &choice : {std::string{"layer_below"}, std::string{"seam_settings"}}) {
+            INFO(generator << ", " << choice);
+            const auto sliced{slice_mesh(config_with(layered(generator,
+                {{"fill_density", "0%"}, {"top_solid_layers", "0"}, {"bottom_solid_layers", "3"}}, choice)),
+                make_cube(12., 12., 3.))};
+            const Planned planned{sliced->print};
+            double worst{0.};
+            for (std::size_t layer = 3; layer < layers_of(*sliced); ++layer) {
+                INFO("layer " << layer);
+                REQUIRE(!prints_infill(*sliced, layer));
+                worst = std::max(worst, step_of(*sliced, planned.planner, layer));
+            }
+            if (choice == "layer_below") {
+                CHECK(worst < 0.5);
+                CHECK(only_report(planned.planner, sliced->print.objects().front()).held.layers ==
+                    layers_of(*sliced) - 3);
+            } else {
+                CHECK(worst > 2.);
+            }
+        }
+}
+
+TEST_CASE("Seam below: between combined infill every layer has the seam of the layer below",
+    "[Routes][SeamBelow][Layers]")
+{
+    for (const std::string &generator : generators) {
+        INFO(generator);
+        const auto sliced{slice_mesh(config_with(layered(generator,
+            {{"infill_every_layers", "2"}, {"top_solid_layers", "0"}, {"bottom_solid_layers", "1"}})),
+            make_cube(12., 12., 3.))};
+        const Planned planned{sliced->print};
+        std::size_t bare_layers{0};
+        for (std::size_t layer = 2; layer < layers_of(*sliced); ++layer) {
+            if (prints_infill(*sliced, layer))
+                continue;
+            INFO("layer " << layer);
+            ++bare_layers;
+            CHECK(step_of(*sliced, planned.planner, layer) < 0.5);
+        }
+        CHECK(bare_layers > 4);
+    }
+}
+
+TEST_CASE("Seam below: objects, copies, a skirt, support and a wipe tower change no seam",
+    "[Routes][SeamBelow][Layers]")
+{
+    // A square with a ledge which needs support.
+    const TriangleMesh mesh{slabs({{{0., 0., 0.}, {12., 12., 3.}}, {{12., 4., 2.}, {16., 8., 2.6}}})};
+    const Items base{layered("arachne", {{"fill_density", "0%"}, {"top_solid_layers", "0"},
+        {"bottom_solid_layers", "1"}, {"skirts", "0"}})};
+    const auto one{slice_mesh(config_with(base), mesh)};
+    const Planned of_one{one->print};
+    const std::size_t layers{layers_of(*one)};
+    const auto check = [&](const Sliced &sliced, const std::size_t object) {
+        const Planned planned{sliced.print};
+        REQUIRE(sliced.print.objects()[object]->layers().size() == layers);
+        for (std::size_t layer = 1; layer < layers; ++layer) {
+            INFO("layer " << layer);
+            check_same_seams(seams_on(*one, of_one.planner, layer), seams_on(sliced, planned.planner, layer, object));
+        }
+    };
+    const auto two = [](const Items &items, const TriangleMesh &of, const bool second_extruder) {
+        auto sliced{std::make_unique<Sliced>()};
+        sliced->config = config_with(items);
+        Test::init_print({of, of}, sliced->print, sliced->model, sliced->config);
+        if (second_extruder) {
+            sliced->model.objects.back()->config.set("extruder", 2);
+            sliced->print.apply(sliced->model, sliced->config);
+        }
+        sliced->gcode = Test::gcode(sliced->print);
+        return sliced;
+    };
+    {
+        INFO("skirt");
+        check(*slice_mesh(config_with(plus(base, {{"skirts", "2"}, {"skirt_height", "4"}})), mesh), 0);
+    }
+    {
+        INFO("support");
+        const auto sliced{slice_mesh(config_with(plus(base, {{"support_material", "1"}})), mesh)};
+        REQUIRE(sliced->gcode.find(";TYPE:Support material") != std::string::npos);
+        check(*sliced, 0);
+    }
+    {
+        INFO("wipe tower");
+        const auto sliced{two(plus(base, {{"nozzle_diameter", "0.4,0.4"}, {"extruder_offset", "0x0,0x0"},
+                                     {"filament_diameter", "1.75,1.75"}, {"temperature", "200,200"},
+                                     {"first_layer_temperature", "200,200"}, {"wipe_tower", "1"},
+                                     {"use_relative_e_distances", "1"}, {"layer_gcode", "G92 E0"}}),
+            mesh, true)};
+        REQUIRE(sliced->gcode.find(";TYPE:Wipe tower") != std::string::npos);
+        check(*sliced, 0);
+        check(*sliced, 1);
+    }
+    {
+        INFO("two objects");
+        const auto sliced{two(base, mesh, false)};
+        check(*sliced, 0);
+        check(*sliced, 1);
+    }
+    {
+        INFO("three copies");
+        check(*slice_mesh(config_with(base), mesh, 3), 0);
+    }
+}
+
+TEST_CASE("Seam below: on a tilted tube the seam goes up the slope", "[Routes][SeamBelow][Layers]")
+{
+    for (const std::string &generator : generators)
+        for (const double degrees : {15., 30.}) {
+            INFO(generator << ", " << degrees << " degrees");
+            TriangleMesh mesh{tube(12., 8., 3.)};
+            Transform3d shear{Transform3d::Identity()};
+            shear(0, 2) = std::tan(degrees * PI / 180.);
+            mesh.transform(shear);
+            const auto sliced{slice_mesh(config_with(layered(generator, no_infill)), mesh)};
+            const Planned planned{sliced->print};
+            for (std::size_t layer = 2; layer < layers_of(*sliced); ++layer) {
+                INFO("layer " << layer);
+                CHECK(seams_on(*sliced, planned.planner, layer).size() == 2);
+                CHECK(step_of(*sliced, planned.planner, layer) <
+                    0.2 * std::tan(degrees * PI / 180.) + 0.3);
+            }
+        }
+}
+
+TEST_CASE("Seam below: contours and holes hold their own", "[Routes][SeamBelow][Layers]")
+{
+    for (const std::string &generator : generators)
+        for (const std::string &route : half_heights) {
+            INFO(generator << ", " << route);
+            const auto sliced{slice_mesh(
+                config_with(layered(generator, no_infill, "layer_below", route)), framed())};
+            const Planned planned{sliced->print};
+            for (std::size_t layer = 2; layer < layers_of(*sliced); ++layer) {
+                INFO("layer " << layer);
+                const std::vector<SeamAt> seams{seams_on(*sliced, planned.planner, layer)};
+                CHECK(std::any_of(seams.begin(), seams.end(), [](const SeamAt &seam) { return seam.hole; }));
+                CHECK(std::any_of(seams.begin(), seams.end(), [](const SeamAt &seam) { return !seam.hole; }));
+                CHECK(step_of(*sliced, planned.planner, layer) < 0.5);
+            }
+        }
+}
+
+TEST_CASE("Seam below: parts which merge, which split and which begin higher up", "[Routes][SeamBelow][Layers]")
+{
+    const std::size_t first_above{10}; // the layer above z 2
+    {
+        INFO("merge");
+        // A gap so narrow that what is laid over it is no overhang.
+        const TriangleMesh mesh{slabs({{{0., 0., 0.}, {6., 8., 2.}}, {{6.15, 0., 0.}, {13., 8., 2.}},
+            {{0., 0., 2.}, {13., 8., 4.}}})};
+        const auto sliced{slice_mesh(config_with(layered("arachne", no_infill)), mesh)};
+        const Planned planned{sliced->print};
+        for (std::size_t layer = 2; layer < layers_of(*sliced); ++layer) {
+            INFO("layer " << layer);
+            const std::vector<SeamAt> seams{seams_on(*sliced, planned.planner, layer)};
+            REQUIRE(seams.size() == (layer < first_above ? 2 : 1));
+            CHECK(step_of(*sliced, planned.planner, layer) < (layer == first_above ? 1.5 : 0.5));
+        }
+    }
+    {
+        INFO("split");
+        const TriangleMesh mesh{slabs({{{0., 0., 0.}, {13., 8., 2.}}, {{0., 0., 2.}, {6., 8., 4.}},
+            {{7., 0., 2.}, {13., 8., 4.}}})};
+        const auto sliced{slice_mesh(config_with(layered("arachne", no_infill)), mesh)};
+        const Planned planned{sliced->print};
+        for (std::size_t layer = 2; layer < layers_of(*sliced); ++layer) {
+            INFO("layer " << layer);
+            const std::vector<SeamAt> seams{seams_on(*sliced, planned.planner, layer)};
+            REQUIRE(seams.size() == (layer < first_above ? 1 : 2));
+            if (layer != first_above) {
+                CHECK(step_of(*sliced, planned.planner, layer) < 0.5);
+                continue;
+            }
+            const std::vector<SeamAt> below{seams_on(*sliced, planned.planner, layer - 1)};
+            CHECK(std::min(from_below(seams[0], below), from_below(seams[1], below)) < 1.5);
+        }
+    }
+    {
+        INFO("a hole which opens at z 2");
+        TriangleMesh mesh{make_cylinder(15., 2.)};
+        TriangleMesh above{tube(15., 9., 2.)};
+        above.translate(0.f, 0.f, 2.f);
+        mesh.merge(above);
+        const auto sliced{slice_mesh(config_with(layered("arachne", no_infill)), mesh)};
+        const auto set{slice_mesh(config_with(layered("arachne", no_infill, "seam_settings")), mesh)};
+        const Planned planned{sliced->print}, of_set{set->print};
+        for (std::size_t layer = 2; layer < layers_of(*sliced); ++layer) {
+            INFO("layer " << layer);
+            const std::vector<SeamAt> seams{seams_on(*sliced, planned.planner, layer)};
+            REQUIRE(seams.size() == (layer < first_above ? 1 : 2));
+            if (layer != first_above) {
+                CHECK(step_of(*sliced, planned.planner, layer) < 0.5);
+                continue;
+            }
+            // The new wall starts where the seam settings put it, the other one holds.
+            const std::vector<SeamAt> as_set{seams_on(*set, of_set.planner, layer)},
+                below{seams_on(*sliced, planned.planner, layer - 1)};
+            for (const SeamAt &seam : seams)
+                CHECK((seam.hole ? from_below(seam, as_set) < 0.05 : from_below(seam, below) < 0.5));
+        }
+    }
+}
+
+TEST_CASE("Seam below: a height range holds from the layer below it", "[Routes][SeamBelow][Layers]")
+{
+    const auto ranged = [](const std::string &object, const std::string &range) {
+        return processed(layered("arachne", no_infill, object), make_cube(12., 12., 4.), [&range](ModelObject &of) {
+            ModelConfig &config{of.layer_config_ranges[{1., 3.}]};
+            config.set_deserialize_strict("layer_height", "0.2");
+            config.set_deserialize_strict("continuous_route_seam_without_infill", range);
+        });
+    };
+    const auto set{slice_mesh(config_with(layered("arachne", no_infill, "seam_settings")), make_cube(12., 12., 4.))};
+    const Planned of_set{set->print};
+    const std::size_t first{5}, after{15};
+    {
+        INFO("the range holds");
+        const auto sliced{ranged("seam_settings", "layer_below")};
+        sliced->gcode = Test::gcode(sliced->print);
+        const Planned planned{sliced->print};
+        for (std::size_t layer = 1; layer < layers_of(*sliced); ++layer) {
+            INFO("layer " << layer);
+            if (layer >= first && layer < after)
+                CHECK(step_of(*sliced, planned.planner, layer) < 0.5);
+            else
+                check_same_seams(seams_on(*set, of_set.planner, layer), seams_on(*sliced, planned.planner, layer));
+        }
+    }
+    {
+        INFO("the range follows the settings");
+        const auto sliced{ranged("layer_below", "seam_settings")};
+        sliced->gcode = Test::gcode(sliced->print);
+        const Planned planned{sliced->print};
+        for (std::size_t layer = 2; layer < layers_of(*sliced); ++layer) {
+            INFO("layer " << layer);
+            if (layer >= first && layer < after)
+                check_same_seams(seams_on(*set, of_set.planner, layer), seams_on(*sliced, planned.planner, layer));
+            else
+                CHECK(step_of(*sliced, planned.planner, layer) < 0.5);
+        }
+    }
+}
+
+TEST_CASE("Seam below: without infill on the first layer its seam is held", "[Routes][SeamBelow][Layers]")
+{
+    for (const std::string &generator : generators) {
+        INFO(generator);
+        const auto sliced{slice_mesh(config_with(layered(generator, no_infill)), make_cube(12., 12., 1.))};
+        const Planned planned{sliced->print};
+        const Vec2d shift{unscaled(sliced->print.objects().front()->instances().front().shift)};
+        const std::vector<Vec2d> first{external_joints(sliced->gcode).at(0)};
+        const std::vector<SeamAt> seams{seams_on(*sliced, planned.planner, 1)};
+        REQUIRE(seams.size() == 1);
+        double nearest{1000.};
+        for (const Vec2d &joint : first)
+            nearest = std::min(nearest, (joint - shift - seams.front().at).norm());
+        CHECK(nearest < 0.5);
+    }
+}
+
+TEST_CASE("Seam below: paint and the seam move limit hold", "[Routes][SeamBelow][Layers]")
+{
+    // Three slabs, so that the middle one can be painted by itself.
+    const TriangleMesh mesh{slabs({{{0., 0., 0.}, {12., 12., 1.}}, {{0., 0., 1.}, {12., 12., 2.}},
+        {{0., 0., 2.}, {12., 12., 3.}}})};
+    const std::size_t first{5}, after{10};
+    const Items items{layered("arachne", no_infill)};
+    {
+        INFO("painted on the left from z 1 to 2");
+        // At the rear: the painted place is the same on every painted layer.
+        const auto sliced{painted_in(plus(items, {{"seam_position", "rear"}}), mesh, TriangleStateType::ENFORCER,
+            [](const Vec3d &middle) { return middle.x() < 0.1 && middle.z() > 1. && middle.z() < 2.; })};
+        const Planned planned{sliced->print};
+        for (std::size_t layer = 2; layer < layers_of(*sliced); ++layer) {
+            INFO("layer " << layer);
+            const std::vector<SeamAt> seams{seams_on(*sliced, planned.planner, layer)};
+            REQUIRE(seams.size() == 1);
+            if (layer >= first && layer < after)
+                CHECK(seams.front().at.x() < -5.5);
+            if (layer != first)
+                CHECK(step_of(*sliced, planned.planner, layer) < 0.5);
+        }
+        const Report &report{only_report(planned.planner, sliced->print.objects().front())};
+        REQUIRE(report.hold_failed.count(HoldFailure::Painted) == 1);
+        CHECK(report.hold_failed.at(HoldFailure::Painted).layers == 1);
+    }
+    {
+        INFO("painted as no place for a seam all round from z 1 to 2");
+        const auto set{painted_in(layered("arachne", no_infill, "seam_settings"), mesh, TriangleStateType::BLOCKER,
+            [](const Vec3d &middle) { return middle.z() > 1. && middle.z() < 2.; })};
+        const auto sliced{painted_in(items, mesh, TriangleStateType::BLOCKER,
+            [](const Vec3d &middle) { return middle.z() > 1. && middle.z() < 2.; })};
+        const Planned planned{sliced->print}, of_set{set->print};
+        for (std::size_t layer = first; layer < after; ++layer) {
+            INFO("layer " << layer);
+            check_same_seams(seams_on(*set, of_set.planner, layer), seams_on(*sliced, planned.planner, layer));
+        }
+        for (std::size_t layer = after + 1; layer < layers_of(*sliced); ++layer) {
+            INFO("layer " << layer);
+            CHECK(step_of(*sliced, planned.planner, layer) < 0.5);
+        }
+        const Report &report{only_report(planned.planner, sliced->print.objects().front())};
+        REQUIRE(report.hold_failed.count(HoldFailure::Blocked) == 1);
+        CHECK(report.hold_failed.at(HoldFailure::Blocked).layers == after - first);
+    }
+    {
+        INFO("seam move limit");
+        const Items limited{plus(items, {{"continuous_route_max_seam_move", "10"}})};
+        const auto sliced{slice_mesh(config_with(limited), mesh)};
+        const auto set{slice_mesh(
+            config_with(plus(layered("arachne", no_infill, "seam_settings"), {{"continuous_route_max_seam_move", "10"}})),
+            mesh)};
+        const Planned planned{sliced->print}, of_set{set->print};
+        for (std::size_t layer = 1; layer < layers_of(*sliced); ++layer) {
+            INFO("layer " << layer);
+            const std::vector<SeamAt> seams{seams_on(*sliced, planned.planner, layer)},
+                as_set{seams_on(*set, of_set.planner, layer)};
+            REQUIRE(seams.size() == 1);
+            REQUIRE(as_set.size() == 1);
+            CHECK((seams.front().at - as_set.front().at).norm() < 10.05);
+        }
+        const Report &report{only_report(planned.planner, sliced->print.objects().front())};
+        REQUIRE(report.hold_failed.count(HoldFailure::Limit) == 1);
+        CHECK(report.hold_failed.at(HoldFailure::Limit).mm > 10.);
+        CHECK(report.held.mm < 10.05);
+    }
+}
+
+TEST_CASE("Seam below: wrong estimates are put right, together or one after another", "[Routes][SeamBelow][Layers]")
+{
+    // A thick tube, and a thin wall beside it, which slant.
+    TriangleMesh mesh{tube(12., 8., 3.)};
+    mesh.merge(tube(16., 14.71, 3.));
+    Transform3d shear{Transform3d::Identity()};
+    shear(0, 2) = 0.3;
+    mesh.transform(shear);
+    for (const std::string &generator : generators) {
+        INFO(generator);
+        const DynamicPrintConfig config{config_with(layered(generator, no_infill))};
+        const auto right{slice_mesh(config, mesh)};
+        const Planned of_right{right->print};
+        for (const int rounds : {Planner::held_rounds, 0}) {
+            INFO(rounds << " rounds together");
+            const int kept{Planner::held_rounds};
+            Planner::held_rounds = rounds;
+            // Every estimate is somewhere else on its line.
+            Planner::change_held_for_test = [](const PrintObject &, const std::size_t layer, HeldSeams &held) {
+                for (auto &[loop, seam] : held) {
+                    const Vec2d wrong{at_angle(*loop, 1.7 * double(layer))};
+                    seam = {wrong, {wrong}};
+                }
+            };
+            const auto sliced{slice_mesh(config, mesh)};
+            const Planned planned{sliced->print};
+            Planner::change_held_for_test = {};
+            Planner::held_rounds = kept;
+            std::size_t paths{0};
+            for (std::size_t layer = 1; layer < layers_of(*sliced); ++layer) {
+                INFO("layer " << layer);
+                const std::vector<SeamAt> seams{seams_on(*sliced, planned.planner, layer)};
+                paths += seams.size();
+                check_same_seams(seams_on(*right, of_right.planner, layer), seams, 0.05);
+            }
+            CHECK(paths >= 2 * (layers_of(*sliced) - 1));
+        }
+    }
+}
+
+TEST_CASE("Seam below: one thread and many give the same G-code", "[Routes][SeamBelow][Layers]")
+{
+    TriangleMesh mesh{tube(12., 8., 3.)};
+    Transform3d shear{Transform3d::Identity()};
+    shear(0, 2) = 0.3;
+    mesh.transform(shear);
+    const DynamicPrintConfig config{config_with(layered("arachne", {{"infill_every_layers", "3"}}))};
+    const auto many{slice_mesh(config, mesh)};
+    const tbb::global_control one{tbb::global_control::max_allowed_parallelism, 1};
+    const auto single{slice_mesh(config, mesh)};
+    CHECK(body_of(single->gcode) == body_of(many->gcode));
 }

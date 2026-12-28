@@ -555,8 +555,8 @@ inline std::vector<const Route *> paths_of_layer(const Sliced &sliced, const Pla
 }
 
 // Sliced with `state` painted on the side facets whose middle, in the object, `on` takes.
-inline std::unique_ptr<Sliced> painted_where(const Items &items, TriangleMesh mesh, const TriangleStateType state,
-    const std::function<bool(const Vec2d &)> &on, const unsigned copies = 1)
+inline std::unique_ptr<Sliced> painted_in(const Items &items, TriangleMesh mesh, const TriangleStateType state,
+    const std::function<bool(const Vec3d &)> &on, const unsigned copies = 1)
 {
     auto sliced{std::make_unique<Sliced>()};
     sliced->config = config_with(items);
@@ -573,7 +573,7 @@ inline std::unique_ptr<Sliced> painted_where(const Items &items, TriangleMesh me
         const Vec3f &b{its.vertices[its.indices[i][1]]};
         const Vec3f &c{its.vertices[its.indices[i][2]]};
         // The volume has centred its mesh.
-        const Vec2d middle{(volume->get_matrix() * ((a + b + c) / 3.f).cast<double>()).head<2>()};
+        const Vec3d middle{volume->get_matrix() * ((a + b + c) / 3.f).cast<double>()};
         if (std::abs((b - a).cross(c - a).normalized().z()) > .5f || !on(middle))
             continue;
         selector.set_facet(int(i), state);
@@ -584,6 +584,13 @@ inline std::unique_ptr<Sliced> painted_where(const Items &items, TriangleMesh me
     Test::init_print(std::vector<TriangleMesh>{}, sliced->print, sliced->model, sliced->config);
     sliced->gcode = Test::gcode(sliced->print);
     return sliced;
+}
+
+inline std::unique_ptr<Sliced> painted_where(const Items &items, TriangleMesh mesh, const TriangleStateType state,
+    const std::function<bool(const Vec2d &)> &on, const unsigned copies = 1)
+{
+    return painted_in(
+        items, std::move(mesh), state, [&on](const Vec3d &middle) { return on(middle.head<2>()); }, copies);
 }
 
 // Sliced with an enforcer on the side facets whose middle lies within `around` of `seam`, in x and in y.

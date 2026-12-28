@@ -1,6 +1,7 @@
 #include "RoutePlanner.hpp"
 
 #include <algorithm>
+#include <deque>
 #include <iterator>
 #include <limits>
 #include <map>
@@ -34,6 +35,7 @@
 #include "libslic3r/GCode/RouteSteps.hpp"
 #include "libslic3r/GCode/RouteTopology.hpp"
 #include "libslic3r/GCode/RouteWalls.hpp"
+#include "libslic3r/GCode/SeamBelow.hpp"
 #include "libslic3r/GCode/TemperatureSettings.hpp"
 #include "libslic3r/GCode/SeamOffset.hpp"
 #include "libslic3r/GCode/SeamPlacer.hpp"
@@ -99,6 +101,15 @@ struct NoJoin
     std::optional<ArrivalUnknown> unknown{};
 };
 
+// An outer line whose seam is not held, and why; of the seam move limit with the way which one would need, mm.
+struct HoldFailed
+{
+    const ExtrusionLoop *line;
+    ContinuousRoute route;
+    HoldFailure cause;
+    double mm;
+};
+
 struct LayerJoins
 {
     std::vector<WallJoin> walls;
@@ -106,8 +117,9 @@ struct LayerJoins
     // Where the nozzle comes from to this layer, and, while that is not known, why.
     std::optional<Vec2d> position{};
     ArrivalUnknown unknown{ArrivalUnknown::Before};
-    // The seams which are held on this layer, without infill in their islands.
+    // The seams which are held on this layer, without infill in their islands, and those which are not.
     HeldSeams held{};
+    std::vector<HoldFailed> failed{};
 };
 
 // A hole set which may wait on a layer, and the walls of islands which have such sets.
@@ -1802,17 +1814,17 @@ Outcome plan_wall(
         return result;
     };
 
+    // With the seam where the setting puts it; searched once, where it is asked for.
+    std::optional<Attempt> setting;
+    const auto as_set = [&]() -> const Attempt & {
+        if (!setting)
+            setting = attempt(seam.point, 0.);
+        return *setting;
+    };
     // Whether this attempt takes the wall out of the crossing order, which it has where its seam is not moved. Neither
     // the join nor a held seam does that.
-    std::optional<bool> crosses;
     const auto leaves_crossing = [&](const Attempt &of) {
-        if (!of.hole_last)
-            return false;
-        if (!crosses) {
-            const Attempt plain{attempt(seam.point, 0.)};
-            crosses = plain.path.built && !plain.hole_last;
-        }
-        return *crosses;
+        return of.hole_last && as_set().path.built && !as_set().hole_last;
     };
     // The join at the infill start: the first of its places at which the path is built as meant.
     std::optional<Attempt> found;
@@ -1917,12 +1929,10 @@ Outcome plan_wall(
                 break;
         }
         // No line is left out for the join.
-        if (found && found->lines.size() < wall.loops.size()) {
-            Attempt plain{attempt(seam.point, 0.)};
-            if (plain.path.built && plain.lines.size() > found->lines.size()) {
-                found = std::move(plain);
-                joined = nullptr;
-            }
+        if (found && found->lines.size() < wall.loops.size() && as_set().path.built &&
+            as_set().lines.size() > found->lines.size()) {
+            found = as_set();
+            joined = nullptr;
         }
     }
     // A held seam: the first of its places at which the path is as good as where the setting puts it, with no line
@@ -1932,24 +1942,24 @@ Outcome plan_wall(
     if (holds_here) {
         const LoopLine external{loop_line(*wall.loops.back(), seam.clockwise)};
         const double set{nearest_on(external, seam.point).second};
-        std::optional<Attempt> plain;
         for (const Vec2d &place : held->tries) {
             Attempt of{attempt(place, std::remainder(nearest_on(external, place).second - set, external.arc.back()))};
-            if (!of.path.built || blocked(of) || leaves_crossing(of))
-                continue;
-            if (of.lines.size() < wall.loops.size()) {
-                if (!plain)
-                    plain = attempt(seam.point, 0.);
-                if (plain->path.built && plain->lines.size() > of.lines.size())
-                    continue;
+            if (of.path.built && !blocked(of) && !leaves_crossing(of) &&
+                (of.lines.size() == wall.loops.size() || !as_set().path.built ||
+                    as_set().lines.size() <= of.lines.size())) {
+                found = std::move(of);
+                is_held = true;
+                break;
             }
-            found = std::move(of);
-            is_held = true;
-            break;
+            // A wall which has no path where the setting puts its seam is not searched further.
+            if (!as_set().path.built)
+                break;
         }
     }
-    if (!found)
-        found = attempt(seam.point, 0.);
+    if (!found) {
+        as_set();
+        found = std::move(setting);
+    }
     // A wall which has no path either way is told as such and no more.
     if (join != nullptr && !join->visit && !join->tries.empty() && !joined && !found->no_offset && found->path.built)
         (refused_blocked ? findings.join_blocked : findings.join_unfit) = true;
@@ -2260,7 +2270,8 @@ std::optional<Vec2d> join_island(
     const PrintedIsland &of,
     const std::optional<Vec2d> &position,
     const ArrivalUnknown unknown,
-    LayerJoins &joins
+    LayerJoins &joins,
+    const HeldSeams &held // the seams which are held on the layer
 )
 {
     if (of.lines == nullptr)
@@ -2272,9 +2283,27 @@ std::optional<Vec2d> join_island(
 
     std::vector<PrintedPath> paths{of.paths};
     bool first_is_path{of.first_is_path}, ends_with_path{of.ends_with_path};
+    // A held wall has its seam where it is held: what the choice knows of it is moved there, in copies.
+    std::vector<const WallRecord *> records{of.walls};
+    std::deque<WallRecord> moved_records;
+    for (const WallRecord *&record : records) {
+        const auto at{held.find(record->external)};
+        if (at == held.end())
+            continue;
+        WallRecord &copy{moved_records.emplace_back(*record)};
+        copy.seam = copy.wall.seam = arc_near(record->wall.external, at->second.tries.front());
+        const double by{copy.seam - record->seam};
+        for (PrintedPath &path : paths)
+            if (path.record == record) {
+                path.first = tip_of(copy, arc_near(record->wall.external, path.first) + by);
+                path.last = tip_of(copy, arc_near(record->wall.external, path.last) + by);
+                path.record = &copy;
+            }
+        record = &copy;
+    }
     // A single wall without a path may get one with its seam moved.
-    if (paths.empty() && of.walls.size() == 1 && of.walls.front()->all_lines) {
-        const WallRecord &record{*of.walls.front()};
+    if (paths.empty() && records.size() == 1 && records.front()->all_lines) {
+        const WallRecord &record{*records.front()};
         paths.push_back({&record, record.external, tip_of(record, record.wall.seam - record.wall.ahead),
             tip_of(record, record.wall.seam + record.wall.behind), true, true});
         first_is_path = ends_with_path = true;
@@ -2427,9 +2456,9 @@ std::optional<Vec2d> join_island(
     Points points;
     for (const ExtrusionOrder::InfillStart &start : starts)
         points.push_back(start.at);
-    const JoinChoice choice{walls.empty() ? JoinChoice{} : choose_join(walls, points, of.walls.front()->limit)};
+    const JoinChoice choice{walls.empty() ? JoinChoice{} : choose_join(walls, points, records.front()->limit)};
 
-    const ContinuousRoute route{of.walls.empty() ? ContinuousRoute::Off : of.walls.front()->route};
+    const ContinuousRoute route{records.empty() ? ContinuousRoute::Off : records.front()->route};
     const auto left_at = [&](const std::optional<Vec2d> &tip) -> std::optional<Vec2d> {
         if (!tip)
             return std::nullopt;
@@ -2499,7 +2528,8 @@ LayerJoins choose_on_layer(
     const std::size_t i,
     const LayerResult &plan,
     std::optional<Vec2d> &position,
-    ArrivalUnknown &unknown
+    ArrivalUnknown &unknown,
+    const HeldSeams &held = {}
 )
 {
     LayerJoins result;
@@ -2536,7 +2566,7 @@ LayerJoins choose_on_layer(
                 position.reset();
                 unknown = hidden.value_or(ArrivalUnknown::Areas);
             }
-            position = join_island(print, layer, printed, position, unknown, result);
+            position = join_island(print, layer, printed, position, unknown, result, held);
             unknown = several || printed.shared ? ArrivalUnknown::Areas :
                 ironed                          ? ArrivalUnknown::Ironing :
                                                   ArrivalUnknown::Before;
@@ -2561,6 +2591,285 @@ std::vector<LayerJoins> choose_joins(
     for (std::size_t i = 1; i < plans.size(); ++i) {
         throw_if_canceled();
         result[i] = choose_on_layer(print, object, i, plans[i], position, unknown);
+    }
+    return result;
+}
+
+// The islands of a layer with their walls, in the order of the layer.
+template<typename Function> void for_each_walls(const Layer &layer, const Function &of)
+{
+    for (const LayerSlice &slice : layer.lslices_ex)
+        for (const LayerIsland &island : slice.islands) {
+            const LayerRegion *holder{layer.regions()[island.perimeters.region()]};
+            for (const std::uint32_t index : island.perimeters)
+                if (const auto *lines{dynamic_cast<const ExtrusionEntityCollection *>(holder->perimeters().entities[index])};
+                    lines != nullptr && !lines->empty())
+                    of(island, *holder, *lines);
+        }
+}
+
+// ---- The seam of the layer below ----
+
+// What is known of one outer closed line of a layer, for holding its seam.
+struct OuterAt
+{
+    const ExtrusionEntityCollection *lines; // of its island's walls
+    const LayerRegion *holder;
+    WallChoice choice;
+    bool infill; // its island has infill
+    bool holds;  // its seam is held: no infill, 'Same as the layer below', and nothing refuses the island
+};
+
+// All outer closed lines of a layer.
+struct LayerOuter
+{
+    std::vector<OuterLine> lines;
+    std::vector<OuterAt> of; // the same ones
+};
+
+LayerOuter outer_lines(const Layer &layer, const LoweredChecks &checks)
+{
+    LayerOuter result;
+    for_each_walls(layer,
+        [&](const LayerIsland &island, const LayerRegion &holder, const ExtrusionEntityCollection &lines) {
+            const WallChoice choice{choice_of(layer, holder, lines)};
+            const bool infill{!ExtrusionOrder::infill_starts(layer, island, Point{0, 0}).empty()};
+            const bool holds{!infill && holds_seam(choice) &&
+                setting_refusals(choice, holder.region(), layer.object_config()).empty() &&
+                !island_refusal(layer, holder.region(), fills_of(layer, lines), checks)};
+            for (const ExtrusionEntity *line : lines.entities)
+                if (const auto *loop{dynamic_cast<const ExtrusionLoop *>(line)};
+                    loop != nullptr && HoleWalls::is_outer_line(*loop)) {
+                    result.lines.push_back({loop, loop->is_clockwise(), loop->paths.front().width()});
+                    result.of.push_back({&lines, &holder, choice, infill, holds});
+                }
+        });
+    return result;
+}
+
+// Where the outer lines of a layer have their seams as `result` prints it, one for each line of `outer`; nothing
+// where that is not known.
+std::vector<std::optional<Vec2d>> seams_of(
+    const Layer &layer,
+    const LayerOuter &outer,
+    const LayerResult &result,
+    const Seams::Placer &seam_placer,
+    const bool prefer_clockwise_movements
+)
+{
+    const auto contains = [](const auto &lines, const ExtrusionEntity *line) {
+        return std::find(lines.begin(), lines.end(), line) != lines.end();
+    };
+    const auto nearest = [](const ExtrusionLoop &loop, const Vec2d &point) {
+        return nearest_on(loop_line(loop, loop.is_clockwise()), point).first;
+    };
+    std::vector<std::optional<Vec2d>> seams(outer.lines.size());
+    for (std::size_t k = 0; k < outer.lines.size(); ++k) {
+        const ExtrusionLoop *loop{outer.lines[k].loop};
+        const OuterAt &at{outer.of[k]};
+        const auto route{std::find_if(result.routes.begin(), result.routes.end(),
+            [&](const Route &of) { return contains(of.members, loop) || contains(of.joined, loop); })};
+        if (route != result.routes.end()) {
+            if (route->members.back() == loop)
+                seams[k] = route->seam;
+            // The hole's line of a thin wall: where its two sides meet at the seam.
+            else if (route->mode == ContinuousRoute::HalfHeight && contains(route->members, loop) && route->seam)
+                seams[k] = nearest(*loop, *route->seam);
+            continue;
+        }
+        // A hole which waits for the infill starts where the infill line meets it.
+        for (const auto &[island, visits] : result.visits)
+            for (const HoleVisit &visit : visits)
+                for (const PrintedLine &line : visit.lines)
+                    if (line.entity == loop)
+                        seams[k] = nearest(*loop, unscaled(visit.stop.point));
+        // With the nearest seam a line on its own starts nearest to the nozzle, which only the export knows.
+        if (seams[k] || lines_placed_at_export(layer))
+            continue;
+        // As does a hole which the export itself lets wait.
+        const bool planned{std::any_of(result.orders.begin(), result.orders.end(),
+                               [&](const auto &of) { return contains(of.first, at.lines); }) ||
+            std::any_of(result.routes.begin(), result.routes.end(),
+                [&](const Route &of) { return contains(at.lines->entities, of.members.back()); })};
+        if (outer.lines[k].hole && at.infill && at.choice.hole_walls != HoleWallsOrder::BeforeInfill && !planned)
+            continue;
+        seams[k] =
+            seam_start(layer, at.holder->region(), *loop, seam_placer, prefer_clockwise_movements).point;
+    }
+    return seams;
+}
+
+// The seams of a layer before it is finished, from those of its plan `plain` without joins: a held or joined seam is
+// at the first place at which it is tried, and the hole's line of a thin wall follows it. A held wall without a path
+// stays where the setting puts it.
+void estimate_seams(std::vector<std::optional<Vec2d>> &seams, const LayerOuter &outer, const LayerJoins &joins,
+    const LayerResult &plain)
+{
+    for (std::size_t k = 0; k < outer.lines.size(); ++k) {
+        const ExtrusionLoop *loop{outer.lines[k].loop};
+        if (const auto held{joins.held.find(loop)}; held != joins.held.end() &&
+            std::any_of(plain.routes.begin(), plain.routes.end(), [loop](const Route &route) {
+                return std::find(route.members.begin(), route.members.end(), loop) != route.members.end();
+            }))
+            seams[k] = held->second.tries.front();
+        for (const WallJoin &join : joins.walls)
+            if (join.external == loop && !join.tries.empty())
+                seams[k] = join.tries.front().seam;
+    }
+    const auto at = [&outer](const ExtrusionLoop *loop) {
+        std::size_t k{0};
+        while (k < outer.lines.size() && outer.lines[k].loop != loop)
+            ++k;
+        return k;
+    };
+    for (const Route &route : plain.routes) {
+        const std::size_t contour{at(route.members.back())};
+        if (route.mode != ContinuousRoute::HalfHeight || contour == outer.lines.size() || !seams[contour])
+            continue;
+        for (const ExtrusionLoop *line : route.members)
+            if (const std::size_t k{at(line)}; line != route.members.back() && k < outer.lines.size())
+                seams[k] = nearest_on(loop_line(*line, line->is_clockwise()), *seams[contour]).first;
+    }
+}
+
+struct LayerHeld
+{
+    HeldSeams held;
+    std::vector<HoldFailed> failed;
+};
+
+// The seams which a layer holds where the layer below has its seams at `seams_below` (DESIGN-02 and -03).
+LayerHeld held_on_layer(
+    const PrintObject &object,
+    const std::size_t layer_index,
+    const LayerOuter &above,
+    const LayerOuter &below,
+    const std::vector<LinePair> &pairs,
+    const std::vector<std::optional<Vec2d>> &seams_below,
+    const Seams::Placer &seam_placer,
+    const bool prefer_clockwise_movements
+)
+{
+    const Layer &layer{*object.layers()[layer_index]};
+    const std::vector<Held> places{held_places(above.lines, below.lines, pairs, seams_below)};
+    // The thin walls of the layer; looked for where a hole of an island which holds is painted.
+    std::optional<WallSearch> thin;
+    LayerHeld result;
+    for (std::size_t k = 0; k < above.lines.size(); ++k) {
+        const OuterAt &at{above.of[k]};
+        if (!at.holds)
+            continue;
+        const ExtrusionLoop &loop{*above.lines[k].loop};
+        const auto fail = [&](const HoldFailure cause, const double mm = 0.) {
+            result.failed.push_back({&loop, at.choice.route, cause, mm});
+        };
+        if (places[k].unknown)
+            fail(HoldFailure::Unknown);
+        if (!places[k].place)
+            continue;
+        const Vec2d &place{*places[k].place};
+        const PrintRegion &region{at.holder->region()};
+        const SeamStart seam{seam_start(layer, region, loop, seam_placer, prefer_clockwise_movements)};
+        std::function<bool(const Vec2d &)> paint{seam.blocked};
+        std::optional<Vec2d> painted{seam.painted ? std::optional<Vec2d>{seam.point} : std::nullopt};
+        // Of a thin wall the other side shows too: its paint counts, as in plan_wall().
+        const bool painted_hole{!above.lines[k].hole && [&]() {
+            for (std::size_t j = 0; j < above.lines.size(); ++j)
+                if (above.of[j].lines == at.lines && above.lines[j].hole &&
+                    (seam_placer.seam_painted(&layer, *above.lines[j].loop) ||
+                        seam_placer.blocked_places(&layer, *above.lines[j].loop)))
+                    return true;
+            return false;
+        }()};
+        if (painted_hole) {
+            if (!thin)
+                thin = find_thin_walls(object, layer_index, seam_placer);
+            for (const Wall &wall : thin->walls) {
+                if (!wall.two_externals || wall.loops.back() != &loop)
+                    continue;
+                const ExtrusionLoop &hole{*wall.loops.front()};
+                if (auto other{seam_placer.blocked_places(&layer, hole)})
+                    paint = paint ?
+                        [first = paint, other](const Vec2d &point) { return first(point) || other(point); } :
+                        other;
+                if (const std::optional<Point> on{seam_placer.painted_seam(&layer, &region, hole,
+                        Seams::Offset::prints_reversed(hole, prefer_clockwise_movements))};
+                    on && !painted)
+                    painted = nearest_on(loop_line(loop, seam.clockwise), unscaled(*on)).first;
+            }
+        }
+        // A painted seam stays where it is painted.
+        if (painted) {
+            if ((*painted - place).norm() > JoinGain)
+                fail(HoldFailure::Painted);
+            continue;
+        }
+        const LoopLine line{loop_line(loop, seam.clockwise)};
+        const Shape shape{shape_of(at.choice)};
+        std::function<bool(double)> forbidden;
+        if (paint)
+            forbidden = [&line, &paint, &shape](const double arc) {
+                return stretch_blocked(line, arc - shape.link, arc + shape.ramp + shape.link, paint);
+            };
+        const HeldTries tries{held_tries(line, nearest_on(line, place).second, nearest_on(line, seam.point).second,
+            at.choice.limits.seam, shape.link, forbidden)};
+        if (tries.blocked) {
+            fail(HoldFailure::Blocked);
+        } else if (tries.arcs.empty()) {
+            fail(HoldFailure::Limit, tries.needed);
+        } else {
+            HeldSeam &held{result.held[&loop]};
+            held.place = nearest_on(line, place).first;
+            for (const double arc : tries.arcs)
+                held.tries.push_back(point_at_arc(line, arc));
+        }
+    }
+    return result;
+}
+
+// Whether a layer which was finished with `used` can stay as it is where the layer below asks for `now`.
+bool same_holds(const LayerJoins &used, const LayerHeld &now)
+{
+    const auto close = [](const Vec2d &a, const Vec2d &b) { return (a - b).norm() <= HoldSame; };
+    if (used.held.size() != now.held.size() ||
+        !std::equal(used.failed.begin(), used.failed.end(), now.failed.begin(), now.failed.end(),
+            [](const HoldFailed &a, const HoldFailed &b) {
+                return a.line == b.line && a.cause == b.cause && std::abs(a.mm - b.mm) <= HoldSame;
+            }))
+        return false;
+    return std::all_of(now.held.begin(), now.held.end(), [&](const auto &of) {
+        const auto was{used.held.find(of.first)};
+        return was != used.held.end() && close(was->second.place, of.second.place) &&
+            std::equal(was->second.tries.begin(), was->second.tries.end(), of.second.tries.begin(),
+                of.second.tries.end(), close);
+    });
+}
+
+// choose_joins() where seams are held: each layer holds them from the layer below as far as that is known.
+std::vector<LayerJoins> choose_held_joins(
+    const Print &print,
+    const PrintObject &object,
+    const std::vector<LayerResult> &plans, // of the layers, without joins
+    const std::vector<LayerOuter> &outer,
+    const std::vector<std::vector<LinePair>> &pairs,
+    const Seams::Placer &seam_placer,
+    const bool prefer_clockwise_movements,
+    const std::function<void()> &throw_if_canceled
+)
+{
+    std::vector<LayerJoins> result(plans.size());
+    std::optional<Vec2d> position;
+    ArrivalUnknown unknown{ArrivalUnknown::Before};
+    for (std::size_t i = 1; i < plans.size(); ++i) {
+        throw_if_canceled();
+        std::vector<std::optional<Vec2d>> below{
+            seams_of(*object.layers()[i - 1], outer[i - 1], plans[i - 1], seam_placer, prefer_clockwise_movements)};
+        estimate_seams(below, outer[i - 1], result[i - 1], plans[i - 1]);
+        LayerHeld holds{held_on_layer(object, i, outer[i], outer[i - 1], pairs[i], below, seam_placer,
+            prefer_clockwise_movements)};
+        result[i] = choose_on_layer(print, object, i, plans[i], position, unknown, holds.held);
+        result[i].held = std::move(holds.held);
+        result[i].failed = std::move(holds.failed);
     }
     return result;
 }
@@ -2994,14 +3303,57 @@ LayerResult plan_layer(
     std::vector<WallJoin> walls{joins.walls};
     std::set<ContinuousRoute> unfit, apart;
     LayerResult result;
-    // With held seams, the layer without joins is what has them: the joins are measured against it.
-    const HeldSeams *held{joins.held.empty() ? nullptr : &joins.held};
-    if (held != nullptr)
-        plain = plan_layer_with(
-            object, layer_index, seam_placer, prefer_clockwise_movements, lowered, {}, false, split, held);
+    // With held seams, the layer without joins is what has them: the joins are measured against it. A hold which
+    // costs a path or a line of one is given up.
+    HeldSeams held{joins.held};
+    std::vector<ContinuousRoute> given_up;
+    const auto held_seams = [&held]() -> const HeldSeams * { return held.empty() ? nullptr : &held; };
+    if (!held.empty()) {
+        const LayerResult without{std::move(plain)};
+        const Layer &layer{*object.layers()[layer_index]};
+        const auto route_of_wall = [](const LayerResult &of, const ExtrusionLoop *external) {
+            return std::find_if(of.routes.begin(), of.routes.end(),
+                [external](const Route &route) { return route.members.back() == external; });
+        };
+        while (!held.empty()) {
+            plain = plan_layer_with(object, layer_index, seam_placer, prefer_clockwise_movements, lowered, {}, false,
+                split, &held);
+            std::vector<const ExtrusionLoop *> lost;
+            for (const Route &route : without.routes) {
+                const ExtrusionLoop *external{route.members.back()};
+                const auto now{route_of_wall(plain, external)};
+                if (held.count(external) != 0 &&
+                    (now == plain.routes.end() ||
+                        now->members.size() + now->joined.size() < route.members.size() + route.joined.size()))
+                    lost.push_back(external);
+            }
+            // A line which an island loses beside its held walls is taken to be lost by them.
+            if (lost.empty())
+                for_each_walls(layer,
+                    [&](const LayerIsland &, const LayerRegion &, const ExtrusionEntityCollection &lines) {
+                        if (routed_lines(plain, &lines) < routed_lines(without, &lines))
+                            for (const ExtrusionEntity *line : lines.entities)
+                                if (const auto *loop{dynamic_cast<const ExtrusionLoop *>(line)};
+                                    loop != nullptr && held.count(loop) != 0)
+                                    lost.push_back(loop);
+                    });
+            if (lost.empty() && routed_lines(plain) < routed_lines(without))
+                for (const auto &[loop, seam] : held)
+                    lost.push_back(loop);
+            if (lost.empty())
+                break;
+            for (const ExtrusionLoop *loop : lost) {
+                held.erase(loop);
+                if (const auto was{route_of_wall(without, loop)}; was != without.routes.end())
+                    given_up.push_back(was->mode);
+            }
+        }
+        if (held.empty())
+            plain = without;
+    }
     while (!walls.empty()) {
-        result = plan_layer_with(
-            object, layer_index, seam_placer, prefer_clockwise_movements, lowered, walls, false, split, held);
+        result = plan_layer_with(object, layer_index, seam_placer, prefer_clockwise_movements, lowered, walls, false,
+            split, held_seams());
         // No line which the island has in a path without the join is left out with it. Nor is a seam moved for an
         // order which the island does not have.
         std::set<const ExtrusionEntityCollection *> dropped;
@@ -3055,6 +3407,18 @@ LayerResult plan_layer(
         result.findings[route].join_unfit = true;
     for (const ContinuousRoute route : apart)
         result.findings[route].join_apart = true;
+    for (const ContinuousRoute route : given_up)
+        result.findings[route].hold_failed.try_emplace(HoldFailure::Unfit, 0.);
+    for (const HoldFailed &failed : joins.failed) {
+        // The hole's line of a thin wall has no seam of its own in its path.
+        if (std::any_of(result.routes.begin(), result.routes.end(), [&failed](const Route &of) {
+                return of.members.back() != failed.line &&
+                    std::find(of.members.begin(), of.members.end(), failed.line) != of.members.end();
+            }))
+            continue;
+        double &mm{result.findings[failed.route].hold_failed[failed.cause]};
+        mm = std::max(mm, failed.mm);
+    }
     for (const NoJoin &none : joins.none) {
         Findings &findings{result.findings[none.route]};
         if (none.beyond > 0.)
@@ -3069,19 +3433,6 @@ LayerResult plan_layer(
 }
 
 // ---- 'Hole walls' with a route ----
-
-// The islands of a layer with their walls, in the order of the layer.
-template<typename Function> void for_each_walls(const Layer &layer, const Function &of)
-{
-    for (const LayerSlice &slice : layer.lslices_ex)
-        for (const LayerIsland &island : slice.islands) {
-            const LayerRegion *holder{layer.regions()[island.perimeters.region()]};
-            for (const std::uint32_t index : island.perimeters)
-                if (const auto *lines{dynamic_cast<const ExtrusionEntityCollection *>(holder->perimeters().entities[index])};
-                    lines != nullptr && !lines->empty())
-                    of(island, *holder, *lines);
-        }
-}
 
 void count_hole(HoleWalls::Report &report, const Layer &layer, const HoleWalls::Outcome outcome)
 {
@@ -3468,6 +3819,123 @@ std::optional<LayerResult> plan_visits(
     return std::nullopt;
 }
 
+// The layers of an object which holds seams, from their plans without joins in `results` to the final ones
+// (DESIGN-04). Joins are chosen from estimates of the held seams. The layers which hold none are finished first, then
+// those which may hold, each from the finished layer below it or, above another which may hold, from an estimate. From
+// the bottom up, a layer whose seams were estimated wrongly is then finished again. Every round finishes the lowest
+// such layer rightly; after Planner::held_rounds of them the rest is done one layer after another.
+void plan_held_layers(
+    const Print &print,
+    const PrintObject &object,
+    const Seams::Placer &seam_placer,
+    const bool prefer_clockwise_movements,
+    const LoweredChecks &checks,
+    std::vector<LayerResult> &results,
+    std::vector<HoleWalls::Report> &counted,
+    const std::function<void()> &throw_if_canceled
+)
+{
+    const auto layers{object.layers()};
+    const auto each = [&throw_if_canceled](const std::size_t from, const std::size_t to, const auto &of) {
+        tbb::parallel_for(tbb::blocked_range<std::size_t>(from, to), [&](const tbb::blocked_range<std::size_t> &range) {
+            for (std::size_t i = range.begin(); i < range.end(); ++i) {
+                throw_if_canceled();
+                of(i);
+            }
+        });
+    };
+    std::vector<LayerOuter> outer(layers.size());
+    each(0, layers.size(), [&](const std::size_t i) { outer[i] = outer_lines(*layers[i], checks); });
+    std::vector<std::vector<LinePair>> pairs(layers.size());
+    each(1, layers.size(), [&](const std::size_t i) { pairs[i] = overlapping(outer[i].lines, outer[i - 1].lines); });
+    std::vector<LayerJoins> joins{choose_held_joins(print, object, results, outer, pairs, seam_placer,
+        prefer_clockwise_movements, throw_if_canceled)};
+    if (Planner::change_held_for_test)
+        for (std::size_t i = 1; i < layers.size(); ++i)
+            Planner::change_held_for_test(object, i, joins[i].held);
+
+    // A layer which may hold is finished from its plan without joins each time; another one once.
+    std::vector<std::optional<LayerResult>> plain(layers.size());
+    std::vector<std::size_t> holding, others;
+    for (std::size_t i = 1; i < layers.size(); ++i)
+        if (std::any_of(outer[i].of.begin(), outer[i].of.end(), [](const OuterAt &of) { return of.holds; })) {
+            plain[i] = results[i];
+            holding.push_back(i);
+        } else {
+            others.push_back(i);
+        }
+    const bool waiting{HoleWalls::any_hole_walls(object)};
+    const auto finish = [&](const std::size_t i) {
+        results[i] = plan_layer(object, i, seam_placer, prefer_clockwise_movements, &checks,
+            plain[i] ? *plain[i] : std::move(results[i]), joins[i]);
+        if (waiting) {
+            counted[i] = {};
+            if (std::optional<LayerResult> visited{plan_visits(print, object, i, seam_placer,
+                    prefer_clockwise_movements, &checks, results[i], &joins[i], counted[i])})
+                results[i] = std::move(*visited);
+        }
+    };
+    const auto finish_all = [&](const std::vector<std::size_t> &these) {
+        each(0, these.size(), [&](const std::size_t k) { finish(these[k]); });
+    };
+
+    // The seams which layer i holds by the layer below as it is now. `finished`: that layer is as it will be; else its
+    // seams are estimated.
+    const auto holds_of = [&](const std::size_t i, const bool finished) {
+        std::vector<std::optional<Vec2d>> below{
+            seams_of(*layers[i - 1], outer[i - 1], results[i - 1], seam_placer, prefer_clockwise_movements)};
+        if (!finished)
+            estimate_seams(below, outer[i - 1], joins[i - 1], results[i - 1]);
+        return held_on_layer(
+            object, i, outer[i], outer[i - 1], pairs[i], below, seam_placer, prefer_clockwise_movements);
+    };
+    // Takes them; whether they differ from those which the layer had.
+    const auto take = [&joins](const std::size_t i, LayerHeld now) {
+        if (same_holds(joins[i], now))
+            return false;
+        joins[i].held = std::move(now.held);
+        joins[i].failed = std::move(now.failed);
+        return true;
+    };
+
+    finish_all(others);
+    for (const std::size_t i : holding) {
+        throw_if_canceled();
+        take(i, holds_of(i, !plain[i - 1]));
+    }
+    finish_all(holding);
+
+    int round{0};
+    std::size_t again_count{0};
+    bool settled{false};
+    for (; !settled && round < Planner::held_rounds; ++round) {
+        std::vector<LayerHeld> now(layers.size());
+        each(0, holding.size(), [&](const std::size_t k) { now[holding[k]] = holds_of(holding[k], true); });
+        std::vector<std::size_t> again;
+        for (const std::size_t i : holding) {
+            throw_if_canceled();
+            const bool finished{again.empty() || again.back() != i - 1};
+            if (take(i, finished ? std::move(now[i]) : holds_of(i, false)))
+                again.push_back(i);
+        }
+        settled = again.empty();
+        finish_all(again);
+        again_count += again.size();
+    }
+    std::size_t in_turn{0};
+    if (!settled)
+        for (const std::size_t i : holding) {
+            throw_if_canceled();
+            if (take(i, holds_of(i, true))) {
+                finish(i);
+                ++in_turn;
+            }
+        }
+    BOOST_LOG_TRIVIAL(debug) << "Continuous route, seams of the layer below: " << holding.size()
+                             << " layers may hold, " << round << " rounds with " << again_count
+                             << " layers planned again, then " << in_turn << " one after another";
+}
+
 // Adds what one layer, the one at `index` in PrintObject::layers(), found to the report of its object and route.
 void add_layer(Report &report, const Findings &found, const Layer &layer, const std::size_t index)
 {
@@ -3630,6 +4098,7 @@ void Planner::init(
         // The joins at the infill start are chosen from what the layers print without them, then from the layer
         // below up, as each one starts where the one below it ended.
         const bool joining{lowered && any_join(*object)};
+        const bool holding{joining && any_held_seam(*object)};
         std::vector<LayerResult> results(layers.size());
         tbb::parallel_for(tbb::blocked_range<std::size_t>(1, layers.size()),
             [&](const tbb::blocked_range<std::size_t> &range) {
@@ -3640,7 +4109,15 @@ void Planner::init(
                 }
             });
         std::vector<LayerJoins> joins;
-        if (joining) {
+        // With held seams each layer needs the finished one below it; the hole sets which wait are planned with it.
+        if (holding) {
+            std::vector<HoleWalls::Report> counted(layers.size());
+            plan_held_layers(print, *object, seam_placer, config.prefer_clockwise_movements.value, *lowered, results,
+                counted, throw_if_canceled);
+            if (HoleWalls::any_hole_walls(*object))
+                for (const HoleWalls::Report &of_layer : counted)
+                    HoleWalls::merge(m_hole_walls, of_layer);
+        } else if (joining) {
             joins = choose_joins(print, *object, results, throw_if_canceled);
             if (change_held_for_test)
                 for (std::size_t i = 1; i < layers.size(); ++i)
@@ -3655,7 +4132,7 @@ void Planner::init(
                 });
         }
         // 'Hole walls': the layers with sets which can wait are planned again without them in the orders.
-        if (HoleWalls::any_hole_walls(*object)) {
+        if (!holding && HoleWalls::any_hole_walls(*object)) {
             std::vector<HoleWalls::Report> counted(layers.size());
             tbb::parallel_for(tbb::blocked_range<std::size_t>(1, layers.size()),
                 [&](const tbb::blocked_range<std::size_t> &range) {
