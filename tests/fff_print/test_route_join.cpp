@@ -12,6 +12,7 @@
 #include <map>
 #include <memory>
 #include <optional>
+#include <sstream>
 #include <string>
 #include <tuple>
 #include <unordered_map>
@@ -25,6 +26,7 @@
 #include "libslic3r/GCode/RouteDefaults.hpp"
 #include "libslic3r/GCode/RouteHalfHeight.hpp"
 #include "libslic3r/GCode/RouteJoin.hpp"
+#include "libslic3r/GCode/RouteWarnings.hpp"
 #include "libslic3r/Model.hpp"
 #include "libslic3r/Tesselate.hpp"
 #include "libslic3r/TriangleSelector.hpp"
@@ -862,14 +864,15 @@ double moved_round(const Arrival &on, const Arrival &off, const Vec2d &centre, c
 
 // Sliced with `state` painted on the side facets whose middle, in the object, `on` takes.
 std::unique_ptr<Sliced> painted_where(const Items &items, TriangleMesh mesh, const TriangleStateType state,
-    const std::function<bool(const Vec2d &)> &on)
+    const std::function<bool(const Vec2d &)> &on, const unsigned copies = 1)
 {
     auto sliced{std::make_unique<Sliced>()};
     sliced->config = config_with(items);
     ModelObject *object{sliced->model.add_object()};
     object->name = "part.stl";
     ModelVolume *volume{object->add_volume(std::move(mesh))};
-    object->add_instance();
+    for (unsigned copy = 0; copy < copies; ++copy)
+        object->add_instance();
     TriangleSelector selector{volume->mesh()};
     const indexed_triangle_set &its{volume->mesh().its};
     std::size_t count{0};
@@ -1565,8 +1568,9 @@ TEST_CASE("Routes join: where the nozzle arrives, a thin wall starts there", "[R
                     CHECK(paths_of_layer(*on, with.planner, layer).front()->members.size() ==
                         paths_of_layer(*off, without.planner, layer).front()->members.size());
                     // From the last plastic of the layer below: its path ends off the face by 2.5 mm without any,
-                    // and the next one starts where the nozzle is then.
-                    CHECK(way_on.at(int(layer)) < FaceEndRetreat + 0.4);
+                    // and the next one starts where the nozzle is then, or less than JoinGain further off where the
+                    // seam is left, as moving it would not have saved that much.
+                    CHECK(way_on.at(int(layer)) < FaceEndRetreat + JoinGain + 0.4);
                     saved += way_off.at(int(layer)) - way_on.at(int(layer));
                 }
                 // There was a way to shorten.
@@ -1736,6 +1740,177 @@ TEST_CASE("Routes join: without the join, where the nozzle arrives does nothing"
         const auto off{slice_mesh(config_with(joined(route, "classic", false, items)), tube(15., 13.3, 4.))};
         const auto asked{slice_mesh(config_with(joined(route, "classic", false, with_arrival(items))), tube(15., 13.3, 4.))};
         CHECK(body_of(asked->gcode) == body_of(off->gcode));
+    }
+}
+
+namespace {
+
+// Each reason for which a warning says that the arrival is not known, with its count of layers.
+using Told = std::map<std::string, std::size_t>;
+
+Told unknown_arrivals(const Sliced &sliced)
+{
+    const Planned planned{sliced.print};
+    const std::string before{"it is not known where the nozzle comes from, because "};
+    Told result;
+    for (const std::string &text : route_warnings(sliced.print, planned.planner)) {
+        std::istringstream lines{text};
+        for (std::string line; std::getline(lines, line);)
+            if (const auto at{line.find(before)}; at != std::string::npos) {
+                INFO(line);
+                REQUIRE(line.rfind("On ", 0) == 0);
+                result[line.substr(at + before.size())] += std::stoul(line.substr(3));
+            }
+    }
+    return result;
+}
+
+const std::string above_the_first{
+    "what is printed just before ends at no known place, as above the first layer of a part."};
+
+} // namespace
+
+TEST_CASE("Routes join: where the arrival is not known, a warning says on how many layers and why", "[Routes][Join]")
+{
+    // A thin wall, without infill on every layer.
+    const auto mesh = []() { return tube(15., 13.3, 4.); };
+    const auto asked = [](const Items &more = {}) {
+        return with_arrival(joined("half_height", "classic", true, more));
+    };
+    const std::size_t above{19}; // the layers above the first one
+    SECTION("one part: above its first layer only") {
+        const auto one{processed(asked(), mesh())};
+        REQUIRE(layers_of(*one) == above + 1);
+        CHECK(unknown_arrivals(*one) == Told{{above_the_first, 1}});
+    }
+    SECTION("as the seam settings say: nothing to tell") {
+        CHECK(unknown_arrivals(*processed(joined("half_height", "classic", true), mesh(), {}, 2)).empty());
+    }
+    SECTION("infill on every layer: nothing to tell") {
+        CHECK(unknown_arrivals(*processed(asked(), box(20., 20.), {}, 2)).empty());
+    }
+    SECTION("two copies") {
+        CHECK(unknown_arrivals(*processed(asked(), mesh(), {}, 2)) ==
+            Told{{"several objects or copies are printed at once.", above}});
+    }
+    SECTION("two copies printed one after the other") {
+        CHECK(unknown_arrivals(*processed(asked({{"complete_objects", "1"}}), mesh(), {}, 2)) ==
+            Told{{above_the_first, 1}});
+    }
+    SECTION("a wipe tower") {
+        const Items two{{"nozzle_diameter", "0.4,0.4"}, {"filament_diameter", "1.75,1.75"},
+            {"extruder_offset", "0x0,0x0"}, {"temperature", "200,200"}, {"first_layer_temperature", "200,200"},
+            {"wipe_tower", "1"}};
+        CHECK(unknown_arrivals(*processed(asked(two), mesh())) ==
+            Told{{"the print has several extruders or a wipe tower.", above}});
+    }
+    SECTION("a skirt") {
+        CHECK(unknown_arrivals(*processed(asked({{"skirts", "1"}, {"skirt_height", "100"}}), mesh())) ==
+            Told{{"a skirt or draft shield is printed first.", above}});
+    }
+    SECTION("support") {
+        TriangleMesh part{mesh()};
+        TriangleMesh aloft{box(5., 5., 1.)};
+        aloft.translate(30.f, 0.f, 3.f);
+        part.merge(aloft);
+        const Told told{unknown_arrivals(*processed(asked({{"support_material", "1"}}), std::move(part)))};
+        REQUIRE(told.count("support is printed first.") == 1);
+        CHECK(told.at("support is printed first.") >= 5);
+    }
+    SECTION("a pause") {
+        const auto paused{processed(asked(), mesh(), [](ModelObject &object) {
+            object.get_model()->custom_gcode_per_print_z().gcodes.push_back({1., CustomGCode::PausePrint, 1, "", ""});
+        })};
+        CHECK(unknown_arrivals(*paused) == Told{{above_the_first, 1},
+            {"a color change, a pause or other custom G-code comes first.", 1}});
+    }
+    SECTION("ironing") {
+        // A block with a smaller one on it: the step is ironed, and the layer above it has no infill.
+        TriangleMesh part{box(20., 20., 1.)};
+        TriangleMesh upper{box(10., 10., 2.)};
+        upper.translate(5.f, 5.f, 1.f);
+        part.merge(upper);
+        const Told told{unknown_arrivals(
+            *processed(asked({{"ironing", "1"}, {"top_solid_layers", "3"}, {"fill_density", "0%"}}), std::move(part)))};
+        REQUIRE(told.count("ironing is printed first.") == 1);
+        CHECK(told.at("ironing is printed first.") == 1);
+    }
+    SECTION("several areas of walls on a layer") {
+        // A modifier with fewer perimeters over one half up to 1 mm: two areas there, and the layer above them.
+        const auto halved{processed(asked({{"fill_density", "0%"}}), box(20., 20.), [](ModelObject &object) {
+            const BoundingBoxf3 bounds{object.raw_mesh_bounding_box()};
+            TriangleMesh half{make_cube(11., 22., 2.)};
+            half.translate(float(bounds.center().x()), float(bounds.min.y() - 1.), float(bounds.min.z() - 1.));
+            object.add_volume(std::move(half), ModelVolumeType::PARAMETER_MODIFIER)
+                ->config.set_deserialize_strict("perimeters", "2");
+        })};
+        CHECK(unknown_arrivals(*halved) == Told{{"the walls there are in several areas, as with a modifier or where "
+                                                 "walls come very close.", 5}});
+    }
+}
+
+TEST_CASE("Routes join: where the nozzle arrives, no painted seam is told where it would not have moved",
+    "[Routes][Join]")
+{
+    const Items empty{{"fill_density", "0%"}};
+    SECTION("the arrival is not known") {
+        const auto in_front{[](const Vec2d &middle) {
+            return middle.norm() < 14.4 && std::abs(std::remainder(std::atan2(middle.y(), middle.x()) + M_PI / 2., 2. * M_PI)) < 0.2;
+        }};
+        const auto two{painted_where(with_arrival(joined("half_height", "classic", true)), tube(15., 13.3, 4.),
+            TriangleStateType::ENFORCER, in_front, 2)};
+        const Planned planned{two->print};
+        CHECK(only_report(planned.planner, two->print.objects().front()).join_painted.layers == 0);
+        CHECK(unknown_arrivals(*two) == Told{{"several objects or copies are printed at once.", 19}});
+    }
+    SECTION("the path starts where the nozzle is, by its short start") {
+        const auto on{painted(with_arrival(joined("half_height", "classic", true, empty)), cylinder_of(), {0., -10.},
+            {0.6, 0.4})};
+        const Planned planned{on->print};
+        const Report &report{only_report(planned.planner, on->print.objects().front())};
+        CHECK(report.join_painted.layers == 0);
+        CHECK(report.join_moved.layers == 0);
+    }
+}
+
+TEST_CASE("Routes join: where the nozzle arrives, a lone wall keeps its seam where no travel is saved",
+    "[Routes][Join]")
+{
+    // Three perimeters round a cylinder and nothing else: the short start of the path takes it to the nozzle.
+    const Items empty{{"fill_density", "0%"}, {"seam_rotation_count", "8"}};
+    const auto sliced = [&empty](const std::string &generator, const std::string &seam, const bool arrival) {
+        Items items{empty};
+        items.emplace_back("seam_position", seam);
+        return slice_mesh(config_with(with_arrival(joined("half_height", generator, true, items), arrival)),
+            cylinder_of());
+    };
+    for (const std::string &generator : generators)
+        for (const std::string seam : {"rear", "aligned", "rotating", "nearest"}) {
+            INFO(generator << ", " << seam);
+            const auto off{sliced(generator, seam, false)}, on{sliced(generator, seam, true)};
+            const auto ways{ways_in(off->gcode)};
+            for (std::size_t layer = 2; layer < layers_of(*off); ++layer) {
+                INFO("layer " << layer);
+                REQUIRE(ways.at(int(layer)) < 0.5); // there is nothing to save
+            }
+            CHECK(walls_of_layers(on->gcode) == walls_of_layers(off->gcode));
+            const Planned planned{on->print};
+            const Report &report{only_report(planned.planner, on->print.objects().front())};
+            CHECK(report.join_moved.layers == 0);
+        }
+    // With 'random' the nozzle is some way off on some layers: there the seam moves, and there only.
+    for (const std::string &generator : generators) {
+        INFO(generator << ", random");
+        const auto on{sliced(generator, "random", true)};
+        const auto ways{ways_in(on->gcode)};
+        for (std::size_t layer = 2; layer < layers_of(*on); ++layer) {
+            INFO("layer " << layer);
+            CHECK(ways.at(int(layer)) < 0.9);
+        }
+        const Planned planned{on->print};
+        const Report &report{only_report(planned.planner, on->print.objects().front())};
+        CHECK(report.join_arrived.layers > 0);
+        CHECK(report.join_arrived.layers < layers_of(*on) - 2);
     }
 }
 

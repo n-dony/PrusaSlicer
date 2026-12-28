@@ -848,6 +848,36 @@ TEST_CASE("Routes warnings: what kept walls from joining the infill is told", "[
         "their paths. The seam stays where the seam setting puts it.");
 }
 
+TEST_CASE("Routes warnings: each cause which keeps the arrival unknown has its sentence",
+    "[Routes][Warnings][Join]")
+{
+    const std::vector<std::pair<ArrivalUnknown, std::string>> expected{
+        {ArrivalUnknown::Objects, "several objects or copies are printed at once."},
+        {ArrivalUnknown::Extruders, "the print has several extruders or a wipe tower."},
+        {ArrivalUnknown::Support, "support is printed first."},
+        {ArrivalUnknown::Skirt, "a skirt or draft shield is printed first."},
+        {ArrivalUnknown::Ironing, "ironing is printed first."},
+        {ArrivalUnknown::CustomGcode, "a color change, a pause or other custom G-code comes first."},
+        {ArrivalUnknown::Areas, "the walls there are in several areas, as with a modifier or where walls come very close."},
+        {ArrivalUnknown::Before, "what is printed just before ends at no known place, as above the first layer of a part."},
+    };
+    // A new cause needs a line here and a text in RouteWarnings.
+    REQUIRE(expected.size() == std::size_t(ArrivalUnknown::Before) + 1);
+    for (const auto &[cause, because] : expected) {
+        Report report;
+        report.routed_layers = 9;
+        report.join_arrival = true;
+        report.join_unknown[cause] = {3, 0.4};
+        const std::string text{warning_text("part", report, settings_of(ContinuousRoute::HalfHeight))};
+        INFO("cause " << int(cause) << ": " << text);
+        CHECK(has(text, "Continuous route: please note."));
+        CHECK(has(text, "\nOn 3 layer(s) without infill, first at height 0.4 mm, the seam stays where the seam settings "
+                        "put it, although 'Continuous route: seam on layers without infill' is 'Where the nozzle "
+                        "arrives': it is not known where the nozzle comes from, because " + because));
+        CHECK(lines_of(text) == 4);
+    }
+}
+
 TEST_CASE("Routes warnings: each cause which keeps the hole last in a thin wall has its sentence once",
     "[Routes][Warnings][CrossingOrder]")
 {

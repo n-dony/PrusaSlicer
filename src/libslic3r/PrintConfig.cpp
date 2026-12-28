@@ -3724,7 +3724,8 @@ void PrintConfigDef::init_fff_params()
                      "aligned, ...) are not followed on those layers, and the seams may line up or wind round the part. "
                      "Only where the place the nozzle comes from is known, and only if it shortens the travel. The seam "
                      "moves by no more than 'Continuous route: seam move limit' allows, a painted seam never moves, and "
-                     "a warning says on how many layers the seam was moved.");
+                     "a warning says on how many layers the seam was moved, and on how many, and why, that place is not "
+                     "known.");
     def->set_enum<RouteSeamWithoutInfill>({
         { "seam_settings",  L("As the seam settings say") },
         { "nozzle_arrival", L("Where the nozzle arrives") }

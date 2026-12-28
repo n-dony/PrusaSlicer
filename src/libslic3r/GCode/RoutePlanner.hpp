@@ -71,6 +71,19 @@ struct NoRoomWall
     double length, needed;
 };
 
+// 'Continuous route: seam on layers without infill' is 'Where the nozzle arrives': why it is not known where the
+// nozzle comes from to a wall, so that the choice does nothing there.
+enum class ArrivalUnknown {
+    Objects,     // several objects or copies are printed at once
+    Extruders,   // several extruders, or a wipe tower
+    Support,     // support is printed first
+    Skirt,       // so is a skirt or draft shield
+    Ironing,     // so is ironing
+    CustomGcode, // a colour change, a pause or other custom G-code comes first
+    Areas,       // several areas of walls whose order is not known, or which are printed as one
+    Before,      // what is printed just before ends at no known place
+};
+
 // What the planner and the export counted in one object, of the islands which take one route (STEP-50). The
 // warnings of STEP-18 (RouteWarnings) read it; Planner fills it.
 struct Report
@@ -120,6 +133,9 @@ struct Report
     // puts it, mm.
     bool join_arrival{};
     MovedSteps join_arrived;
+    // Of walls which ask for it: the layers without infill on which the choice does nothing, as it is not known where
+    // the nozzle comes from, by the cause.
+    std::map<ArrivalUnknown, LayersOf> join_unknown;
     // STEP-07: walls which start where the nozzle arrives, and of them those for which that place is outside where a
     // short start may be, so that they start at the nearest place which may.
     std::size_t join_short{}, join_clamped{};

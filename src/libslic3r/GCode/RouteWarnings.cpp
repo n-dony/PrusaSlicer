@@ -231,6 +231,24 @@ std::string advice_text(const Reason reason, const Report &report, const Warning
     return {};
 }
 
+// Why it is not known where the nozzle comes from, in words which follow 'because'.
+std::string arrival_unknown_text(const ArrivalUnknown cause)
+{
+    switch (cause) {
+    case ArrivalUnknown::Objects: return _u8L("several objects or copies are printed at once");
+    case ArrivalUnknown::Extruders: return _u8L("the print has several extruders or a wipe tower");
+    case ArrivalUnknown::Support: return _u8L("support is printed first");
+    case ArrivalUnknown::Skirt: return _u8L("a skirt or draft shield is printed first");
+    case ArrivalUnknown::Ironing: return _u8L("ironing is printed first");
+    case ArrivalUnknown::CustomGcode: return _u8L("a color change, a pause or other custom G-code comes first");
+    case ArrivalUnknown::Areas:
+        return _u8L("the walls there are in several areas, as with a modifier or where walls come very close");
+    case ArrivalUnknown::Before:
+        return _u8L("what is printed just before ends at no known place, as above the first layer of a part");
+    }
+    return {};
+}
+
 // Why thin walls which ask for the crossing order are printed with the hole last: %1% layers, %2% the first height.
 std::string hole_last_text(const CrossingUnfit cause)
 {
@@ -380,6 +398,13 @@ std::string warning_text(const std::string &object_name, const Report &report, c
         _u8L("On %1% layer(s) without infill, first at height %2% mm, the seam settings are not followed: "
              "'Continuous route: seam on layers without infill' is 'Where the nozzle arrives', and the seam is up to "
              "%3% mm from where they put it."));
+    // The same choice where it does nothing.
+    for (const auto &[cause, of] : report.join_unknown)
+        lines += "\n" + Slic3r::format(
+            _u8L("On %1% layer(s) without infill, first at height %2% mm, the seam stays where the seam settings put "
+                 "it, although 'Continuous route: seam on layers without infill' is 'Where the nozzle arrives': it is "
+                 "not known where the nozzle comes from, because %3%."),
+            of.layers, of.z, arrival_unknown_text(cause));
     const auto where = [&report](const std::string &join, const std::string &arrival) {
         return report.join_arrival ? arrival : join;
     };
