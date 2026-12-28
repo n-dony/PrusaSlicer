@@ -3545,8 +3545,8 @@ void PrintConfigDef::init_fff_params()
                      "one to the other. A perimeter which is not in the path is printed on its own: one with a perimeter "
                      "of a path beside it in two halves, before and after the path, any other once, at the full height, "
                      "after the lowered moves; so is a small loop with no room inside it, like infill, unless 'Continuous "
-                     "route: small loops' says otherwise. On a thin wall with two visible sides, the hole's external perimeter "
-                     "comes last, in one pass of full height, and the path ends on it; it goes onto it beside the other "
+                     "route: small loops' says otherwise. On a thin wall with two visible sides, with 'Continuous route: thin "
+                     "wall order' 'Hole last', the hole's external perimeter comes last, in one pass of full height, and the path ends on it; it goes onto it beside the other "
                      "joins at the outer seam, whatever 'Internal seam offset: holes' says, and no two of its joins "
                      "cross. The 'Internal seam offset' places no join of Half height.\n"
                      "Half height + half loops: as Half height, but each internal perimeter is printed in two parts in "
@@ -3637,8 +3637,10 @@ void PrintConfigDef::init_fff_params()
                      "the perimeter of the hole.\n"
                      "Hole last: the line of the hole is printed last, and the path ends on the face of the hole.\n"
                      "Hole part way (crossing): the line of the hole starts low part way along the wall and the path "
-                     "ends inside the wall. It needs about 27 mm of wall without a sharp corner behind the outer seam "
-                     "and a hole of about 5 mm radius or more. A wall without them is printed with the hole last.");
+                     "ends inside the wall. It needs a stretch without a sharp corner behind the outer seam, about "
+                     "27 mm at layers up to 0.15 mm and about 37 mm at 0.3 mm, and a hole of about 5 mm radius or more. "
+                     "A wall which does not allow it is printed with the hole last, and a warning says why. Whether "
+                     "the seam can still be seen depends on the print.");
     def->set_enum<RouteThinWallOrder>({
         { "hole_last",      L("Hole last") },
         { "crossing",       L("Hole part way (crossing)") }
@@ -3767,8 +3769,9 @@ void PrintConfigDef::init_fff_params()
     def->label = L("Continuous route: minimum joint flow");
     def->category = L("Layers and Perimeters");
     def->tooltip = L("Thin wall order 'Hole part way (crossing)' only: the least plastic of a piece of the joint, as a "
-                     "share of a full line of the hole. Smaller: a thinner piece at the joint and a longer joint. On "
-                     "wide lines, about 0.6 mm, values above 15 % fill less well. 10 to 25 %.");
+                     "share of a full line of the hole. Smaller: a thinner piece at the joint and a longer joint. Above "
+                     "15 % the perimeters at the joint may be filled less than 99 %: in a model of the bead down to 97 % "
+                     "at 25 %. 10 to 25 %.");
     def->sidetext = L("%");
     def->min = GCode::Routes::LeastJointFlowPercent;
     def->max = GCode::Routes::MostJointFlowPercent;

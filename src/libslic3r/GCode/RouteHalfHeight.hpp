@@ -39,8 +39,6 @@ PlanResult half_height(const Request &request);
 // hole's joint meets the contour's joint and ramp on the one internal, or the crossing beside the hole.
 PlanResult half_height_half_loops(const Request &request);
 
-// Thin walls: half_height() joins the hole's external at the outer seam, beside the other joins. True if
-// the holes setting, or a seam painted on the hole, asks for a place away from them (hole_joint_place()).
 // The three lines and the layer of a thin wall, for crossing_span().
 struct CrossingWall
 {
@@ -77,6 +75,8 @@ std::optional<Landing> landing_of(const Plan &plan, const Request &request);
 // by the places of its links, slid ones included. Without request.lands or a short form the plan stays as it is.
 void land(Plan &plan, const Request &request);
 
+// Thin walls: half_height() joins the hole's external at the outer seam, beside the other joins. True if
+// the holes setting, or a seam painted on the hole, asks for a place away from them (hole_joint_place()).
 // `reach`: mm behind the seam up to which the joins lie, of the crossing order; without it a link behind the ramp.
 bool hole_join_asked_elsewhere(const Request &request, std::optional<double> reach = std::nullopt);
 

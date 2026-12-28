@@ -14,6 +14,7 @@
 #include <boost/nowide/cstdio.hpp>
 
 #include "libslic3r/GCode.hpp"
+#include "libslic3r/GCode/RouteHalfHeight.hpp"
 #include "libslic3r/GCode/RouteDefaults.hpp"
 #include "libslic3r/GCode/RouteWarnings.hpp"
 #include "libslic3r/Tesselate.hpp"
@@ -3130,4 +3131,121 @@ TEST_CASE("Routes crossing: layers which stop allowing the new order are counted
     CHECK(report.crossing_layers + report.hole_last.at(CrossingUnfit::ShortLink).layers == report.routed_layers);
     CHECK(report.crossing_layers > 0);
     CHECK(report.order_changes == 2);
+}
+
+// The crossing order of a thin wall as it stands in the G-code: the only extrusion of the layer, whose nozzle goes low
+// (the internal), rises (onto the outer line), stays at the top (that line), falls (across to the hole), rises (the
+// hole's ramp) and stays at the top (the hole's line, the internal's upper half).
+TEST_CASE("Routes crossing: the G-code of a thin wall in the new order", "[Routes][Gcode][CrossingOrder]")
+{
+    constexpr double Height{0.15}, Hole{10.}, Limit{3.2};
+    const Items items{{"max_volumetric_speed", "3.2"}};
+    const auto sliced{slice_mesh(crossing_with("crossing", items), thin_ring(Hole))};
+    const auto last{slice_mesh(crossing_with("hole_last", items), thin_ring(Hole))};
+    // Not check_head_heights(): in this order the nozzle goes down again inside the path.
+    check_clear_of_material(*sliced);
+
+    const std::vector<Move> moves{extrusions_of(sliced->gcode)};
+    Vec2d low{1e9, 1e9}, high{-1e9, -1e9};
+    for (const Move &move : moves)
+        if (move.layer >= 1) {
+            low = low.cwiseMin(move.to);
+            high = high.cwiseMax(move.to);
+        }
+    const Vec2d centre{(low + high) / 2.};
+    const double filament{sliced->config.opt<ConfigOptionFloats>("filament_diameter")->get_at(0)};
+    const double z_speed{sliced->config.opt<ConfigOptionFloats>("machine_max_feedrate_z")->get_at(0)};
+
+    std::map<int, std::vector<Move>> of_layer;
+    for (const Move &move : moves)
+        if (move.layer >= 1)
+            of_layer[move.layer].push_back(move);
+    REQUIRE(of_layer.size() == layers_of(*sliced) - 1);
+    for (const auto &[layer, path] : of_layer) {
+        INFO("layer " << layer);
+        const double top{path.front().layer_z};
+        std::string heights;
+        for (const Move &move : path) {
+            // One extrusion from start to end.
+            REQUIRE(move.run == path.front().run);
+            const double length{(move.to - move.from).norm()};
+            const double rise{move.z_to - move.z_from};
+            // Between the half layer and the layer's height.
+            CHECK(std::min(move.z_from, move.z_to) >= top - Height / 2. - ZTolerance);
+            CHECK(std::max(move.z_from, move.z_to) <= top + ZTolerance);
+            char state{0};
+            if (rise > 0.0005)
+                state = 'R';
+            else if (rise < -0.0005) {
+                state = 'F';
+                // Never on the outer line: the nozzle falls beside the hole's line.
+                CHECK((move.to - centre).norm() < Hole + 0.6);
+            } else if (std::abs(move.z_to - top) < ZTolerance)
+                state = 'T';
+            else if (std::abs(move.z_to - (top - Height / 2.)) < ZTolerance)
+                state = 'L';
+            if (state != 0 && (heights.empty() || heights.back() != state))
+                heights += state;
+            if (length > 0.) {
+                CHECK(std::abs(rise) / std::hypot(length, rise) * move.f / 60. <= z_speed);
+                if (length >= 0.5)
+                    CHECK(move.e * PI * filament * filament / 4. / length * move.f / 60. <= 1.005 * Limit);
+            }
+        }
+        INFO(heights);
+        CHECK((heights == "LRTFRT" || heights == "LRTFLRT"));
+        CHECK(std::abs(path.back().height - Height / 2.) < ZTolerance);
+        CHECK(std::abs(path.back().z_to - top) < ZTolerance);
+    }
+
+    // The plastic of a layer: that of the hole last, and the reserve on a part of the path.
+    const auto plastic = [](const std::string &gcode) {
+        std::map<int, double> result;
+        for (const Move &move : extrusions_of(gcode))
+            if (move.layer >= 1)
+                result[move.layer] += move.e;
+        return result;
+    };
+    const auto with{plastic(sliced->gcode)}, without{plastic(last->gcode)};
+    double most{0.};
+    for (const auto &[layer, e] : with)
+        most = std::max(most, std::abs(e / without.at(layer) - 1.));
+    WARN("plastic of a layer: " << 100. * most << " % from the hole last");
+    CHECK(most <= 0.015);
+}
+
+// The thinnest and the thickest layers: every wall is printed, in the new order or with the hole last and counted, and
+// the joint reaches as far behind the seam as crossing_span() says of these lines.
+TEST_CASE("Routes crossing: layers of 0.05 and 0.3 mm", "[Routes][Gcode][CrossingOrder]")
+{
+    const auto height{GENERATE(as<std::string>{}, "0.05", "0.3")};
+    INFO(height);
+    const auto sliced{slice_mesh(crossing_with("crossing", {{"layer_height", height}, {"min_layer_height", "0.02"},
+        {"internal_seam_offset", "50%"}}), thin_ring(15., 1.29, 1.))};
+    const Planned planned{sliced->print};
+    const Report &report{report_of(planned, *sliced)};
+    INFO(causes_of(report));
+    REQUIRE(report.routed_layers == layers_of(*sliced) - 1);
+    CHECK(report.crossing_layers == report.routed_layers);
+    CHECK(report.hole_last.empty());
+
+    // The three lines of the wall of the last layer as sliced: the hole's, the internal, the outer one.
+    std::vector<std::pair<double, ExtrusionAttributes>> lines;
+    const Layer &layer{*sliced->print.objects().front()->layers().back()};
+    for (const LayerRegion *region : layer.regions())
+        for (const ExtrusionEntity *entity : region->perimeters().flatten().entities)
+            if (const auto *loop{dynamic_cast<const ExtrusionLoop *>(entity)})
+                lines.emplace_back(std::abs(loop->polygon().area()), loop->paths.front().attributes());
+    REQUIRE(lines.size() == 3);
+    std::sort(lines.begin(), lines.end(), [](const auto &a, const auto &b) { return a.first < b.first; });
+    const auto spacing = [&lines](const std::size_t line) {
+        return double(Flow::rounded_rectangle_extrusion_spacing(lines[line].second.width, lines[line].second.height));
+    };
+    const std::optional<CrossingSpan> span{crossing_span(
+        {lines[2].second.mm3_per_mm, lines[1].second.mm3_per_mm, lines[0].second.mm3_per_mm, spacing(2), spacing(1),
+            spacing(0), lines[2].second.width, std::stod(height), 1.},
+        Shape{5., 3.75, 3., 0., 12.}, 0.15)};
+    REQUIRE(span.has_value());
+    WARN(height << " mm layers: the joint reaches " << report.crossing_hole_join.mm << " mm behind the seam");
+    CHECK(report.crossing_hole_join.mm == Approx(span->x1).margin(0.2));
 }

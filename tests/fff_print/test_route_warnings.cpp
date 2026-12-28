@@ -814,3 +814,77 @@ TEST_CASE("Routes warnings: what kept walls from joining the infill is told", "[
         "On 4 layer(s), first at height 0.6 mm, the walls do not join the infill: other lines are printed after "
         "their paths. The seam stays where the seam setting puts it.");
 }
+
+TEST_CASE("Routes warnings: each cause which keeps the hole last in a thin wall has its sentence once",
+    "[Routes][Warnings][CrossingOrder]")
+{
+    const std::vector<std::pair<CrossingUnfit, std::vector<std::string>>> expected{
+        {CrossingUnfit::NotOneInternal, {"three lines"}},
+        {CrossingUnfit::ShortLink, {"'Continuous route: link length'", "3 mm"}},
+        {CrossingUnfit::ShortHole, {"too short", "about 33 mm", "ramp length"}},
+        {CrossingUnfit::NoPlace, {"to go down", "Wider lines", "'Nozzle flat diameter'"}},
+        {CrossingUnfit::Corner, {"a corner of the model"}},
+        {CrossingUnfit::HangsOut, {"hangs out"}},
+        {CrossingUnfit::Blocked, {"painted as no place for a seam"}},
+        {CrossingUnfit::TooLow, {"too near to the outer line"}},
+        {CrossingUnfit::NoPath, {"side by side"}},
+    };
+    // A new cause needs a line here and a sentence in RouteWarnings.
+    REQUIRE(expected.size() == std::size_t(CrossingUnfit::NoPath) + 1);
+    for (const auto &[cause, parts] : expected) {
+        Report report;
+        report.routed_layers = 9;
+        report.hole_last[cause] = {3, 0.4};
+        report.crossing_needs = 32.4;
+        const std::string text{warning_text("part", report, settings_of(ContinuousRoute::HalfHeight))};
+        INFO("cause " << int(cause) << ": " << text);
+        CHECK(has(text, "Continuous route: please note."));
+        CHECK(has(text, "On 3 layer(s), first at height 0.4 mm, thin walls are printed with the hole last"));
+        CHECK(lines_of(text) == 4);
+        for (const std::string &part : parts)
+            CHECK(has(text, part));
+    }
+    // With 'Hole last' nothing of it is reported, and nothing is said.
+    Report report;
+    report.routed_layers = 9;
+    CHECK(warning_text("part", report, settings_of(ContinuousRoute::HalfHeight)).empty());
+}
+
+TEST_CASE("Routes warnings: what the crossing order of a thin wall changes is told", "[Routes][Warnings][CrossingOrder]")
+{
+    const WarningSettings settings{settings_of(ContinuousRoute::HalfHeight)};
+    Report report;
+    report.routed_layers = 9;
+    report.crossing_layers = 9;
+    report.joint_flow = 15.;
+    CHECK(warning_text("part", report, settings).empty());
+
+    SECTION("the hole's join at the seam, further behind it than with the hole last")
+    {
+        report.crossing_hole_join = {9, 0.35, 25.4};
+        const std::string text{warning_text("part", report, settings)};
+        INFO(text);
+        CHECK(has(text, "On 9 layer(s) the hole's join of the crossing order lies up to 26 mm behind the outer seam"));
+        CHECK_FALSE(has(text, "at the outer seam, beside the other joins"));
+    }
+    SECTION("changes of the order from layer to layer")
+    {
+        report.order_changes = 4;
+        const std::string text{warning_text("part", report, settings)};
+        INFO(text);
+        CHECK(has(text, "4 time(s)"));
+    }
+    SECTION("a least joint flow above 15 %")
+    {
+        for (const double flow : {20., 25.}) {
+            report.joint_flow = flow;
+            const std::string text{warning_text("part", report, settings)};
+            INFO(text);
+            CHECK(has(text, "above 15 %"));
+            CHECK(has(text, "less than 99 %"));
+        }
+        // Not without a wall in the order which reads it.
+        report.crossing_layers = 0;
+        CHECK(warning_text("part", report, settings).empty());
+    }
+}

@@ -231,6 +231,44 @@ std::string advice_text(const Reason reason, const Report &report, const Warning
     return {};
 }
 
+// Why thin walls which ask for the crossing order are printed with the hole last: %1% layers, %2% the first height.
+std::string hole_last_text(const CrossingUnfit cause)
+{
+    switch (cause) {
+    case CrossingUnfit::NotOneInternal:
+        return _u8L("On %1% layer(s), first at height %2% mm, thin walls are printed with the hole last: the crossing "
+                    "order is of three lines, one internal perimeter between the two external ones.");
+    case CrossingUnfit::ShortLink:
+        return _u8L("On %1% layer(s), first at height %2% mm, thin walls are printed with the hole last: 'Continuous "
+                    "route: link length' is below what the crossing order takes, 3 mm.");
+    case CrossingUnfit::ShortHole:
+        return _u8L("On %1% layer(s), first at height %2% mm, thin walls are printed with the hole last: the hole is too "
+                    "short for the crossing, whose lines need about %3% mm. A shorter 'Continuous route: ramp length' or "
+                    "'link length' needs less.");
+    case CrossingUnfit::NoPlace:
+        return _u8L("On %1% layer(s), first at height %2% mm, thin walls are printed with the hole last: there is no "
+                    "room beside the outer line for the lowered nozzle to go down. Wider lines, thinner layers or a "
+                    "smaller 'Nozzle flat diameter', where the true one is smaller, make room.");
+    case CrossingUnfit::Corner:
+        return _u8L("On %1% layer(s), first at height %2% mm, thin walls are printed with the hole last: a corner of "
+                    "the model lies on the joint, behind the outer seam. Another seam position may help.");
+    case CrossingUnfit::HangsOut:
+        return _u8L("On %1% layer(s), first at height %2% mm, thin walls are printed with the hole last: the wall hangs "
+                    "out by more than half of a line.");
+    case CrossingUnfit::Blocked:
+        return _u8L("On %1% layer(s), first at height %2% mm, thin walls are printed with the hole last: places painted "
+                    "as no place for a seam lie on the joint, behind the outer seam. Fewer of them or another seam "
+                    "position may help.");
+    case CrossingUnfit::TooLow:
+        return _u8L("On %1% layer(s), first at height %2% mm, thin walls are printed with the hole last: the lowered "
+                    "nozzle would come too near to the outer line behind the seam. Another seam position may help.");
+    case CrossingUnfit::NoPath:
+        return _u8L("On %1% layer(s), first at height %2% mm, thin walls are printed with the hole last: the lines do "
+                    "not lie side by side all along the joint, or a link does not fit. Another seam position may help.");
+    }
+    return {};
+}
+
 } // namespace
 
 std::string warning_text(const std::string &object_name, const Report &report, const WarningSettings &settings)
@@ -407,6 +445,25 @@ std::string warning_text(const std::string &object_name, const Report &report, c
                                             "joins, not where 'Internal seam offset: holes', the Rotating seam's "
                                             "'Seam on holes' or a seam painted on the hole asks for it."),
                             report.hole_join_layers);
+    // The crossing order of thin walls (Half height).
+    if (report.crossing_hole_join.layers > 0)
+        lines += "\n" + Slic3r::format(_u8L("On %1% layer(s) the hole's join of the crossing order lies up to %2% mm "
+                                            "behind the outer seam, not where 'Internal seam offset: holes', the "
+                                            "Rotating seam's 'Seam on holes' or a seam painted on the hole asks for it."),
+                            report.crossing_hole_join.layers, std::ceil(report.crossing_hole_join.mm));
+    for (const auto &[cause, of] : report.hole_last)
+        lines += "\n" + (cause == CrossingUnfit::ShortHole ?
+            Slic3r::format(hole_last_text(cause), of.layers, of.z, std::ceil(report.crossing_needs)) :
+            Slic3r::format(hole_last_text(cause), of.layers, of.z));
+    if (report.order_changes > 0)
+        lines += "\n" + Slic3r::format(_u8L("From one layer to the next the thin walls change %1% time(s) between the "
+                                            "crossing order and the hole last, which may show."),
+                            report.order_changes);
+    if (report.crossing_layers > 0 && report.joint_flow > DefaultJointFlowPercent)
+        lines += "\n" + Slic3r::format(_u8L("'Continuous route: minimum joint flow' is %1% %%: above %2% %% the "
+                                            "perimeters at the joint of the crossing order may be filled less than "
+                                            "99 %%."),
+                            report.joint_flow, DefaultJointFlowPercent);
     if (report.slowed_layers > 0) {
         lines += "\n" + Slic3r::format(_u8L("The route is slowed at its links or on its ramp on %1% layer(s)."),
                             report.slowed_layers) +
