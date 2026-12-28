@@ -1369,6 +1369,7 @@ TEST_CASE("Routes interactions: every wall once with instances, two extruders, w
 {
     const Items two_extruders{
         {"nozzle_diameter", "0.4,0.4"},
+        {"extruder_offset", "0x0,0x0"},
         {"filament_diameter", "1.75,1.75"},
         {"temperature", "200,200"},
         {"first_layer_temperature", "200,200"},

@@ -1108,6 +1108,7 @@ TEST_CASE("Routes G-code: a lowered route after a tool change", "[Routes][Gcode]
             Items items{travel_items(ramping_lift, false, true)};
             items.insert(items.end(), {
                 {"nozzle_diameter", "0.4,0.4"},
+                {"extruder_offset", "0x0,0x0"},
                 {"filament_diameter", "1.75,1.75"},
                 {"temperature", "200,200"},
                 {"first_layer_temperature", "200,200"},
@@ -1553,8 +1554,8 @@ TriangleMesh mushroom()
 
 Items two_extruders(const Items &more)
 {
-    return with({{"nozzle_diameter", "0.4,0.4"}, {"filament_diameter", "1.75,1.75"}, {"temperature", "200,200"},
-        {"first_layer_temperature", "200,200"}}, more);
+    return with({{"nozzle_diameter", "0.4,0.4"}, {"extruder_offset", "0x0,0x0"}, {"filament_diameter", "1.75,1.75"},
+        {"temperature", "200,200"}, {"first_layer_temperature", "200,200"}}, more);
 }
 
 // Two cylinders, the second one with extruder 2, and a wipe tower whose near edge is `gap` mm behind the
