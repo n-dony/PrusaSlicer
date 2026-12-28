@@ -52,6 +52,7 @@ struct HeldTries
 {
     std::vector<double> arcs; // on the line, the best first
     bool blocked{false};      // every place of the line is forbidden
+    double first{0.};         // else: the allowed place nearest to the held one, on the line
     double needed{0.};        // where the limit refuses all places: the least move which one would need, mm
 };
 

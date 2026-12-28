@@ -136,6 +136,7 @@ HeldTries held_tries(const LoopLine &line, const double held, const double setti
         result.blocked = true;
         return result;
     }
+    result.first = *first;
     std::vector<double> places{*first};
     for (const int side : {1, -1})
         for (double way = link; way <= length - link; way += HoldStep)

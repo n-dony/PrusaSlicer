@@ -183,6 +183,7 @@ struct RouteNotes
     std::optional<double> held{};
     double held_off{};
     std::optional<HoldFailure> hold_failed{};
+    double hold_needed{}; // of the seam move limit, mm
 };
 
 // What one layer adds to the report of its object, of the islands which take one route.
@@ -1449,8 +1450,10 @@ void count_routes(const std::vector<bool> &given_up, LayerResult &result)
             findings.held = std::max(findings.held.value_or(0.), *notes.held);
             findings.held_off = std::max(findings.held_off, notes.held_off);
         }
-        if (notes.hold_failed)
-            findings.hold_failed.try_emplace(*notes.hold_failed, 0.);
+        if (notes.hold_failed) {
+            double &mm{findings.hold_failed[*notes.hold_failed]};
+            mm = std::max(mm, notes.hold_needed);
+        }
         if (notes.join_start)
             result.starts.emplace_back(notes.island, *notes.join_start);
         kept.push_back(std::move(result.routes[i]));
@@ -1943,6 +1946,8 @@ Outcome plan_wall(
     // left out, no paint and not out of the crossing order. Not where the join moves the seam.
     const bool holds_here{held != nullptr && (join == nullptr || (!join->visit && join->tries.empty()))};
     bool is_held{false};
+    // Why the path does not take the first of its places, and the way the limit would need.
+    std::optional<std::pair<HoldFailure, double>> held_elsewhere;
     if (holds_here) {
         const LoopLine external{loop_line(*wall.loops.back(), seam.clockwise)};
         const double set{nearest_on(external, seam.point).second};
@@ -1953,8 +1958,12 @@ Outcome plan_wall(
                     as_set().lines.size() <= of.lines.size())) {
                 found = std::move(of);
                 is_held = true;
+                if (&place == &held->tries.front())
+                    held_elsewhere = held->off;
                 break;
             }
+            if (&place == &held->tries.front())
+                held_elsewhere = {of.path.built && blocked(of) ? HoldFailure::BlockedThere : HoldFailure::Unfit, 0.};
             // A wall which has no path where the setting puts its seam is not searched further.
             if (!as_set().path.built)
                 break;
@@ -2117,6 +2126,12 @@ Outcome plan_wall(
         of_route.held = std::abs(std::remainder(
             found->seam_arc - nearest_on(external, seam.point).second, external.arc.back()));
         of_route.held_off = (*result.routes.back().seam - held->place).norm();
+        // Held, but not where the layer below has it: told, with the cause.
+        if (of_route.held_off > JoinGain) {
+            const auto [cause, mm]{held_elsewhere.value_or(std::pair{HoldFailure::Unfit, 0.})};
+            of_route.hold_failed = cause;
+            of_route.hold_needed = mm;
+        }
     } else if (holds_here) {
         of_route.hold_failed = HoldFailure::Unfit;
     }
@@ -2799,6 +2814,10 @@ void hold_lines_on_their_own(
         // It is told as a held path is.
         const LoopLine line{loop_line(*loop, seam.clockwise)};
         Findings &findings{result.findings[outer.of[k].choice.route]};
+        if (held->second.off && (at - held->second.place).norm() > JoinGain) {
+            double &mm{findings.hold_failed[held->second.off->first]};
+            mm = std::max(mm, held->second.off->second);
+        }
         findings.held = std::max(findings.held.value_or(0.),
             std::abs(std::remainder(
                 nearest_on(line, at).second - nearest_on(line, seam.point).second, line.arc.back())));
@@ -2892,6 +2911,14 @@ LayerHeld held_on_layer(
             fail(HoldFailure::Limit, tries.needed);
         } else {
             HeldSeam &held{result.held[&loop]};
+            const double at_place{nearest_on(line, place).second}, length{line.arc.back()};
+            const auto apart = [length](const double a, const double b) {
+                return std::abs(std::remainder(a - b, length));
+            };
+            if (apart(tries.arcs.front(), tries.first) > EPSILON)
+                held.off = {HoldFailure::Limit, apart(tries.first, nearest_on(line, seam.point).second)};
+            else if (apart(tries.first, at_place) > JoinGain)
+                held.off = {HoldFailure::BlockedThere, 0.};
             held.place = nearest_on(line, place).first;
             for (const double arc : tries.arcs)
                 held.tries.push_back(point_at_arc(line, arc));

@@ -555,7 +555,9 @@ TEST_CASE("Seam below: a held place where no path fits gives the next one, or th
                     }
                 }
                 if (other_place) {
-                    CHECK(report.hold_failed.empty());
+                    // Held, but not where the layer below has it, and told.
+                    REQUIRE(report.hold_failed.count(HoldFailure::BlockedThere) == 1);
+                    CHECK(report.hold_failed.at(HoldFailure::BlockedThere).layers == layers_of(*held) - 1);
                     CHECK(report.held.layers == layers_of(*held) - 1);
                     CHECK(report.held_off > 10.);
                 } else {
@@ -1027,6 +1029,19 @@ TEST_CASE("Seam below: paint and the seam move limit hold", "[Routes][SeamBelow]
         CHECK(report.hold_failed.at(HoldFailure::Blocked).layers == after - first);
     }
     {
+        INFO("painted as no place for a seam at the held place from z 1 to 2");
+        const Items rear{plus(items, {{"seam_position", "rear"}})};
+        const auto sliced{painted_in(rear, tube(15., 9., 2.), TriangleStateType::BLOCKER, [](const Vec3d &middle) {
+            return middle.head<2>().norm() > 12. && middle.z() > 1. && middle.z() < 2. &&
+                std::abs(std::atan2(middle.y(), middle.x()) - PI / 2.) < 0.4;
+        })};
+        const Planned planned{sliced->print};
+        const Report &report{only_report(planned.planner, sliced->print.objects().front())};
+        REQUIRE(report.hold_failed.count(HoldFailure::BlockedThere) == 1);
+        CHECK(report.hold_failed.at(HoldFailure::BlockedThere).layers == 1);
+        CHECK(report.hold_failed.count(HoldFailure::Blocked) == 0);
+    }
+    {
         INFO("seam move limit");
         const Items limited{plus(items, {{"continuous_route_max_seam_move", "10"}})};
         const auto sliced{slice_mesh(config_with(limited), mesh)};
@@ -1467,3 +1482,26 @@ TEST_CASE("Seam below: beside an island whose holes wait, one without infill hol
     }
 }
 
+
+TEST_CASE("Seam below: a slice tells that the seam settings are not followed, with infill on every layer nothing",
+    "[Routes][SeamBelow][Holes]")
+{
+    // Exports a print once: a second export of the same one would block.
+    const auto warnings_of = [](Print &print) {
+        Test::gcode(print);
+        std::string result;
+        for (const PrintStateBase::Warning &warning : print.step_state_with_warnings(psGCodeExport).warnings)
+            if (warning.current)
+                result += warning.message;
+        return result;
+    };
+    const auto without{processed(layered("arachne", no_infill), make_cube(12., 12., 2.))};
+    const std::string told{warnings_of(without->print)};
+    INFO(told);
+    CHECK(told.find("is 'Same as the layer below', and the seam is up to") != std::string::npos);
+    const auto filled{processed(layered("arachne"), make_cube(12., 12., 2.))};
+    const std::string nothing{warnings_of(filled->print)};
+    INFO(nothing);
+    CHECK(nothing.find("Same as the layer below") == std::string::npos);
+    CHECK(nothing.find("a seam is not the same as on the layer below") == std::string::npos);
+}

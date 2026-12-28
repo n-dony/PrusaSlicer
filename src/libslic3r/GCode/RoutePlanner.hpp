@@ -59,24 +59,28 @@ struct Route
     std::optional<Vec2d> seam{};
 };
 
+// Why a seam on a layer without infill is not that of the layer below.
+enum class HoldFailure {
+    Painted, // it was painted elsewhere
+    Blocked, // the whole perimeter is painted as no place for a seam
+    BlockedThere, // that place is painted as no place for a seam: it is held beside it
+    Limit,   // the seam move limit
+    Unfit,   // no unbroken path fits there
+    Unknown, // the place on the layer below is not known
+};
+
 // 'Seam on layers without infill' is 'Same as the layer below': where an outer line is to have its seam, and the
 // places at which its path is tried with it.
 struct HeldSeam
 {
     Vec2d place;              // mm, on the line: the seam of the same wall on the layer below
     std::vector<Vec2d> tries; // the best first (held_tries()); not empty
+    // Why the first of them is not the held place, and of the seam move limit the way which that would need, mm.
+    std::optional<std::pair<HoldFailure, double>> off{};
 };
 // By the outer line.
 using HeldSeams = std::unordered_map<const ExtrusionLoop *, HeldSeam>;
 
-// Why a seam on a layer without infill is not that of the layer below.
-enum class HoldFailure {
-    Painted, // it was painted elsewhere
-    Blocked, // the whole perimeter is painted as no place for a seam
-    Limit,   // the seam move limit
-    Unfit,   // no unbroken path fits there
-    Unknown, // the place on the layer below is not known
-};
 
 // Why a small loop which was to be joined to a path is not (STEP-55).
 enum class LoopIssue {

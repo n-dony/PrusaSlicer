@@ -232,6 +232,23 @@ std::string advice_text(const Reason reason, const Report &report, const Warning
 }
 
 // Why it is not known where the nozzle comes from, in words which follow 'because'.
+// Why a seam on a layer without infill is not that of the layer below; `mm`: of the limit, the way it would need.
+std::string hold_failure_text(const HoldFailure cause, const double mm)
+{
+    switch (cause) {
+    case HoldFailure::Painted: return _u8L("it was painted elsewhere.");
+    case HoldFailure::Blocked: return _u8L("the whole perimeter is painted as no place for a seam.");
+    case HoldFailure::BlockedThere: return _u8L("that place is painted as no place for a seam.");
+    case HoldFailure::Limit:
+        return Slic3r::format(_u8L("it would be %1% mm from where the seam settings put it, more than 'Continuous "
+                                   "route: seam move limit' allows."),
+            millimetres(std::ceil(mm * 10. - 1e-6) / 10.));
+    case HoldFailure::Unfit: return _u8L("no unbroken path fits there.");
+    case HoldFailure::Unknown: return _u8L("the place on the layer below is not known.");
+    }
+    return {};
+}
+
 std::string arrival_unknown_text(const ArrivalUnknown cause)
 {
     switch (cause) {
@@ -398,6 +415,20 @@ std::string warning_text(const std::string &object_name, const Report &report, c
         _u8L("On %1% layer(s) without infill, first at height %2% mm, the seam settings are not followed: "
              "'Continuous route: seam on layers without infill' is 'Where the nozzle arrives', and the seam is up to "
              "%3% mm from where they put it."));
+    // 'Same as the layer below': where the held seam is not where the seam settings put it, they are not followed.
+    if (report.held.mm > HoldSame)
+        beyond(report.held,
+            _u8L("On %1% layer(s) without infill, first at height %2% mm, the seam settings are not followed: "
+                 "'Continuous route: seam on layers without infill' is 'Same as the layer below', and the seam is up "
+                 "to %3% mm from where they put it."));
+    for (const auto &[cause, of] : report.hold_failed) {
+        const std::string text{Slic3r::format(
+            _u8L("On %1% layer(s) without infill, first at height %2% mm, a seam is not the same as on the layer "
+                 "below, because %3%"),
+            of.layers, of.z, hold_failure_text(cause, of.mm))};
+        if (of.layers > 0)
+            lines += "\n" + text;
+    }
     // The same choice where it does nothing.
     for (const auto &[cause, of] : report.join_unknown)
         lines += "\n" + Slic3r::format(
