@@ -45,6 +45,7 @@ struct CrossingWall
     double external_section, internal_section, hole_section; // mm2
     double external_spacing, internal_spacing, hole_spacing; // mm
     double external_width, height, nozzle_flat;              // mm
+    double margin{ClearanceMargin};                          // mm, kept beside the flat
 };
 
 // Where the parts of the joint of the crossing order lie (CrossingSpan); `min_flow` is the least plastic of a piece,

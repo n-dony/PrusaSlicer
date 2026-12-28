@@ -542,6 +542,15 @@ double flat_of(const PrintRegion &region, const LoweredChecks &checks)
     return checks.config.nozzle_flat_diameter.get_at(std::max(region.config().perimeter_extruder.value, 1) - 1);
 }
 
+// The margin of the same nozzle, taken the same way.
+double margin_of(const PrintRegion &region, const LoweredChecks &checks)
+{
+    const std::vector<double> &margins{checks.config.nozzle_flat_margin.values};
+    if (checks.switches_extruders && !margins.empty())
+        return *std::max_element(margins.begin(), margins.end());
+    return checks.config.nozzle_flat_margin.get_at(std::max(region.config().perimeter_extruder.value, 1) - 1);
+}
+
 // What refuses Half height for a whole island; nothing of it is printed in halves then.
 std::optional<Reason> island_refusal(
     const Layer &layer, const PrintRegion &region, const IslandFills &fills, const LoweredChecks &checks
@@ -649,15 +658,16 @@ void measure(OrderedIsland &island, const double print_z, const std::vector<Rout
 }
 
 // Whether the lowered nozzle of one island comes too close to a line of the other.
-bool runs_beside(const OrderedIsland &lowered, const OrderedIsland &finished, const double flat)
+bool runs_beside(const OrderedIsland &lowered, const OrderedIsland &finished, const double flat, const double margin)
 {
     if (lowered.lowered.empty() || finished.finished.empty())
         return false;
     // No bead is wider than the flat of the nozzle and 1 mm.
-    const double reach{clearance(flat, flat + 1.)};
+    const double reach{clearance(flat, flat + 1., margin)};
     const Eigen::AlignedBox2d near{(lowered.lowered_box.min().array() - reach).matrix(),
         (lowered.lowered_box.max().array() + reach).matrix()};
-    return near.intersects(finished.finished_box) && too_close(lowered.lowered, finished.finished, flat).materials != 0;
+    return near.intersects(finished.finished_box) &&
+        too_close(lowered.lowered, finished.finished, flat, margin).materials != 0;
 }
 
 // The one extruder which prints everything of an island, 1-based; 0: several do, or it is not certain.
@@ -691,9 +701,10 @@ void leave_other_extruders(
         if (!island.is_lowered())
             continue;
         const double flat{flat_of(island.holder->region(), checks)};
+        const double margin{margin_of(island.holder->region(), checks)};
         for (std::size_t b = 0; b < islands.size(); ++b) {
             if (a == b || (extruders[a] != 0 && extruders[a] == extruders[b]) ||
-                !runs_beside(island, islands[b], flat))
+                !runs_beside(island, islands[b], flat, margin))
                 continue;
             for (const std::size_t route : *island.routes)
                 given_up[route] = true;
@@ -723,7 +734,8 @@ std::vector<std::vector<std::size_t>> grouped(
         return i;
     };
     const auto beside = [&](const OrderedIsland &lowered, const OrderedIsland &other) {
-        return lowered.is_lowered() && runs_beside(lowered, other, flat_of(lowered.holder->region(), checks));
+        return lowered.is_lowered() && runs_beside(lowered, other, flat_of(lowered.holder->region(), checks),
+            margin_of(lowered.holder->region(), checks));
     };
     for (std::size_t a = 0; a < islands.size(); ++a)
         for (std::size_t b = a + 1; b < islands.size(); ++b)
@@ -755,7 +767,7 @@ bool stands_before(const BoundingBoxf &a, const BoundingBoxf &b)
 // `beside[a][b]`: the lowered moves of path b run beside path a, finished.
 PathChoice choose_among(
     const std::vector<std::size_t> &of_group, const std::vector<Route> &routes, const double print_z, const double flat,
-    std::vector<std::vector<bool>> &beside
+    const double margin, std::vector<std::vector<bool>> &beside
 )
 {
     const std::size_t count{of_group.size()};
@@ -779,7 +791,7 @@ PathChoice choose_among(
     for (std::size_t b = 0; b < count && count > 1; ++b) {
         const std::vector<LoweredSegment> lowered{lowered_segments(routes[of_group[b]].path, print_z)};
         for (std::size_t a = 0; a < count; ++a)
-            beside[a][b] = a != b && too_close(lowered, finished[a], flat).materials != 0;
+            beside[a][b] = a != b && too_close(lowered, finished[a], flat, margin).materials != 0;
     }
     return choose_paths(lengths, beside, rank);
 }
@@ -854,13 +866,14 @@ std::vector<SmallLoop> small_loops_to_join(
 
 // Joins these small loops to one of the paths of `routes`, by their index in `result`. One which is near two paths is
 // not joined: the second path would run low beside the finished loop, or in the first one beside the other path.
-// `flat`: that of the nozzle where the paths are lowered.
+// `flat`, `margin`: those of the nozzle where the paths are lowered.
 void join_small_loops(
     const std::vector<SmallLoop> &loops,
     const std::vector<std::size_t> &routes,
     const std::vector<bool> &given_up,
     const Layer &layer,
     const std::optional<double> flat,
+    const double margin,
     LayerResult &result
 )
 {
@@ -882,8 +895,9 @@ void join_small_loops(
         add_finished(of_loop, loop, layer.print_z);
         for (const ExtrusionEntity *member : members[other])
             add_finished(of_other, *member, layer.print_z);
-        return too_close(lowered, of_other, *flat).materials != 0 ||
-            too_close(lowered_segments(result.routes[other].path, layer.print_z), of_loop, *flat).materials != 0;
+        return too_close(lowered, of_other, *flat, margin).materials != 0 ||
+            too_close(lowered_segments(result.routes[other].path, layer.print_z), of_loop, *flat, margin).materials !=
+                0;
     };
     // The same for two small loops, of which each is taken along by a lowered path.
     const auto loops_rub = [&](const ExtrusionLoop &a, const ExtrusionLoop &b) {
@@ -893,8 +907,8 @@ void join_small_loops(
         std::vector<FinishedLine> finished_a, finished_b;
         add_finished(finished_a, a, layer.print_z);
         add_finished(finished_b, b, layer.print_z);
-        return too_close(lowered_a, finished_b, *flat).materials != 0 ||
-            too_close(lowered_b, finished_a, *flat).materials != 0;
+        return too_close(lowered_a, finished_b, *flat, margin).materials != 0 ||
+            too_close(lowered_b, finished_a, *flat, margin).materials != 0;
     };
     // Whether a loop which another lowered path has taken along already is too close to this one: each of them is
     // beside its own path only, but one path would run low beside the loop which the other one finished.
@@ -1047,8 +1061,9 @@ void order_group(
     std::sort(of_group.begin(), of_group.end(),
         [&place](const std::size_t a, const std::size_t b) { return place(a) < place(b); });
     const double flat{flat_of((*lowered_one)->holder->region(), checks)};
+    const double margin{margin_of((*lowered_one)->holder->region(), checks)};
     std::vector<std::vector<bool>> beside;
-    PathChoice choice{choose_among(of_group, result.routes, layer.print_z, flat, beside)};
+    PathChoice choice{choose_among(of_group, result.routes, layer.print_z, flat, margin, beside)};
     for (const std::size_t i : choice.given_up)
         given_up[of_group[i]] = true;
     for (auto at{choice.order.begin()}; at != choice.order.end(); ++at) {
@@ -1090,7 +1105,8 @@ void order_group(
     for (const OrderedIsland *island : islands)
         if (island->is_lowered())
             join_small_loops(small_loops_to_join(layer, *island->lines, *island->holder, island->route,
-                island->longest_overhang, island->walls->kept, result), *island->routes, given_up, layer, flat, result);
+                island->longest_overhang, island->walls->kept, result), *island->routes, given_up, layer, flat,
+                margin, result);
 
     std::vector<const ExtrusionEntity *> carriers, routed;
     for (const std::size_t i : choice.order) {
@@ -1201,7 +1217,7 @@ void order_group(
             if (std::find(halved.begin(), halved.end(), line) != halved.end())
                 add_lower_half(halves, *line, layer.print_z);
         result.findings[island->route].too_close.add(
-            checks.material.too_close(halves, {layer.object(), &layer, all, fills}, flat));
+            checks.material.too_close(halves, {layer.object(), &layer, all, fills}, flat, margin));
     }
     std::vector<const ExtrusionEntity *> finished;
     for (const std::size_t i : choice.order) {
@@ -1211,7 +1227,7 @@ void order_group(
             return std::find(finished.begin(), finished.end(), line) == finished.end();
         });
         result.findings[route.mode].too_close.add(
-            checks.material.too_close(lowered_segments(route.path, layer.print_z), own, flat));
+            checks.material.too_close(lowered_segments(route.path, layer.print_z), own, flat, margin));
         append(finished, route.members);
         append(finished, route.joined);
     }
@@ -1382,9 +1398,9 @@ void leave_out_scarfs(
                         };
                         lowered.push_back({at(from), at(to), nozzle_z});
                     }
-                const double flat{flat_of(region, checks)};
-                if (too_close(lowered, finished, flat).materials != 0 ||
-                    too_close(lowered, finished_before(line), flat).materials != 0)
+                const double flat{flat_of(region, checks)}, margin{margin_of(region, checks)};
+                if (too_close(lowered, finished, flat, margin).materials != 0 ||
+                    too_close(lowered, finished_before(line), flat, margin).materials != 0)
                     result.unscarfed.push_back(line);
             }
         }
@@ -1568,6 +1584,7 @@ struct CrossingAsk
 {
     double min_flow; // the least plastic of a piece of the joint, in full lines of the hole
     double flat;     // mm: of the nozzle
+    double margin;   // mm: kept beside it
     double height;   // mm: of the layer
     bool hangs;      // the hole's line or the internal hangs out by more than half
     std::function<bool(const Vec2d &)> painted; // places painted as no place for a seam, of both faces
@@ -1617,7 +1634,7 @@ CrossingTry crossing_path(const std::vector<LoopLine> &lines, const std::size_t 
     };
     const std::optional<CrossingSpan> span{crossing_span(
         {outer.mm3_per_mm, internal.mm3_per_mm, hole.mm3_per_mm, spacing(outer), spacing(internal), spacing(hole),
-            outer.width, ask.height, ask.flat},
+            outer.width, ask.height, ask.flat, ask.margin},
         shape, ask.min_flow)};
     if (!span)
         return refused(CrossingUnfit::NoPlace);
@@ -1726,7 +1743,8 @@ Outcome plan_wall(
     if (menu == ContinuousRoute::HalfHeight && wall.two_externals &&
         choice.thin_wall_order == RouteThinWallOrder::Crossing) {
         const bool three{wall.loops.size() == 3};
-        crossing = CrossingAsk{choice.min_joint_flow_percent / 100., flat_of(region, *lowered), layer.height,
+        crossing = CrossingAsk{choice.min_joint_flow_percent / 100., flat_of(region, *lowered),
+            margin_of(region, *lowered), layer.height,
             three && (hangs_past_half(*wall.loops[0], layer, choice.tuning.max_overhang_length) ||
                          hangs_past_half(*wall.loops[1], layer, choice.tuning.max_overhang_length)),
             paint};
@@ -2777,7 +2795,7 @@ LayerResult plan_layer_with(
         if (!prints_half_heights(islands[i].choice.route))
             join_small_loops(small_loops_to_join(layer, *islands[i].lines, *islands[i].holder, islands[i].choice.route,
                 islands[i].choice.tuning.max_overhang_length,
-                walls_of[i].kept, result), routes_of[i], given_up, layer, std::nullopt, result);
+                walls_of[i].kept, result), routes_of[i], given_up, layer, std::nullopt, 0., result);
     if (lowered != nullptr) {
         std::vector<OrderedIsland> ordered;
         for (std::size_t i = 0; i < islands.size(); ++i)
@@ -3262,7 +3280,8 @@ std::optional<LayerResult> try_visits(
         for (const ExtrusionOrder::FillLine &fill : of[i].fills)
             for (const ExtrusionPath *path : paths_of(*fill.entity))
                 width = std::max(width, double(path->width()));
-        const double reach{low ? clearance(flat_of(island.holder->region(), *lowered), width) :
+        const double reach{low ? clearance(flat_of(island.holder->region(), *lowered), width,
+                                     margin_of(island.holder->region(), *lowered)) :
                                  (width + island.sets[k].width) / 2.};
         const HoleWalls::Arrival arrival{HoleWalls::arrival_at(of[i].fills, set, reach)};
         if (!arrival.stop)
@@ -3377,7 +3396,8 @@ std::optional<LayerResult> try_visits(
         for (const ExtrusionEntity *line : island.lines->entities)
             if (later.count(line) == 0 && std::find(set.lines.begin(), set.lines.end(), line) == set.lines.end())
                 add_finished(finished, *line, false, layer.print_z, Material::Wall);
-        if (!segments.empty() && !stays_clear(segments, finished, flat_of(island.holder->region(), *lowered)))
+        if (!segments.empty() && !stays_clear(segments, finished, flat_of(island.holder->region(), *lowered),
+                                             margin_of(island.holder->region(), *lowered)))
             return HoleWalls::Outcome::TooClose;
         return std::nullopt;
     });

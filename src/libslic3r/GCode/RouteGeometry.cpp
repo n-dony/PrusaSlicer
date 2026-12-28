@@ -1393,7 +1393,7 @@ bool is_buildable(const Plan &plan, const std::size_t loops)
 // crossing_unfit() checks. The first of them is just that far by design, and the lines of a slice are polylines, which
 // may lie nearer than the perimeters do: a move which is short is taken further from the outer line, CrossingNudge at
 // the most. Where that does not do, it stays and the check refuses the wall.
-void keep_clear(std::vector<Sample> &samples, const Ring &outer, const double flat)
+void keep_clear(std::vector<Sample> &samples, const Ring &outer, const double flat, const double margin)
 {
     // mm: beyond the check's limit, for the rounding.
     constexpr double Beyond{1e-6};
@@ -1411,7 +1411,7 @@ void keep_clear(std::vector<Sample> &samples, const Ring &outer, const double fl
             const double arc{outer.nearest(sample.point)};
             const Vec2d away{sample.point - outer.point(arc)};
             const double short_of{
-                clearance(flat, outer.attributes(arc).width) - CrossingClearanceTolerance - away.norm()};
+                clearance(flat, outer.attributes(arc).width, margin) - CrossingClearanceTolerance - away.norm()};
             if (short_of <= 0. || !(away.norm() > 0.))
                 break;
             sample.point += away.normalized() * (short_of + Beyond);
@@ -1590,7 +1590,7 @@ double follow_crossing(Points &points, const std::vector<Ring> &rings, const Pla
     const auto hole_y = [&](const double s) { return (spacing_at(1, s) + spacing_at(0, s)) / 2.; };
     // Where the first piece starts down: far enough from the outer line.
     const auto low_y = [&](const double s) {
-        const double gap{clearance(span.flat, attributes(2, s).width) - spacing_at(2, s) / 2.};
+        const double gap{clearance(span.flat, attributes(2, s).width, span.margin) - spacing_at(2, s) / 2.};
         return std::min(gap - spacing_at(1, s) / 2., hole_y(s));
     };
     const auto across = [&](const double s, const double y) {
@@ -2179,7 +2179,7 @@ std::optional<CrossingUnfit> crossing_unfit(const std::vector<LoopLine> &loops, 
     // The nozzle goes down only far enough from the outer line (lines of varying width).
     for (double s = span.xs; s < span.d0; s += LinkStep) {
         const double internal{spacing(attributes(1, s))};
-        const double gap{clearance(span.flat, attributes(2, s).width) - spacing(attributes(2, s)) / 2.};
+        const double gap{clearance(span.flat, attributes(2, s).width, span.margin) - spacing(attributes(2, s)) / 2.};
         if (gap - internal / 2. > (internal + spacing(attributes(0, s))) / 2.)
             return CrossingUnfit::NoPlace;
     }
@@ -2211,7 +2211,7 @@ std::optional<CrossingUnfit> crossing_unfit(const std::vector<LoopLine> &loops, 
             } else if (full) {
                 const double arc{outer.nearest(sample.point)};
                 if ((outer.point(arc) - sample.point).norm() <
-                    clearance(span.flat, outer.attributes(arc).width) - CrossingClearanceTolerance)
+                    clearance(span.flat, outer.attributes(arc).width, span.margin) - CrossingClearanceTolerance)
                     return CrossingUnfit::TooLow;
             }
         }
@@ -2707,7 +2707,7 @@ std::optional<Built> build(
     points.marks.front().keep = points.marks.back().keep = Keep::Corner;
     built.samples = merge_short(points, loops, shape.tuning.link_step);
     if (plan.crossing)
-        keep_clear(built.samples, rings.back(), plan.crossing->flat);
+        keep_clear(built.samples, rings.back(), plan.crossing->flat, plan.crossing->margin);
     // After the merging, which gives a segment the mean section of its pieces.
     for (Sample &sample : built.samples)
         if (sample.across)

@@ -1124,6 +1124,7 @@ PRINT_CONFIG_CLASS_DEFINE(
     ((ConfigOptionBools,               travel_lift_before_obstacle))
     ((ConfigOptionBools,               nozzle_high_flow))
     ((ConfigOptionFloats,              nozzle_flat_diameter))
+    ((ConfigOptionFloats,              nozzle_flat_margin))
     ((ConfigOptionPercents,            retract_before_wipe))
     ((ConfigOptionFloats,              retract_length))
     ((ConfigOptionFloats,              retract_length_toolchange))

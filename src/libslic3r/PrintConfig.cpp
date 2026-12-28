@@ -3013,13 +3013,25 @@ void PrintConfigDef::init_fff_params()
     def->tooltip = L("Diameter of the flat at the tip of the nozzle, the ring around its opening. "
                      "Measure it on your nozzle: it is larger than the nozzle diameter. It keeps the lowered "
                      "nozzle of a continuous route clear of material already printed, which only Half height and "
-                     "Half height + half loops need. A value smaller than the real flat lets the nozzle run into the "
+                     "Half height + half loops need; the 'Nozzle flat margin' is added to half of it. "
+                     "A value smaller than the real flat lets the nozzle run into the "
                      "print. With a Half height on it must be above the nozzle diameter. The default of 1 mm is an "
                      "assumption: measure your nozzle.");
     def->sidetext = L("mm");
     def->min = 0.1;
     def->mode = comAdvanced;
     def->set_default_value(new ConfigOptionFloats { GCode::Routes::NozzleFlatDiameter });
+
+    def = this->add("nozzle_flat_margin", coFloats);
+    def->label = L("Nozzle flat margin");
+    def->tooltip = L("The space kept between the flat of a lowered nozzle and plastic already printed, on top of half "
+                     "the flat and half the line. Lower only if your printer places the nozzle more exactly than "
+                     "0.1 mm.");
+    def->sidetext = L("mm");
+    def->min = 0.05f;
+    def->max = 1.f;
+    def->mode = comExpert;
+    def->set_default_value(new ConfigOptionFloats { GCode::Routes::ClearanceMargin });
 
     def = this->add("host_type", coEnum);
     def->label = L("Host Type");
@@ -3616,7 +3628,8 @@ void PrintConfigDef::init_fff_params()
                      "height of a two-pass bridge.\n"
                      "Both Half heights check the space around the wall. Where support, skirt, brim, the wipe tower, "
                      "gap fill, infill, other walls or other objects come closer to the lowered nozzle than half the "
-                     "nozzle flat diameter, half their line width and 0.1 mm, the route is kept and a warning says what, "
+                     "nozzle flat diameter, half their line width and the 'Nozzle flat margin', the route is kept and "
+                     "a warning says what, "
                      "on how many layers and the smallest gap to the nozzle flat. The nozzle may brush it by at most "
                      "half a layer; with 'Complete individual objects' another object can stand higher than that, and "
                      "the warning then says how much higher than the nozzle it stands. What custom G-code extrudes is "
@@ -5286,7 +5299,7 @@ void PrintConfigDef::init_extruder_option_keys()
         "retract_before_wipe", "retract_restart_extra", "retract_before_travel", "wipe",
         "travel_slope", "travel_max_lift", "travel_ramping_lift", "travel_lift_before_obstacle",
         "retract_layer_change", "retract_length_toolchange", "retract_restart_extra_toolchange", "extruder_colour",
-        "default_filament_profile", "nozzle_high_flow", "nozzle_flat_diameter"
+        "default_filament_profile", "nozzle_high_flow", "nozzle_flat_diameter", "nozzle_flat_margin"
     };
 
     m_extruder_retract_keys = {
@@ -6985,6 +6998,12 @@ std::string validate(const FullPrintConfig &cfg)
     for (double flat : cfg.nozzle_flat_diameter.values)
         if (flat <= 0.)
             return "Invalid value for --nozzle-flat-diameter: above 0 mm";
+    // --nozzle-flat-margin, within the limits of its definition, which holds them as float.
+    for (double margin : cfg.nozzle_flat_margin.values) {
+        const ConfigOptionDef &def = *print_config_def.get("nozzle_flat_margin");
+        if (!(float(margin) >= def.min && float(margin) <= def.max))
+            return "Invalid value for --nozzle-flat-margin: 0.05 to 1 mm";
+    }
 
     // --perimeters
     if (cfg.perimeters.value < 0)
@@ -7152,7 +7171,8 @@ std::string validate(const FullPrintConfig &cfg)
         if (opt_key == "continuous_route_ramp_length" || opt_key == "nozzle_flat_diameter")
             continue;
         // Checked above, with their limits taken as float.
-        if (std::find(route_tuning_keys().begin(), route_tuning_keys().end(), opt_key) != route_tuning_keys().end())
+        if (opt_key == "nozzle_flat_margin" ||
+            std::find(route_tuning_keys().begin(), route_tuning_keys().end(), opt_key) != route_tuning_keys().end())
             continue;
 
         bool out_of_range = false;

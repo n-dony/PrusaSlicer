@@ -224,9 +224,11 @@ void follow_single_nozzle(DynamicPrintConfig &config, const std::size_t extruder
 {
     if (!config.opt_bool("single_extruder_multi_material"))
         return;
-    auto *flats{config.option<ConfigOptionFloats>("nozzle_flat_diameter")};
-    if (flats != nullptr && extruder < flats->values.size())
-        std::fill(flats->values.begin(), flats->values.end(), double(flats->values[extruder]));
+    for (const char *key : {"nozzle_flat_diameter", "nozzle_flat_margin"}) {
+        auto *values{config.option<ConfigOptionFloats>(key)};
+        if (values != nullptr && extruder < values->values.size())
+            std::fill(values->values.begin(), values->values.end(), double(values->values[extruder]));
+    }
 }
 
 std::vector<Reason> setting_refusals(const WallChoice &choice, const PrintRegion &holder, const PrintObjectConfig &config)

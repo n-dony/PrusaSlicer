@@ -80,6 +80,20 @@ TEST_CASE("Routes clearance: flat radius, half a bead and the margin", "[Routes]
     CHECK(clear_beside(0.63, 0.45, print_z, 0.6));
 }
 
+TEST_CASE("Routes clearance: the margin is that of the nozzle", "[Routes][Clearance][Tuning]")
+{
+    CHECK(clearance(1., 0.45, 0.2) == Approx(0.5 + 0.225 + 0.2));
+    CHECK(clearance(1., 0.45) == Approx(clearance(1., 0.45, 0.1)));
+    // A finished line which is clear at 0.1 mm is too close at 0.3 mm.
+    const std::vector<LoweredSegment> lowered{{{0., 0.}, {30., 0.}, low_z}};
+    const std::vector<FinishedLine> finished{{{0., 0.83}, {30., 0.83}, 0.45, print_z}};
+    CHECK(stays_clear(lowered, finished, flat));
+    CHECK(stays_clear(lowered, finished, flat, 0.1));
+    CHECK_FALSE(stays_clear(lowered, finished, flat, 0.3));
+    CHECK(too_close(lowered, finished, flat, 0.3).materials != 0);
+    CHECK(too_close(lowered, finished, flat, 0.1).materials == 0);
+}
+
 TEST_CASE("Routes clearance: only material higher than the nozzle counts", "[Routes][Clearance]")
 {
     // The layer below, and material exactly at the height of the nozzle.

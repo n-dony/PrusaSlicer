@@ -40,6 +40,7 @@ struct CrossingSpan
     double x0, x1;   // the step off the hole's line onto the internal; x1 ends the joint
     double place;    // wall coordinate of 0; set by half_height_crossing()
     double flat;     // mm: the nozzle's flat the span is made for
+    double margin{ClearanceMargin}; // mm: kept beside it
 };
 
 // Why a thin wall which asks for the crossing order is printed with the hole last.

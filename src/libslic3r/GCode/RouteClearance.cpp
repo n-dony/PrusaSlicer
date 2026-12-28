@@ -51,24 +51,26 @@ std::vector<LoweredSegment> lowered_segments(const GCode::SmoothPath &path, cons
     return result;
 }
 
-double clearance(const double nozzle_flat_diameter, const double bead_width)
+double clearance(const double nozzle_flat_diameter, const double bead_width, const double margin)
 {
-    return nozzle_flat_diameter / 2. + bead_width / 2. + ClearanceMargin;
+    return nozzle_flat_diameter / 2. + bead_width / 2. + margin;
 }
 
 bool stays_clear(
     const std::vector<LoweredSegment> &lowered,
     const std::vector<FinishedLine> &finished,
-    const double nozzle_flat_diameter
+    const double nozzle_flat_diameter,
+    const double margin
 )
 {
-    return too_close(lowered, finished, nozzle_flat_diameter).materials == 0;
+    return too_close(lowered, finished, nozzle_flat_diameter, margin).materials == 0;
 }
 
 TooClose too_close(
     const std::vector<LoweredSegment> &lowered,
     const std::vector<FinishedLine> &finished,
-    const double nozzle_flat_diameter
+    const double nozzle_flat_diameter,
+    const double margin
 )
 {
     if (lowered.empty() || finished.empty())
@@ -88,7 +90,7 @@ TooClose too_close(
     for (const FinishedLine &line : finished) {
         if (line.top_z <= nozzle_z + EPSILON)
             continue;
-        const double needed{clearance(nozzle_flat_diameter, line.width)};
+        const double needed{clearance(nozzle_flat_diameter, line.width, margin)};
         if (std::min(line.from.x(), line.to.x()) > box.max.x() + needed ||
             std::max(line.from.x(), line.to.x()) < box.min.x() - needed ||
             std::min(line.from.y(), line.to.y()) > box.max.y() + needed ||
@@ -112,7 +114,7 @@ TooClose too_close(
             if (line.top_z <= segment.nozzle_z + EPSILON)
                 continue;
             const double distance{segment_distance(segment.from, segment.to, line.from, line.to)};
-            if (distance < clearance(nozzle_flat_diameter, line.width))
+            if (distance < clearance(nozzle_flat_diameter, line.width, margin))
                 result.add({materials_of(line.material), distance - nozzle_flat_diameter / 2. - line.width / 2.,
                     line.top_z - segment.nozzle_z});
         }

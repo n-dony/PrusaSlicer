@@ -179,7 +179,8 @@ FinishedMaterial::FinishedMaterial(const Print &print) : m_print{print}
 }
 
 std::optional<std::vector<FinishedLine>> FinishedMaterial::lines_near(
-    const OwnRoute &own, const std::size_t instance, const BoundingBoxf &box, const double nozzle_z, const double flat
+    const OwnRoute &own, const std::size_t instance, const BoundingBoxf &box, const double nozzle_z, const double flat,
+    const double margin
 ) const
 {
     if (m_unknown || instance >= own.object->instances().size())
@@ -190,7 +191,7 @@ std::optional<std::vector<FinishedLine>> FinishedMaterial::lines_near(
     std::vector<FinishedLine> lines;
 
     const auto take = [&](const Stroke &stroke, const Vec2d &offset, const double top, const Material material) {
-        if (!reaches(stroke.box, offset, box, clearance(flat, stroke.width)))
+        if (!reaches(stroke.box, offset, box, clearance(flat, stroke.width, margin)))
             return;
         const Points &points{stroke.line->points};
         for (std::size_t i = 1; i < points.size(); ++i)
@@ -210,7 +211,7 @@ std::optional<std::vector<FinishedLine>> FinishedMaterial::lines_near(
                 // What lies higher is printed later, unless objects are printed one after the other.
                 if (sheet->top > print_z + EPSILON && (!sequential || same))
                     break;
-                if (!reaches(sheet->box, offset, box, clearance(flat, sheet->widest)))
+                if (!reaches(sheet->box, offset, box, clearance(flat, sheet->widest, margin)))
                     continue;
                 for (const Stroke &stroke : sheet->strokes) {
                     if (same && sheet->layer == own.layer &&
@@ -239,7 +240,7 @@ std::optional<std::vector<FinishedLine>> FinishedMaterial::lines_near(
         if (top <= nozzle_z + EPSILON || (top > print_z + EPSILON && !sequential))
             continue;
         for (const FinishedLine &line : layer) {
-            const double reach{clearance(flat, line.width)};
+            const double reach{clearance(flat, line.width, margin)};
             if (std::min(line.from.x(), line.to.x()) <= box.max.x() + reach &&
                 std::max(line.from.x(), line.to.x()) >= box.min.x() - reach &&
                 std::min(line.from.y(), line.to.y()) <= box.max.y() + reach &&
@@ -251,7 +252,7 @@ std::optional<std::vector<FinishedLine>> FinishedMaterial::lines_near(
 }
 
 TooClose FinishedMaterial::too_close(
-    const std::vector<LoweredSegment> &lowered, const OwnRoute &own, const double flat
+    const std::vector<LoweredSegment> &lowered, const OwnRoute &own, const double flat, const double margin
 ) const
 {
     if (lowered.empty())
@@ -276,8 +277,9 @@ TooClose FinishedMaterial::too_close(
             placed[i].from = lowered[i].from + offset;
             placed[i].to = lowered[i].to + offset;
         }
-        const std::optional<std::vector<FinishedLine>> near{this->lines_near(own, instance, box, nozzle_z, flat)};
-        result.add(near ? Routes::too_close(placed, *near, flat) : TooClose{materials_of(Material::Unknown)});
+        const std::optional<std::vector<FinishedLine>> near{
+            this->lines_near(own, instance, box, nozzle_z, flat, margin)};
+        result.add(near ? Routes::too_close(placed, *near, flat, margin) : TooClose{materials_of(Material::Unknown)});
     }
     return result;
 }

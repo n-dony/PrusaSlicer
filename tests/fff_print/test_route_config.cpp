@@ -717,3 +717,98 @@ TEST_CASE("On a single-extruder multi-material printer the nozzle flat follows t
     CHECK(config.opt_serialize("nozzle_flat_diameter") == "0.6,0.6,0.6");
     CHECK(Test::contains(print_config_def.get("nozzle_flat_diameter")->tooltip, "assumption"));
 }
+
+// The margin kept beside the flat: a printer setting of each nozzle too.
+
+TEST_CASE("Nozzle flat margin is a printer setting of each nozzle", "[Routes][Config][Tuning]")
+{
+    const ConfigOptionDef *def{print_config_def.get("nozzle_flat_margin")};
+    REQUIRE(def != nullptr);
+    CHECK(def->type == coFloats);
+    CHECK(def->mode == comExpert);
+    CHECK(def->min == 0.05f);
+    CHECK(def->max == 1.f);
+    CHECK_FALSE(def->label.empty());
+    CHECK_FALSE(def->tooltip.empty());
+
+    DynamicPrintConfig config = DynamicPrintConfig::full_print_config();
+    REQUIRE(config.has("nozzle_flat_margin"));
+    CHECK(config.opt_float("nozzle_flat_margin", 0) == GCode::Routes::ClearanceMargin);
+    CHECK(config.opt_serialize("nozzle_flat_margin") == "0.1");
+
+    const auto contains = [](const std::vector<std::string> &options) {
+        return std::find(options.begin(), options.end(), "nozzle_flat_margin") != options.end();
+    };
+    CHECK(contains(Preset::printer_options()));
+    CHECK(contains(Preset::nozzle_options()));
+    CHECK_FALSE(contains(Preset::print_options()));
+
+    config.set_deserialize_strict("nozzle_flat_margin", "0.2");
+    config.set_num_extruders(3);
+    CHECK(config.opt_serialize("nozzle_flat_margin") == "0.2,0.2,0.2");
+
+    config.set_deserialize_strict("nozzle_flat_margin", "0.2,0.05,1");
+    DynamicPrintConfig back = DynamicPrintConfig::full_print_config();
+    REQUIRE_NOTHROW(back.load_from_ini_string(to_ini(config), ForwardCompatibilitySubstitutionRule::Disable));
+    CHECK(back.opt_serialize("nozzle_flat_margin") == "0.2,0.05,1");
+
+    // An older project has no such key.
+    const ConfigSubstitutions substitutions = back.load_from_ini_string(
+        to_ini(DynamicPrintConfig::full_print_config(), {"nozzle_flat_margin"}),
+        ForwardCompatibilitySubstitutionRule::Enable);
+    CHECK(substitutions.empty());
+}
+
+TEST_CASE("Nozzle flat margin is validated", "[Routes][Config][Tuning]")
+{
+    REQUIRE(print_config_def.get("nozzle_flat_margin") != nullptr);
+    for (const std::string value : {"0", "0.04", "1.01", "0.1,0.04"}) {
+        const std::string message = validation_message("nozzle_flat_margin", value);
+        INFO(value << ": " << message);
+        CHECK(Test::contains(message, "--nozzle-flat-margin"));
+    }
+    for (const std::string value : {"0.05", "0.1", "1", "1,0.05"}) {
+        const std::string message = validation_message("nozzle_flat_margin", value);
+        INFO(value << ": " << message);
+        CHECK(message.empty());
+    }
+}
+
+TEST_CASE("Nozzle flat margin re-exports only and is written to the G-code", "[Routes][Config][Tuning]")
+{
+    REQUIRE(print_config_def.get("nozzle_flat_margin") != nullptr);
+    DynamicPrintConfig config = DynamicPrintConfig::full_print_config();
+    Print print;
+    Model model;
+    Test::init_print({make_cube(10., 10., 1.)}, print, model, config);
+
+    Test::gcode(print);
+    print.apply(model, config);
+    REQUIRE(print.is_step_done(psGCodeExport));
+
+    config.set_deserialize_strict("nozzle_flat_margin", "0.2");
+    print.apply(model, config);
+    CHECK_FALSE(print.is_step_done(psGCodeExport));
+    CHECK(print.is_step_done(psSkirtBrim));
+    CHECK(print.is_step_done(posPerimeters));
+    CHECK(Test::contains(Test::gcode(print), "; nozzle_flat_margin = 0.2"));
+}
+
+TEST_CASE("On a single-extruder multi-material printer the nozzle flat margin follows the nozzle",
+    "[Routes][Config][Tuning]")
+{
+    // A key which the config does not know is ignored in silence by set_deserialize_strict().
+    REQUIRE(print_config_def.get("nozzle_flat_margin") != nullptr);
+    DynamicPrintConfig config = DynamicPrintConfig::full_print_config();
+    config.set_deserialize_strict("nozzle_flat_margin", "0.3,0.1,0.1");
+    GCode::Routes::follow_single_nozzle(config, 0);
+    CHECK(config.opt_serialize("nozzle_flat_margin") == "0.3,0.1,0.1");
+    config.set_deserialize_strict("single_extruder_multi_material", "1");
+    GCode::Routes::follow_single_nozzle(config, 0);
+    CHECK(config.opt_serialize("nozzle_flat_margin") == "0.3,0.3,0.3");
+    // The texts which named the 0.1 mm name the setting.
+    for (const char *key : {"nozzle_flat_diameter", "continuous_route"}) {
+        INFO(key);
+        CHECK(Test::contains(print_config_def.get(key)->tooltip, "'Nozzle flat margin'"));
+    }
+}

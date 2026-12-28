@@ -140,6 +140,7 @@ bool Print::invalidate_state_by_config_options(const ConfigOptionResolver & /* n
         "gcode_label_objects",
         "nozzle_high_flow",
         "nozzle_flat_diameter",
+        "nozzle_flat_margin",
         "infill_acceleration",
         "layer_gcode",
         "min_fan_speed",

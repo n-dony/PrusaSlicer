@@ -486,6 +486,27 @@ TEST_CASE("A fine tuning setting reaches the G-code", "[Routes][Tuning][Gcode]")
     }
 }
 
+TEST_CASE("The nozzle flat margin reaches the planner", "[Routes][Tuning][Gcode]")
+{
+    const Items crossing{{"continuous_route", "half_height"}, {"layer_height", "0.15"}, {"first_layer_height", "0.2"},
+        {"perimeter_generator", "arachne"}, {"seam_position", "rear"}, {"internal_seam_offset", "0"},
+        {"continuous_route_thin_wall_order", "crossing"}};
+    // The layers in the crossing order, of those with a route.
+    const auto layers_with = [&](const std::string &margin) {
+        Items items{crossing};
+        items.emplace_back("nozzle_flat_margin", margin);
+        const auto sliced{RouteTest::slice_mesh(config_with(items), round_wall(11.29, 10., 2.))};
+        const RouteTest::Planned planned{sliced->print};
+        const auto &report{RouteTest::only_report(planned.planner, sliced->print.objects().front())};
+        return std::pair<std::size_t, std::size_t>{report.crossing_layers, report.routed_layers};
+    };
+    const auto [crossed, routed]{layers_with("0.1")};
+    CHECK(routed > 0);
+    CHECK(crossed == routed);
+    // With 1 mm the nozzle does not get down beside the hole's line.
+    CHECK(layers_with("1").first == 0);
+}
+
 TEST_CASE("A fine tuning setting of a modifier holds where the modifier decides for the wall",
           "[Routes][Tuning][Gcode]")
 {
