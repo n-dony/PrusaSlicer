@@ -13,6 +13,7 @@
 #include "libslic3r/ExtrusionEntity.hpp"
 #include "libslic3r/ExtrusionRole.hpp"
 #include "libslic3r/GCode/ExtrusionOrder.hpp"
+#include "libslic3r/GCode/RouteDefaults.hpp"
 #include "libslic3r/Point.hpp"
 #include "libslic3r/PrintConfig.hpp"
 
@@ -147,6 +148,51 @@ inline std::function<std::optional<Stop>(const std::vector<ExtrusionOrder::FillL
 std::pair<ExtrusionPath, ExtrusionPath> cut(const ExtrusionPath &path, bool flipped, double at);
 // The same for a line of several paths, one after the other. No part has a path of a single point.
 std::pair<ExtrusionPaths, ExtrusionPaths> cut(const ExtrusionPaths &paths, bool flipped, double at);
+
+// Half height: the infill line goes down to the walls of a hole, waits one drop below the layer while they are
+// printed, goes back over itself and fills what it left open.
+
+// The numbers of the ramp. The defaults are those of the settings.
+struct RampShape
+{
+    double lead{0.15};         // mm: the flow falls this far ahead of the height
+    double margin{0.05};       // mm: the ramp ends this far before the infill comes within clearance of the hole
+    double level{0.4};         // mm: the level stretch before the walls is at least this long
+    double shortest{1.5};      // mm: a ramp is not shortened below this
+    double piece{0.2};         // mm: no piece of the ramp and of the refill is longer
+    double refill_extra{0.04}; // share of the wedge laid on top of it, so that it fills flat
+    // Share of the line's section on the way back and in the steps between line and walls.
+    double thread{Routes::MinFlowFraction};
+};
+
+// Where the infill line goes down, mm along it as printed: from `from` it falls by `drop` over `length`, and runs on
+// level to the stop.
+struct Ramp
+{
+    double from;
+    double length;
+    double drop;
+};
+
+struct RampMove
+{
+    Vec2d to;       // mm
+    double below;   // mm the nozzle is under the layer height at `to`
+    double section; // mm2: the plastic per mm of the move which ends at `to`
+};
+
+// The passes over the stretch from the start of the ramp to the stop. Each begins with its start point, which has no
+// section.
+struct RampMoves
+{
+    std::vector<RampMove> down;    // the infill line arrives
+    std::vector<RampMove> back;    // after the walls, from the stop back to the start of the ramp
+    std::vector<RampMove> forward; // to the stop again, filling what the line left open
+};
+
+// `line`: the infill line as printed. `at`: the stop, mm along it. `section`, `height`: of the line, mm2 and mm.
+RampMoves ramp_moves(const Points &line, const Ramp &ramp, double at, double section, double height,
+    const RampShape &shape);
 
 } // namespace Slic3r::GCode::HoleWalls
 

@@ -26,6 +26,7 @@
 #include "libslic3r/Model.hpp"
 #include "libslic3r/Tesselate.hpp"
 #include "libslic3r/TriangleSelector.hpp"
+#include "route_bead.hpp"
 #include "route_fixtures.hpp"
 
 using namespace RouteTest;
@@ -1788,4 +1789,177 @@ TEST_CASE("Hole walls: no travel length is advised which nobody would set", "[Ho
         CHECK_FALSE(says(warning, "would be enough"));
         CHECK(says(warning, "their path cannot start and end at the infill"));
     }
+}
+
+// The ramp plan, STEP-01: the ramp and its refill as moves.
+namespace {
+
+// mm2, the plastic per mm of a line of this width and height.
+double line_section(const double width, const double height) { return height * (width - height * (1. - PI / 4.)); }
+
+double plastic_of(const std::vector<HoleWalls::RampMove> &moves)
+{
+    double result{0.};
+    for (std::size_t i = 1; i < moves.size(); ++i)
+        result += moves[i].section * (moves[i].to - moves[i - 1].to).norm();
+    return result;
+}
+
+double longest_of(const std::vector<HoleWalls::RampMove> &moves)
+{
+    double result{0.};
+    for (std::size_t i = 1; i < moves.size(); ++i)
+        result = std::max(result, (moves[i].to - moves[i - 1].to).norm());
+    return result;
+}
+
+Points scaled_line(const std::vector<Vec2d> &points)
+{
+    Points result;
+    for (const Vec2d &point : points)
+        result.push_back(Point::new_scale(point.x(), point.y()));
+    return result;
+}
+
+// A straight line of infill along x with a ramp to `at`, as the moves of the bead models.
+struct RampedLine
+{
+    std::vector<BeadMove> moves;
+    BeadWall wall;
+};
+
+struct RampCase
+{
+    double layer, height, length, level; // mm: of the walls, of the line, of the ramp, of the level stretch
+};
+
+RampedLine ramped_line(const RampCase &of, const HoleWalls::RampShape &shape,
+    const std::function<void(HoleWalls::RampMoves &)> &changed = {})
+{
+    const double section{line_section(0.45, of.height)}, at{10.};
+    const HoleWalls::Ramp ramp{at - of.length - shape.lead - of.level, of.length, of.layer / 2.};
+    HoleWalls::RampMoves moves{HoleWalls::ramp_moves(scaled_line({{0., 0.}, {15., 0.}}), ramp, at, section, of.height, shape)};
+    if (changed)
+        changed(moves);
+    RampedLine result{{}, {{{0., section / of.height}}, of.height, ramp.from - 0.5, at + 0.5}};
+    const double top{of.height};
+    result.moves.push_back({0., 0., top, ramp.from, 0., top, section});
+    for (const std::vector<HoleWalls::RampMove> *pass : {&moves.down, &moves.back, &moves.forward})
+        for (std::size_t i = 1; i < pass->size(); ++i) {
+            const HoleWalls::RampMove &a{(*pass)[i - 1]}, &b{(*pass)[i]};
+            result.moves.push_back({a.to.x(), a.to.y(), top - a.below, b.to.x(), b.to.y(), top - b.below, b.section});
+        }
+    result.moves.push_back({at, 0., top, 15., 0., top, section});
+    return result;
+}
+
+// The lowest share of the line, below the drop and in the wedge over it.
+double share_filled(const RampedLine &line, const RampCase &of, const bool plan)
+{
+    const bead_detail::Grid grid{plan ? bead_detail::plan_grid(line.moves, line.wall) :
+                                        bead_detail::older_grid(line.moves, line.wall)};
+    const double drop{of.layer / 2.};
+    return std::min(band_fill(grid, line.wall, line.wall.lines.front(), 0., of.height - drop),
+        band_fill(grid, line.wall, line.wall.lines.front(), of.height - drop, of.height));
+}
+
+} // namespace
+
+TEST_CASE("Hole walls: the ramp goes down to the stop, back with a thread and forward up to it", "[HoleWalls]")
+{
+    const HoleWalls::RampShape shape;
+    const double section{line_section(0.45, 0.3)}, at{7.}, drop{0.075};
+    const HoleWalls::Ramp ramp{at - 3. - 0.15 - 0.4, 3., drop};
+    const HoleWalls::RampMoves moves{
+        HoleWalls::ramp_moves(scaled_line({{0., 0.}, {10., 0.}}), ramp, at, section, 0.3, shape)};
+    REQUIRE(moves.down.size() > 2);
+    REQUIRE(moves.back.size() > 2);
+    REQUIRE(moves.forward.size() > 2);
+    CHECK(moves.down.front().to.x() == Approx(ramp.from));
+    CHECK(moves.down.front().below == 0.);
+    CHECK(moves.down.front().section == 0.);
+    CHECK(moves.down.back().to.x() == Approx(at));
+    CHECK(moves.down.back().below == Approx(drop));
+    CHECK(moves.back.front().to.x() == Approx(at));
+    CHECK(moves.back.back().to.x() == Approx(ramp.from));
+    CHECK(moves.forward.front().to.x() == Approx(ramp.from));
+    CHECK(moves.forward.back().to.x() == Approx(at));
+    for (const HoleWalls::RampMove &move : moves.back)
+        CHECK(move.below == 0.);
+    for (const HoleWalls::RampMove &move : moves.forward)
+        CHECK(move.below == 0.);
+    for (std::size_t i = 1; i < moves.back.size(); ++i)
+        CHECK(moves.back[i].section == Approx(0.01 * section));
+    // The flow falls ahead of the height.
+    CHECK(moves.down[1].section < section);
+    CHECK(moves.down[1].below == 0.);
+}
+
+TEST_CASE("Hole walls: the ramp and its refill lay the plastic of the line and the reserve", "[HoleWalls]")
+{
+    const HoleWalls::RampShape shape;
+    const double section{line_section(0.45, 0.3)}, at{9.}, drop{0.075};
+    for (const double length : {1.5, 3.})
+        for (const double level : {0.4, 1.4}) {
+            INFO(length << " mm, " << level);
+            const HoleWalls::Ramp ramp{at - length - 0.15 - level, length, drop};
+            const HoleWalls::RampMoves moves{
+                HoleWalls::ramp_moves(scaled_line({{0., 0.}, {10., 0.}}), ramp, at, section, 0.3, shape)};
+            const double whole{at - ramp.from};
+            const double wedge{section / 0.3 * drop * (whole - length / 2.)};
+            CHECK(std::abs(plastic_of(moves.down) + plastic_of(moves.back) + plastic_of(moves.forward) -
+                      section * whole - 0.04 * wedge) < 0.002);
+        }
+}
+
+TEST_CASE("Hole walls: a ramp keeps the points of its line in pieces of at most 0.2 mm", "[HoleWalls]")
+{
+    const HoleWalls::RampShape shape;
+    const double section{line_section(0.45, 0.3)};
+    // A corner 2 mm before the stop.
+    const HoleWalls::Ramp ramp{7. - 3.55, 3., 0.075};
+    const HoleWalls::RampMoves moves{
+        HoleWalls::ramp_moves(scaled_line({{0., 0.}, {5., 0.}, {5., 5.}}), ramp, 7., section, 0.3, shape)};
+    for (const std::vector<HoleWalls::RampMove> *pass : {&moves.down, &moves.back, &moves.forward}) {
+        REQUIRE(pass->size() > 2);
+        CHECK(longest_of(*pass) <= 0.2 + 1e-6);
+        CHECK(std::any_of(pass->begin(), pass->end(),
+            [](const HoleWalls::RampMove &move) { return (move.to - Vec2d{5., 0.}).norm() < 1e-6; }));
+    }
+    CHECK((moves.down.back().to - Vec2d{5., 2.}).norm() < 1e-6);
+}
+
+TEST_CASE("Hole walls: both bead models fill the ramped line in both bands", "[HoleWalls]")
+{
+    const HoleWalls::RampShape shape;
+    const std::vector<std::pair<double, double>> heights{{0.15, 0.30}, {0.15, 0.15}, {0.20, 0.20}, {0.20, 0.40}};
+    for (const auto &[layer, height] : heights)
+        for (const double length : {1.5, 3.})
+            for (const double level : {0.4, 0.75, 1.4}) {
+                const RampCase of{layer, height, length, level};
+                const RampedLine line{ramped_line(of, shape)};
+                INFO(layer << "/" << height << " mm, ramp " << length << " mm, level " << level);
+                CHECK(share_filled(line, of, true) >= 0.99);
+                CHECK(share_filled(line, of, false) >= 0.99);
+            }
+}
+
+TEST_CASE("Hole walls: the bead model sees a refill in the wrong order and one without its reserve", "[HoleWalls]")
+{
+    const HoleWalls::RampShape shape;
+    const RampCase of{0.15, 0.30, 3., 0.75};
+    // The plastic of the pass forward laid on the way back, and a thread forward.
+    const RampedLine turned{ramped_line(of, shape, [](HoleWalls::RampMoves &moves) {
+        REQUIRE(moves.back.size() == moves.forward.size());
+        const double thread{moves.back.back().section};
+        for (std::size_t i = 1; i < moves.back.size(); ++i)
+            moves.back[i].section = moves.forward[moves.forward.size() - i].section;
+        for (std::size_t i = 1; i < moves.forward.size(); ++i)
+            moves.forward[i].section = thread;
+    })};
+    CHECK(share_filled(turned, of, true) < 0.80);
+    const RampCase short_ramp{0.15, 0.30, 1.5, 0.75};
+    HoleWalls::RampShape without;
+    without.refill_extra = 0.;
+    CHECK(share_filled(ramped_line(short_ramp, without), short_ramp, true) < 0.99);
 }

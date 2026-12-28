@@ -263,6 +263,31 @@ inline BeadReading older_model(const std::vector<BeadMove> &moves, const BeadWal
     return bead_detail::read(bead_detail::older_grid(moves, wall), wall);
 }
 
+// The lowest share of the line's strip between two heights, mm over the bottom of the layer, which is filled over any
+// window of the wall. `grid`: bead_detail::plan_grid() or bead_detail::older_grid() of the moves.
+inline double band_fill(const bead_detail::Grid &grid, const BeadWall &wall, const BeadLine &line, const double from_z,
+    const double to_z)
+{
+    std::vector<std::size_t> columns;
+    for (std::size_t i = 0; i < grid.nx; ++i)
+        if (const double x{grid.x0 + (double(i) + 0.5) * grid.dx}; x > wall.from && x < wall.to)
+            columns.push_back(i);
+    const double low{line.centre - line.width / 2.}, high{line.centre + line.width / 2.};
+    std::vector<double> volume(columns.size(), 0.);
+    for (std::size_t j = 0; j < grid.ny; ++j) {
+        const double y{grid.y0 + double(j) * grid.dy};
+        const double share{std::clamp((std::min(y + grid.dy, high) - std::max(y, low)) / grid.dy, 0., 1.)};
+        if (share <= 0.)
+            continue;
+        for (std::size_t c = 0; c < columns.size(); ++c)
+            volume[c] += std::clamp(grid.at(columns[c], j) - from_z, 0., to_z - from_z) * share * grid.dy;
+    }
+    const std::size_t count{std::size_t(
+        std::lround((wall.fill_window > 0. ? wall.fill_window : bead_detail::Window) / grid.dx))};
+    const std::vector<double> fill{bead_detail::means(volume, count)};
+    return *std::min_element(fill.begin(), fill.end()) / (line.width * (to_z - from_z));
+}
+
 } // namespace RouteTest
 
 #endif // route_bead_hpp_

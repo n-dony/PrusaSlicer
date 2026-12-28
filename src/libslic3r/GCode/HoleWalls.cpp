@@ -22,6 +22,9 @@ namespace Slic3r::GCode::HoleWalls {
 
 namespace {
 
+// mm: a bend of the ramp this close to a point of the line is at that point, so that no move is shorter.
+constexpr double SamePlace{0.01};
+
 // The centre lines of the paths of a line, mm.
 void add_segments(std::vector<Linef> &segments, const ExtrusionEntity &line)
 {
@@ -422,6 +425,64 @@ std::pair<ExtrusionPaths, ExtrusionPaths> cut(const ExtrusionPaths &paths, const
         }
         done += length;
     }
+    return result;
+}
+
+RampMoves ramp_moves(const Points &line, const Ramp &ramp, const double at, const double section, const double height,
+    const RampShape &shape)
+{
+    std::vector<double> along{0.};
+    for (std::size_t i = 1; i < line.size(); ++i)
+        along.push_back(along.back() + unscaled((line[i] - line[i - 1]).cast<double>().norm()));
+    const auto point_at = [&line, &along](const double place) {
+        std::size_t i{1};
+        while (i + 1 < line.size() && along[i] < place)
+            ++i;
+        const Vec2d a{unscaled(line[i - 1])}, b{unscaled(line[i])};
+        const double step{along[i] - along[i - 1]};
+        return Vec2d{a + (step > 0. ? std::clamp((place - along[i - 1]) / step, 0., 1.) : 0.) * (b - a)};
+    };
+
+    // Places x, mm from the start of the ramp, at which pieces end: the ends, the points of the line, and where the
+    // height or the flow bends.
+    const double whole{at - ramp.from};
+    std::vector<double> places{0., whole};
+    for (const double place : along)
+        if (place - ramp.from > SamePlace && at - place > SamePlace)
+            places.push_back(place - ramp.from);
+    for (const double place : {shape.lead, ramp.length, ramp.length + shape.lead})
+        if (std::none_of(places.begin(), places.end(),
+                [place](const double other) { return std::abs(other - place) < SamePlace; }) &&
+            place < whole)
+            places.push_back(place);
+    std::sort(places.begin(), places.end());
+    std::vector<double> ends{0.};
+    for (std::size_t i = 1; i < places.size(); ++i) {
+        const double step{places[i] - places[i - 1]};
+        const int count{std::max(1, int(std::ceil(step / shape.piece - 1e-6)))};
+        for (int k = 1; k <= count; ++k)
+            ends.push_back(places[i - 1] + step * k / count);
+    }
+
+    const auto below = [&](const double x) { return ramp.drop * std::clamp((x - shape.lead) / ramp.length, 0., 1.); };
+    // mm2: what the nozzle's way down takes off the line at x.
+    const auto wedge = [&](const double x) {
+        return section / height * ramp.drop * std::clamp(x / ramp.length, 0., 1.);
+    };
+    const double thread{shape.thread * section};
+
+    RampMoves result;
+    result.down.push_back({point_at(ramp.from), 0., 0.});
+    result.back.push_back({point_at(at), 0., 0.});
+    result.forward.push_back({point_at(ramp.from), 0., 0.});
+    for (std::size_t i = 1; i < ends.size(); ++i) {
+        const Vec2d to{point_at(ramp.from + ends[i])};
+        const double middle{(ends[i - 1] + ends[i]) / 2.};
+        result.down.push_back({to, below(ends[i]), section - wedge(middle)});
+        result.forward.push_back({to, 0., std::max((1. + shape.refill_extra) * wedge(middle) - thread, thread)});
+    }
+    for (std::size_t i = ends.size(); i-- > 1;)
+        result.back.push_back({point_at(ramp.from + ends[i - 1]), 0., thread});
     return result;
 }
 
