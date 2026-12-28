@@ -814,12 +814,9 @@ std::vector<InfillRange> extract_infill_with_visits(
                 add_item(range, ramp_item(middle, moves.down, {from, stop}, false, height, most,
                     [](const ExtrusionAttributes &of) { return std::make_pair(of, 1.); }));
                 add_item(range, step_item(middle.back(), stop, first, 1. - drop / height, shape.thread));
-                const bool thread_back{HoleWalls::thread_fits(boundary, last, stop)};
-                range.visits.push_back(
-                    {range.items.size(), &island_region, std::move(next->perimeters), true, thread_back});
-                if (thread_back) {
-                    add_item(range, step_item(middle.back(), last, stop, 1., shape.thread));
-                }
+                // Always laid: the way back starts below the layer, and a travel to there would cross the walls.
+                range.visits.push_back({range.items.size(), &island_region, std::move(next->perimeters), true, true});
+                add_item(range, step_item(middle.back(), last, stop, 1., shape.thread));
                 // The way back and the refill lie in the wedge of the drop, so their height is the drop.
                 const double wedge{(1. + shape.refill_extra) * drop / height};
                 const auto refill = [&](const ExtrusionAttributes &of) {
