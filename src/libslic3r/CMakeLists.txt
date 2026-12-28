@@ -274,6 +274,8 @@ set(SLIC3R_SOURCES
     GCode/Travels.hpp
     GCode/ExtrusionOrder.cpp
     GCode/ExtrusionOrder.hpp
+    GCode/HoleWalls.cpp
+    GCode/HoleWalls.hpp
     GCode.cpp
     GCode.hpp
     GCodeReader.cpp

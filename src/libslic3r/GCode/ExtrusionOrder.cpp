@@ -293,28 +293,67 @@ std::vector<InfillStart> infill_starts(const Layer &layer, const LayerIsland &is
     return result;
 }
 
-std::optional<InfillRun> infill_run(const Layer &layer, const LayerIsland &island, const InfillStart &start) {
-    std::optional<InfillRun> result;
-    Point position{start.chain_from};
+namespace {
+
+// Calls of_line(line, started) for every line of the fills of the island in the order of the export, for a nozzle at
+// `position`; the first run with a line of infill starts as `start` tells. `started`: that run or a later one.
+template<typename Function>
+void for_each_printed_fill(const Layer &layer, const LayerIsland &island, std::optional<Point> position,
+    const InfillStart *start, const Function &of_line)
+{
+    bool started{false};
     for_each_fill_run(layer, island, [&](const LayerRegion &layerm, const auto &begin, const auto &end) {
         const ExtrusionEntitiesPtr fills{infill_of_run(layerm, begin, end)};
-        if (!result && !has_infill_line(fills)) {
+        const bool told{start != nullptr && !started && has_infill_line(fills)};
+        if (told) {
+            position = start->chain_from;
+            started = true;
+        }
+        const std::optional<Point> near{position};
+        bool first{true};
+        for (const ExtrusionEntityReference &reference : sort_fill_extrusions(fills, near ? &*near : nullptr)) {
+            // A closed line is split where it was told to start.
+            if (told && first) {
+                position = start->at;
+            }
+            first = false;
+            const ExtrusionEntity &line{reference.extrusion_entity()};
+            FillLine fill{&line, reference.flipped(), &layerm, {}, {}};
+            if (const auto *loop{dynamic_cast<const ExtrusionLoop *>(&line)}) {
+                fill.from = fill.to = position ? nearest_on(*loop, *position) : loop->first_point();
+                position = fill.to;
+            } else if (const auto *path{dynamic_cast<const ExtrusionPath *>(&line)}; !path || !path->polyline.empty()) {
+                fill.from = reference.flipped() ? line.last_point() : line.first_point();
+                fill.to = reference.flipped() ? line.first_point() : line.last_point();
+                position = fill.to;
+            } else {
+                fill.from = fill.to = position.value_or(Point{0, 0});
+            }
+            of_line(fill, started);
+        }
+    });
+}
+
+} // namespace
+
+std::vector<FillLine> printed_fills(const Layer &layer, const LayerIsland &island, const std::optional<Point> &near,
+    const InfillStart *start) {
+    std::vector<FillLine> result;
+    for_each_printed_fill(layer, island, near, start,
+        [&result](const FillLine &line, bool) { result.push_back(line); });
+    return result;
+}
+
+std::optional<InfillRun> infill_run(const Layer &layer, const LayerIsland &island, const InfillStart &start) {
+    std::optional<InfillRun> result;
+    for_each_printed_fill(layer, island, start.chain_from, &start, [&](const FillLine &line, const bool started) {
+        if (!started) {
             return;
         }
-        const Point near{position};
-        for (const ExtrusionEntityReference &reference : sort_fill_extrusions(fills, &near)) {
-            if (!result) {
-                result = InfillRun{start.at, start.at};
-                position = start.at;
-            }
-            const ExtrusionEntity &line{reference.extrusion_entity()};
-            if (const auto *loop{dynamic_cast<const ExtrusionLoop *>(&line)}) {
-                position = nearest_on(*loop, position);
-            } else if (const auto *path{dynamic_cast<const ExtrusionPath *>(&line)}; !path || !path->polyline.empty()) {
-                position = reference.flipped() ? line.first_point() : line.last_point();
-            }
-            result->last = position;
+        if (!result) {
+            result = InfillRun{start.at, start.at};
         }
+        result->last = line.to;
     });
     return result;
 }

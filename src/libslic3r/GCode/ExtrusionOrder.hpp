@@ -102,6 +102,20 @@ std::vector<InfillStart> infill_starts(const Layer &layer, const LayerIsland &is
 // The fills of the island as they are printed when told to start at `start`; nothing without infill lines.
 std::optional<InfillRun> infill_run(const Layer &layer, const LayerIsland &island, const InfillStart &start);
 
+// One line of the fills of an island, as the export prints it.
+struct FillLine
+{
+    const ExtrusionEntity *entity;
+    bool flipped;              // printed from its last point
+    const LayerRegion *region; // its region on the layer
+    Point from, to;            // where it is entered and left, local to the object
+};
+
+// The fills of the island in the order of the export, without ironing, for a nozzle at `near`. With `start`, the
+// first run with a line of infill starts as told. infill_run() follows the same order.
+std::vector<FillLine> printed_fills(const Layer &layer, const LayerIsland &island, const std::optional<Point> &near,
+    const InfillStart *start = nullptr);
+
 struct Perimeter {
     GCode::SmoothPath smooth_path;
     bool reversed;

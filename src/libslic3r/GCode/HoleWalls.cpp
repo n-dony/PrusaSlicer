@@ -1,0 +1,237 @@
+#include "HoleWalls.hpp"
+
+#include <algorithm>
+#include <cmath>
+#include <limits>
+#include <numeric>
+
+#include "libslic3r/AABBTreeLines.hpp"
+#include "libslic3r/ExtrusionEntityCollection.hpp"
+#include "libslic3r/GCode/RouteOrder.hpp"
+#include "libslic3r/Line.hpp"
+#include "libslic3r/libslic3r.h"
+
+namespace Slic3r::GCode::HoleWalls {
+
+namespace {
+
+// The centre lines of the paths of a line, mm.
+void add_segments(std::vector<Linef> &segments, const ExtrusionEntity &line)
+{
+    for (const ExtrusionPath *path : Routes::paths_of(line))
+        for (std::size_t i = 1; i < path->polyline.points.size(); ++i)
+            segments.emplace_back(unscaled(path->polyline.points[i - 1]), unscaled(path->polyline.points[i]));
+}
+
+bool is_outer_path(const ExtrusionPath &path)
+{
+    return path.role().is_external() || path.attributes().perimeter_index == std::uint16_t{0};
+}
+
+double point_distance(const Vec2d &point, const Vec2d &a, const Vec2d &b)
+{
+    const Vec2d along{b - a};
+    const double squared{along.squaredNorm()};
+    const double t{squared > 0. ? std::clamp((point - a).dot(along) / squared, 0., 1.) : 0.};
+    return (point - a - t * along).norm();
+}
+
+double segments_distance(const Linef &a, const Linef &b)
+{
+    const auto side = [](const Vec2d &from, const Vec2d &to, const Vec2d &point) {
+        return (to - from).x() * (point - from).y() - (to - from).y() * (point - from).x();
+    };
+    if (side(a.a, a.b, b.a) * side(a.a, a.b, b.b) < 0. && side(b.a, b.b, a.a) * side(b.a, b.b, a.b) < 0.)
+        return 0.;
+    return std::min({point_distance(a.a, b.a, b.b), point_distance(a.b, b.a, b.b),
+        point_distance(b.a, a.a, a.b), point_distance(b.b, a.a, a.b)});
+}
+
+// The first t in [0, 1] at which a + t (b - a) is within `reach` of the segment; more than 1: never. What is
+// within reach of a segment is convex, so the first point of its border on the way is the first one within.
+double entry(const Vec2d &a, const Vec2d &b, const Linef &segment, const double reach)
+{
+    if (point_distance(a, segment.a, segment.b) <= reach)
+        return 0.;
+    double result{2.};
+    const Vec2d way{b - a};
+    // Its round ends.
+    for (const Vec2d &centre : {segment.a, segment.b}) {
+        const Vec2d from{a - centre};
+        const double quadratic{way.squaredNorm()};
+        const double linear{2. * from.dot(way)};
+        const double constant{from.squaredNorm() - reach * reach};
+        const double root{linear * linear - 4. * quadratic * constant};
+        if (quadratic > 0. && root >= 0.) {
+            const double t{(-linear - std::sqrt(root)) / (2. * quadratic)};
+            if (t >= 0. && t <= 1.)
+                result = std::min(result, t);
+        }
+    }
+    // Its two straight sides.
+    const Vec2d along{segment.b - segment.a};
+    const double length{along.norm()};
+    if (length > 0.) {
+        const Vec2d unit{along / length};
+        const Vec2d normal{-unit.y(), unit.x()};
+        const double start{normal.dot(a - segment.a)};
+        const double rate{normal.dot(way)};
+        if (rate != 0.)
+            for (const double side : {reach, -reach}) {
+                const double t{(side - start) / rate};
+                const double at{unit.dot(a + t * way - segment.a)};
+                if (t >= 0. && t <= 1. && at >= 0. && at <= length)
+                    result = std::min(result, t);
+            }
+    }
+    return result;
+}
+
+// The points of a line as it is printed.
+Points printed_points(const ExtrusionEntity &line, const bool flipped)
+{
+    Points points;
+    for (const ExtrusionPath *path : Routes::paths_of(line))
+        points.insert(points.end(), path->polyline.points.begin(), path->polyline.points.end());
+    if (flipped)
+        std::reverse(points.begin(), points.end());
+    return points;
+}
+
+} // namespace
+
+std::vector<WallSet> hole_sets(const ExtrusionEntityCollection &island, const double apart)
+{
+    std::vector<const ExtrusionEntity *> lines;
+    std::vector<Linef> segments;
+    std::vector<std::size_t> of; // the line of each segment
+    for (const ExtrusionEntity *line : island.entities) {
+        const std::size_t before{segments.size()};
+        add_segments(segments, *line);
+        if (segments.size() > before) {
+            of.resize(segments.size(), lines.size());
+            lines.push_back(line);
+        }
+    }
+
+    std::vector<std::size_t> first(lines.size());
+    std::iota(first.begin(), first.end(), std::size_t{0});
+    const auto root = [&first](std::size_t i) {
+        while (first[i] != i)
+            i = first[i] = first[first[i]];
+        return i;
+    };
+    const AABBTreeLines::LinesDistancer<Linef> distancer{segments};
+    for (std::size_t i = 0; i < segments.size(); ++i) {
+        const Linef &segment{segments[i]};
+        const Vec2d middle{(segment.a + segment.b) / 2.};
+        const double radius{(segment.b - segment.a).norm() / 2. + apart};
+        for (const std::size_t j : distancer.all_lines_in_radius(middle, radius)) {
+            const std::size_t mine{root(of[i])}, other{root(of[j])};
+            if (mine != other && segments_distance(segment, segments[j]) < apart)
+                first[std::max(mine, other)] = std::min(mine, other);
+        }
+    }
+
+    // A set is a hole's if it has outer lines and each of them is a hole: a clockwise loop. A contour's outer line
+    // is a loop the other way round; of an open outer line it cannot be told whose it is.
+    std::vector<bool> outer(lines.size(), false), other(lines.size(), false);
+    for (std::size_t i = 0; i < lines.size(); ++i) {
+        const std::vector<const ExtrusionPath *> paths{Routes::paths_of(*lines[i])};
+        if (std::none_of(paths.begin(), paths.end(), [](const ExtrusionPath *path) { return is_outer_path(*path); }))
+            continue;
+        const auto *loop{dynamic_cast<const ExtrusionLoop *>(lines[i])};
+        (loop != nullptr && loop->is_clockwise() ? outer : other)[root(i)] = true;
+    }
+
+    std::vector<WallSet> result;
+    std::vector<std::size_t> set_of(lines.size(), std::numeric_limits<std::size_t>::max());
+    for (std::size_t i = 0; i < lines.size(); ++i) {
+        const std::size_t of_set{root(i)};
+        if (!outer[of_set] || other[of_set])
+            continue;
+        if (set_of[of_set] == std::numeric_limits<std::size_t>::max()) {
+            set_of[of_set] = result.size();
+            result.emplace_back();
+        }
+        result[set_of[of_set]].lines.push_back(lines[i]);
+    }
+    return result;
+}
+
+Arrival arrival_at(const std::vector<ExtrusionOrder::FillLine> &fills, const WallSet &set, const double reach)
+{
+    std::vector<Linef> walls;
+    for (const ExtrusionEntity *line : set.lines)
+        add_segments(walls, *line);
+    if (walls.empty())
+        return {};
+    BoundingBoxf box;
+    for (const Linef &wall : walls) {
+        box.merge(wall.a);
+        box.merge(wall.b);
+    }
+    box.offset(reach);
+    const AABBTreeLines::LinesDistancer<Linef> distancer{walls};
+
+    for (std::size_t i = 0; i < fills.size(); ++i) {
+        const ExtrusionEntity &line{*fills[i].entity};
+        const Points points{printed_points(line, fills[i].flipped)};
+        const bool gap{line.role() == ExtrusionRole::GapFill};
+        const bool cuttable{dynamic_cast<const ExtrusionPath *>(&line) != nullptr && !gap};
+        double length{0.};
+        for (std::size_t j = 1; j < points.size(); ++j) {
+            const Vec2d a{unscaled(points[j - 1])}, b{unscaled(points[j])};
+            const double step{(b - a).norm()};
+            if (std::min(a.x(), b.x()) > box.max.x() || std::max(a.x(), b.x()) < box.min.x() ||
+                std::min(a.y(), b.y()) > box.max.y() || std::max(a.y(), b.y()) < box.min.y()) {
+                length += step;
+                continue;
+            }
+            double t{2.};
+            const Vec2d middle{(a + b) / 2.};
+            for (const std::size_t wall : distancer.all_lines_in_radius(middle, step / 2. + reach))
+                t = std::min(t, entry(a, b, walls[wall], reach));
+            if (t > 1.) {
+                length += step;
+                continue;
+            }
+            const double at{cuttable ? length + t * step : 0.};
+            if (at < StartSnap)
+                return {Stop{i, 0., fills[i].from}, line.role()};
+            return {Stop{i, at, Point::new_scale(Vec2d{a + t * (b - a)})}, line.role()};
+        }
+    }
+    return {};
+}
+
+std::pair<ExtrusionPath, ExtrusionPath> cut(const ExtrusionPath &path, const bool flipped, const double at)
+{
+    Points points{path.polyline.points};
+    if (flipped)
+        std::reverse(points.begin(), points.end());
+    Polyline first, second;
+    double length{0.};
+    std::size_t i{0};
+    first.points.push_back(points.front());
+    for (i = 1; i < points.size(); ++i) {
+        const double step{unscaled((points[i] - points[i - 1]).cast<double>().norm())};
+        if (length + step >= at) {
+            const double t{step > 0. ? std::clamp((at - length) / step, 0., 1.) : 0.};
+            const Point middle{(points[i - 1].cast<double>() + t * (points[i] - points[i - 1]).cast<double>())
+                                   .array().round().matrix().cast<coord_t>()};
+            if (middle != first.points.back())
+                first.points.push_back(middle);
+            second.points.push_back(middle);
+            if (middle == points[i])
+                ++i;
+            break;
+        }
+        first.points.push_back(points[i]);
+        length += step;
+    }
+    second.points.insert(second.points.end(), points.begin() + std::min(i, points.size()), points.end());
+    return {ExtrusionPath{std::move(first), path.attributes()}, ExtrusionPath{std::move(second), path.attributes()}};
+}
+
+} // namespace Slic3r::GCode::HoleWalls
