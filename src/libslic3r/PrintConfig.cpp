@@ -7102,7 +7102,9 @@ std::string validate(const FullPrintConfig &cfg)
         case coFloatOrPercent:
         {
             auto *fopt = static_cast<const ConfigOptionFloat*>(opt);
-            out_of_range = fopt->value < optdef->min || fopt->value > optdef->max;
+            // The limits are floats: compared at their precision, a limit such as 0.05 is itself within them.
+            const float value = float(fopt->value);
+            out_of_range = value < optdef->min || value > optdef->max;
             break;
         }
         case coFloats:

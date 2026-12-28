@@ -2723,3 +2723,19 @@ TEST_CASE("Hole walls: role temperatures at the ramp", "[HoleWalls]")
         CHECK(ramps > 0);
     }
 }
+
+TEST_CASE("Hole walls: each of the numbers of the ramp takes its lowest and its highest value", "[HoleWalls]")
+{
+    // As the page writes them and as they stand in a project.
+    const std::vector<std::array<std::string, 3>> limits{{"hole_walls_shortest_ramp", "1", "10"},
+        {"hole_walls_ramp_lead", "0", "1"}, {"hole_walls_refill_extra", "0", "10"},
+        {"hole_walls_ramp_margin", "0", "1"}, {"hole_walls_shortest_level", "0", "5"},
+        {"hole_walls_ramp_piece", "0.05", "1"}, {"hole_walls_thread_flow", "0.5", "5"}};
+    for (const auto &[key, lowest, highest] : limits)
+        for (const std::string &value : {lowest, highest}) {
+            CAPTURE(key, value);
+            DynamicPrintConfig config{DynamicPrintConfig::full_print_config()};
+            config.set_deserialize_strict(key, value);
+            CHECK(config.validate() == "");
+        }
+}
