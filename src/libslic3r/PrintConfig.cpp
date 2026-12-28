@@ -3546,9 +3546,14 @@ void PrintConfigDef::init_fff_params()
     def->category = L("Layers and Perimeters");
     def->tooltip = L("When the walls of a hole are printed.\n"
                      "Before the infill: with all other walls.\n"
-                     "When sparse infill arrives: the infill pauses beside the hole, all walls of the hole are printed "
-                     "from there, and the infill goes on from the same spot.\n"
-                     "When any infill arrives: the same with solid infill, but not on top surfaces and bridges.\n"
+                     "When sparse infill arrives: when an infill line reaches a hole, all walls of the hole are printed "
+                     "from there, and the line goes on from the same spot. The nozzle gets to the walls and back with a "
+                     "thin thread of plastic instead of a travel; only where a line starts beside the hole it travels "
+                     "there as to any line. In Half height, where the walls have lower halves, the end of the infill line "
+                     "goes down to them; after the walls the nozzle goes back over that spot and fills it up. A hole "
+                     "without room for this is printed before the infill.\n"
+                     "When any infill arrives: the same with solid infill, but not on top surfaces and bridges. In Half "
+                     "height there is hardly ever room beside a solid line.\n"
                      "The seam of such a hole is where the infill arrives. Seam position, rotating seam, staggered "
                      "seams, internal seam offset and scarf seam are not followed there, and seams may line up. A "
                      "painted seam holds: that hole is printed before the infill. So are holes no infill reaches, holes "
@@ -3898,9 +3903,9 @@ void PrintConfigDef::init_fff_params()
     def = this->add("hole_walls_thread_flow", coPercent);
     def->label = L("Hole walls: thread flow");
     def->category = L("Layers and Perimeters");
-    def->tooltip = L("Half height with 'Hole walls': the way back over the ramp and the two short steps between the infill "
-                     "line and the walls are printed with this share of the line's flow. Raise it if the nozzle strings or "
-                     "drags there, lower it if the thread shows.");
+    def->tooltip = L("With 'Hole walls': the short ways between the infill line and the walls of a hole, and in Half "
+                     "height the way back over the ramp, are printed with this share of the line's flow. Raise it if the "
+                     "nozzle strings or drags there, lower it if the thread shows.");
     def->sidetext = L("%");
     def->min = 0.5;
     def->max = 5;

@@ -148,8 +148,11 @@ std::string told(const Outcome outcome)
         return _u8L("the walls of a hole are printed before the infill because the place where they would start is "
                     "painted as no place for a seam.");
     case Outcome::HopTooLong:
-        return _u8L("the walls of a hole are printed before the infill because the travels to them and back are "
-                    "longer than 'Minimum travel after retraction'.");
+        return _u8L("the walls of a hole are printed before the infill because they are further from where the infill "
+                    "arrives than 'Minimum travel after retraction'.");
+    case Outcome::TooFar:
+        return _u8L("the walls of a hole are printed before the infill because they are too far from where the infill "
+                    "arrives.");
     case Outcome::InfillFirst:
         return _u8L("the walls of a hole are printed before the infill because 'Infill before perimeters' is on.");
     case Outcome::OtherExtruder:
@@ -165,8 +168,8 @@ std::string told(const Outcome outcome)
         return _u8L("the walls of a hole are printed before the infill because their path cannot start and end at "
                     "the infill.");
     case Outcome::TooClose:
-        return _u8L("the walls of a hole are printed before the infill because their lowered moves would come too "
-                    "close to plastic which is there by then.");
+        return _u8L("the walls of a hole are printed before the infill because there is no room to go down to them: "
+                    "the infill line is too short there, or another line or wall is too close.");
     case Outcome::NoInfill:
     case Outcome::SolidFirst:
     case Outcome::VisibleFirst: break;
@@ -190,6 +193,7 @@ const char *name_of(const Outcome outcome)
     case Outcome::SeamLimit: return "seam move limit";
     case Outcome::NoPath: return "no path";
     case Outcome::TooClose: return "too close";
+    case Outcome::TooFar: return "too far";
     }
     return "";
 }
@@ -344,7 +348,7 @@ std::vector<WallSet> hole_sets(const ExtrusionEntityCollection &island, const do
 Outcome too_far(ObjectCounts &counts, const double hop)
 {
     if (hop > MostAdvisedTravel)
-        return Outcome::NoPath;
+        return Outcome::TooFar;
     counts.needed_hop = std::max(counts.needed_hop, hop);
     return Outcome::HopTooLong;
 }

@@ -1015,7 +1015,7 @@ TEST_CASE("Hole walls: hops longer than the travel which retracts", "[HoleWalls]
         CHECK(body(after->gcode) == body(before->gcode));
         const std::string warning{hole_warnings(after->print)};
         CAPTURE(warning);
-        CHECK(says(warning, "longer than 'Minimum travel after retraction'"));
+        CHECK(says(warning, "further from where the infill arrives than 'Minimum travel after retraction'"));
         const std::size_t at{warning.find(" mm would be enough")};
         REQUIRE(at != std::string::npos);
         const double needed{std::stod(warning.substr(warning.rfind(' ', at - 1) + 1))};
@@ -1372,7 +1372,7 @@ TEST_CASE("Hole walls: in Half height, holes in a row and close to each other", 
                 visits += visit.layer > 0;
             }
             // With Arachne the two close holes are one set, whose path ends beside the other hole.
-            CHECK((visits > 0 || says(hole_warnings(after->print), "travels to them and back are longer")));
+            CHECK((visits > 0 || says(hole_warnings(after->print), "further from where the infill arrives than")));
             CHECK(retracted_in(is).all <= retracted_in(was).all);
             if (name == "row")
                 CHECK(retracted_in(is).all + 9 <= retracted_in(was).all);
@@ -1830,7 +1830,7 @@ TEST_CASE("Hole walls: in Half height with 'any infill' on solid layers there is
                 CAPTURE(hole_warnings(any->print));
                 CHECK(check_visits(is) == 0);
                 CHECK(counted(*any, HoleWalls::Outcome::TooClose) >= 8);
-                CHECK(says(hole_warnings(any->print), "too close to plastic which is there by then"));
+                CHECK(says(hole_warnings(any->print), "there is no room to go down to them"));
                 check_same_filament(any->gcode, before->gcode);
                 CHECK(retracted_in(is).all <= retracted_in(was).all);
                 CHECK(above_nozzle(is, clearance_of(*any)).infill == 0);
@@ -1874,7 +1874,7 @@ TEST_CASE("Hole walls: in Half height, parts which nearly touch are told as too 
         CAPTURE(generator);
         const auto sliced{plain_slice(half_height(generator, waiting, true), mesh)};
         CAPTURE(hole_warnings(sliced->print));
-        CHECK(says(hole_warnings(sliced->print), "too close to plastic which is there by then"));
+        CHECK(says(hole_warnings(sliced->print), "there is no room to go down to them"));
     }
 }
 
@@ -1892,7 +1892,8 @@ TEST_CASE("Hole walls: no travel length is advised which nobody would set", "[Ho
         CAPTURE(warning);
         CHECK(body(after->gcode) == body(before->gcode));
         CHECK_FALSE(says(warning, "would be enough"));
-        CHECK(says(warning, "their path cannot start and end at the infill"));
+        CHECK(says(warning, "too far from where the infill arrives"));
+        CHECK_FALSE(says(warning, "path"));
     }
 }
 
@@ -2343,7 +2344,7 @@ TEST_CASE("Hole walls: in Half height a hole without room for a ramp is printed 
         const auto after{plain_slice(half_height(generator, waiting, true), mesh)};
         CAPTURE(hole_warnings(after->print));
         CHECK(counted(*after, HoleWalls::Outcome::TooClose) > 0);
-        CHECK(says(hole_warnings(after->print), "too close to plastic which is there by then"));
+        CHECK(says(hole_warnings(after->print), "there is no room to go down to them"));
         check_ramps(*after);
     }
 }

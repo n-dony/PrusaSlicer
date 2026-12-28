@@ -22,8 +22,10 @@ namespace Slic3r {
 class ExtrusionEntityCollection;
 } // namespace Slic3r
 
-// 'Hole walls': the walls of a hole which are printed when the infill arrives there. The infill pauses just before
-// it would come within reach of them, they are printed from there, and the infill goes on. No G-code here.
+// 'Hole walls': the walls of a hole which are printed when the infill arrives there. The infill line is cut where it
+// comes within reach of them, they are printed from there, and the line goes on; the ways to them and back are threads
+// of plastic. Half height, walls with lowered halves: the line is cut where it comes no closer, its end ramps down to
+// them, and after them the nozzle goes back over it and fills it up. No G-code here.
 namespace Slic3r {
 class Layer;
 class Print;
@@ -79,13 +81,14 @@ enum class Outcome
     VisibleFirst, // a top surface or a bridge comes first
     PaintedSeam,
     BlockedStart, // the start would be painted as no place for a seam
-    HopTooLong,   // the travels to them and back would retract
+    HopTooLong,   // further from where the infill arrives than a travel which does not retract
     InfillFirst,
     OtherExtruder, // also a part used for wiping
     Bridging,      // a wall with a bridging part, or printed in two passes
     SeamLimit,     // the seam would have to move further than a route allows
     NoPath,        // a route has no path which starts and ends at the infill
     TooClose,      // the lowered nozzle of a route would come too close to what is there by then
+    TooFar,        // the walls end further from where the infill arrives than any travel which retracts would be set to
 };
 
 // The hole sets of one object with one outcome: how many, and the print heights of their layers, mm.
@@ -107,7 +110,7 @@ using Report = std::map<const PrintObject *, ObjectCounts>;
 // and walls which need more are too far from where the infill arrives.
 inline constexpr double MostAdvisedTravel{5.};
 
-// Why walls are printed before the infill whose travels to them and back are `hop` mm, a travel which retracts.
+// Why walls are printed before the infill which are `hop` mm from where the infill arrives, a travel which retracts.
 // The longest one which can be advised is kept in `counts`.
 Outcome too_far(ObjectCounts &counts, double hop);
 
