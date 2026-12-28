@@ -30,6 +30,9 @@
 #include "route_fixtures.hpp"
 
 using namespace RouteTest;
+using RouteTest::Parts::Hole;
+using RouteTest::Parts::holed;
+using RouteTest::Parts::plate;
 using Catch::Approx;
 namespace HoleWalls = Slic3r::GCode::HoleWalls;
 namespace Order = Slic3r::GCode::ExtrusionOrder;
@@ -37,48 +40,6 @@ namespace Order = Slic3r::GCode::ExtrusionOrder;
 namespace {
 
 const std::vector<std::string> generators{"classic", "arachne"};
-
-struct Hole
-{
-    Vec2d centre;
-    double radius;
-};
-
-// A rectangle from (0, 0) with round holes, from z 0 to `height`.
-TriangleMesh plate(const double x, const double y, const std::vector<Hole> &holes, const double height = 2.,
-    const int sides = 96)
-{
-    ExPolygon shape;
-    for (const Vec2d &point : {Vec2d{0., 0.}, {x, 0.}, {x, y}, {0., y}})
-        shape.contour.points.emplace_back(Point::new_scale(point.x(), point.y()));
-    for (const Hole &hole : holes) {
-        Polygon of;
-        for (int i = 0; i < sides; ++i) {
-            const double angle{-2. * M_PI * i / sides};
-            of.points.emplace_back(Point::new_scale(hole.centre.x() + hole.radius * std::cos(angle),
-                hole.centre.y() + hole.radius * std::sin(angle)));
-        }
-        shape.holes.push_back(of);
-    }
-    indexed_triangle_set its;
-    for (const double z : {0., height}) {
-        const std::vector<Vec3d> vertices{triangulate_expolygon_3d(shape, z, z > 0. ? NORMALS_UP : NORMALS_DOWN)};
-        for (std::size_t i = 0; i + 2 < vertices.size(); i += 3) {
-            const int first{int(its.vertices.size())};
-            for (std::size_t k = 0; k < 3; ++k)
-                its.vertices.emplace_back(vertices[i + k].cast<float>());
-            its.indices.emplace_back(first, first + 1, first + 2);
-        }
-    }
-    its_merge(its, wall_strip(shape.contour, 0., height));
-    for (const Polygon &of : shape.holes)
-        its_merge(its, wall_strip(of, 0., height));
-    its_merge_vertices(its);
-    return TriangleMesh{its};
-}
-
-// A square of 30 mm with one hole of radius 4 mm a little off its middle.
-TriangleMesh holed() { return plate(30., 30., {{{13., 16.}, 4.}}); }
 
 // Three perimeters and sparse infill, no route.
 Items infilled(const std::string &generator, const std::string &pattern = "grid", const Items &more = {})

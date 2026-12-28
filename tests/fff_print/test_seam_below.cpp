@@ -1345,3 +1345,125 @@ TEST_CASE("Seam below: the inner lines of a held wall without a path start besid
         }
     }
 }
+
+// ---- With 'Hole walls' ----
+
+namespace {
+
+// Infill every second layer, at whose holes the walls wait for it.
+Items waiting_every_second(const std::string &choice)
+{
+    return layered("arachne",
+        {{"hole_walls_order", "at_sparse_infill"}, {"fill_density", "10%"}, {"fill_pattern", "grid"},
+            {"infill_every_layers", "2"}, {"top_solid_layers", "0"}, {"bottom_solid_layers", "0"},
+            {"infill_extrusion_width", "0.45"}},
+        choice);
+}
+
+// The hole sets which the plan has wait.
+std::size_t waiting_of(const Planner &planner, const PrintObject *object)
+{
+    std::size_t result{0};
+    for (const Layer *layer : object->layers())
+        for (const LayerRegion *region : layer->regions())
+            for (const ExtrusionEntity *entity : region->perimeters().entities)
+                if (const auto *island{dynamic_cast<const ExtrusionEntityCollection *>(entity)})
+                    if (const std::vector<HoleVisit> *visits{planner.visits_of(island)})
+                        result += visits->size();
+    return result;
+}
+
+// The sets which the plan says cannot wait.
+std::size_t refused_of(const Planner &planner, const PrintObject *object)
+{
+    std::size_t result{0};
+    if (const auto found{planner.hole_walls_report().find(object)}; found != planner.hole_walls_report().end())
+        for (const auto &[outcome, counted] : found->second.of)
+            result += counted.sets;
+    return result;
+}
+
+// Whether the fills of a layer have something: the layers in between have no infill.
+bool has_fills(const Sliced &sliced, const std::size_t layer)
+{
+    for (const LayerRegion *region : sliced.print.objects().front()->layers()[layer]->regions())
+        if (!region->fills().empty())
+            return true;
+    return false;
+}
+
+} // namespace
+
+TEST_CASE("Seam below: a hole which waited for the infill holds its seam on the layer above", "[Routes][SeamBelow][Holes]")
+{
+    const auto was{slice_mesh(config_with(waiting_every_second("seam_settings")), holed())};
+    const Planned before{was->print};
+    const std::size_t waited{waiting_of(before.planner, was->print.objects().front())};
+    REQUIRE(waited >= 3);
+    const std::size_t refused{refused_of(before.planner, was->print.objects().front())};
+    for (const int rounds : {Planner::held_rounds, 0}) {
+        INFO(rounds << " rounds together");
+        const int kept{Planner::held_rounds};
+        Planner::held_rounds = rounds;
+        // Every estimate is somewhere else on its line, so that layers are finished twice.
+        Planner::change_held_for_test = [](const PrintObject &, const std::size_t layer, HeldSeams &held) {
+            for (auto &[loop, seam] : held) {
+                const Vec2d wrong{at_angle(*loop, 1.7 * double(layer))};
+                seam = {wrong, {wrong}};
+            }
+        };
+        const auto sliced{slice_mesh(config_with(waiting_every_second("layer_below")), holed())};
+        const Planned planned{sliced->print};
+        Planner::change_held_for_test = {};
+        Planner::held_rounds = kept;
+        const PrintObject *object{sliced->print.objects().front()};
+        // The same sets wait, and each is counted once.
+        CHECK(waiting_of(planned.planner, object) == waited);
+        CHECK(refused_of(planned.planner, object) == refused);
+        std::size_t checked{0};
+        for (std::size_t layer = 2; layer < layers_of(*sliced); ++layer) {
+            if (has_fills(*sliced, layer))
+                continue;
+            INFO("layer " << layer);
+            const std::vector<SeamAt> below{seams_on(*sliced, planned.planner, layer - 1)},
+                here{seams_on(*sliced, planned.planner, layer)};
+            REQUIRE(here.size() == 2);
+            for (const SeamAt &seam : here)
+                CHECK(from_below(seam, below) < 0.5);
+            ++checked;
+        }
+        CHECK(checked >= 3);
+    }
+}
+
+TEST_CASE("Seam below: beside an island whose holes wait, one without infill holds", "[Routes][SeamBelow][Holes]")
+{
+    TriangleMesh mesh{holed()};
+    TriangleMesh other{holed()};
+    other.translate(34.f, 0.f, 0.f);
+    mesh.merge(other);
+    const Items items{layered("arachne",
+        {{"hole_walls_order", "at_sparse_infill"}, {"fill_density", "10%"}, {"fill_pattern", "grid"},
+            {"top_solid_layers", "0"}, {"bottom_solid_layers", "0"}, {"infill_extrusion_width", "0.45"}})};
+    const auto sliced{processed(items, mesh, [](ModelObject &object) {
+        const BoundingBoxf3 bounds{object.raw_mesh_bounding_box()};
+        TriangleMesh over{make_cube(32., 34., 4.)};
+        over.translate(float(bounds.center().x()), float(bounds.min.y() - 2.), float(bounds.min.z() - 1.));
+        ModelVolume *volume{object.add_volume(std::move(over), ModelVolumeType::PARAMETER_MODIFIER)};
+        volume->config.set_deserialize_strict("fill_density", "0%");
+    })};
+    const Planned planned{sliced->print};
+    CHECK(waiting_of(planned.planner, sliced->print.objects().front()) >= 5);
+    for (std::size_t layer = 2; layer < layers_of(*sliced); ++layer) {
+        INFO("layer " << layer);
+        std::vector<SeamAt> below{seams_on(*sliced, planned.planner, layer - 1)};
+        std::size_t held{0};
+        for (const SeamAt &seam : seams_on(*sliced, planned.planner, layer))
+            if (seam.at.x() > 0.) {
+                CHECK(from_below(seam, below) < 0.5);
+                ++held;
+            }
+        CHECK(held == 2);
+    }
+}
+

@@ -3650,8 +3650,10 @@ std::optional<LayerResult> try_visits(
             split.end());
     };
 
+    // An island without infill beside the sets keeps the walls which the layer holds from the one below.
+    const HeldSeams *held_walls{base != nullptr && !base->held.empty() ? &base->held : nullptr};
     LayerResult plain{plan_layer_with(object, layer_index, seam_placer, prefer_clockwise_movements, lowered, {}, true,
-        &split)};
+        &split, held_walls)};
     remove_where([&](const std::size_t i, std::size_t) {
         return plain.shared.count(split[i].lines) != 0 ? std::optional{HoleWalls::Outcome::TooClose} : std::nullopt;
     });
@@ -3666,7 +3668,10 @@ std::optional<LayerResult> try_visits(
     if (base != nullptr) {
         std::optional<Vec2d> position{base->position};
         ArrivalUnknown unknown{base->unknown};
-        joins = choose_on_layer(print, object, layer_index, plain, position, unknown);
+        joins = choose_on_layer(
+            print, object, layer_index, plain, position, unknown, held_walls != nullptr ? *held_walls : HeldSeams{});
+        joins.held = base->held;
+        joins.failed = base->failed;
     }
     std::vector<WallJoin> contour;
     LayerResult result{plan_layer(object, layer_index, seam_placer, prefer_clockwise_movements, lowered, plain, joins,
@@ -3763,6 +3768,8 @@ std::optional<LayerResult> try_visits(
 
     // The paths of the sets aimed at their stops, with the joins of the other walls.
     LayerJoins all{contour, joins.none};
+    all.held = joins.held;
+    all.failed = joins.failed;
     all.walls.insert(all.walls.end(), aimed.begin(), aimed.end());
     std::vector<WallJoin> held;
     LayerResult final{plan_layer(object, layer_index, seam_placer, prefer_clockwise_movements, lowered, plain, all,
