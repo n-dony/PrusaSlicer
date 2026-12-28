@@ -57,6 +57,33 @@ WallChoice choice_from(const PrintRegionConfig &config)
     const auto limit = [](const double value) {
         return value == 0. ? std::numeric_limits<double>::infinity() : value;
     };
+    // In the order of Tuning's members.
+    const Tuning tuning{
+        config.continuous_route_joint_lag.value,
+        config.continuous_route_joint_lag_inner.value,
+        config.continuous_route_joint_lag_hole.value,
+        config.continuous_route_fade_lag.value,
+        config.continuous_route_joint_extra_flow.value / 100.,
+        config.continuous_route_last_step_lag.value,
+        config.continuous_route_last_step_bead_lag.value,
+        config.continuous_route_last_step_extra_flow.value / 100.,
+        config.continuous_route_last_step_behind_extra_flow.value / 100.,
+        config.continuous_route_face_end_flow.value / 100.,
+        config.continuous_route_face_end_outside.value,
+        config.continuous_route_face_end_retreat.value,
+        config.continuous_route_thread_flow.value / 100.,
+        config.continuous_route_ramp_step.value,
+        config.continuous_route_link_step.value,
+        config.continuous_route_flat_after_ramp.value,
+        config.continuous_route_late_step.value,
+        config.continuous_route_max_overhang_length.value,
+        config.continuous_route_join_reach.value,
+        config.continuous_route_join_min_gain.value,
+        config.continuous_route_crossing_extra_flow.value / 100.,
+        config.continuous_route_crossing_fade_lag.value,
+        config.continuous_route_crossing_back_lag.value,
+        config.continuous_route_crossing_descent.value,
+    };
     return {
         config.continuous_route.value,
         config.continuous_route_protection.value,
@@ -72,6 +99,8 @@ WallChoice choice_from(const PrintRegionConfig &config)
         config.continuous_route_thin_wall_order.value,
         config.continuous_route_min_joint_flow.value,
         config.hole_walls_order.value,
+        tuning,
+        route_tuning_outside_limits(config) != nullptr,
     };
 }
 

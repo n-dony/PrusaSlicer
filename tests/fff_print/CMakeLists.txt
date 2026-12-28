@@ -61,6 +61,7 @@ add_executable(${_TEST_NAME}_tests
     test_route_limits.cpp
     test_route_join.cpp
     test_hole_walls.cpp
+    test_route_tuning.cpp
     test_settings_per_range.cpp
 	test_gcodefindreplace.cpp
 	test_gcodewriter.cpp

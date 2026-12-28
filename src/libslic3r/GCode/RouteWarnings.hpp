@@ -30,6 +30,8 @@ struct WarningSettings
     UnjoinedLines unjoined{UnjoinedLinesPrinted};
     // STEP-50: the object has walls of several routes, so the warning names its own.
     bool name_route{false};
+    // A wall of this route has another 'longest overhang' than usual.
+    bool own_overhang_length{false};
 };
 
 // The warning of one object; empty: there is nothing to say.

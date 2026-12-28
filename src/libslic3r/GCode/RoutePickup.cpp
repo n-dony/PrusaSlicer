@@ -261,12 +261,14 @@ std::vector<Pass> passes_of(
 // STEP-46: between two moved steps the path passes a line twice in one half. Outside the fade one pass has the
 // plastic of both and the other next to nothing: that one runs over the place of the pick-up as it is. Its section
 // was merged from pieces, so it can be a rounding above the least one.
-void leave_out_empty(std::vector<Pass> &passes, const std::vector<Sample> &samples, const Track &host)
+void leave_out_empty(
+    std::vector<Pass> &passes, const std::vector<Sample> &samples, const Track &host, const double thread_flow
+)
 {
     passes.erase(std::remove_if(passes.begin(), passes.end(), [&](const Pass &pass) {
         const Sample &sample{samples[pass.sample]};
         const double own{host.line().attributes[sample.segment].mm3_per_mm * sample.height};
-        return sample.section <= MinFlowFraction * own * (1. + PickupSectionTolerance);
+        return sample.section <= thread_flow * own * (1. + PickupSectionTolerance);
     }), passes.end());
 }
 
@@ -357,7 +359,8 @@ std::pair<double, double> near_line(
 // Puts the pick-up into one pass.
 void cut(
     std::vector<Sample> &samples, const std::vector<double> &arcs, const Pass &pass, const Place &place,
-    const Track &small, const std::size_t number, const PickupShape shape, const Track &beside
+    const Track &small, const std::size_t number, const PickupShape shape, const Track &beside,
+    const double thread_flow
 )
 {
     const double begin{pass.at - place.spacing / 2.}, end{pass.at + place.spacing / 2.};
@@ -475,7 +478,7 @@ void cut(
         add(piece.end, small.line().attributes[piece.segment].mm3_per_mm * height, piece.segment,
             std::numeric_limits<double>::infinity());
     add_step(b, place.p2, back, place.p1, a,
-        turns ? 1. : shape == PickupShape::CrossingHalf ? 0.5 : MinFlowFraction);
+        turns ? 1. : shape == PickupShape::CrossingHalf ? 0.5 : thread_flow);
 
     // The rest of the host follows from p2 on.
     std::size_t rest{last};
@@ -499,7 +502,7 @@ bool has_external(const LoopLine &line)
 PickupResult pick_up(
     std::vector<Sample> &samples, std::vector<LoopLine> &lines, const LoopLine &small,
     const std::vector<std::size_t> &hosts, const PickupShape shape,
-    const std::function<bool(const Vec2d &)> &closed
+    const std::function<bool(const Vec2d &)> &closed, const double thread_flow
 )
 {
     if (small.attributes.empty())
@@ -543,7 +546,7 @@ PickupResult pick_up(
                 if (closed && (closed(place->p1) || closed(place->centre) || closed(place->p2)))
                     continue;
                 std::vector<Pass> passes{passes_of(samples, arcs, number, place->centre)};
-                leave_out_empty(passes, samples, host);
+                leave_out_empty(passes, samples, host, thread_flow);
                 if (!is_whole(samples, passes) ||
                     !std::all_of(passes.begin(), passes.end(), [&](const Pass &pass) {
                         return is_clean(samples, arcs, pass, *place, host, number);
@@ -551,7 +554,7 @@ PickupResult pick_up(
                     continue;
                 // The last pass first: what is put in does not move the others.
                 for (auto pass{passes.rbegin()}; pass != passes.rend(); ++pass)
-                    cut(samples, arcs, *pass, *place, loop, lines.size(), shape, host);
+                    cut(samples, arcs, *pass, *place, loop, lines.size(), shape, host, thread_flow);
                 lines.push_back(small); // moves the lines the tracks of the hosts look at
                 return {true, PickupFailure::None};
             }

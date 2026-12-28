@@ -351,6 +351,8 @@ void ConfigManipulation::toggle_print_fff_options(DynamicPrintConfig* config)
                          "hole_walls_ramp_margin", "hole_walls_shortest_level", "hole_walls_ramp_piece",
                          "hole_walls_thread_flow" })
             toggle_field(el, can_route);
+        for (const std::string &key : route_tuning_keys())
+            toggle_field(key, can_route);
     }
     toggle_field("reverse_internal_perimeters_at", have_perimeters && config->opt_bool("reverse_internal_perimeters"));
 

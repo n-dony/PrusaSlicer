@@ -207,10 +207,10 @@ private:
 // One element per stretch of one loop, width, height and overhang, with the attributes of that loop. The first point
 // of an element repeats the last point of the previous one.
 // With `limits`, an element also ends where what limits its speed changes, and (*limits)[i] is that of
-// element i.
+// element i. `thread_flow`: the least flow of a segment, as a share of that of its element (Tuning::thread_flow).
 SmoothPath to_smooth_path(
     const std::vector<Sample> &samples, const std::vector<LoopLine> &loops, double layer_height,
-    std::vector<Limit> *limits = nullptr
+    std::vector<Limit> *limits = nullptr, double thread_flow = MinFlowFraction
 );
 
 } // namespace Slic3r::GCode::Routes

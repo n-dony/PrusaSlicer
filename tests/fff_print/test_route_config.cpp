@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <string>
+#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -40,6 +41,31 @@ const std::vector<std::pair<std::string, std::string>> route_defaults = {
     {"continuous_route_seam_without_infill", "seam_settings"},
     {"continuous_route_thin_wall_order", "hole_last"},
     {"continuous_route_min_joint_flow", "15%"},
+    // 'Continuous route: fine tuning'.
+    {"continuous_route_joint_lag", "0.5"},
+    {"continuous_route_joint_lag_inner", "0.4"},
+    {"continuous_route_joint_lag_hole", "0.25"},
+    {"continuous_route_fade_lag", "0.8"},
+    {"continuous_route_joint_extra_flow", "2%"},
+    {"continuous_route_last_step_lag", "0.4"},
+    {"continuous_route_last_step_bead_lag", "1"},
+    {"continuous_route_last_step_extra_flow", "5%"},
+    {"continuous_route_last_step_behind_extra_flow", "3%"},
+    {"continuous_route_face_end_flow", "5%"},
+    {"continuous_route_face_end_outside", "0.1"},
+    {"continuous_route_face_end_retreat", "2.5"},
+    {"continuous_route_thread_flow", "1%"},
+    {"continuous_route_ramp_step", "0.2"},
+    {"continuous_route_link_step", "0.2"},
+    {"continuous_route_flat_after_ramp", "1.05"},
+    {"continuous_route_late_step", "1"},
+    {"continuous_route_max_overhang_length", "1"},
+    {"continuous_route_join_reach", "1.5"},
+    {"continuous_route_join_min_gain", "1"},
+    {"continuous_route_crossing_extra_flow", "3.5%"},
+    {"continuous_route_crossing_fade_lag", "0.83"},
+    {"continuous_route_crossing_back_lag", "0.56"},
+    {"continuous_route_crossing_descent", "10.7"},
     // No route setting, but read where the route settings are (WallChoice).
     {"hole_walls_order", "before_infill"},
 };
@@ -61,6 +87,31 @@ const std::vector<std::pair<std::string, std::string>> route_changes = {
     {"continuous_route_seam_without_infill", "nozzle_arrival"},
     {"continuous_route_thin_wall_order", "crossing"},
     {"continuous_route_min_joint_flow", "20%"},
+    // 'Continuous route: fine tuning'.
+    {"continuous_route_joint_lag", "0.7"},
+    {"continuous_route_joint_lag_inner", "0.6"},
+    {"continuous_route_joint_lag_hole", "0.35"},
+    {"continuous_route_fade_lag", "1.2"},
+    {"continuous_route_joint_extra_flow", "4%"},
+    {"continuous_route_last_step_lag", "0.6"},
+    {"continuous_route_last_step_bead_lag", "1.5"},
+    {"continuous_route_last_step_extra_flow", "8%"},
+    {"continuous_route_last_step_behind_extra_flow", "6%"},
+    {"continuous_route_face_end_flow", "10%"},
+    {"continuous_route_face_end_outside", "0.2"},
+    {"continuous_route_face_end_retreat", "3"},
+    {"continuous_route_thread_flow", "2%"},
+    {"continuous_route_ramp_step", "0.3"},
+    {"continuous_route_link_step", "0.25"},
+    {"continuous_route_flat_after_ramp", "1.5"},
+    {"continuous_route_late_step", "2"},
+    {"continuous_route_max_overhang_length", "2.5"},
+    {"continuous_route_join_reach", "2"},
+    {"continuous_route_join_min_gain", "3"},
+    {"continuous_route_crossing_extra_flow", "5%"},
+    {"continuous_route_crossing_fade_lag", "1"},
+    {"continuous_route_crossing_back_lag", "0.7"},
+    {"continuous_route_crossing_descent", "15"},
     {"hole_walls_order", "at_sparse_infill"},
 };
 
@@ -230,6 +281,49 @@ TEST_CASE("The largest overhang is an Expert setting of 50 to 100 %", "[Routes][
     CHECK(def->max == 100.);
 }
 
+TEST_CASE("The fine tuning keys are Expert settings", "[Routes][Config][Tuning]")
+{
+    const std::vector<std::tuple<std::string, double, double>> limits{
+        {"continuous_route_joint_lag", 0, 2},
+        {"continuous_route_joint_lag_inner", 0, 2},
+        {"continuous_route_joint_lag_hole", 0, 2},
+        {"continuous_route_fade_lag", 0, 2},
+        {"continuous_route_joint_extra_flow", 0, 20},
+        {"continuous_route_last_step_lag", 0, 2},
+        {"continuous_route_last_step_bead_lag", 0, 2},
+        {"continuous_route_last_step_extra_flow", 0, 20},
+        {"continuous_route_last_step_behind_extra_flow", 0, 20},
+        {"continuous_route_face_end_flow", 0.5, 50},
+        {"continuous_route_face_end_outside", 0, 0.3},
+        {"continuous_route_face_end_retreat", 0.5, 10},
+        {"continuous_route_thread_flow", 0.5, 10},
+        {"continuous_route_ramp_step", 0.1, 1},
+        {"continuous_route_link_step", 0.15, 1},
+        {"continuous_route_flat_after_ramp", 0.15, 5},
+        {"continuous_route_late_step", 0, 5},
+        {"continuous_route_max_overhang_length", 0, 20},
+        {"continuous_route_join_reach", 0.5, 5},
+        {"continuous_route_join_min_gain", 0, 50},
+        {"continuous_route_crossing_extra_flow", 0, 20},
+        {"continuous_route_crossing_fade_lag", 0, 2},
+        {"continuous_route_crossing_back_lag", 0, 2},
+        {"continuous_route_crossing_descent", 10.7, 50},
+    };
+    for (const auto &[key, least, most] : limits) {
+        INFO(key);
+        const ConfigOptionDef *def{print_config_def.get(key)};
+        REQUIRE(def != nullptr);
+        CHECK(def->mode == comExpert);
+        // The field does not take what the checks refuse.
+        CHECK(def->min == float(least));
+        CHECK(def->max == float(most));
+    }
+    // The list which the checks, the page and the invalidation go through, in the order of the page.
+    REQUIRE(route_tuning_keys().size() == limits.size());
+    for (std::size_t i = 0; i < limits.size(); ++i)
+        CHECK(route_tuning_keys()[i] == std::get<0>(limits[i]));
+}
+
 TEST_CASE("Route keys appear in the G-code footer", "[Routes][Config]")
 {
     require_route_keys();
@@ -257,6 +351,30 @@ TEST_CASE("Route values are validated", "[Routes][Config]")
         {"continuous_route_max_step_move", {"-1", "-0.01"}},
         {"continuous_route_max_overhang", {"-1%", "0%", "49%", "101%"}},
         {"continuous_route_min_joint_flow", {"-1%", "0%", "9%", "26%", "101%"}},
+        {"continuous_route_joint_lag", {"-0.1", "2.1"}},
+        {"continuous_route_joint_lag_inner", {"-0.1", "2.1"}},
+        {"continuous_route_joint_lag_hole", {"-0.1", "2.1"}},
+        {"continuous_route_fade_lag", {"-0.1", "2.1"}},
+        {"continuous_route_joint_extra_flow", {"-1%", "21%"}},
+        {"continuous_route_last_step_lag", {"-0.1", "2.1"}},
+        {"continuous_route_last_step_bead_lag", {"-0.1", "2.1"}},
+        {"continuous_route_last_step_extra_flow", {"-1%", "21%"}},
+        {"continuous_route_last_step_behind_extra_flow", {"-1%", "21%"}},
+        {"continuous_route_face_end_flow", {"0.4%", "51%"}},
+        {"continuous_route_face_end_outside", {"-0.01", "0.31"}},
+        {"continuous_route_face_end_retreat", {"0.49", "10.1"}},
+        {"continuous_route_thread_flow", {"0.4%", "11%"}},
+        {"continuous_route_ramp_step", {"0.09", "1.1"}},
+        {"continuous_route_link_step", {"0.14", "1.1"}},
+        {"continuous_route_flat_after_ramp", {"0.14", "5.1"}},
+        {"continuous_route_late_step", {"-0.1", "5.1"}},
+        {"continuous_route_max_overhang_length", {"-0.1", "20.1"}},
+        {"continuous_route_join_reach", {"0.4", "5.1"}},
+        {"continuous_route_join_min_gain", {"-0.1", "50.1"}},
+        {"continuous_route_crossing_extra_flow", {"-1%", "21%"}},
+        {"continuous_route_crossing_fade_lag", {"-0.1", "2.1"}},
+        {"continuous_route_crossing_back_lag", {"-0.1", "2.1"}},
+        {"continuous_route_crossing_descent", {"10.6", "50.1"}},
     };
     for (const auto &[key, values] : rejected)
         for (const std::string &value : values) {
@@ -277,6 +395,31 @@ TEST_CASE("Route values are validated", "[Routes][Config]")
         {"continuous_route_max_step_move", {"0", "0.5", "50", "1000"}},
         {"continuous_route_max_overhang", {"50%", "75%", "100%"}},
         {"continuous_route_min_joint_flow", {"10%", "15%", "25%"}},
+        // Both limits of each: 0.1 and 0.15 are within lower limits which a float holds a little above them.
+        {"continuous_route_joint_lag", {"0", "2"}},
+        {"continuous_route_joint_lag_inner", {"0", "2"}},
+        {"continuous_route_joint_lag_hole", {"0", "2"}},
+        {"continuous_route_fade_lag", {"0", "2"}},
+        {"continuous_route_joint_extra_flow", {"0%", "20%"}},
+        {"continuous_route_last_step_lag", {"0", "2"}},
+        {"continuous_route_last_step_bead_lag", {"0", "2"}},
+        {"continuous_route_last_step_extra_flow", {"0%", "20%"}},
+        {"continuous_route_last_step_behind_extra_flow", {"0%", "20%"}},
+        {"continuous_route_face_end_flow", {"0.5%", "50%"}},
+        {"continuous_route_face_end_outside", {"0", "0.3"}},
+        {"continuous_route_face_end_retreat", {"0.5", "10"}},
+        {"continuous_route_thread_flow", {"0.5%", "10%"}},
+        {"continuous_route_ramp_step", {"0.1", "1"}},
+        {"continuous_route_link_step", {"0.15", "1"}},
+        {"continuous_route_flat_after_ramp", {"0.15", "5"}},
+        {"continuous_route_late_step", {"0", "5"}},
+        {"continuous_route_max_overhang_length", {"0", "20"}},
+        {"continuous_route_join_reach", {"0.5", "5"}},
+        {"continuous_route_join_min_gain", {"0", "50"}},
+        {"continuous_route_crossing_extra_flow", {"0%", "20%"}},
+        {"continuous_route_crossing_fade_lag", {"0", "2"}},
+        {"continuous_route_crossing_back_lag", {"0", "2"}},
+        {"continuous_route_crossing_descent", {"10.7", "50"}},
     };
     for (const auto &[key, values] : accepted)
         for (const std::string &value : values) {
@@ -538,6 +681,12 @@ TEST_CASE("The new route settings are checked per object before slicing", "[Rout
         {{"continuous_route_max_step_move", "-1"}, "'Continuous route: hidden step limit'"},
         {{"continuous_route_max_overhang", "49%"}, "'Continuous route: largest overhang'"},
         {{"internal_seam_offset", "-5"}, "'Internal seam offset'"},
+        // Fine tuning, one of each group.
+        {{"continuous_route_joint_lag", "2.1"}, "'Continuous route: joint lag'"},
+        {{"continuous_route_face_end_flow", "60%"}, "'Continuous route: end on a face, least flow'"},
+        {{"continuous_route_ramp_step", "0.05"}, "'Continuous route: ramp piece length'"},
+        {{"continuous_route_join_reach", "0.4"}, "'Continuous route: join, reach of the infill start'"},
+        {{"continuous_route_crossing_descent", "9"}, "'Continuous route: crossing order, descent'"},
     };
     for (const auto &[setting, label] : bad) {
         INFO(setting.first << " = " << setting.second);
@@ -547,6 +696,9 @@ TEST_CASE("The new route settings are checked per object before slicing", "[Rout
         // Of an object without a route nothing is asked.
         CHECK(print_error({}, {setting}).empty());
     }
+    // A value on its limit is taken.
+    CHECK(print_error({{"continuous_route", "half_height"}}, {{"continuous_route_ramp_step", "0.1"},
+        {"continuous_route_link_step", "0.15"}, {"continuous_route_flat_after_ramp", "0.15"}}).empty());
     // Only Half height has a ramp.
     CHECK(print_error({{"continuous_route", "half_loops"}, {"continuous_route_ramp_length", "0.5"}}).empty());
     // The fields do not take what the checks refuse.
@@ -564,4 +716,99 @@ TEST_CASE("On a single-extruder multi-material printer the nozzle flat follows t
     GCode::Routes::follow_single_nozzle(config, 0);
     CHECK(config.opt_serialize("nozzle_flat_diameter") == "0.6,0.6,0.6");
     CHECK(Test::contains(print_config_def.get("nozzle_flat_diameter")->tooltip, "assumption"));
+}
+
+// The margin kept beside the flat: a printer setting of each nozzle too.
+
+TEST_CASE("Nozzle flat margin is a printer setting of each nozzle", "[Routes][Config][Tuning]")
+{
+    const ConfigOptionDef *def{print_config_def.get("nozzle_flat_margin")};
+    REQUIRE(def != nullptr);
+    CHECK(def->type == coFloats);
+    CHECK(def->mode == comExpert);
+    CHECK(def->min == 0.05f);
+    CHECK(def->max == 1.f);
+    CHECK_FALSE(def->label.empty());
+    CHECK_FALSE(def->tooltip.empty());
+
+    DynamicPrintConfig config = DynamicPrintConfig::full_print_config();
+    REQUIRE(config.has("nozzle_flat_margin"));
+    CHECK(config.opt_float("nozzle_flat_margin", 0) == GCode::Routes::ClearanceMargin);
+    CHECK(config.opt_serialize("nozzle_flat_margin") == "0.1");
+
+    const auto contains = [](const std::vector<std::string> &options) {
+        return std::find(options.begin(), options.end(), "nozzle_flat_margin") != options.end();
+    };
+    CHECK(contains(Preset::printer_options()));
+    CHECK(contains(Preset::nozzle_options()));
+    CHECK_FALSE(contains(Preset::print_options()));
+
+    config.set_deserialize_strict("nozzle_flat_margin", "0.2");
+    config.set_num_extruders(3);
+    CHECK(config.opt_serialize("nozzle_flat_margin") == "0.2,0.2,0.2");
+
+    config.set_deserialize_strict("nozzle_flat_margin", "0.2,0.05,1");
+    DynamicPrintConfig back = DynamicPrintConfig::full_print_config();
+    REQUIRE_NOTHROW(back.load_from_ini_string(to_ini(config), ForwardCompatibilitySubstitutionRule::Disable));
+    CHECK(back.opt_serialize("nozzle_flat_margin") == "0.2,0.05,1");
+
+    // An older project has no such key.
+    const ConfigSubstitutions substitutions = back.load_from_ini_string(
+        to_ini(DynamicPrintConfig::full_print_config(), {"nozzle_flat_margin"}),
+        ForwardCompatibilitySubstitutionRule::Enable);
+    CHECK(substitutions.empty());
+}
+
+TEST_CASE("Nozzle flat margin is validated", "[Routes][Config][Tuning]")
+{
+    REQUIRE(print_config_def.get("nozzle_flat_margin") != nullptr);
+    for (const std::string value : {"0", "0.04", "1.01", "0.1,0.04"}) {
+        const std::string message = validation_message("nozzle_flat_margin", value);
+        INFO(value << ": " << message);
+        CHECK(Test::contains(message, "--nozzle-flat-margin"));
+    }
+    for (const std::string value : {"0.05", "0.1", "1", "1,0.05"}) {
+        const std::string message = validation_message("nozzle_flat_margin", value);
+        INFO(value << ": " << message);
+        CHECK(message.empty());
+    }
+}
+
+TEST_CASE("Nozzle flat margin re-exports only and is written to the G-code", "[Routes][Config][Tuning]")
+{
+    REQUIRE(print_config_def.get("nozzle_flat_margin") != nullptr);
+    DynamicPrintConfig config = DynamicPrintConfig::full_print_config();
+    Print print;
+    Model model;
+    Test::init_print({make_cube(10., 10., 1.)}, print, model, config);
+
+    Test::gcode(print);
+    print.apply(model, config);
+    REQUIRE(print.is_step_done(psGCodeExport));
+
+    config.set_deserialize_strict("nozzle_flat_margin", "0.2");
+    print.apply(model, config);
+    CHECK_FALSE(print.is_step_done(psGCodeExport));
+    CHECK(print.is_step_done(psSkirtBrim));
+    CHECK(print.is_step_done(posPerimeters));
+    CHECK(Test::contains(Test::gcode(print), "; nozzle_flat_margin = 0.2"));
+}
+
+TEST_CASE("On a single-extruder multi-material printer the nozzle flat margin follows the nozzle",
+    "[Routes][Config][Tuning]")
+{
+    // A key which the config does not know is ignored in silence by set_deserialize_strict().
+    REQUIRE(print_config_def.get("nozzle_flat_margin") != nullptr);
+    DynamicPrintConfig config = DynamicPrintConfig::full_print_config();
+    config.set_deserialize_strict("nozzle_flat_margin", "0.3,0.1,0.1");
+    GCode::Routes::follow_single_nozzle(config, 0);
+    CHECK(config.opt_serialize("nozzle_flat_margin") == "0.3,0.1,0.1");
+    config.set_deserialize_strict("single_extruder_multi_material", "1");
+    GCode::Routes::follow_single_nozzle(config, 0);
+    CHECK(config.opt_serialize("nozzle_flat_margin") == "0.3,0.3,0.3");
+    // The texts which named the 0.1 mm name the setting.
+    for (const char *key : {"nozzle_flat_diameter", "continuous_route"}) {
+        INFO(key);
+        CHECK(Test::contains(print_config_def.get(key)->tooltip, "'Nozzle flat margin'"));
+    }
 }

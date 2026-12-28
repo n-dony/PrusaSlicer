@@ -211,20 +211,21 @@ PlanResult half_height(const Request &request)
 std::optional<CrossingSpan> crossing_span(const CrossingWall &wall, const Shape &shape, const double min_flow)
 {
     // From the outer line's inner edge the nozzle may go down only this far away.
-    const double gap{clearance(wall.nozzle_flat, wall.external_width) - wall.external_spacing / 2.};
+    const double gap{clearance(wall.nozzle_flat, wall.external_width, wall.margin) - wall.external_spacing / 2.};
     if (gap - wall.internal_spacing / 2. > (wall.internal_spacing + wall.hole_spacing) / 2.)
         return std::nullopt;
 
     const double step_off{shape.link + CrossingBackExtra};
     CrossingSpan span{};
-    span.fade_lag = CrossingFadeLag * wall.external_spacing;
+    span.fade_lag = shape.tuning.crossing_fade_lag * wall.external_spacing;
     span.thread = min_flow + CrossingThreadMargin;
     span.flat = wall.nozzle_flat;
+    span.margin = wall.margin;
     // Where the outer line's fade is down to the least flow.
     span.xs = span.fade_lag +
         std::max(0., shape.ramp * (1. - 2. * min_flow * wall.hole_section / wall.external_section));
     span.d0 = span.xs + shape.link + CrossingStepExtra;
-    span.d1 = span.d0 + CrossingDescent * std::max(1., wall.height / CrossingDescentHeight) *
+    span.d1 = span.d0 + shape.tuning.crossing_descent * std::max(1., wall.height / CrossingDescentHeight) *
         std::max(1., wall.nozzle_flat / CrossingDescentFlat);
     span.h1 = span.d1 + shape.ramp;
 

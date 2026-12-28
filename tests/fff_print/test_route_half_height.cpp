@@ -2534,3 +2534,69 @@ TEST_CASE("Crossing order: corners, short holes and lines apart keep the hole la
     // The caller says the hole's line or the internal hangs out.
     CHECK(judged(thin_square(60.), -20., true).unfit == CrossingUnfit::HangsOut);
 }
+
+TEST_CASE("Crossing order: the values of its joint change it", "[Routes][HalfHeight][CrossingOrder][Tuning]")
+{
+    const std::vector<LoopLine> loops{thin_square(60.)};
+    const double seam{loops.back().arc.back() - 20.};
+    // The joint with these values; the path keeps clear of what is finished.
+    const auto laid = [&](const Tuning &tuning) {
+        Request request{thin_request_of(loops, HoleSeam::Alternate)};
+        request.shape.tuning = tuning;
+        const std::optional<CrossingSpan> span{
+            crossing_span(crossing_wall(spacing(), spacing(), spacing()), request.shape, 0.15)};
+        REQUIRE(span.has_value());
+        const CrossingPlan planned{half_height_crossing(request, *span)};
+        REQUIRE(planned.plan.has_value());
+        std::optional<Built> built{build(loops, *planned.plan, request.shape, seam)};
+        REQUIRE(built.has_value());
+        CHECK_FALSE(crossing_unfit(loops, *span, request.shape, seam, false, &*built).has_value());
+        return std::pair{*span, std::move(*built)};
+    };
+    const auto differ = [](const Built &a, const Built &b) {
+        if (a.samples.size() != b.samples.size())
+            return true;
+        for (std::size_t i = 0; i < a.samples.size(); ++i)
+            if (a.samples[i].point != b.samples[i].point || a.samples[i].section != b.samples[i].section ||
+                a.samples[i].z != b.samples[i].z)
+                return true;
+        return false;
+    };
+
+    const auto usual{laid(Tuning{})};
+    struct Value
+    {
+        const char *name;
+        double Tuning::*value;
+        double low, high; // the ends of its range
+    };
+    for (const Value &value : {Value{"crossing_extra", &Tuning::crossing_extra, 0., 0.2},
+             Value{"crossing_fade_lag", &Tuning::crossing_fade_lag, 0., 2.},
+             Value{"crossing_back_lag", &Tuning::crossing_back_lag, 0., 2.},
+             Value{"crossing_descent", &Tuning::crossing_descent, CrossingDescent, 20.}}) {
+        for (const double at : {value.low, value.high}) {
+            INFO(value.name << " " << at);
+            Tuning tuning;
+            tuning.*value.value = at;
+            CHECK(differ(laid(tuning).second, usual.second) == (at != Tuning{}.*value.value));
+        }
+    }
+
+    // The descent is as long as asked, at 0.15 mm layers and a flat of 1 mm, and needs a longer wall.
+    Tuning longer;
+    longer.crossing_descent = 20.;
+    const auto with{laid(longer)};
+    CHECK(usual.first.d1 - usual.first.d0 == Approx(CrossingDescent));
+    CHECK(with.first.d1 - with.first.d0 == Approx(20.));
+    const auto planned = [](const double descent) {
+        const std::vector<LoopLine> ring{thin_ring(40.)};
+        Request request{thin_request_of(ring, HoleSeam::Alternate)};
+        request.shape.tuning.crossing_descent = descent;
+        const std::optional<CrossingSpan> span{
+            crossing_span(crossing_wall(spacing(), spacing(), spacing()), request.shape, 0.15)};
+        REQUIRE(span.has_value());
+        return half_height_crossing(request, *span);
+    };
+    CHECK(planned(CrossingDescent).plan.has_value());
+    CHECK(planned(20.).unfit == CrossingUnfit::ShortHole);
+}

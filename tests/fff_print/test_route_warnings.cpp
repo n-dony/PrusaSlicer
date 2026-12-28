@@ -951,3 +951,14 @@ TEST_CASE("Routes warnings: what the crossing order of a thin wall changes is to
         CHECK(warning_text("part", report, settings).empty());
     }
 }
+
+TEST_CASE("Routes warnings: the overhang line names the setting of the longest overhang once it is another",
+    "[Routes][Warnings][Tuning]")
+{
+    WarningSettings settings{settings_of(ContinuousRoute::OneCrossing)};
+    settings.own_overhang_length = true;
+    const std::string text{text_of(Reason::Overhang, settings)};
+    INFO(text);
+    CHECK(has(text, "outside the layer below for more than 'Continuous route: longest overhang' allows"));
+    CHECK_FALSE(has(text, "1 mm,"));
+}

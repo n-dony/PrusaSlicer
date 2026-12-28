@@ -5,6 +5,7 @@
 #include <limits>
 #include <vector>
 
+#include "libslic3r/GCode/RouteDefaults.hpp"
 #include "libslic3r/GCode/SmoothPath.hpp"
 #include "libslic3r/Point.hpp"
 
@@ -40,7 +41,7 @@ std::vector<LoweredSegment> lowered_segments(const GCode::SmoothPath &path, doub
 
 // Smallest allowed distance in mm, centre to centre, from a lowered nozzle to a bead of this width that
 // stands higher than it (D24).
-double clearance(double nozzle_flat_diameter, double bead_width);
+double clearance(double nozzle_flat_diameter, double bead_width, double margin = ClearanceMargin);
 
 // What stands too close for the lowered nozzle, as the warning tells it (STEP-38).
 struct TooClose
@@ -66,14 +67,16 @@ struct TooClose
 TooClose too_close(
     const std::vector<LoweredSegment> &lowered,
     const std::vector<FinishedLine> &finished,
-    double nozzle_flat_diameter
+    double nozzle_flat_diameter,
+    double margin = ClearanceMargin
 );
 
 // Whether too_close() finds nothing.
 bool stays_clear(
     const std::vector<LoweredSegment> &lowered,
     const std::vector<FinishedLine> &finished,
-    double nozzle_flat_diameter
+    double nozzle_flat_diameter,
+    double margin = ClearanceMargin
 );
 
 } // namespace Slic3r::GCode::Routes

@@ -1685,6 +1685,28 @@ TEST_CASE("Routes join: where the nozzle arrives, a seam is moved only where the
         }
 }
 
+TEST_CASE("Routes join: where the nozzle arrives, the least travel saved decides whether a seam is moved",
+    "[Routes][Join][Tuning]")
+{
+    const Items items{{"fill_density", "0%"}, {"top_solid_layers", "0"}, {"bottom_solid_layers", "0"}};
+    const auto mesh = []() { return tube(15., 13.3, 4.); };
+    const auto as_set{slice_mesh(config_with(joined("half_height", "classic", true, items)), mesh())};
+    const auto before{external_places(as_set->gcode)};
+    const auto moved = [&](const std::string &gain) {
+        Items asked{with_arrival(items)};
+        asked.emplace_back("continuous_route_join_min_gain", gain);
+        const auto arrived{slice_mesh(config_with(joined("half_height", "classic", true, asked)), mesh())};
+        const auto after{external_places(arrived->gcode)};
+        std::size_t count{0};
+        for (const auto &[layer, places] : before)
+            count += after.at(layer) != places;
+        return count;
+    };
+    CHECK(moved("0") >= 15);
+    // No move on this tube saves 50 mm.
+    CHECK(moved("50") == 0);
+}
+
 TEST_CASE("Routes join: where the nozzle arrives holds in the layers and objects which ask for it", "[Routes][Join]")
 {
     const Items items{{"fill_density", "0%"}, {"top_solid_layers", "0"}, {"bottom_solid_layers", "0"}};
@@ -2237,4 +2259,25 @@ TEST_CASE("Routes crossing: painted seams stay, and a hole seam elsewhere is cou
         CHECK(report.crossing_hole_join.mm < 27.);
         CHECK(report.hole_join_layers == 0);
     }
+}
+
+TEST_CASE("Routes join: how far off a start of the infill is beside the wall is a value", "[Routes][Join][Tuning]")
+{
+    // The seam of the setting is at 5 mm. A start 0.1 mm inside the innermost line asks for 6 mm of move, one 1.5 mm
+    // inside for 1 mm.
+    const Point near{scaled_at(10. - 2. * Spacing - 0.1, (5. + 6. + Behind) / 10.)};
+    const Point far{scaled_at(10. - 2. * Spacing - 1.5, (5. + 1. + Behind) / 10.)};
+    const auto chosen = [&](const double reach) {
+        JoinWall wall{contour_wall(5.)};
+        wall.reach = reach;
+        const JoinChoice choice{choose_join({wall}, {near, far}, AnyMove)};
+        REQUIRE(choice.joins.size() == 2);
+        return choice.joins.front();
+    };
+    CHECK(chosen(JoinReach).start == std::optional<std::size_t>{0});
+    CHECK(chosen(0.5).start == std::optional<std::size_t>{0});
+    CHECK(chosen(0.5).beside);
+    // Both are beside the wall now: the smaller move.
+    CHECK(chosen(5.).start == std::optional<std::size_t>{1});
+    CHECK(chosen(5.).beside);
 }

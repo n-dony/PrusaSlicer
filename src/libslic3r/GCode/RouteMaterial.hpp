@@ -44,12 +44,14 @@ public:
     // object. The order inside a layer does not count. With sequential printing the other instances are
     // taken as complete. Nothing: it cannot be told.
     std::optional<std::vector<FinishedLine>> lines_near(
-        const OwnRoute &own, std::size_t instance, const BoundingBoxf &box, double nozzle_z, double flat
+        const OwnRoute &own, std::size_t instance, const BoundingBoxf &box, double nozzle_z, double flat,
+        double margin = ClearanceMargin
     ) const;
 
     // What stands too close to the lowered segments of `own`, in the coordinates of its object, at any
     // instance (too_close()). Material::Unknown, without a gap, when it cannot be told.
-    TooClose too_close(const std::vector<LoweredSegment> &lowered, const OwnRoute &own, double flat) const;
+    TooClose too_close(const std::vector<LoweredSegment> &lowered, const OwnRoute &own, double flat,
+        double margin = ClearanceMargin) const;
 
     // Whether something printed at this height has two-pass bridge paths, whose nozzle goes down before
     // it travels to them.

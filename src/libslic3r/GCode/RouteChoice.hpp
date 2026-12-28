@@ -39,6 +39,9 @@ struct WallChoice
     double min_joint_flow_percent{DefaultJointFlowPercent};
     // When the walls of its holes are printed (GCode/HoleWalls); no route setting, read here with them.
     HoleWallsOrder hole_walls{HoleWallsOrder::BeforeInfill};
+    Tuning tuning{};
+    // One of the fine tuning values is outside its limits.
+    bool tuning_outside_limits{false};
 
     bool operator==(const WallChoice &other) const
     {
@@ -47,7 +50,8 @@ struct WallChoice
             steepness == other.steepness && limits == other.limits &&
             max_overhang_percent == other.max_overhang_percent && join_at_infill == other.join_at_infill &&
             seam_without_infill == other.seam_without_infill && thin_wall_order == other.thin_wall_order &&
-            min_joint_flow_percent == other.min_joint_flow_percent && hole_walls == other.hole_walls;
+            min_joint_flow_percent == other.min_joint_flow_percent && hole_walls == other.hole_walls &&
+            tuning == other.tuning && tuning_outside_limits == other.tuning_outside_limits;
     }
     bool operator!=(const WallChoice &other) const { return !(*this == other); }
 };

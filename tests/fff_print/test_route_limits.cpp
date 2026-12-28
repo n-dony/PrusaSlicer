@@ -1451,3 +1451,36 @@ TEST_CASE("Routes limits: the seam limit holds for the whole way from where the 
         CHECK(refused.beyond.seam == Approx(moved_by + 1.).margin(0.05));
     }
 }
+
+TEST_CASE("Routes limits: how long a step off the outer line waits is a value", "[Routes][Limits][Tuning]")
+{
+    const std::vector<LoopLine> loops{fin_loops(1.)};
+    const auto steps = [&loops](const double seam, const double late_step) {
+        Shape shape{Links};
+        shape.tuning.late_step = late_step;
+        bool painted{false};
+        const std::optional<HalfHeightSteps> found{
+            half_height_steps(loops, 1, shape, seam, false, false, {}, {}, painted, {})};
+        REQUIRE(found.has_value());
+        return *found;
+    };
+
+    // 3 mm before the fin the step off waits for less than one link length.
+    const double seam{20. + 20. + 10. - 3.};
+    const HalfHeightSteps usual{steps(seam, LateStepLinks)};
+    REQUIRE(usual.moved.seam == 0.);
+    const double way{usual.upper[0]};
+    REQUIRE(way > 1.);
+    // 0: it does not wait, the seam moves.
+    CHECK(steps(seam, 0.).moved.seam > 0.);
+    CHECK(steps(seam, 0.).upper[0] == 0.);
+    CHECK(steps(seam, 0.9 * way / Links.link).moved.seam > 0.);
+    CHECK(steps(seam, 1.1 * way / Links.link).upper[0] == way);
+
+    // Further before it, it would wait longer than one link length: the seam moves, unless it may wait longer.
+    const double earlier{seam - 3.};
+    CHECK(steps(earlier, LateStepLinks).moved.seam > 0.);
+    const HalfHeightSteps waits{steps(earlier, 2.)};
+    CHECK(waits.moved.seam == 0.);
+    CHECK(waits.upper[0] > Links.link);
+}

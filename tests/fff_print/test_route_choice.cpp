@@ -236,16 +236,23 @@ void check_same_perimeters(const Sliced &sliced, const Sliced &reference)
 
 // ---- STEP-48 ----
 
+namespace {
+
+// What choice_from() reads of a config with these values.
+WallChoice choice_with(const Items &items)
+{
+    DynamicPrintConfig config{DynamicPrintConfig::full_print_config()};
+    for (const auto &[key, value] : items)
+        config.set_deserialize_strict(key, value);
+    ChoiceConfig of;
+    of.apply(config, true);
+    return choice_from(of);
+}
+
+} // namespace
+
 TEST_CASE("Routes choice: choice_from() reads each value", "[Routes][Choice]")
 {
-    const auto choice_with = [](const Items &items) {
-        DynamicPrintConfig config{DynamicPrintConfig::full_print_config()};
-        for (const auto &[key, value] : items)
-            config.set_deserialize_strict(key, value);
-        ChoiceConfig of;
-        of.apply(config, true);
-        return choice_from(of);
-    };
     const WallChoice defaults{choice_with({})};
     CHECK(defaults == WallChoice{});
 
@@ -287,6 +294,70 @@ TEST_CASE("Routes choice: choice_from() reads each value", "[Routes][Choice]")
              {"continuous_route_max_step_move", "30"}, {"continuous_route_max_overhang", "90%"},
              {"continuous_route_join_at_infill", "1"}, {"continuous_route_thin_wall_order", "crossing"},
              {"continuous_route_min_joint_flow", "20%"}, {"hole_walls_order", "at_sparse_infill"}}) {
+        INFO(key);
+        CHECK_FALSE(choice_with({{key, value}}) == defaults);
+    }
+}
+
+TEST_CASE("Routes choice: choice_from() reads each fine tuning value", "[Routes][Choice][Tuning]")
+{
+    const Items changed{
+        {"continuous_route_joint_lag", "0.7"},
+        {"continuous_route_joint_lag_inner", "0.6"},
+        {"continuous_route_joint_lag_hole", "0.35"},
+        {"continuous_route_fade_lag", "1.2"},
+        {"continuous_route_joint_extra_flow", "4%"},
+        {"continuous_route_last_step_lag", "0.6"},
+        {"continuous_route_last_step_bead_lag", "1.5"},
+        {"continuous_route_last_step_extra_flow", "8%"},
+        {"continuous_route_last_step_behind_extra_flow", "6%"},
+        {"continuous_route_face_end_flow", "10%"},
+        {"continuous_route_face_end_outside", "0.2"},
+        {"continuous_route_face_end_retreat", "3"},
+        {"continuous_route_thread_flow", "2%"},
+        {"continuous_route_ramp_step", "0.3"},
+        {"continuous_route_link_step", "0.25"},
+        {"continuous_route_flat_after_ramp", "1.5"},
+        {"continuous_route_late_step", "2"},
+        {"continuous_route_max_overhang_length", "2.5"},
+        {"continuous_route_join_reach", "2"},
+        {"continuous_route_join_min_gain", "3"},
+        {"continuous_route_crossing_extra_flow", "5%"},
+        {"continuous_route_crossing_fade_lag", "1"},
+        {"continuous_route_crossing_back_lag", "0.7"},
+        {"continuous_route_crossing_descent", "15"},
+    };
+    const WallChoice all{choice_with(changed)};
+    CHECK(all.tuning.joint_lag == Approx(0.7));
+    CHECK(all.tuning.joint_lag_inner == Approx(0.6));
+    CHECK(all.tuning.joint_lag_hole == Approx(0.35));
+    CHECK(all.tuning.fade_lag == Approx(1.2));
+    CHECK(all.tuning.joint_extra == Approx(4 / 100.));
+    CHECK(all.tuning.last_step_lag == Approx(0.6));
+    CHECK(all.tuning.last_step_bead_lag == Approx(1.5));
+    CHECK(all.tuning.last_step_extra == Approx(8 / 100.));
+    CHECK(all.tuning.last_step_behind_extra == Approx(6 / 100.));
+    CHECK(all.tuning.face_end_flow == Approx(10 / 100.));
+    CHECK(all.tuning.face_end_outside == Approx(0.2));
+    CHECK(all.tuning.face_end_retreat == Approx(3));
+    CHECK(all.tuning.thread_flow == Approx(2 / 100.));
+    CHECK(all.tuning.ramp_step == Approx(0.3));
+    CHECK(all.tuning.link_step == Approx(0.25));
+    CHECK(all.tuning.flat_after_ramp == Approx(1.5));
+    CHECK(all.tuning.late_step == Approx(2));
+    CHECK(all.tuning.max_overhang_length == Approx(2.5));
+    CHECK(all.tuning.join_reach == Approx(2));
+    CHECK(all.tuning.join_min_gain == Approx(3));
+    CHECK(all.tuning.crossing_extra == Approx(5 / 100.));
+    CHECK(all.tuning.crossing_fade_lag == Approx(1));
+    CHECK(all.tuning.crossing_back_lag == Approx(0.7));
+    CHECK(all.tuning.crossing_descent == Approx(15));
+    CHECK_FALSE(all.tuning_outside_limits);
+    const WallChoice defaults{choice_with({})};
+    CHECK(defaults.tuning == Tuning{});
+    CHECK_FALSE(defaults.tuning_outside_limits);
+    // Each of them alone makes a difference.
+    for (const auto &[key, value] : changed) {
         INFO(key);
         CHECK_FALSE(choice_with({{key, value}}) == defaults);
     }

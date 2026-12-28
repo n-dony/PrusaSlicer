@@ -17,7 +17,7 @@ enum class PickupShape {
     // plastic of the two pieces they replace, but at most one full bead each.
     UTurn,
     // Two crossed steps; the loop keeps the print direction. The first step keeps the spot the two share, the
-    // second one pauses its flow there (MinFlowFraction). Where a line beside a crossed step is narrower than the
+    // second one pauses its flow there (thread_flow). Where a line beside a crossed step is narrower than the
     // mean of the two, the step has only its bead: it lacks rather than lies on top.
     Crossing,
     // The same crossed steps; on the shared spot each of them lays half of its flow.
@@ -52,10 +52,11 @@ struct PickupResult
 // (section / attributes) into account.
 // Several small loops of a wall are picked up one call after the other.
 // Nothing is picked up where `closed` says so of a point of the host, as on the joint of the crossing order.
+// `thread_flow`: Tuning::thread_flow of the path.
 PickupResult pick_up(
     std::vector<Sample> &samples, std::vector<LoopLine> &lines, const LoopLine &small,
     const std::vector<std::size_t> &hosts, PickupShape shape,
-    const std::function<bool(const Vec2d &)> &closed = {}
+    const std::function<bool(const Vec2d &)> &closed = {}, double thread_flow = MinFlowFraction
 );
 
 } // namespace Slic3r::GCode::Routes

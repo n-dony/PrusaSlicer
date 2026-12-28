@@ -6,6 +6,8 @@
 #include <string>
 #include <vector>
 
+#include "libslic3r/GCode/RouteDefaults.hpp"
+
 // Continuous routes: which loop, where and in which order. No Print, Layer or config here.
 namespace Slic3r::GCode::Routes {
 
@@ -38,6 +40,7 @@ struct CrossingSpan
     double x0, x1;   // the step off the hole's line onto the internal; x1 ends the joint
     double place;    // wall coordinate of 0; set by half_height_crossing()
     double flat;     // mm: the nozzle's flat the span is made for
+    double margin{ClearanceMargin}; // mm: kept beside it
 };
 
 // Why a thin wall which asks for the crossing order is printed with the hole last.
@@ -62,6 +65,7 @@ struct Shape
     double link, overlap, ramp, taper, steepness; // mm, mm, mm, 0..1, -
     // false: build() leaves out the flow rule at joints (RouteDefaults), as the prototypes do. Only tests set it.
     bool joint_flow{true};
+    Tuning tuning{};
 };
 
 // Thin walls (D28): where the external of the hole joins the route (not read by half_height(), which joins it
