@@ -1606,6 +1606,11 @@ void GCodeGenerator::_do_export(Print& print, GCodeOutputStream &file, Thumbnail
         BOOST_LOG_TRIVIAL(warning) << warning;
         print.active_step_add_warning(PrintStateBase::WarningLevel::NON_CRITICAL, warning);
     }
+    // Which holes are printed before the infill although their walls were to wait, and why.
+    for (const std::string &warning : GCode::HoleWalls::hole_walls_warnings(print, m_hole_walls)) {
+        BOOST_LOG_TRIVIAL(warning) << warning;
+        print.active_step_add_warning(PrintStateBase::WarningLevel::NON_CRITICAL, warning);
+    }
     // Where a setting of the print, an object or a height range asks for something the print does not have.
     for (const std::string &warning : GCode::settings_warnings(print, m_cooling_buffer->overruled_requests(),
                                                              m_cooling_buffer->cut_requests(),
@@ -2806,6 +2811,7 @@ std::vector<GCode::ExtrusionOrder::ExtruderExtrusions> GCodeGenerator::get_sorte
     const std::optional<Point> previous_position{
         this->last_position ? std::optional{scaled(this->point_to_gcode(*this->last_position))} :
                               std::nullopt};
+    const GCode::HoleWalls::Export holes{m_seam_placer, m_hole_walls};
     std::vector<ExtruderExtrusions> extrusions{
         get_extrusions(
             print,
@@ -2819,7 +2825,8 @@ std::vector<GCode::ExtrusionOrder::ExtruderExtrusions> GCodeGenerator::get_sorte
             smooth_path,
             !this->m_brim_done,
             previous_position,
-            &m_routes
+            &m_routes,
+            &holes
         )
     };
     this->m_brim_done = true;

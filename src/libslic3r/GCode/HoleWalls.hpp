@@ -3,7 +3,10 @@
 
 #include <cstddef>
 #include <functional>
+#include <map>
 #include <optional>
+#include <set>
+#include <string>
 #include <utility>
 #include <vector>
 
@@ -18,6 +21,14 @@ class ExtrusionEntityCollection;
 
 // 'Hole walls': the walls of a hole which are printed when the infill arrives there. The infill pauses just before
 // it would come within reach of them, they are printed from there, and the infill goes on. No G-code here.
+namespace Slic3r {
+class Print;
+class PrintObject;
+namespace Seams {
+class Placer;
+}
+} // namespace Slic3r
+
 namespace Slic3r::GCode::HoleWalls {
 
 // mm: a stop closer than this to the start of its line is at the start, the line is not cut.
@@ -51,6 +62,51 @@ struct Arrival
 // Where the fills first come within `reach` (mm, between centre lines) of the set. Only a plain line of infill is
 // cut; before a closed line, a multi-path and gap fill the set comes before the whole line.
 Arrival arrival_at(const std::vector<ExtrusionOrder::FillLine> &fills, const WallSet &set, double reach);
+
+// The outer line of a wall: with an external path, or a path of perimeter index 0.
+bool is_outer_line(const ExtrusionEntity &line);
+
+// Why the walls of a hole are printed before the infill, or that they wait for it.
+enum class Outcome
+{
+    Waits,
+    NoInfill,     // none comes near
+    SolidFirst,   // solid infill comes first
+    VisibleFirst, // a top surface or a bridge comes first
+    PaintedSeam,
+    BlockedStart, // the start would be painted as no place for a seam
+    HopTooLong,   // the travels to them and back would retract
+    InfillFirst,
+    OtherExtruder, // also a part used for wiping
+    Bridging,      // a wall with a bridging part, or printed in two passes
+};
+
+// The hole sets of one object with one outcome: how many, and the print heights of their layers, mm.
+struct Counted
+{
+    std::size_t sets{0};
+    std::set<double> layers;
+};
+
+struct ObjectCounts
+{
+    std::map<Outcome, Counted> of;
+    double needed_hop{0.}; // mm, the longest of the hops which were too long
+};
+
+using Report = std::map<const PrintObject *, ObjectCounts>;
+
+// What the export gives the choice of the sets, and where it counts them.
+struct Export
+{
+    const Seams::Placer &seams;
+    Report &report;
+    bool may_wait{true}; // false: these walls are printed for wiping
+};
+
+// The warnings of all objects, one per object at most. Sets no infill comes near, and those where solid infill, a
+// top surface or a bridge comes first, are not told: the tooltip says so.
+std::vector<std::string> hole_walls_warnings(const Print &print, const Report &report);
 
 // For tests only: when set, the export has every hole set of an island wait for which this gives a stop in the
 // fills, whatever the setting says.

@@ -5,10 +5,16 @@
 #include <limits>
 #include <numeric>
 
+#include <boost/log/trivial.hpp>
+
 #include "libslic3r/AABBTreeLines.hpp"
 #include "libslic3r/ExtrusionEntityCollection.hpp"
 #include "libslic3r/GCode/RouteOrder.hpp"
+#include "libslic3r/I18N.hpp"
 #include "libslic3r/Line.hpp"
+#include "libslic3r/Model.hpp"
+#include "libslic3r/Print.hpp"
+#include "libslic3r/format.hpp"
 #include "libslic3r/libslic3r.h"
 
 namespace Slic3r::GCode::HoleWalls {
@@ -21,11 +27,6 @@ void add_segments(std::vector<Linef> &segments, const ExtrusionEntity &line)
     for (const ExtrusionPath *path : Routes::paths_of(line))
         for (std::size_t i = 1; i < path->polyline.points.size(); ++i)
             segments.emplace_back(unscaled(path->polyline.points[i - 1]), unscaled(path->polyline.points[i]));
-}
-
-bool is_outer_path(const ExtrusionPath &path)
-{
-    return path.role().is_external() || path.attributes().perimeter_index == std::uint16_t{0};
 }
 
 double point_distance(const Vec2d &point, const Vec2d &a, const Vec2d &b)
@@ -98,7 +99,91 @@ Points printed_points(const ExtrusionEntity &line, const bool flipped)
     return points;
 }
 
+// What a warning says of the sets with this outcome, after the layers; empty: nothing is said.
+std::string told(const Outcome outcome)
+{
+    switch (outcome) {
+    case Outcome::Waits:
+        return _u8L("the seam of holes is where the infill arrives, not where the seam settings put it.");
+    case Outcome::PaintedSeam:
+        return _u8L("the walls of a hole are printed before the infill because of a painted seam.");
+    case Outcome::BlockedStart:
+        return _u8L("the walls of a hole are printed before the infill because the place where they would start is "
+                    "painted as no place for a seam.");
+    case Outcome::HopTooLong:
+        return _u8L("the walls of a hole are printed before the infill because the travels to them and back are "
+                    "longer than 'Minimum travel after retraction'.");
+    case Outcome::InfillFirst:
+        return _u8L("the walls of a hole are printed before the infill because 'Infill before perimeters' is on.");
+    case Outcome::OtherExtruder:
+        return _u8L("the walls of a hole are printed before the infill because another extruder prints a part of "
+                    "them or of the infill, or a part is used for wiping.");
+    case Outcome::Bridging:
+        return _u8L("the walls of a hole are printed before the infill because a wall there bridges or is printed in "
+                    "two passes.");
+    case Outcome::NoInfill:
+    case Outcome::SolidFirst:
+    case Outcome::VisibleFirst: break;
+    }
+    return {};
+}
+
+const char *name_of(const Outcome outcome)
+{
+    switch (outcome) {
+    case Outcome::Waits: return "waits";
+    case Outcome::NoInfill: return "no infill";
+    case Outcome::SolidFirst: return "solid first";
+    case Outcome::VisibleFirst: return "top or bridge first";
+    case Outcome::PaintedSeam: return "painted seam";
+    case Outcome::BlockedStart: return "blocked start";
+    case Outcome::HopTooLong: return "hop too long";
+    case Outcome::InfillFirst: return "infill first";
+    case Outcome::OtherExtruder: return "other extruder or wiping";
+    case Outcome::Bridging: return "bridging";
+    }
+    return "";
+}
+
 } // namespace
+
+bool is_outer_line(const ExtrusionEntity &line)
+{
+    const std::vector<const ExtrusionPath *> paths{Routes::paths_of(line)};
+    return std::any_of(paths.begin(), paths.end(), [](const ExtrusionPath *path) {
+        return path->role().is_external() || path->attributes().perimeter_index == std::uint16_t{0};
+    });
+}
+
+std::vector<std::string> hole_walls_warnings(const Print &print, const Report &report)
+{
+    std::vector<std::string> result;
+    for (const PrintObject *object : print.objects()) {
+        const auto counts{report.find(object)};
+        if (counts == report.end())
+            continue;
+        const std::string &name{object->model_object()->name};
+        std::string lines;
+        for (const auto &[outcome, counted] : counts->second.of) {
+            if (counted.layers.empty())
+                continue;
+            BOOST_LOG_TRIVIAL(info) << "Hole walls of " << name << ": " << name_of(outcome) << ": " << counted.sets
+                                    << " hole(s) on " << counted.layers.size() << " layer(s)";
+            const std::string text{told(outcome)};
+            if (text.empty())
+                continue;
+            lines += "\n" + Slic3r::format(_u8L("On %1% layer(s), first at height %2% mm, %3%"), counted.layers.size(),
+                                           *counted.layers.begin(), text);
+            // What is needed is rounded up.
+            if (outcome == Outcome::HopTooLong)
+                lines += " " + Slic3r::format(_u8L("%1% mm would be enough."),
+                                   Slic3r::format("%.1f", std::ceil(counts->second.needed_hop * 10. + 1e-3) / 10.));
+        }
+        if (!lines.empty())
+            result.push_back(name + "\nHole walls:" + lines);
+    }
+    return result;
+}
 
 std::vector<WallSet> hole_sets(const ExtrusionEntityCollection &island, const double apart)
 {
@@ -137,8 +222,7 @@ std::vector<WallSet> hole_sets(const ExtrusionEntityCollection &island, const do
     // is a loop the other way round; of an open outer line it cannot be told whose it is.
     std::vector<bool> outer(lines.size(), false), other(lines.size(), false);
     for (std::size_t i = 0; i < lines.size(); ++i) {
-        const std::vector<const ExtrusionPath *> paths{Routes::paths_of(*lines[i])};
-        if (std::none_of(paths.begin(), paths.end(), [](const ExtrusionPath *path) { return is_outer_path(*path); }))
+        if (!is_outer_line(*lines[i]))
             continue;
         const auto *loop{dynamic_cast<const ExtrusionLoop *>(lines[i])};
         (loop != nullptr && loop->is_clockwise() ? outer : other)[root(i)] = true;

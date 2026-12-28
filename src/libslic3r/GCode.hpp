@@ -28,6 +28,7 @@
 #include "libslic3r/GCode/AvoidCrossingPerimeters.hpp"
 #include "libslic3r/GCode/CoolingBuffer.hpp"
 #include "libslic3r/GCode/FindReplace.hpp"
+#include "libslic3r/GCode/HoleWalls.hpp"
 #include "libslic3r/GCode/GCodeWriter.hpp"
 #include "libslic3r/GCode/LabelObjects.hpp"
 #include "libslic3r/GCode/PressureEqualizer.hpp"
@@ -427,6 +428,8 @@ private:
     Seams::Placer                       m_seam_placer;
     // Continuous routes of all objects, planned right after the seams.
     GCode::Routes::Planner              m_routes;
+    // 'Hole walls': the holes which waited for the infill, and why the others did not.
+    GCode::HoleWalls::Report            m_hole_walls;
 
     /* Origin of print coordinates expressed in unscaled G-code coordinates.
        This affects the input arguments supplied to the extrude*() and travel_to()

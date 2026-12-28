@@ -23,6 +23,7 @@
 #include "libslic3r/Line.hpp"
 #include "libslic3r/Model.hpp"
 #include "libslic3r/Tesselate.hpp"
+#include "libslic3r/TriangleSelector.hpp"
 #include "route_fixtures.hpp"
 
 using namespace RouteTest;
@@ -635,4 +636,395 @@ TEST_CASE("Hole walls: no retraction in the hops with the options which change t
                 CHECK((visit.paused - visit.resumed).norm() < 0.01);
             }
         }
+}
+
+// ---- Without a continuous route ----
+
+namespace {
+
+const std::string waiting{"at_sparse_infill"};
+
+// Without a route; a retraction which a hop does not reach.
+Items route_off(const std::string &generator, const std::string &setting, const Items &more = {},
+    const std::string &pattern = "grid")
+{
+    Items items{infilled(generator, pattern,
+        {{"retract_length", "1"}, {"retract_before_travel", "1.5"}, {"hole_walls_order", setting}})};
+    items.insert(items.end(), more.begin(), more.end());
+    return items;
+}
+
+// Sliced after `change` was applied to the object and its only part.
+std::unique_ptr<Sliced> changed(const Items &items, TriangleMesh mesh,
+    const std::function<void(ModelObject &, ModelVolume &)> &change)
+{
+    auto sliced{std::make_unique<Sliced>()};
+    sliced->config = config_with(items);
+    ModelObject *object{sliced->model.add_object()};
+    object->name = "part.stl";
+    ModelVolume *volume{object->add_volume(std::move(mesh))};
+    object->add_instance();
+    change(*object, *volume);
+    Test::init_print(std::vector<TriangleMesh>{}, sliced->print, sliced->model, sliced->config);
+    sliced->gcode = Test::gcode(sliced->print);
+    return sliced;
+}
+
+std::unique_ptr<Sliced> plain_slice(const Items &items, TriangleMesh mesh)
+{
+    return changed(items, std::move(mesh), [](ModelObject &, ModelVolume &) {});
+}
+
+// Paints the side facets whose middle, in the coordinates of the mesh, `on` takes.
+void paint(ModelVolume &volume, const TriangleStateType state, const std::function<bool(const Vec2d &)> &on)
+{
+    TriangleSelector selector{volume.mesh()};
+    const indexed_triangle_set &its{volume.mesh().its};
+    std::size_t count{0};
+    for (std::size_t i = 0; i < its.indices.size(); ++i) {
+        const Vec3f &a{its.vertices[its.indices[i][0]]};
+        const Vec3f &b{its.vertices[its.indices[i][1]]};
+        const Vec3f &c{its.vertices[its.indices[i][2]]};
+        // The volume has centred its mesh.
+        const Vec2d middle{(volume.get_matrix() * ((a + b + c) / 3.f).cast<double>()).head<2>()};
+        if (std::abs((b - a).cross(c - a).normalized().z()) > .5f || !on(middle))
+            continue;
+        selector.set_facet(int(i), state);
+        ++count;
+    }
+    REQUIRE(count > 0);
+    REQUIRE(volume.seam_facets.set(selector));
+}
+
+std::string hole_warnings(const Print &print)
+{
+    std::string result;
+    for (const PrintStateBase::Warning &warning : print.step_state_with_warnings(psGCodeExport).warnings)
+        if (warning.message.find("Hole walls") != std::string::npos)
+            result += warning.message + "\n";
+    return result;
+}
+
+bool says(const std::string &text, const std::string &part) { return text.find(part) != std::string::npos; }
+
+// The G-code without its first line and the settings at its end.
+std::string body(const std::string &gcode)
+{
+    const std::size_t from{gcode.find('\n')};
+    return gcode.substr(from, gcode.find("; prusaslicer_config = begin") - from);
+}
+
+struct Retracted
+{
+    std::size_t all{0}, wall_to_wall{0};
+};
+
+Retracted retracted_in(const std::vector<GcodeLine> &lines)
+{
+    Retracted result;
+    const GcodeLine *last{nullptr};
+    bool retracted{false};
+    for (const GcodeLine &line : lines) {
+        retracted = retracted || line.kind == MoveKind::Retraction;
+        if (line.kind != MoveKind::Extrusion)
+            continue;
+        if (retracted && last != nullptr) {
+            ++result.all;
+            result.wall_to_wall += is_wall(*last) && is_wall(line);
+        }
+        retracted = false;
+        last = &line;
+    }
+    return result;
+}
+
+// Where infill is entered from walls without a retraction, with the layer: behind the walls of a hole which waited,
+// whether the infill goes on there or starts there.
+std::vector<std::pair<int, Vec2d>> hops_in(const std::vector<GcodeLine> &lines)
+{
+    std::vector<std::pair<int, Vec2d>> result;
+    int wall_layer{-1};
+    for (std::size_t i = 1; i < lines.size(); ++i) {
+        if (lines[i].kind == MoveKind::Retraction)
+            wall_layer = -1;
+        if (lines[i].kind != MoveKind::Extrusion)
+            continue;
+        if (is_infill(lines[i]) && wall_layer == lines[i].layer)
+            result.push_back({lines[i].layer, {lines[i - 1].x, lines[i - 1].y}});
+        wall_layer = is_wall(lines[i]) ? lines[i].layer : -1;
+    }
+    return result;
+}
+
+// Where the middle of the mesh plate is in the G-code, from the outer walls of a layer.
+Vec2d middle_of(const std::vector<GcodeLine> &lines, const int layer)
+{
+    BoundingBoxf box;
+    for (const GcodeLine &line : lines)
+        if (line.layer == layer && line.kind == MoveKind::Extrusion && line.type == "External perimeter")
+            box.merge(Vec2d{line.x, line.y});
+    return box.center();
+}
+
+// The wall extrusions of a layer around a point of the mesh, in order.
+std::vector<std::string> walls_near(const std::vector<GcodeLine> &lines, const int layer, const Vec2d &centre,
+    const double radius)
+{
+    std::vector<std::string> result;
+    for (const GcodeLine &line : lines)
+        if (line.layer == layer && is_wall(line) && (Vec2d{line.x, line.y} - centre).norm() < radius)
+            result.push_back(std::to_string(line.x) + " " + std::to_string(line.y) + " " + line.type);
+    return result;
+}
+
+// The lines of one layer.
+std::vector<std::string> layer_text(const std::vector<GcodeLine> &lines, const int layer)
+{
+    std::vector<std::string> result;
+    for (const GcodeLine &line : lines)
+        if (line.layer == layer && (line.kind == MoveKind::Extrusion))
+            result.push_back(line.text);
+    return result;
+}
+
+std::vector<Hole> nine_holes()
+{
+    std::vector<Hole> result;
+    for (const double x : {12., 30., 48.})
+        for (const double y : {12., 30., 48.})
+            result.push_back({{x, y}, 3.});
+    return result;
+}
+
+TriangleMesh two_holes() { return plate(40., 30., {{{12., 15.}, 4.}, {{28., 15.}, 4.}}); }
+
+} // namespace
+
+TEST_CASE("Hole walls: without a route a retraction goes for each hole and layer", "[HoleWalls]")
+{
+    for (const std::string &generator : generators)
+        for (const std::string pattern : {"grid", "gyroid", "rectilinear"})
+            for (const std::string perimeters : {"2", "3"}) {
+                for (const bool nine : {false, true}) {
+                    CAPTURE(generator, pattern, perimeters, nine);
+                    const TriangleMesh mesh{nine ? plate(60., 60., nine_holes()) : holed()};
+                    const std::size_t sets{(nine ? 9u : 1u) * 10u};
+                    const Items more{{"perimeters", perimeters}};
+                    const auto before{plain_slice(route_off(generator, "before_infill", more, pattern), mesh)};
+                    const auto after{plain_slice(route_off(generator, waiting, more, pattern), mesh)};
+                    const Retracted was{retracted_in(parse(before->gcode))}, is{retracted_in(parse(after->gcode))};
+                    CAPTURE(was.all, was.wall_to_wall, is.all, is.wall_to_wall);
+                    // Each set saves at least one; more where its loops were printed between the contour's.
+                    CHECK(is.wall_to_wall + sets <= was.wall_to_wall);
+                    CHECK(double(was.all) - double(is.all) >= 0.9 * sets);
+                    check_same_filament(after->gcode, before->gcode);
+                    CHECK(says(hole_warnings(after->print), "the seam of holes is where the infill arrives"));
+                    CHECK(says(hole_warnings(after->print), "On 10 layer(s), first at height 0.2 mm"));
+                    CHECK_FALSE(says(hole_warnings(after->print), "before the infill"));
+                    CHECK(hole_warnings(before->print).empty());
+                }
+            }
+}
+
+TEST_CASE("Hole walls: a painted seam holds and only that hole is printed before the infill", "[HoleWalls]")
+{
+    const Vec2d painted_at{32., 15.}, other{12., 15.};
+    for (const std::string &generator : generators)
+        for (const std::string seam : {"aligned", "nearest"}) {
+            CAPTURE(generator, seam);
+            const auto on_painted = [&](ModelObject &, ModelVolume &volume) {
+                paint(volume, TriangleStateType::ENFORCER,
+                    [&](const Vec2d &point) { return (point - painted_at).norm() < 1.; });
+            };
+            const Items more{{"seam_position", seam}};
+            const auto before{changed(route_off(generator, "before_infill", more), two_holes(), on_painted)};
+            const auto after{changed(route_off(generator, waiting, more), two_holes(), on_painted)};
+            const std::vector<GcodeLine> was{parse(before->gcode)}, is{parse(after->gcode)};
+            const Vec2d shift{middle_of(was, 1) - Vec2d{20., 15.}};
+            // With Nearest the first infill line starts beside the hole, so its walls come before it.
+            const std::vector<std::pair<int, Vec2d>> hops{hops_in(is)};
+            CHECK(hops_in(was).empty());
+            CHECK(hops.size() == 10);
+            for (const auto &[layer, at] : hops) {
+                CAPTURE(layer, at.x(), at.y());
+                CHECK((at - (other + shift)).norm() < 7.);
+            }
+            for (int layer = 0; layer < 10; ++layer) {
+                CAPTURE(layer);
+                const std::vector<std::string> expected{walls_near(was, layer, painted_at - Vec2d{4., 0.} + shift, 5.7)};
+                CHECK(expected.size() > 100);
+                if (seam == "aligned")
+                    CHECK(walls_near(is, layer, painted_at - Vec2d{4., 0.} + shift, 5.7) == expected);
+            }
+            CHECK(says(hole_warnings(after->print), "because of a painted seam"));
+        }
+}
+
+TEST_CASE("Hole walls: a hole painted as no place for a seam all round is printed before the infill", "[HoleWalls]")
+{
+    for (const std::string &generator : generators)
+        for (const std::string seam : {"aligned", "nearest"}) {
+            CAPTURE(generator, seam);
+            const auto blocked = [](ModelObject &, ModelVolume &volume) {
+                paint(volume, TriangleStateType::BLOCKER,
+                    [](const Vec2d &point) { return (point - Vec2d{13., 16.}).norm() < 4.5; });
+            };
+            const Items more{{"seam_position", seam}};
+            const auto before{changed(route_off(generator, "before_infill", more), holed(), blocked)};
+            const auto after{changed(route_off(generator, waiting, more), holed(), blocked)};
+            CHECK(body(after->gcode) == body(before->gcode));
+            CHECK(says(hole_warnings(after->print), "painted as no place for a seam"));
+        }
+}
+
+TEST_CASE("Hole walls: where no sparse infill comes first the G-code is as before", "[HoleWalls]")
+{
+    for (const std::string &generator : generators) {
+        CAPTURE(generator);
+        // No infill at all, and only solid infill.
+        for (const Items &more : {Items{{"fill_density", "0"}},
+                 Items{{"top_solid_layers", "10"}, {"bottom_solid_layers", "10"}}}) {
+            CAPTURE(more.front().first);
+            const auto before{plain_slice(route_off(generator, "before_infill", more, "rectilinear"), holed())};
+            const auto after{plain_slice(route_off(generator, waiting, more, "rectilinear"), holed())};
+            CHECK(body(after->gcode) == body(before->gcode));
+            CHECK_FALSE(says(hole_warnings(after->print), "before the infill"));
+        }
+        // Solid layers below and above sparse ones: those are as they were.
+        const Items more{{"top_solid_layers", "2"}, {"bottom_solid_layers", "2"}};
+        const auto before{plain_slice(route_off(generator, "before_infill", more), holed())};
+        const auto after{plain_slice(route_off(generator, waiting, more), holed())};
+        const std::vector<GcodeLine> was{parse(before->gcode)}, is{parse(after->gcode)};
+        // Layer 7 has solid infill under the top layers, which comes first there.
+        for (const int layer : {0, 1, 7, 8, 9}) {
+            CAPTURE(layer);
+            CHECK(layer_text(is, layer) == layer_text(was, layer));
+        }
+        CHECK(visits_in(is).size() == 5);
+        // Infill combined into every second layer.
+        const Items combined{{"infill_every_layers", "2"}};
+        const auto was_combined{plain_slice(route_off(generator, "before_infill", combined), holed())};
+        const auto is_combined{plain_slice(route_off(generator, waiting, combined), holed())};
+        std::size_t without{0};
+        const std::vector<GcodeLine> one{parse(was_combined->gcode)}, two{parse(is_combined->gcode)};
+        for (int layer = 1; layer < 10; ++layer) {
+            CAPTURE(layer);
+            if (std::none_of(one.begin(), one.end(),
+                    [layer](const GcodeLine &line) { return line.layer == layer && is_infill(line); })) {
+                ++without;
+                CHECK(layer_text(two, layer) == layer_text(one, layer));
+            }
+        }
+        CHECK(without > 2);
+        check_same_filament(is_combined->gcode, was_combined->gcode);
+    }
+}
+
+TEST_CASE("Hole walls: hops longer than the travel which retracts", "[HoleWalls]")
+{
+    for (const std::string &generator : generators) {
+        CAPTURE(generator);
+        const Items five{{"perimeters", "5"}};
+        const auto before{plain_slice(route_off(generator, "before_infill", five), holed())};
+        const auto after{plain_slice(route_off(generator, waiting, five), holed())};
+        CHECK(body(after->gcode) == body(before->gcode));
+        const std::string warning{hole_warnings(after->print)};
+        CAPTURE(warning);
+        CHECK(says(warning, "longer than 'Minimum travel after retraction'"));
+        const std::size_t at{warning.find(" mm would be enough")};
+        REQUIRE(at != std::string::npos);
+        const double needed{std::stod(warning.substr(warning.rfind(' ', at - 1) + 1))};
+        CHECK(needed > 1.5);
+        CHECK(needed < 3.);
+        const Items longer{{"perimeters", "5"}, {"retract_before_travel", "3"}};
+        const auto wide{plain_slice(route_off(generator, waiting, longer), holed())};
+        CHECK(visits_in(parse(wide->gcode)).size() == 10);
+    }
+}
+
+TEST_CASE("Hole walls: the other print orders and more extruders", "[HoleWalls]")
+{
+    for (const std::string &generator : generators) {
+        CAPTURE(generator);
+        {
+            const Items more{{"external_perimeters_first", "1"}};
+            const auto before{plain_slice(route_off(generator, "before_infill", more), holed())};
+            const auto after{plain_slice(route_off(generator, waiting, more), holed())};
+            const std::vector<Visit> visits{visits_in(parse(after->gcode))};
+            CHECK(visits.size() == 10);
+            for (const Visit &visit : visits) {
+                CHECK(visit.retractions == 0);
+                CHECK((visit.paused - visit.resumed).norm() < 0.01);
+            }
+            check_same_filament(after->gcode, before->gcode);
+        }
+        {
+            const Items more{{"infill_first", "1"}};
+            const auto before{plain_slice(route_off(generator, "before_infill", more), holed())};
+            const auto after{plain_slice(route_off(generator, waiting, more), holed())};
+            CHECK(body(after->gcode) == body(before->gcode));
+            CHECK(says(hole_warnings(after->print), "'Infill before perimeters' is on"));
+        }
+        {
+            const Items more{{"nozzle_diameter", "0.4,0.4"}, {"infill_extruder", "2"}};
+            const auto before{plain_slice(route_off(generator, "before_infill", more), holed())};
+            const auto after{plain_slice(route_off(generator, waiting, more), holed())};
+            CHECK(body(after->gcode) == body(before->gcode));
+            CHECK(says(hole_warnings(after->print), "another extruder"));
+        }
+        {
+            // With wipe into infill this print needs no tool change: one extruder prints walls and infill.
+            const Items more{{"nozzle_diameter", "0.4,0.4"}, {"infill_extruder", "2"}, {"wipe_into_infill", "1"},
+                {"wipe_tower", "1"}};
+            const auto before{plain_slice(route_off(generator, "before_infill", more), holed())};
+            const auto after{plain_slice(route_off(generator, waiting, more), holed())};
+            const std::vector<Visit> visits{visits_in(parse(after->gcode))};
+            CHECK(visits.size() > 5);
+            for (const Visit &visit : visits) {
+                CHECK(visit.retractions == 0);
+                CHECK((visit.paused - visit.resumed).norm() < 0.01);
+            }
+            check_same_filament(after->gcode, before->gcode);
+        }
+    }
+}
+
+TEST_CASE("Hole walls: a height range or a modifier alone changes its own layers or holes", "[HoleWalls]")
+{
+    for (const std::string &generator : generators) {
+        CAPTURE(generator);
+        const auto before{plain_slice(route_off(generator, "before_infill"), holed())};
+        const auto ranged{changed(route_off(generator, "before_infill"), holed(), [](ModelObject &object, ModelVolume &) {
+            ModelConfig &range{object.layer_config_ranges[{0.6, 1.2}]};
+            range.set_deserialize_strict("layer_height", "0.2");
+            range.set_deserialize_strict("hole_walls_order", waiting);
+        })};
+        const std::vector<GcodeLine> was{parse(before->gcode)}, is{parse(ranged->gcode)};
+        const std::vector<Visit> visits{visits_in(is)};
+        CHECK(visits.size() == 3);
+        for (const Visit &visit : visits) {
+            CHECK(visit.layer >= 3);
+            CHECK(visit.layer <= 5);
+        }
+        for (const int layer : {0, 1, 2, 6, 7, 8, 9}) {
+            CAPTURE(layer);
+            CHECK(layer_text(is, layer) == layer_text(was, layer));
+        }
+
+        const auto modified{changed(route_off(generator, "before_infill"), two_holes(),
+            [](ModelObject &object, ModelVolume &) {
+                TriangleMesh mesh{make_cube(12., 12., 4.)};
+                mesh.translate(6.f, 9.f, -1.f);
+                ModelVolume *volume{object.add_volume(std::move(mesh), ModelVolumeType::PARAMETER_MODIFIER)};
+                volume->config.set_deserialize_strict("hole_walls_order", waiting);
+            })};
+        const std::vector<GcodeLine> lines{parse(modified->gcode)};
+        const Vec2d shift{middle_of(lines, 1) - Vec2d{20., 15.}};
+        const std::vector<Visit> of_modifier{visits_in(lines)};
+        CHECK(of_modifier.size() == 10);
+        for (const Visit &visit : of_modifier) {
+            CAPTURE(visit.layer, visit.paused.x(), visit.paused.y());
+            CHECK((visit.paused - (Vec2d{12., 15.} + shift)).norm() < 7.);
+        }
+    }
 }

@@ -76,6 +76,10 @@ struct InstanceToPrint
 };
 } // namespace Slic3r::GCode
 
+namespace Slic3r::GCode::HoleWalls {
+struct Export;
+}
+
 namespace Slic3r::GCode::ExtrusionOrder {
 
 // Where the infill of an island is to start, as a continuous route tells it. Both points are local to the object.
@@ -233,7 +237,8 @@ std::vector<ExtruderExtrusions> get_extrusions(
     const PathSmoothingFunction &smooth_path,
     bool get_brim,
     std::optional<Point> previous_position,
-    const Routes::Planner *routes = nullptr // the order of its islands
+    const Routes::Planner *routes = nullptr, // the order of its islands
+    const HoleWalls::Export *holes = nullptr  // 'Hole walls'; nullptr: all walls are printed before the infill
 );
 
 // The first point of the extrusions.

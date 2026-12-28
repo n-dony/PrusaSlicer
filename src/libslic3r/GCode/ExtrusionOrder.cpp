@@ -8,6 +8,9 @@
 #include <unordered_set>
 
 #include "libslic3r/GCode/HoleWalls.hpp"
+#include "libslic3r/GCode/RouteChoice.hpp"
+#include "libslic3r/GCode/RouteOrder.hpp"
+#include "libslic3r/GCode/SeamPlacer.hpp"
 #include "libslic3r/GCode/RoutePlanner.hpp"
 #include "libslic3r/GCode/SmoothPath.hpp"
 #include "libslic3r/ShortestPath.hpp"
@@ -445,35 +448,96 @@ std::vector<InfillRange> extract_infill_ranges(
 struct Waiting
 {
     HoleWalls::WallSet set;
+    double wall_width{0.}; // the widest of its paths, mm
     HoleWalls::Stop stop{};
     std::vector<Perimeter> perimeters{}; // smoothed from the stop, in the last round
 };
 
-// The hole sets of the island which may wait: those of the walls which this call prints, with all of its infill.
+void count(const HoleWalls::Export &holes, const Layer &layer, const HoleWalls::Outcome outcome)
+{
+    HoleWalls::Counted &counted{holes.report[layer.object()].of[outcome]};
+    ++counted.sets;
+    counted.layers.insert(layer.print_z);
+}
+
+bool any_hole_walls(const PrintObject &object)
+{
+    for (const PrintRegion &region : object.all_regions()) {
+        if (region.config().hole_walls_order.value != HoleWallsOrder::BeforeInfill) {
+            return true;
+        }
+    }
+    return false;
+}
+
+// Why the walls of this set cannot wait, whatever the infill does; nothing: they may.
+std::optional<HoleWalls::Outcome> cannot_wait(
+    const Print &print,
+    const Layer &layer,
+    const HoleWalls::WallSet &set,
+    const bool has_infill,
+    const bool all_infill,
+    const HoleWalls::Export &holes
+) {
+    using HoleWalls::Outcome;
+    if (!holes.may_wait) {
+        return Outcome::OtherExtruder;
+    }
+    if (print.config().infill_first) {
+        return has_infill ? Outcome::InfillFirst : Outcome::NoInfill;
+    }
+    if (!all_infill) {
+        return Outcome::OtherExtruder;
+    }
+    if (!has_infill) {
+        return Outcome::NoInfill;
+    }
+    for (const ExtrusionEntity *line : set.lines) {
+        for (const ExtrusionPath *path : Routes::paths_of(*line)) {
+            if (path->attributes().pass_index.has_value() || path->role().is_bridge()) {
+                return Outcome::Bridging;
+            }
+        }
+    }
+    for (const ExtrusionEntity *line : set.lines) {
+        const auto *loop{dynamic_cast<const ExtrusionLoop *>(line)};
+        if (loop != nullptr && HoleWalls::is_outer_line(*loop) && holes.seams.seam_painted(&layer, *loop)) {
+            return Outcome::PaintedSeam;
+        }
+    }
+    return std::nullopt;
+}
+
+// The hole sets of the island which may wait: those of the walls which this call prints, with all of its infill,
+// where the setting of their region asks for it. An island with a route takes no part.
 std::vector<Waiting> waiting_sets(
     const Print &print,
     const Layer &layer,
     const LayerIsland &island,
     const ExtractEntityPredicate &should_pick_extrusion,
     const ExtractEntityPredicate &should_pick_infill,
-    const Routes::Planner *routes
+    const Routes::Planner *routes,
+    const HoleWalls::Export *holes
 ) {
     std::vector<Waiting> result;
-    if (!HoleWalls::stop_for_test || print.config().infill_first) {
+    const bool test{static_cast<bool>(HoleWalls::stop_for_test)};
+    if (print.config().spiral_vase || (!test && (holes == nullptr || !any_hole_walls(*layer.object())))) {
         return result;
     }
     const LayerRegion &layerm = *layer.get_region(island.perimeters.region());
     const PrintRegion &region = print.get_print_region(layerm.region().print_region_id());
 
-    bool all_infill{true};
+    bool has_infill{false}, all_infill{true};
     for_each_fill_run(layer, island, [&](const LayerRegion &of_fill, const auto &begin, const auto &end) {
         const PrintRegion &fill_region = print.get_print_region(of_fill.region().print_region_id());
+        const ExtrusionEntitiesPtr of_run{infill_of_run(of_fill, begin, end)};
+        has_infill = has_infill || !of_run.empty();
         all_infill = all_infill &&
             extract_infill_extrusions(of_fill.region(), of_fill.fills(), begin, end,
                 [&](const ExtrusionEntityCollection &eec, const PrintRegion &) { return should_pick_infill(eec, fill_region); }) ==
-            infill_of_run(of_fill, begin, end);
+            of_run;
     });
-    if (!all_infill) {
+    if (test && (print.config().infill_first || !all_infill)) {
         return result;
     }
 
@@ -482,7 +546,6 @@ std::vector<Waiting> waiting_sets(
         if (eec == nullptr || eec->empty() || !should_pick_extrusion(*eec, region)) {
             continue;
         }
-        // An island with a route takes no part.
         if (routes != nullptr && (routes->order_of(eec) != nullptr ||
                 std::any_of(eec->entities.begin(), eec->entities.end(),
                     [routes](const ExtrusionEntity *line) { return routes->find(line) != nullptr; }))) {
@@ -495,10 +558,62 @@ std::vector<Waiting> waiting_sets(
             }
         }
         for (HoleWalls::WallSet &set : HoleWalls::hole_sets(*eec, widest + HoleWalls::ApartMargin)) {
-            result.push_back({std::move(set)});
+            if (!test) {
+                const PrintRegion &deciding{Routes::deciding_region(layer, layerm, set.lines)};
+                if (deciding.config().hole_walls_order.value == HoleWallsOrder::BeforeInfill) {
+                    continue;
+                }
+                if (const auto outcome{cannot_wait(print, layer, set, has_infill, all_infill, *holes)}) {
+                    count(*holes, layer, *outcome);
+                    continue;
+                }
+            }
+            result.push_back({std::move(set), widest});
         }
     }
     return result;
+}
+
+// The widest line of the fills, mm.
+double widest_of(const std::vector<FillLine> &fills)
+{
+    double result{0.};
+    for (const FillLine &fill : fills) {
+        for (const ExtrusionPath *path : Routes::paths_of(*fill.entity)) {
+            result = std::max(result, double(path->width()));
+        }
+    }
+    return result;
+}
+
+// Why the walls of a set, smoothed from their stop, cannot wait after all; nothing: they wait. `limit`: a travel
+// this long retracts, mm.
+std::optional<HoleWalls::Outcome> unfit(
+    const Waiting &waiting, const Layer &layer, const double limit, const HoleWalls::Export &holes
+) {
+    if (waiting.perimeters.empty()) {
+        return HoleWalls::Outcome::NoInfill;
+    }
+    for (const Perimeter &perimeter : waiting.perimeters) {
+        const auto *loop{dynamic_cast<const ExtrusionLoop *>(perimeter.extrusion_entity)};
+        if (loop == nullptr || !HoleWalls::is_outer_line(*loop)) {
+            continue;
+        }
+        const std::function<bool(const Vec2d &)> blocked{holes.seams.blocked_places(&layer, *loop)};
+        if (blocked && blocked(unscaled(perimeter.smooth_path.front().path.front().point))) {
+            return HoleWalls::Outcome::BlockedStart;
+        }
+    }
+    const Point &stop{waiting.stop.point};
+    const Point &first{waiting.perimeters.front().smooth_path.front().path.front().point};
+    const Point &last{waiting.perimeters.back().smooth_path.back().path.back().point};
+    const double hop{unscaled(std::max((first - stop).cast<double>().norm(), (stop - last).cast<double>().norm()))};
+    if (hop >= limit) {
+        double &needed{holes.report[layer.object()].needed_hop};
+        needed = std::max(needed, hop);
+        return HoleWalls::Outcome::HopTooLong;
+    }
+    return std::nullopt;
 }
 
 // The walls of a waiting set as they are printed from its stop: each line starts nearest to where the one before it
@@ -552,6 +667,11 @@ std::vector<InfillRange> extract_infill_with_visits(
         }
         InfillRange &range{result.back()};
         const auto smooth = [&](const ExtrusionEntityReference &reference) {
+            // A part of a cut line can be nothing but the point of the cut.
+            if (const auto *part{dynamic_cast<const ExtrusionPath *>(&reference.extrusion_entity())};
+                part != nullptr && part->polyline.points.size() < 2) {
+                return;
+            }
             std::optional<InstancePoint> last_position{get_instance_point(previous_position, offset)};
             // A closed line is split where the list says.
             if (dynamic_cast<const ExtrusionLoop *>(&reference.extrusion_entity()) != nullptr) {
@@ -607,6 +727,7 @@ std::vector<IslandExtrusions> extract_island_extrusions(
     const unsigned extruder_id,
     std::optional<Point> &previous_position,
     const Routes::Planner *routes,
+    const HoleWalls::Export *holes,
     PrintedOrders &printed
 ) {
     const auto should_pick_infill = [&should_pick_extrusion](const ExtrusionEntityCollection &eec, const PrintRegion &region) {
@@ -641,6 +762,9 @@ std::vector<IslandExtrusions> extract_island_extrusions(
             return extract_perimeter_extrusions(print, layer, island, should_pick_extrusion, extruder_id, offset,
                 previous_position, smooth_path, routes, printed, left_out);
         };
+        // Hole walls which may wait for the infill. None with 'Infill before perimeters'; they are counted here.
+        std::vector<Waiting> waiting{
+            waiting_sets(print, layer, island, should_pick_extrusion, should_pick_infill, routes, holes)};
         if (print.config().infill_first) {
             island_extrusions.infill_ranges = extract_infill_ranges(
                 print, layer, island, offset, previous_position, should_pick_infill, smooth_path, extruder_id, start
@@ -650,11 +774,8 @@ std::vector<IslandExtrusions> extract_island_extrusions(
             continue;
         }
 
-        // Hole walls which wait for the infill: the other walls are printed, and the fills are listed from where the
-        // nozzle is then. A set which finds no stop goes back to the walls and the round starts again, as the order
-        // of the fills can change with it.
-        std::vector<Waiting> waiting{
-            waiting_sets(print, layer, island, should_pick_extrusion, should_pick_infill, routes)};
+        // The other walls are printed, and the fills are listed from where the nozzle is then. A set which cannot
+        // wait goes back to the walls and the round starts again, as the order of the fills can change with it.
         const std::optional<Point> before{previous_position};
         std::vector<FillLine> fills;
         while (!waiting.empty()) {
@@ -667,17 +788,37 @@ std::vector<IslandExtrusions> extract_island_extrusions(
             const std::optional<InstancePoint> nozzle{get_instance_point(previous_position, offset)};
             fills = printed_fills(layer, island,
                 nozzle ? std::optional<Point>{nozzle->local_point} : std::nullopt, start);
-            const std::size_t count{waiting.size()};
+            const double infill_width{widest_of(fills)};
+            const std::size_t count_before{waiting.size()};
             waiting.erase(std::remove_if(waiting.begin(), waiting.end(), [&](Waiting &set) {
-                const std::optional<HoleWalls::Stop> stop{HoleWalls::stop_for_test(fills, set.set)};
-                if (!stop) {
-                    return true;
+                if (HoleWalls::stop_for_test) {
+                    const std::optional<HoleWalls::Stop> stop{HoleWalls::stop_for_test(fills, set.set)};
+                    if (stop) {
+                        set.stop = *stop;
+                        set.perimeters = perimeters_of(set, print, layer, region, extruder_id, offset, smooth_path);
+                    }
+                    return !stop;
                 }
-                set.stop = *stop;
-                set.perimeters = perimeters_of(set, print, layer, region, extruder_id, offset, smooth_path);
-                return false;
+                const HoleWalls::Arrival arrival{
+                    HoleWalls::arrival_at(fills, set.set, (infill_width + set.wall_width) / 2.)};
+                std::optional<HoleWalls::Outcome> outcome;
+                if (!arrival.stop) {
+                    outcome = HoleWalls::Outcome::NoInfill;
+                } else if (arrival.role != ExtrusionRole::InternalInfill && arrival.role != ExtrusionRole::GapFill) {
+                    outcome = arrival.role == ExtrusionRole::TopSolidInfill || arrival.role.is_bridge() ?
+                        HoleWalls::Outcome::VisibleFirst :
+                        HoleWalls::Outcome::SolidFirst;
+                } else {
+                    set.stop = *arrival.stop;
+                    set.perimeters = perimeters_of(set, print, layer, region, extruder_id, offset, smooth_path);
+                    outcome = unfit(set, layer, print.config().retract_before_travel.get_at(extruder_id), *holes);
+                }
+                if (outcome) {
+                    count(*holes, layer, *outcome);
+                }
+                return outcome.has_value();
             }), waiting.end());
-            if (waiting.size() == count) {
+            if (waiting.size() == count_before) {
                 break;
             }
         }
@@ -688,6 +829,11 @@ std::vector<IslandExtrusions> extract_island_extrusions(
                 print, layer, island, offset, previous_position, should_pick_infill, smooth_path, extruder_id, start
             );
         } else {
+            if (!HoleWalls::stop_for_test) {
+                for (std::size_t i = 0; i < waiting.size(); ++i) {
+                    count(*holes, layer, HoleWalls::Outcome::Waits);
+                }
+            }
             island_extrusions.infill_ranges = extract_infill_with_visits(print, layer, region, fills, waiting, offset,
                 previous_position, smooth_path, extruder_id);
         }
@@ -731,7 +877,8 @@ std::vector<SliceExtrusions> get_slices_extrusions(
     const Point &offset,
     const unsigned extruder_id,
     std::optional<Point> &previous_position,
-    const Routes::Planner *routes
+    const Routes::Planner *routes,
+    const HoleWalls::Export *holes
 ) {
     // Note: ironing.
     // FIXME move ironing into the loop above over LayerIslands?
@@ -746,7 +893,7 @@ std::vector<SliceExtrusions> get_slices_extrusions(
         const LayerSlice &lslice = layer.lslices_ex[idx];
         std::vector<IslandExtrusions> island_extrusions{extract_island_extrusions(
             lslice, print, layer, should_pick_extrusion, smooth_path, offset, extruder_id, previous_position, routes,
-            printed
+            holes, printed
         )};
         std::vector<InfillRange> ironing_extrusions{extract_ironing_extrusions(
             lslice, print, layer, should_pick_extrusion, smooth_path, offset, extruder_id, previous_position
@@ -844,7 +991,8 @@ std::vector<OverridenExtrusions> get_overriden_extrusions(
     const unsigned int extruder_id,
     const PathSmoothingFunction &smooth_path,
     std::optional<Point> &previous_position,
-    const Routes::Planner *routes
+    const Routes::Planner *routes,
+    const HoleWalls::Export *holes
 ) {
     std::vector<OverridenExtrusions> result;
 
@@ -868,7 +1016,8 @@ std::vector<OverridenExtrusions> get_overriden_extrusions(
             const Point &offset{print_object.instances()[instance.instance_id].shift};
 
             std::vector<SliceExtrusions> slices_extrusions{get_slices_extrusions(
-                print, *layer, should_pick_extrusion, smooth_path, offset, extruder_id, previous_position, routes
+                print, *layer, should_pick_extrusion, smooth_path, offset, extruder_id, previous_position, routes,
+                holes
             )};
             result.push_back({offset, std::move(slices_extrusions)});
         }
@@ -884,7 +1033,8 @@ std::vector<NormalExtrusions> get_normal_extrusions(
     const unsigned int extruder_id,
     const PathSmoothingFunction &smooth_path,
     std::optional<Point> &previous_position,
-    const Routes::Planner *routes
+    const Routes::Planner *routes,
+    const HoleWalls::Export *holes
 ) {
     std::vector<NormalExtrusions> result;
 
@@ -927,7 +1077,8 @@ std::vector<NormalExtrusions> get_normal_extrusions(
                 offset,
                 extruder_id,
                 previous_position,
-                routes
+                routes,
+                holes
             );
         }
     }
@@ -1031,9 +1182,15 @@ std::vector<ExtruderExtrusions> get_extrusions(
     const PathSmoothingFunction &smooth_path,
     bool get_brim,
     std::optional<Point> previous_position,
-    const Routes::Planner *routes
+    const Routes::Planner *routes,
+    const HoleWalls::Export *holes
 ) {
     unsigned toolchange_number{0};
+    // Walls printed for wiping do not wait.
+    std::optional<HoleWalls::Export> wiping;
+    if (holes != nullptr) {
+        wiping.emplace(HoleWalls::Export{holes->seams, holes->report, false});
+    }
 
     std::vector<ExtruderExtrusions> extrusions;
     for (const unsigned int extruder_id : layer_tools.extruders)
@@ -1095,14 +1252,14 @@ std::vector<ExtruderExtrusions> get_extrusions(
         if (is_anything_overridden) {
             extruder_extrusions.overriden_extrusions = get_overriden_extrusions(
                 print, layers, layer_tools, instances_to_print, extruder_id, smooth_path,
-                previous_position, routes
+                previous_position, routes, wiping ? &*wiping : nullptr
             );
         }
 
         using GCode::ExtrusionOrder::get_normal_extrusions;
         extruder_extrusions.normal_extrusions = get_normal_extrusions(
             print, layers, layer_tools, instances_to_print, extruder_id, smooth_path,
-            previous_position, routes
+            previous_position, routes, holes
         );
 
         extrusions.push_back(std::move(extruder_extrusions));

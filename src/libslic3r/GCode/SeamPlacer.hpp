@@ -86,11 +86,18 @@ public:
     // the nearest point of the method's perimeter. Empty where nothing of the loop is painted so.
     std::function<bool(const Vec2d &)> blocked_places(const Layer *layer, const ExtrusionLoop &loop) const;
 
+    // Whether the user has painted a seam on the perimeter which this loop belongs to, also where Nearest chooses
+    // the seam during the export.
+    bool seam_painted(const Layer *layer, const ExtrusionLoop &loop) const;
+
     // What the internal seam offset could not avoid, for every object planned by init(), in its order.
     // The starts of the `joined` loops are left out. The objects must be as init() saw them.
     std::vector<std::pair<const PrintObject *, Offset::Report>> offset_reports(const Offset::Joined &joined) const;
 
 private:
+    // The perimeter whose painting holds for a loop: that of its stored choice, or, where Nearest chooses during the
+    // export, the one of its layer. Null: none is known.
+    const Perimeters::Perimeter *painting_of(const Layer &layer, const ExtrusionLoop &loop) const;
     // The seam of a loop from the choices of seams_per_object.
     boost::variant<Point, Scarf::Scarf> stored_seam(
         const Layer *layer, const PrintRegion *region, const ExtrusionLoop &loop, bool flipped,
