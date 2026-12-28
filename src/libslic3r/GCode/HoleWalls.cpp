@@ -300,6 +300,14 @@ std::vector<WallSet> hole_sets(const ExtrusionEntityCollection &island, const do
     return result;
 }
 
+Outcome too_far(ObjectCounts &counts, const double hop)
+{
+    if (hop > MostAdvisedTravel)
+        return Outcome::NoPath;
+    counts.needed_hop = std::max(counts.needed_hop, hop);
+    return Outcome::HopTooLong;
+}
+
 std::optional<Outcome> refused_by(const ExtrusionRole role, const HoleWallsOrder order)
 {
     if (role == ExtrusionRole::InternalInfill || role == ExtrusionRole::GapFill)

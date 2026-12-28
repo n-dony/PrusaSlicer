@@ -615,9 +615,7 @@ std::optional<HoleWalls::Outcome> unfit(
     const Point &last{waiting.perimeters.back().smooth_path.back().path.back().point};
     const double hop{unscaled(std::max((first - stop).cast<double>().norm(), (stop - last).cast<double>().norm()))};
     if (hop >= limit) {
-        double &needed{holes.report[layer.object()].needed_hop};
-        needed = std::max(needed, hop);
-        return HoleWalls::Outcome::HopTooLong;
+        return HoleWalls::too_far(holes.report[layer.object()], hop);
     }
     return std::nullopt;
 }

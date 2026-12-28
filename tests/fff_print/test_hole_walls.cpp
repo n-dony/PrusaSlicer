@@ -1295,7 +1295,7 @@ TEST_CASE("Hole walls: in Half height, walls without a path to the stop are prin
                 CAPTURE(layer);
                 CHECK(layer_text(is, layer) == layer_text(was, layer));
             }
-            CHECK(says(hole_warnings(after->print), "printed before the infill"));
+            CHECK(says(hole_warnings(after->print), "their path cannot start and end at the infill"));
         }
     }
 }
@@ -1730,4 +1730,62 @@ TEST_CASE("Hole walls: in Half height with 'any infill' on solid layers no lower
                 CHECK(too_near(is, clearance_of(*any)).walls <= too_near(was, clearance_of(*any)).walls);
                 CHECK(layer_text(is, 9) == layer_text(was, 9));
             }
+}
+
+TEST_CASE("Hole walls: nothing is told where no hole set exists", "[HoleWalls]")
+{
+    const TriangleMesh square{plate(30., 30., {})};
+    for (const std::string &generator : generators)
+        for (const std::string setting : {"at_sparse_infill", "at_infill"}) {
+            CAPTURE(generator, setting);
+            CHECK(hole_warnings(plain_slice(route_off(generator, setting), square)->print).empty());
+            CHECK(hole_warnings(plain_slice(half_height(generator, setting, true), square)->print).empty());
+        }
+}
+
+TEST_CASE("Hole walls: a wall around a hole which bridges is told", "[HoleWalls]")
+{
+    // A slab whose hole is narrower than that of what is below it: the first layer of the slab hangs over.
+    TriangleMesh mesh{plate(30., 30., {{{15., 15.}, 6.}}, 1.)};
+    TriangleMesh slab{plate(30., 30., {{{15., 15.}, 4.}}, 1.)};
+    slab.translate(0.f, 0.f, 1.f);
+    mesh.merge(slab);
+    for (const std::string &generator : generators) {
+        CAPTURE(generator);
+        const auto sliced{plain_slice(route_off(generator, waiting), mesh)};
+        CAPTURE(hole_warnings(sliced->print));
+        CHECK(says(hole_warnings(sliced->print), "a wall there bridges or is printed in two passes"));
+    }
+}
+
+TEST_CASE("Hole walls: in Half height, parts which nearly touch are told as too close", "[HoleWalls]")
+{
+    TriangleMesh mesh{holed()};
+    TriangleMesh beside{holed()};
+    beside.translate(30.2f, 0.f, 0.f);
+    mesh.merge(beside);
+    for (const std::string &generator : generators) {
+        CAPTURE(generator);
+        const auto sliced{plain_slice(half_height(generator, waiting, true), mesh)};
+        CAPTURE(hole_warnings(sliced->print));
+        CHECK(says(hole_warnings(sliced->print), "too close to plastic which is there by then"));
+    }
+}
+
+// Fourteen walls: the path through them ends 6 mm from where it starts. No setting of the travel which retracts is a
+// remedy for that.
+TEST_CASE("Hole walls: no travel length is advised which nobody would set", "[HoleWalls]")
+{
+    const TriangleMesh mesh{plate(60., 60., {{{30., 30.}, 4.}})};
+    const Items thick{{"perimeters", "14"}};
+    for (const std::string &generator : generators) {
+        CAPTURE(generator);
+        const auto before{plain_slice(route_off(generator, "before_infill", thick), mesh)};
+        const auto after{plain_slice(route_off(generator, waiting, thick), mesh)};
+        const std::string warning{hole_warnings(after->print)};
+        CAPTURE(warning);
+        CHECK(body(after->gcode) == body(before->gcode));
+        CHECK_FALSE(says(warning, "would be enough"));
+        CHECK(says(warning, "their path cannot start and end at the infill"));
+    }
 }

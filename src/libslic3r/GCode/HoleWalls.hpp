@@ -101,6 +101,14 @@ struct ObjectCounts
 
 using Report = std::map<const PrintObject *, ObjectCounts>;
 
+// mm: the longest travel without a retraction which is advised. Nobody sets 'Minimum travel after retraction' higher,
+// and walls which need more are too far from where the infill arrives.
+inline constexpr double MostAdvisedTravel{5.};
+
+// Why walls are printed before the infill whose travels to them and back are `hop` mm, a travel which retracts.
+// The longest one which can be advised is kept in `counts`.
+Outcome too_far(ObjectCounts &counts, double hop);
+
 // Why infill of this role is not paused for the walls of a hole with this setting; nothing: it is.
 std::optional<Outcome> refused_by(ExtrusionRole role, HoleWallsOrder order);
 

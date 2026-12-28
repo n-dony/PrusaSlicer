@@ -3330,11 +3330,8 @@ std::optional<LayerResult> try_visits(
             }
         }
         const double hop{first ? std::max((*first - at).norm(), (position - at).norm()) : 0.};
-        if (hop >= limit) {
-            double &needed{report[layer.object()].needed_hop};
-            needed = std::max(needed, hop);
-            return HoleWalls::Outcome::HopTooLong;
-        }
+        if (hop >= limit)
+            return HoleWalls::too_far(report[layer.object()], hop);
         // No lowered move beside what is there when the set is printed: the infill up to the stop, the other walls
         // of the island and the sets with earlier stops.
         std::vector<LoweredSegment> segments;
