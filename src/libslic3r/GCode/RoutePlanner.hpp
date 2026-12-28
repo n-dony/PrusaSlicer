@@ -17,6 +17,7 @@
 #include "libslic3r/ExtrusionEntity.hpp"
 #include "libslic3r/GCode/RouteClearance.hpp"
 #include "libslic3r/GCode/ExtrusionOrder.hpp"
+#include "libslic3r/GCode/HoleWalls.hpp"
 #include "libslic3r/GCode/RouteDefaults.hpp"
 #include "libslic3r/GCode/RouteFallback.hpp"
 #include "libslic3r/GCode/RouteGeometry.hpp"
@@ -215,6 +216,13 @@ struct Report
 // The reports of one object, by route: an object with height ranges or modifiers can have several.
 using Reports = std::map<ContinuousRoute, Report>;
 
+// 'Hole walls' in Half height: a hole set which waits for the infill of its island.
+struct HoleVisit
+{
+    HoleWalls::Stop stop;           // its line: in printed_fills(layer, island, nothing, infill_start_of(the walls))
+    std::vector<PrintedLine> lines; // taken out of the island's order, as they are printed
+};
+
 class Planner
 {
 public:
@@ -228,6 +236,10 @@ public:
         const std::function<void()> &throw_if_canceled
     );
     const Route *find(const ExtrusionEntity *entity) const; // nullptr: not part of a route
+    // The hole sets of this island which wait for its infill; nullptr: none. Its order holds the other lines.
+    const std::vector<HoleVisit> *visits_of(const ExtrusionEntityCollection *island) const;
+    // 'Hole walls': the sets of the islands with a route which do not wait, and why.
+    const HoleWalls::Report &hole_walls_report() const { return m_hole_walls; }
     // The order in which the lines of this island are printed (STEP-41); nullptr: that of the island. Islands
     // which come close to each other where the nozzle is lowered share one order, the same vector: it is to be
     // printed once, at the first of them. Also asked of a fill of an area without perimeters.
@@ -261,6 +273,8 @@ private:
     std::unordered_map<const ExtrusionEntityCollection *, std::shared_ptr<const std::vector<PrintedLine>>> m_orders;
     std::unordered_set<const ExtrusionEntity *> m_halves;
     std::unordered_set<const ExtrusionEntity *> m_unscarfed;
+    std::unordered_map<const ExtrusionEntityCollection *, std::vector<HoleVisit>> m_visits;
+    HoleWalls::Report m_hole_walls;
     // By the island of perimeters.
     std::unordered_map<const ExtrusionEntityCollection *, ExtrusionOrder::InfillStart> m_infill_starts;
     // Object and layer index of each route of m_routes.

@@ -10,6 +10,7 @@
 #include "libslic3r/AABBTreeLines.hpp"
 #include "libslic3r/ExtrusionEntityCollection.hpp"
 #include "libslic3r/GCode/RouteOrder.hpp"
+#include "libslic3r/GCode/SeamPlacer.hpp"
 #include "libslic3r/I18N.hpp"
 #include "libslic3r/Line.hpp"
 #include "libslic3r/Model.hpp"
@@ -121,6 +122,15 @@ std::string told(const Outcome outcome)
     case Outcome::Bridging:
         return _u8L("the walls of a hole are printed before the infill because a wall there bridges or is printed in "
                     "two passes.");
+    case Outcome::SeamLimit:
+        return _u8L("the walls of a hole are printed before the infill because the seam would have to move further "
+                    "than 'Continuous route: seam move limit' allows.");
+    case Outcome::NoPath:
+        return _u8L("the walls of a hole are printed before the infill because their path cannot start and end at "
+                    "the infill.");
+    case Outcome::TooClose:
+        return _u8L("the walls of a hole are printed before the infill because their lowered moves would come too "
+                    "close to plastic which is there by then.");
     case Outcome::NoInfill:
     case Outcome::SolidFirst:
     case Outcome::VisibleFirst: break;
@@ -141,11 +151,58 @@ const char *name_of(const Outcome outcome)
     case Outcome::InfillFirst: return "infill first";
     case Outcome::OtherExtruder: return "other extruder or wiping";
     case Outcome::Bridging: return "bridging";
+    case Outcome::SeamLimit: return "seam move limit";
+    case Outcome::NoPath: return "no path";
+    case Outcome::TooClose: return "too close";
     }
     return "";
 }
 
 } // namespace
+
+void merge(Report &to, const Report &from)
+{
+    for (const auto &[object, counts] : from) {
+        ObjectCounts &sum{to[object]};
+        for (const auto &[outcome, counted] : counts.of) {
+            Counted &of{sum.of[outcome]};
+            of.sets += counted.sets;
+            of.layers.insert(counted.layers.begin(), counted.layers.end());
+        }
+        sum.needed_hop = std::max(sum.needed_hop, counts.needed_hop);
+    }
+}
+
+bool any_hole_walls(const PrintObject &object)
+{
+    for (const PrintRegion &region : object.all_regions())
+        if (region.config().hole_walls_order.value != HoleWallsOrder::BeforeInfill)
+            return true;
+    return false;
+}
+
+std::optional<Outcome> cannot_wait(const Print &print, const Layer &layer, const WallSet &set, const bool has_infill,
+    const bool all_infill, const Seams::Placer &seams, const bool may_wait)
+{
+    if (!may_wait)
+        return Outcome::OtherExtruder;
+    if (print.config().infill_first)
+        return has_infill ? Outcome::InfillFirst : Outcome::NoInfill;
+    if (!all_infill)
+        return Outcome::OtherExtruder;
+    if (!has_infill)
+        return Outcome::NoInfill;
+    for (const ExtrusionEntity *line : set.lines)
+        for (const ExtrusionPath *path : Routes::paths_of(*line))
+            if (path->attributes().pass_index.has_value() || path->role().is_bridge())
+                return Outcome::Bridging;
+    for (const ExtrusionEntity *line : set.lines) {
+        const auto *loop{dynamic_cast<const ExtrusionLoop *>(line)};
+        if (loop != nullptr && is_outer_line(*loop) && seams.seam_painted(&layer, *loop))
+            return Outcome::PaintedSeam;
+    }
+    return std::nullopt;
+}
 
 bool is_outer_line(const ExtrusionEntity &line)
 {

@@ -3,6 +3,8 @@
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/catch_approx.hpp>
 
+#include <tbb/global_control.h>
+
 #include <algorithm>
 #include <array>
 #include <cmath>
@@ -442,7 +444,9 @@ struct Visit
     int layer;
     std::size_t first, last; // line numbers: the last infill extrusion before, the first after
     Vec2d paused, resumed;
-    std::size_t retractions{0};
+    Vec2d starts_at, ends_at; // where the walls start and end
+    Vec2d next_at;            // where the first extrusion after them which is no wall starts
+    std::size_t retractions{0}, retractions_after{0}; // all of the visit, and those after its walls
     std::map<std::string, double> filament; // of the walls, by type
 };
 
@@ -467,12 +471,32 @@ std::vector<Visit> visits_in(const std::vector<GcodeLine> &lines)
             continue;
         if (infill && wall) {
             Visit visit{lines[i].layer, *infill, i, {lines[*infill].x, lines[*infill].y},
-                {lines[i - 1].x, lines[i - 1].y}};
+                {lines[i - 1].x, lines[i - 1].y}, {}, {}, {lines[i - 1].x, lines[i - 1].y}};
+            bool started{false}, left{false};
+            std::size_t retracted{0};
             for (std::size_t k = *infill + 1; k < i; ++k) {
                 visit.retractions += lines[k].kind == MoveKind::Retraction;
-                if (is_wall(lines[k]))
-                    visit.filament[lines[k].type] += lines[k].e;
+                retracted += lines[k].kind == MoveKind::Retraction;
+                if (lines[k].kind != MoveKind::Extrusion)
+                    continue;
+                if (!is_wall(lines[k])) {
+                    if (started && !left) {
+                        visit.next_at = {lines[k - 1].x, lines[k - 1].y};
+                        visit.retractions_after = retracted;
+                        left = true;
+                    }
+                    continue;
+                }
+                left = false;
+                retracted = 0;
+                if (!started)
+                    visit.starts_at = {lines[k - 1].x, lines[k - 1].y};
+                started = true;
+                visit.ends_at = {lines[k].x, lines[k].y};
+                visit.filament[lines[k].type] += lines[k].e;
             }
+            if (!left)
+                visit.retractions_after = retracted;
             result.push_back(std::move(visit));
         }
         infill = i;
@@ -1026,5 +1050,373 @@ TEST_CASE("Hole walls: a height range or a modifier alone changes its own layers
             CAPTURE(visit.layer, visit.paused.x(), visit.paused.y());
             CHECK((visit.paused - (Vec2d{12., 15.} + shift)).norm() < 7.);
         }
+    }
+}
+
+// ---- Half height ----
+
+namespace {
+
+Items half_height(const std::string &generator, const std::string &setting, const bool join, const Items &more = {},
+    const std::string &pattern = "grid")
+{
+    Items items{route_off(generator, setting, {{"continuous_route", "half_height"},
+        {"continuous_route_join_at_infill", join ? "1" : "0"}}, pattern)};
+    items.insert(items.end(), more.begin(), more.end());
+    return items;
+}
+
+double segment_gap(const Vec2d &a, const Vec2d &b, const Vec2d &c, const Vec2d &d)
+{
+    const auto side = [](const Vec2d &from, const Vec2d &to, const Vec2d &point) {
+        return (to - from).x() * (point - from).y() - (to - from).y() * (point - from).x();
+    };
+    if (side(a, b, c) * side(a, b, d) < 0. && side(c, d, a) * side(c, d, b) < 0.)
+        return 0.;
+    const auto to = [](const Vec2d &point, const Vec2d &from, const Vec2d &end) {
+        const Vec2d along{end - from};
+        const double t{along.squaredNorm() > 0. ?
+            std::clamp((point - from).dot(along) / along.squaredNorm(), 0., 1.) : 0.};
+        return (point - from - t * along).norm();
+    };
+    return std::min({to(a, c, d), to(b, c, d), to(c, a, b), to(d, a, b)});
+}
+
+// Extrusions below the height of their layer which come closer than `clearance` to an earlier extrusion of that
+// layer at full height: of infill, and of walls. Nothing of the planner is used.
+struct TooNear
+{
+    std::size_t infill{0}, walls{0};
+};
+
+TooNear too_near(const std::vector<GcodeLine> &lines, const double clearance)
+{
+    TooNear result;
+    std::vector<std::pair<Vec2d, Vec2d>> infill, walls;
+    int layer{-1};
+    for (std::size_t i = 1; i < lines.size(); ++i) {
+        const GcodeLine &line{lines[i]};
+        if (line.layer != layer) {
+            infill.clear();
+            walls.clear();
+            layer = line.layer;
+        }
+        if (layer < 0 || line.kind != MoveKind::Extrusion)
+            continue;
+        const std::pair<Vec2d, Vec2d> segment{{lines[i - 1].x, lines[i - 1].y}, {line.x, line.y}};
+        if (line.z > 0.2 * (layer + 1) - 0.01) {
+            (is_wall(line) ? walls : infill).push_back(segment);
+            continue;
+        }
+        const auto near = [&](const std::pair<Vec2d, Vec2d> &other) {
+            return segment_gap(segment.first, segment.second, other.first, other.second) < clearance - 0.01;
+        };
+        result.infill += std::any_of(infill.begin(), infill.end(), near);
+        result.walls += std::any_of(walls.begin(), walls.end(), near);
+    }
+    return result;
+}
+
+double clearance_of(const Sliced &sliced)
+{
+    return sliced.config.opt<ConfigOptionFloats>("nozzle_flat_diameter")->values.front() / 2. + 0.45 / 2. + 0.1;
+}
+
+struct MovedStop
+{
+    explicit MovedStop(const double mm) { HoleWalls::move_stop_for_test = mm; }
+    ~MovedStop() { HoleWalls::move_stop_for_test = 0.; }
+};
+
+// Each path of the walls lays the plastic it lays without the setting: within 0.1 %, and the reserve which a short
+// start lays where the other has a narrowed bead, about 0.01 mm3 whatever the length of the path.
+void check_same_paths(const Sliced &before, const Sliced &after)
+{
+    const Planned without{before.print}, with{after.print};
+    const auto volumes = [](const Sliced &sliced, const Planner &planner, const std::size_t layer) {
+        std::map<const ExtrusionEntity *, const Route *> routes;
+        std::vector<double> result;
+        std::set<const Route *> seen;
+        for (const LayerRegion *region : sliced.print.objects().front()->layers()[layer]->regions())
+            for (const ExtrusionEntity *entity : region->perimeters().entities)
+                if (const auto *island{dynamic_cast<const ExtrusionEntityCollection *>(entity)})
+                    for (const ExtrusionEntity *line : island->entities)
+                        if (const Route *route{planner.find(line)}; route != nullptr && seen.insert(route).second)
+                            result.push_back(volume_of(*route));
+        return result;
+    };
+    for (std::size_t layer = 1; layer < before.print.objects().front()->layers().size(); ++layer) {
+        CAPTURE(layer);
+        const std::vector<double> was{volumes(before, without.planner, layer)}, is{volumes(after, with.planner, layer)};
+        REQUIRE(was.size() == is.size());
+        for (std::size_t i = 0; i < was.size(); ++i) {
+            CAPTURE(i, was[i], is[i]);
+            CHECK(std::abs(is[i] - was[i]) <= 0.001 * was[i] + 0.012);
+        }
+    }
+}
+
+// Visits of the walls on the layers above the first, checked: the infill goes on a hop without retraction from
+// where the walls end. Where they pause a line, it goes on at the same point, and the way to the walls is such a
+// hop too; where they stand between two lines, that way is the travel which was there before.
+std::size_t check_visits(const std::vector<GcodeLine> &lines)
+{
+    std::size_t count{0};
+    for (const Visit &visit : visits_in(lines)) {
+        CAPTURE(visit.layer, visit.paused.x(), visit.paused.y(), visit.starts_at.x(), visit.starts_at.y(),
+            visit.ends_at.x(), visit.ends_at.y());
+        CHECK((visit.ends_at - visit.next_at).norm() < 1.5);
+        CHECK(visit.retractions_after == 0);
+        if ((visit.paused - visit.resumed).norm() < 0.01) {
+            CHECK((visit.starts_at - visit.paused).norm() < 1.5);
+            CHECK(visit.retractions == 0);
+        }
+        count += visit.layer > 0;
+    }
+    return count;
+}
+
+} // namespace
+
+TEST_CASE("Hole walls: in Half height the path of a hole is printed between two parts of the infill", "[HoleWalls]")
+{
+    for (const std::string &generator : generators)
+        for (const bool join : {false, true})
+            for (const std::string pattern : {"grid", "gyroid"}) {
+                CAPTURE(generator, join, pattern);
+                const auto before{plain_slice(half_height(generator, "before_infill", join, {}, pattern), holed())};
+                const auto after{plain_slice(half_height(generator, waiting, join, {}, pattern), holed())};
+                const std::vector<GcodeLine> was{parse(before->gcode)}, is{parse(after->gcode)};
+                CAPTURE(hole_warnings(after->print));
+                CHECK(check_visits(is) == 9);
+                CHECK(visits_in(was).empty());
+                check_same_filament(after->gcode, before->gcode);
+                const Retracted old{retracted_in(was)}, now{retracted_in(is)};
+                CAPTURE(old.all, now.all, old.wall_to_wall, now.wall_to_wall);
+                CHECK(now.all + 9 <= old.all);
+                check_same_paths(*before, *after);
+                // No lowered nozzle beside infill which is there, and beside walls no more than before.
+                const double clearance{clearance_of(*after)};
+                CHECK(too_near(is, clearance).infill == 0);
+                CHECK(too_near(is, clearance).walls <= too_near(was, clearance).walls);
+                // A stop 0.3 mm further on is seen by that check.
+                const MovedStop moved{0.3};
+                const auto wrong{plain_slice(half_height(generator, waiting, join, {}, pattern), holed())};
+                CHECK(too_near(parse(wrong->gcode), clearance).infill > 0);
+            }
+}
+
+TEST_CASE("Hole walls: in Half height, holes in a row and close to each other", "[HoleWalls]")
+{
+    const std::vector<std::pair<std::string, TriangleMesh>> shapes{
+        {"row", plate(58., 20., {{{8., 10.}, 3.}, {{22., 10.}, 3.}, {{36., 10.}, 3.}, {{50., 10.}, 3.}})},
+        {"close", plate(34., 30., {{{12., 15.}, 3.}, {{20.8, 15.}, 3.}})},
+    };
+    for (const std::string &generator : generators)
+        for (const auto &[name, mesh] : shapes) {
+            CAPTURE(generator, name);
+            const Items more{{"fill_pattern", "rectilinear"}};
+            const auto before{plain_slice(half_height(generator, "before_infill", true, more), mesh)};
+            const auto after{plain_slice(half_height(generator, waiting, true, more), mesh)};
+            const std::vector<GcodeLine> was{parse(before->gcode)}, is{parse(after->gcode)};
+            CAPTURE(hole_warnings(after->print));
+            check_same_filament(after->gcode, before->gcode);
+            const double clearance{clearance_of(*after)};
+            CHECK(too_near(is, clearance).infill == 0);
+            CHECK(too_near(is, clearance).walls <= too_near(was, clearance).walls);
+            // Where a stop is at the start of an infill line, the walls stand in the travel between two lines;
+            // the infill goes on a hop from where they end either way.
+            std::size_t visits{0};
+            for (const Visit &visit : visits_in(is)) {
+                CAPTURE(visit.layer, visit.next_at.x(), visit.next_at.y(), visit.ends_at.x(), visit.ends_at.y());
+                CHECK((visit.ends_at - visit.next_at).norm() < 1.5);
+                CHECK(visit.retractions_after == 0);
+                visits += visit.layer > 0;
+            }
+            // With Arachne the two close holes are one set, whose path ends beside the other hole.
+            CHECK((visits > 0 || says(hole_warnings(after->print), "travels to them and back are longer")));
+            CHECK(retracted_in(is).all <= retracted_in(was).all);
+            if (name == "row")
+                CHECK(retracted_in(is).all + 9 <= retracted_in(was).all);
+        }
+}
+
+TEST_CASE("Hole walls: in Half height, walls without a path to the stop are printed before the infill", "[HoleWalls]")
+{
+    for (const std::string &generator : generators) {
+        // Two perimeters, and the other order of Half height.
+        const std::vector<std::pair<std::string, std::pair<Items, TriangleMesh>>> cases{
+            {"two perimeters", {{{"perimeters", "2"}}, holed()}},
+            {"half loops too", {{{"continuous_route", "half_height_half_loops"}}, holed()}},
+        };
+        for (const auto &[name, of] : cases) {
+            CAPTURE(generator, name);
+            const auto before{plain_slice(half_height(generator, "before_infill", true, of.first), of.second)};
+            const auto after{plain_slice(half_height(generator, waiting, true, of.first), of.second)};
+            CAPTURE(hole_warnings(after->print));
+            // The first layer is not in halves: its walls wait as without a route.
+            const std::vector<GcodeLine> was{parse(before->gcode)}, is{parse(after->gcode)};
+            for (int layer = 1; layer < 10; ++layer) {
+                CAPTURE(layer);
+                CHECK(layer_text(is, layer) == layer_text(was, layer));
+            }
+            CHECK(says(hole_warnings(after->print), "printed before the infill"));
+        }
+    }
+}
+
+TEST_CASE("Hole walls: in Half height, a hole too small for a path waits with its walls whole", "[HoleWalls]")
+{
+    const TriangleMesh mesh{plate(30., 30., {{{13., 16.}, 0.6}})};
+    for (const std::string &generator : generators) {
+        CAPTURE(generator);
+        const auto before{plain_slice(half_height(generator, "before_infill", true), mesh)};
+        const auto after{plain_slice(half_height(generator, waiting, true), mesh)};
+        const std::vector<GcodeLine> was{parse(before->gcode)}, is{parse(after->gcode)};
+        CAPTURE(hole_warnings(after->print));
+        CHECK(check_visits(is) == 9);
+        check_same_filament(after->gcode, before->gcode);
+        CHECK(retracted_in(is).all + 9 <= retracted_in(was).all);
+        CHECK(too_near(is, clearance_of(*after)).infill == 0);
+    }
+}
+
+TEST_CASE("Hole walls: in Half height painted seams and the seam move limit hold", "[HoleWalls]")
+{
+    for (const std::string &generator : generators) {
+        CAPTURE(generator);
+        {
+            const auto painted_hole = [](ModelObject &, ModelVolume &volume) {
+                paint(volume, TriangleStateType::ENFORCER,
+                    [](const Vec2d &point) { return (point - Vec2d{17., 16.}).norm() < 1.; });
+            };
+            const auto before{changed(half_height(generator, "before_infill", true), holed(), painted_hole)};
+            const auto after{changed(half_height(generator, waiting, true), holed(), painted_hole)};
+            const std::vector<GcodeLine> was{parse(before->gcode)}, is{parse(after->gcode)};
+            const Vec2d hole{middle_of(was, 1) + Vec2d{-2., 1.}};
+            for (int layer = 1; layer < 10; ++layer) {
+                CAPTURE(layer);
+                CHECK(walls_near(is, layer, hole, 5.7) == walls_near(was, layer, hole, 5.7));
+            }
+            CHECK(says(hole_warnings(after->print), "because of a painted seam"));
+        }
+        {
+            // With a limit of 5 mm no seam moves further than that: the far end of a path moves with its seam, on a
+            // line which is longer than the outer one, on which the way is measured.
+            const Items limited{{"continuous_route_max_seam_move", "5"}};
+            const auto before{plain_slice(half_height(generator, "before_infill", false, limited), holed())};
+            const auto after{plain_slice(half_height(generator, waiting, false, limited), holed())};
+            const Planned without{before->print}, with{after->print};
+            const auto ends_of_hole = [](const Sliced &sliced, const Planner &planner, const std::size_t layer) {
+                std::vector<Vec2d> result;
+                for (const LayerRegion *region : sliced.print.objects().front()->layers()[layer]->regions())
+                    for (const ExtrusionEntity *entity : region->perimeters().entities)
+                        if (const auto *island{dynamic_cast<const ExtrusionEntityCollection *>(entity)})
+                            for (const ExtrusionEntity *line : island->entities)
+                                if (const Route *route{planner.find(line)}; route != nullptr && route->carrier == line) {
+                                    // The hole's path is the short one.
+                                    const auto *loop{dynamic_cast<const ExtrusionLoop *>(route->members.back())};
+                                    if (loop != nullptr && unscaled(loop->length()) < 40.)
+                                        result.push_back(unscaled(route->path.back().path.back().point));
+                                }
+                return result;
+            };
+            for (std::size_t layer = 1; layer < 10; ++layer) {
+                CAPTURE(layer);
+                const std::vector<Vec2d> was{ends_of_hole(*before, without.planner, layer)},
+                    is{ends_of_hole(*after, with.planner, layer)};
+                REQUIRE(was.size() == 1);
+                REQUIRE(is.size() == 1);
+                CHECK((is.front() - was.front()).norm() <= 5. * 1.25 + 0.2);
+            }
+        }
+        {
+            const Items limited{{"continuous_route_max_seam_move", "0.1"}};
+            const auto after{plain_slice(half_height(generator, waiting, false, limited), holed())};
+            CAPTURE(hole_warnings(after->print));
+            CHECK(check_visits(parse(after->gcode)) < 9);
+            CHECK(says(hole_warnings(after->print), "seam move limit"));
+        }
+    }
+}
+
+TEST_CASE("Hole walls: in Half height the contour still joins the infill, and keeps its seams without the join",
+    "[HoleWalls]")
+{
+    for (const std::string &generator : generators) {
+        CAPTURE(generator);
+        {
+            const auto after{plain_slice(half_height(generator, waiting, true), holed())};
+            const std::vector<GcodeLine> is{parse(after->gcode)};
+            // The first infill of a layer is reached from the walls without a retraction.
+            std::size_t joined{0};
+            int layer{-1};
+            bool retracted{false};
+            for (const GcodeLine &line : is) {
+                retracted = retracted || line.kind == MoveKind::Retraction;
+                if (line.kind != MoveKind::Extrusion)
+                    continue;
+                if (is_infill(line) && line.layer != layer) {
+                    layer = line.layer;
+                    joined += !retracted && layer > 0;
+                }
+                retracted = false;
+            }
+            CHECK(joined >= 8);
+        }
+        const auto before{plain_slice(half_height(generator, "before_infill", false), holed())};
+        const auto after{plain_slice(half_height(generator, waiting, false), holed())};
+        const std::vector<GcodeLine> was{parse(before->gcode)}, is{parse(after->gcode)};
+        const Vec2d hole{middle_of(was, 1) + Vec2d{-2., 1.}};
+        const auto contour = [&hole](const std::vector<GcodeLine> &lines, const int layer) {
+            std::vector<std::string> result;
+            for (const GcodeLine &line : lines)
+                if (line.layer == layer && line.kind == MoveKind::Extrusion && is_wall(line) &&
+                    (Vec2d{line.x, line.y} - hole).norm() > 6.)
+                    result.push_back(line.text);
+            return result;
+        };
+        for (int layer = 0; layer < 10; ++layer) {
+            CAPTURE(layer);
+            CHECK(contour(is, layer) == contour(was, layer));
+        }
+    }
+}
+
+TEST_CASE("Hole walls: in Half height, layers without a waiting set stay as they were", "[HoleWalls]")
+{
+    for (const std::string &generator : generators)
+        for (const bool join : {false, true}) {
+            CAPTURE(generator, join);
+            const auto ranged = [](ModelObject &object, ModelVolume &) {
+                ModelConfig &range{object.layer_config_ranges[{0.6, 1.2}]};
+                range.set_deserialize_strict("layer_height", "0.2");
+                range.set_deserialize_strict("hole_walls_order", waiting);
+            };
+            const auto before{changed(half_height(generator, "before_infill", join), holed(),
+                [](ModelObject &, ModelVolume &) {})};
+            const auto after{changed(half_height(generator, "before_infill", join), holed(), ranged)};
+            const std::vector<GcodeLine> was{parse(before->gcode)}, is{parse(after->gcode)};
+            CHECK(check_visits(is) == 3);
+            for (const int layer : {0, 1, 2, 6, 7, 8, 9}) {
+                CAPTURE(layer);
+                CHECK(layer_text(is, layer) == layer_text(was, layer));
+            }
+        }
+}
+
+TEST_CASE("Hole walls: in Half height one thread and many give the same G-code", "[HoleWalls]")
+{
+    const auto of_one_and_many = [](const std::string &generator) {
+        const std::string many{body(plain_slice(half_height(generator, waiting, true),
+            plate(60., 60., nine_holes()))->gcode)};
+        const tbb::global_control one{tbb::global_control::max_allowed_parallelism, 1};
+        const std::string single{body(plain_slice(half_height(generator, waiting, true),
+            plate(60., 60., nine_holes()))->gcode)};
+        CHECK(many == single);
+    };
+    for (const std::string &generator : generators) {
+        CAPTURE(generator);
+        of_one_and_many(generator);
     }
 }

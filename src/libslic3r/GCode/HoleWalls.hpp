@@ -22,6 +22,7 @@ class ExtrusionEntityCollection;
 // 'Hole walls': the walls of a hole which are printed when the infill arrives there. The infill pauses just before
 // it would come within reach of them, they are printed from there, and the infill goes on. No G-code here.
 namespace Slic3r {
+class Layer;
 class Print;
 class PrintObject;
 namespace Seams {
@@ -79,6 +80,9 @@ enum class Outcome
     InfillFirst,
     OtherExtruder, // also a part used for wiping
     Bridging,      // a wall with a bridging part, or printed in two passes
+    SeamLimit,     // the seam would have to move further than a route allows
+    NoPath,        // a route has no path which starts and ends at the infill
+    TooClose,      // the lowered nozzle of a route would come too close to what is there by then
 };
 
 // The hole sets of one object with one outcome: how many, and the print heights of their layers, mm.
@@ -103,6 +107,20 @@ struct Export
     Report &report;
     bool may_wait{true}; // false: these walls are printed for wiping
 };
+
+// For tests only: mm by which the export moves each stop on along its line.
+inline double move_stop_for_test{0.};
+
+// Adds what `from` counted to `to`.
+void merge(Report &to, const Report &from);
+
+// Whether a region of the object asks for walls which wait.
+bool any_hole_walls(const PrintObject &object);
+
+// Why the walls of this set cannot wait, whatever the infill does; nothing: they may. `has_infill`: their island has
+// infill; `all_infill`: the extruder which prints them prints all of it. `may_wait`: false for walls printed for wiping.
+std::optional<Outcome> cannot_wait(const Print &print, const Layer &layer, const WallSet &set, bool has_infill,
+    bool all_infill, const Seams::Placer &seams, bool may_wait);
 
 // The warnings of all objects, one per object at most. Sets no infill comes near, and those where solid infill, a
 // top surface or a bridge comes first, are not told: the tooltip says so.

@@ -451,6 +451,8 @@ struct Waiting
     double wall_width{0.}; // the widest of its paths, mm
     HoleWalls::Stop stop{};
     std::vector<Perimeter> perimeters{}; // smoothed from the stop, in the last round
+    // As the planner of the routes chose it: the lines in the order and the parts in which they are printed.
+    std::vector<Routes::PrintedLine> printed{};
 };
 
 void count(const HoleWalls::Export &holes, const Layer &layer, const HoleWalls::Outcome outcome)
@@ -458,54 +460,6 @@ void count(const HoleWalls::Export &holes, const Layer &layer, const HoleWalls::
     HoleWalls::Counted &counted{holes.report[layer.object()].of[outcome]};
     ++counted.sets;
     counted.layers.insert(layer.print_z);
-}
-
-bool any_hole_walls(const PrintObject &object)
-{
-    for (const PrintRegion &region : object.all_regions()) {
-        if (region.config().hole_walls_order.value != HoleWallsOrder::BeforeInfill) {
-            return true;
-        }
-    }
-    return false;
-}
-
-// Why the walls of this set cannot wait, whatever the infill does; nothing: they may.
-std::optional<HoleWalls::Outcome> cannot_wait(
-    const Print &print,
-    const Layer &layer,
-    const HoleWalls::WallSet &set,
-    const bool has_infill,
-    const bool all_infill,
-    const HoleWalls::Export &holes
-) {
-    using HoleWalls::Outcome;
-    if (!holes.may_wait) {
-        return Outcome::OtherExtruder;
-    }
-    if (print.config().infill_first) {
-        return has_infill ? Outcome::InfillFirst : Outcome::NoInfill;
-    }
-    if (!all_infill) {
-        return Outcome::OtherExtruder;
-    }
-    if (!has_infill) {
-        return Outcome::NoInfill;
-    }
-    for (const ExtrusionEntity *line : set.lines) {
-        for (const ExtrusionPath *path : Routes::paths_of(*line)) {
-            if (path->attributes().pass_index.has_value() || path->role().is_bridge()) {
-                return Outcome::Bridging;
-            }
-        }
-    }
-    for (const ExtrusionEntity *line : set.lines) {
-        const auto *loop{dynamic_cast<const ExtrusionLoop *>(line)};
-        if (loop != nullptr && HoleWalls::is_outer_line(*loop) && holes.seams.seam_painted(&layer, *loop)) {
-            return Outcome::PaintedSeam;
-        }
-    }
-    return std::nullopt;
 }
 
 // The hole sets of the island which may wait: those of the walls which this call prints, with all of its infill,
@@ -521,7 +475,7 @@ std::vector<Waiting> waiting_sets(
 ) {
     std::vector<Waiting> result;
     const bool test{static_cast<bool>(HoleWalls::stop_for_test)};
-    if (print.config().spiral_vase || (!test && (holes == nullptr || !any_hole_walls(*layer.object())))) {
+    if (print.config().spiral_vase || (!test && (holes == nullptr || !HoleWalls::any_hole_walls(*layer.object())))) {
         return result;
     }
     const LayerRegion &layerm = *layer.get_region(island.perimeters.region());
@@ -563,12 +517,64 @@ std::vector<Waiting> waiting_sets(
                 if (deciding.config().hole_walls_order.value == HoleWallsOrder::BeforeInfill) {
                     continue;
                 }
-                if (const auto outcome{cannot_wait(print, layer, set, has_infill, all_infill, *holes)}) {
+                if (const auto outcome{HoleWalls::cannot_wait(
+                        print, layer, set, has_infill, all_infill, holes->seams, holes->may_wait)}) {
                     count(*holes, layer, *outcome);
                     continue;
                 }
             }
             result.push_back({std::move(set), widest});
+        }
+    }
+    return result;
+}
+
+// Whether the extruder of this call prints all infill of the island.
+bool picks_all_infill(
+    const Print &print,
+    const Layer &layer,
+    const LayerIsland &island,
+    const ExtractEntityPredicate &should_pick_infill
+) {
+    bool result{true};
+    for_each_fill_run(layer, island, [&](const LayerRegion &of_fill, const auto &begin, const auto &end) {
+        const PrintRegion &fill_region = print.get_print_region(of_fill.region().print_region_id());
+        result = result &&
+            extract_infill_extrusions(of_fill.region(), of_fill.fills(), begin, end,
+                [&](const ExtrusionEntityCollection &eec, const PrintRegion &) { return should_pick_infill(eec, fill_region); }) ==
+            infill_of_run(of_fill, begin, end);
+    });
+    return result;
+}
+
+// The hole sets which the planner of the routes has waiting, of the walls of the island which this call prints.
+std::vector<Waiting> planned_visits(
+    const Print &print,
+    const Layer &layer,
+    const LayerIsland &island,
+    const ExtractEntityPredicate &should_pick_extrusion,
+    const Routes::Planner *routes
+) {
+    std::vector<Waiting> result;
+    if (routes == nullptr) {
+        return result;
+    }
+    const LayerRegion &layerm = *layer.get_region(island.perimeters.region());
+    const PrintRegion &region = print.get_print_region(layerm.region().print_region_id());
+    for (const uint32_t perimeter_id : island.perimeters) {
+        const auto *eec{dynamic_cast<const ExtrusionEntityCollection *>(layerm.perimeters().entities[perimeter_id])};
+        const std::vector<Routes::HoleVisit> *visits{eec != nullptr ? routes->visits_of(eec) : nullptr};
+        if (visits == nullptr || !should_pick_extrusion(*eec, region)) {
+            continue;
+        }
+        for (const Routes::HoleVisit &visit : *visits) {
+            Waiting waiting;
+            for (const Routes::PrintedLine &line : visit.lines) {
+                waiting.set.lines.push_back(line.entity);
+            }
+            waiting.stop = visit.stop;
+            waiting.printed = visit.lines;
+            result.push_back(std::move(waiting));
         }
     }
     return result;
@@ -630,11 +636,19 @@ std::vector<Perimeter> perimeters_of(
     std::vector<Perimeter> result;
     Point start_at{waiting.stop.point};
     std::optional<Point> position{get_gcode_point(InstancePoint{start_at}, offset)};
-    for (const ExtrusionEntity *line : waiting.set.lines) {
-        add_perimeter(result, print, layer, *line, Routes::Part::Whole, region, extruder_id, offset, position,
-            smooth_path, &start_at);
+    const auto add = [&](const ExtrusionEntity &line, const Routes::Part part, const PrintRegion &of_line) {
+        add_perimeter(result, print, layer, line, part, of_line, extruder_id, offset, position, smooth_path, &start_at);
         if (position) {
             start_at = get_instance_point(*position, offset).local_point;
+        }
+    };
+    if (waiting.printed.empty()) {
+        for (const ExtrusionEntity *line : waiting.set.lines) {
+            add(*line, Routes::Part::Whole, region);
+        }
+    } else {
+        for (const Routes::PrintedLine &line : waiting.printed) {
+            add(*line.entity, line.part, line.region != nullptr ? *line.region : region);
         }
     }
     return result;
@@ -762,6 +776,57 @@ std::vector<IslandExtrusions> extract_island_extrusions(
             return extract_perimeter_extrusions(print, layer, island, should_pick_extrusion, extruder_id, offset,
                 previous_position, smooth_path, routes, printed, left_out);
         };
+        // Hole walls which the planner of the routes has waiting. The others of the island are its order.
+        if (std::vector<Waiting> planned{planned_visits(print, layer, island, should_pick_extrusion, routes)};
+            !planned.empty()) {
+            std::unordered_set<const ExtrusionEntity *> left_out;
+            for (const Waiting &set : planned) {
+                left_out.insert(set.set.lines.begin(), set.set.lines.end());
+            }
+            island_extrusions.perimeters = walls(left_out);
+            const bool may_wait{holes != nullptr && holes->may_wait && !print.config().infill_first &&
+                picks_all_infill(print, layer, island, should_pick_infill)};
+            std::vector<FillLine> fills;
+            if (may_wait) {
+                fills = printed_fills(layer, island, std::nullopt, start);
+            }
+            std::vector<Waiting> waiting;
+            for (Waiting &set : planned) {
+                std::optional<HoleWalls::Outcome> outcome;
+                if (!may_wait) {
+                    outcome = HoleWalls::Outcome::OtherExtruder;
+                } else if (set.stop.line >= fills.size()) {
+                    outcome = HoleWalls::Outcome::NoInfill;
+                } else {
+                    set.stop.at += HoleWalls::move_stop_for_test;
+                    // The planner has checked the set; it is printed as planned.
+                    set.perimeters = perimeters_of(set, print, layer, region, extruder_id, offset, smooth_path);
+                }
+                if (!outcome) {
+                    count(*holes, layer, HoleWalls::Outcome::Waits);
+                    waiting.push_back(std::move(set));
+                    continue;
+                }
+                // With the other walls, before the infill.
+                std::optional<Point> position{previous_position};
+                for (const Routes::PrintedLine &line : set.printed) {
+                    add_perimeter(island_extrusions.perimeters, print, layer, *line.entity, line.part,
+                        line.region != nullptr ? *line.region : region, extruder_id, offset, position, smooth_path,
+                        nullptr);
+                }
+                previous_position = position;
+                if (holes != nullptr) {
+                    count(*holes, layer, *outcome);
+                }
+            }
+            island_extrusions.infill_ranges = waiting.empty() ?
+                extract_infill_ranges(print, layer, island, offset, previous_position, should_pick_infill, smooth_path,
+                    extruder_id, start) :
+                extract_infill_with_visits(print, layer, region, fills, waiting, offset, previous_position,
+                    smooth_path, extruder_id);
+            continue;
+        }
+
         // Hole walls which may wait for the infill. None with 'Infill before perimeters'; they are counted here.
         std::vector<Waiting> waiting{
             waiting_sets(print, layer, island, should_pick_extrusion, should_pick_infill, routes, holes)};
