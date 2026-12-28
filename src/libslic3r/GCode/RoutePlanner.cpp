@@ -1795,7 +1795,7 @@ Outcome plan_wall(
             of.lines.back(), of.seam_arc - shape.link, of.seam_arc + shape.ramp + shape.link, paint);
     };
     if (join != nullptr && join->visit) {
-        // The path of a hole set ends at its stop. It ends on an inner line, which is not as long as the external
+        // The path of a hole set ends or lies at its stop. It ends on an inner line, which is not as long as the external
         // on which the seam moves: the place of the seam is found in steps.
         const JoinTry &way{join->tries.front()};
         const LoopLine external{loop_line(*wall.loops.back(), seam.clockwise)};
@@ -1813,8 +1813,15 @@ Outcome plan_wall(
             }
             const Sample &tip{of.path.built->samples.back()};
             const LoopLine &line{of.lines[tip.loop]};
-            const double off{std::remainder(
-                nearest_on(line, way.target).second - nearest_on(line, tip.point).second, line.arc.back())};
+            // Half height starts its path short, at the stop, further on. The other paths begin and end where
+            // they are built, with end ramps one link apart: the stop is aimed at the middle of the two tips.
+            double reached{nearest_on(line, tip.point).second};
+            if (menu != ContinuousRoute::HalfHeight)
+                reached += std::remainder(
+                               nearest_on(line, of.path.built->samples.front().point).second - reached,
+                               line.arc.back()) /
+                    2.;
+            const double off{std::remainder(nearest_on(line, way.target).second - reached, line.arc.back())};
             const double worse{std::abs(off) + of.moves.moved.seam};
             const bool painted{blocked(of)};
             const bool far{std::abs(moved) + of.moves.moved.seam > choice.limits.seam + 1e-6};
@@ -1934,7 +1941,7 @@ Outcome plan_wall(
             }
         }
     }
-    if (result.recording && halves && !found->lines.empty() && result.hole_externals.count(wall.loops.back()) != 0) {
+    if (result.recording && !found->lines.empty() && result.hole_externals.count(wall.loops.back()) != 0) {
         result.hole_records.push_back({wall.loops.back(), found->lines.back(), menu});
     }
     const bool arrives{choice.seam_without_infill == RouteSeamWithoutInfill::NozzleArrival};
@@ -2996,7 +3003,7 @@ LayerResult plan_layer(
     return result;
 }
 
-// ---- 'Hole walls' in Half height ----
+// ---- 'Hole walls' with a route ----
 
 // The islands of a layer with their walls, in the order of the layer.
 template<typename Function> void for_each_walls(const Layer &layer, const Function &of)
@@ -3073,8 +3080,8 @@ HoleSplit hole_candidates(
             if (const std::optional<HoleWalls::Outcome> outcome{HoleWalls::cannot_wait(
                     print, layer, set, has_infill, all_infill, seam_placer, true)})
                 count_hole(report, layer, *outcome);
-            // The other routes print their walls as one path which is not aimed at a stop yet.
-            else if (choice_of(layer, holder, lines).route != ContinuousRoute::HalfHeight)
+            // Lowered, and without the short start of Half height: its path is not aimed at a stop.
+            else if (choice_of(layer, holder, lines).route == ContinuousRoute::HalfHeightHalfLoops)
                 count_hole(report, layer, HoleWalls::Outcome::NoPath);
             else
                 of.sets.push_back({std::move(set), widest});
@@ -3129,7 +3136,7 @@ std::optional<LayerResult> try_visits(
     const std::size_t layer_index,
     const Seams::Placer &seam_placer,
     const bool prefer_clockwise_movements,
-    const LoweredChecks &lowered,
+    const LoweredChecks *lowered, // where an object has Half height, else nullptr
     const LayerJoins *base,
     HoleSplit &split,
     HoleWalls::Report &report
@@ -3154,7 +3161,7 @@ std::optional<LayerResult> try_visits(
             split.end());
     };
 
-    LayerResult plain{plan_layer_with(object, layer_index, seam_placer, prefer_clockwise_movements, &lowered, {}, true,
+    LayerResult plain{plan_layer_with(object, layer_index, seam_placer, prefer_clockwise_movements, lowered, {}, true,
         &split)};
     remove_where([&](const std::size_t i, std::size_t) {
         return plain.shared.count(split[i].lines) != 0 ? std::optional{HoleWalls::Outcome::TooClose} : std::nullopt;
@@ -3173,7 +3180,7 @@ std::optional<LayerResult> try_visits(
         joins = choose_on_layer(print, object, layer_index, plain, position, unknown);
     }
     std::vector<WallJoin> contour;
-    LayerResult result{plan_layer(object, layer_index, seam_placer, prefer_clockwise_movements, &lowered, plain, joins,
+    LayerResult result{plan_layer(object, layer_index, seam_placer, prefer_clockwise_movements, lowered, plain, joins,
         &split, &contour)};
 
     // The stops.
@@ -3226,13 +3233,15 @@ std::optional<LayerResult> try_visits(
         for (const Route &route : result.routes)
             if (std::find(set.lines.begin(), set.lines.end(), route.members.back()) != set.lines.end())
                 routes.push_back(&route);
-        const bool low{!routes.empty() || std::any_of(taken.begin(), taken.end(),
-            [](const PrintedLine &line) { return line.part != Part::Whole; })};
+        // Only the Half heights lower the nozzle: by their paths, and by lines printed in halves.
+        const bool low{std::any_of(routes.begin(), routes.end(),
+                           [](const Route *route) { return prints_half_heights(route->mode); }) ||
+            std::any_of(taken.begin(), taken.end(), [](const PrintedLine &line) { return line.part != Part::Whole; })};
         double width{0.};
         for (const ExtrusionOrder::FillLine &fill : of[i].fills)
             for (const ExtrusionPath *path : paths_of(*fill.entity))
                 width = std::max(width, double(path->width()));
-        const double reach{low ? clearance(flat_of(island.holder->region(), lowered), width) :
+        const double reach{low ? clearance(flat_of(island.holder->region(), *lowered), width) :
                                  (width + island.sets[k].width) / 2.};
         const HoleWalls::Arrival arrival{HoleWalls::arrival_at(of[i].fills, set, reach)};
         if (!arrival.stop)
@@ -3268,7 +3277,7 @@ std::optional<LayerResult> try_visits(
     LayerJoins all{contour, joins.none};
     all.walls.insert(all.walls.end(), aimed.begin(), aimed.end());
     std::vector<WallJoin> held;
-    LayerResult final{plan_layer(object, layer_index, seam_placer, prefer_clockwise_movements, &lowered, plain, all,
+    LayerResult final{plan_layer(object, layer_index, seam_placer, prefer_clockwise_movements, lowered, plain, all,
         &split, &held)};
     const auto holds_join = [&held](const WallJoin &join) {
         return std::any_of(held.begin(), held.end(),
@@ -3351,7 +3360,7 @@ std::optional<LayerResult> try_visits(
         for (const ExtrusionEntity *line : island.lines->entities)
             if (later.count(line) == 0 && std::find(set.lines.begin(), set.lines.end(), line) == set.lines.end())
                 add_finished(finished, *line, false, layer.print_z, Material::Wall);
-        if (!stays_clear(segments, finished, flat_of(island.holder->region(), lowered)))
+        if (!segments.empty() && !stays_clear(segments, finished, flat_of(island.holder->region(), *lowered)))
             return HoleWalls::Outcome::TooClose;
         return std::nullopt;
     });
@@ -3391,9 +3400,9 @@ std::optional<LayerResult> plan_visits(
 )
 {
     HoleSplit split{hole_candidates(print, *object.layers()[layer_index], plan, seam_placer, report)};
-    while (!split.empty() && lowered != nullptr)
+    while (!split.empty())
         if (std::optional<LayerResult> result{try_visits(print, object, layer_index, seam_placer,
-                prefer_clockwise_movements, *lowered, joins, split, report)})
+                prefer_clockwise_movements, lowered, joins, split, report)})
             return result;
     return std::nullopt;
 }

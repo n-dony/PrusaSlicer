@@ -1420,3 +1420,129 @@ TEST_CASE("Hole walls: in Half height one thread and many give the same G-code",
         of_one_and_many(generator);
     }
 }
+
+namespace {
+
+// A route mode other than plain Half height, with the offset its joints need.
+Items other_route(const std::string &generator, const std::string &mode, const std::string &setting,
+    const Items &more = {})
+{
+    Items items{route_off(generator, setting, {{"continuous_route", mode}, {"internal_seam_offset", "50%"}})};
+    items.insert(items.end(), more.begin(), more.end());
+    return items;
+}
+
+// The least and the most plastic per mm of each path of the walls of a layer: the joints and the flow in them are
+// those of the path without the setting.
+void check_same_flows(const Sliced &before, const Sliced &after)
+{
+    const Planned without{before.print}, with{after.print};
+    const auto flows = [](const Sliced &sliced, const Planner &planner, const std::size_t layer) {
+        std::vector<std::pair<double, double>> result;
+        std::set<const Route *> seen;
+        for (const LayerRegion *region : sliced.print.objects().front()->layers()[layer]->regions())
+            for (const ExtrusionEntity *entity : region->perimeters().entities)
+                if (const auto *island{dynamic_cast<const ExtrusionEntityCollection *>(entity)})
+                    for (const ExtrusionEntity *line : island->entities)
+                        if (const Route *route{planner.find(line)}; route != nullptr && seen.insert(route).second) {
+                            std::pair<double, double> of{std::numeric_limits<double>::infinity(), 0.};
+                            for (const GCode::SmoothPathElement &element : route->path) {
+                                of.first = std::min(of.first, double(element.path_attributes.mm3_per_mm));
+                                of.second = std::max(of.second, double(element.path_attributes.mm3_per_mm));
+                            }
+                            result.push_back(of);
+                        }
+        return result;
+    };
+    for (std::size_t layer = 1; layer < before.print.objects().front()->layers().size(); ++layer) {
+        CAPTURE(layer);
+        const auto was{flows(before, without.planner, layer)}, is{flows(after, with.planner, layer)};
+        REQUIRE(was.size() == is.size());
+        REQUIRE(!was.empty());
+        for (std::size_t i = 0; i < was.size(); ++i) {
+            CAPTURE(i, was[i].first, is[i].first, was[i].second, is[i].second);
+            CHECK(is[i].first == Approx(was[i].first).epsilon(0.02));
+            CHECK(is[i].second == Approx(was[i].second).epsilon(0.02));
+        }
+    }
+}
+
+// Whether the walls of a hole have a path at all.
+bool hole_routed(const Sliced &sliced, const std::size_t layer_index)
+{
+    const Planned planned{sliced.print};
+    for (const LayerRegion *region : sliced.print.objects().front()->layers()[layer_index]->regions())
+        for (const ExtrusionEntity *entity : region->perimeters().entities)
+            if (const auto *island{dynamic_cast<const ExtrusionEntityCollection *>(entity)})
+                for (const ExtrusionEntity *line : island->entities)
+                    if (const auto *loop{dynamic_cast<const ExtrusionLoop *>(line)};
+                        loop != nullptr && loop->is_clockwise() && planned.planner.find(line) != nullptr)
+                        return true;
+    return false;
+}
+
+} // namespace
+
+TEST_CASE("Hole walls: with Half loops and One crossing the path of a hole waits for the infill", "[HoleWalls]")
+{
+    // One crossing starts and ends a link apart: with links of 1.2 mm both travels are short.
+    const std::vector<std::pair<std::string, Items>> modes{
+        {"half_loops", {}}, {"one_crossing", {{"continuous_route_link_length", "1.2"}}}};
+    for (const std::string &generator : generators)
+        for (const auto &[mode, its] : modes)
+            for (const std::string protection : {"no_opening", "strict"}) {
+                CAPTURE(generator, mode, protection);
+                Items more{{"continuous_route_protection", protection}};
+                more.insert(more.end(), its.begin(), its.end());
+                const auto before{plain_slice(other_route(generator, mode, "before_infill", more), holed())};
+                const auto after{plain_slice(other_route(generator, mode, waiting, more), holed())};
+                REQUIRE(hole_routed(*before, 1));
+                const std::vector<GcodeLine> was{parse(before->gcode)}, is{parse(after->gcode)};
+                CAPTURE(hole_warnings(after->print));
+                CHECK(check_visits(is) == 9);
+                CHECK(visits_in(was).empty());
+                check_same_filament(after->gcode, before->gcode);
+                const Retracted old{retracted_in(was)}, now{retracted_in(is)};
+                CAPTURE(old.all, now.all);
+                CHECK(now.all + 9 <= old.all);
+                check_same_paths(*before, *after);
+                check_same_flows(*before, *after);
+            }
+}
+
+TEST_CASE("Hole walls: with One crossing and long links the hole is printed before the infill and told", "[HoleWalls]")
+{
+    for (const std::string &generator : generators) {
+        CAPTURE(generator);
+        const auto before{plain_slice(other_route(generator, "one_crossing", "before_infill"), holed())};
+        const auto after{plain_slice(other_route(generator, "one_crossing", waiting), holed())};
+        REQUIRE(hole_routed(*before, 1));
+        const std::vector<GcodeLine> was{parse(before->gcode)}, is{parse(after->gcode)};
+        CAPTURE(hole_warnings(after->print));
+        for (int layer = 1; layer < 10; ++layer) {
+            CAPTURE(layer);
+            CHECK(layer_text(is, layer) == layer_text(was, layer));
+        }
+        // Both travels are about half a link: the length told is that, not the length of a link.
+        CHECK(says(hole_warnings(after->print), "printed before the infill"));
+        CHECK(says(hole_warnings(after->print), "2.9 mm would be enough"));
+    }
+}
+
+TEST_CASE("Hole walls: with Half height + half loops the hole is printed before the infill and told", "[HoleWalls]")
+{
+    for (const std::string &generator : generators) {
+        CAPTURE(generator);
+        const auto before{plain_slice(other_route(generator, "half_height_half_loops", "before_infill"), holed())};
+        const auto after{plain_slice(other_route(generator, "half_height_half_loops", waiting), holed())};
+        REQUIRE(hole_routed(*before, 1));
+        const std::vector<GcodeLine> was{parse(before->gcode)}, is{parse(after->gcode)};
+        CAPTURE(hole_warnings(after->print));
+        // The first layer is not in halves: its walls wait as without a route.
+        for (int layer = 1; layer < 10; ++layer) {
+            CAPTURE(layer);
+            CHECK(layer_text(is, layer) == layer_text(was, layer));
+        }
+        CHECK(says(hole_warnings(after->print), "printed before the infill"));
+    }
+}
