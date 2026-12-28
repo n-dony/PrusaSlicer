@@ -267,6 +267,8 @@ struct LayerResult
     std::vector<HoleRecord> hole_records;
     std::map<const ExtrusionEntityCollection *, std::vector<std::vector<PrintedLine>>> taken;
     std::set<const ExtrusionEntityCollection *> shared;
+    // Outer lines which are printed on their own with a held seam, and where they start.
+    std::unordered_map<const ExtrusionEntity *, Point> held_starts;
     // Externals of sets whose path may not end at their stop, and why.
     std::unordered_map<const ExtrusionLoop *, HoleWalls::Outcome> visit_refused;
     // The sets which wait, with their stops, by the walls of their island.
@@ -438,7 +440,9 @@ SeamStart seam_start(
         seam_placer.blocked_places(&layer, external)};
 }
 
-// Where a line which is printed on its own begins, or where the nozzle is after it: a loop does both at its seam.
+// Where a line which is printed on its own begins, or where the nozzle is after it: a loop does both at its seam. A
+// line whose seam is held from the layer below starts elsewhere (Planner::held_start()); as this only weighs travels,
+// for both plans alike, the place of the seam setting is kept here.
 Vec2d tip_of_line(const ExtrusionEntity &line, const bool at_start, const Layer &layer, const PrintRegion &region,
     const Seams::Placer &seam_placer, const bool prefer_clockwise_movements)
 {
@@ -2677,6 +2681,10 @@ std::vector<std::optional<Vec2d>> seams_of(
                 seams[k] = nearest(*loop, *route->seam);
             continue;
         }
+        if (const auto held{result.held_starts.find(loop)}; held != result.held_starts.end()) {
+            seams[k] = unscaled(held->second);
+            continue;
+        }
         // A hole which waits for the infill starts where the infill line meets it.
         for (const auto &[island, visits] : result.visits)
             for (const HoleVisit &visit : visits)
@@ -2700,17 +2708,13 @@ std::vector<std::optional<Vec2d>> seams_of(
 }
 
 // The seams of a layer before it is finished, from those of its plan `plain` without joins: a held or joined seam is
-// at the first place at which it is tried, and the hole's line of a thin wall follows it. A held wall without a path
-// stays where the setting puts it.
+// at the first place at which it is tried, and the hole's line of a thin wall follows it.
 void estimate_seams(std::vector<std::optional<Vec2d>> &seams, const LayerOuter &outer, const LayerJoins &joins,
     const LayerResult &plain)
 {
     for (std::size_t k = 0; k < outer.lines.size(); ++k) {
         const ExtrusionLoop *loop{outer.lines[k].loop};
-        if (const auto held{joins.held.find(loop)}; held != joins.held.end() &&
-            std::any_of(plain.routes.begin(), plain.routes.end(), [loop](const Route &route) {
-                return std::find(route.members.begin(), route.members.end(), loop) != route.members.end();
-            }))
+        if (const auto held{joins.held.find(loop)}; held != joins.held.end())
             seams[k] = held->second.tries.front();
         for (const WallJoin &join : joins.walls)
             if (join.external == loop && !join.tries.empty())
@@ -2729,6 +2733,75 @@ void estimate_seams(std::vector<std::optional<Vec2d>> &seams, const LayerOuter &
         for (const ExtrusionLoop *line : route.members)
             if (const std::size_t k{at(line)}; line != route.members.back() && k < outer.lines.size())
                 seams[k] = nearest_on(loop_line(*line, line->is_clockwise()), *seams[contour]).first;
+    }
+}
+
+// The held lines of a layer which no path of `result` holds and which do not wait for the infill: they are printed
+// on their own, starting at their held places (Planner::held_start()). The inner lines of their walls, printed before
+// and after the outer one, move with it: each starts as far along from there as the seam settings put it from the
+// outer line's place, so staggered and offset inner seams stay so.
+void hold_lines_on_their_own(
+    const Layer &layer,
+    const LayerOuter &outer,
+    const LayerJoins &joins,
+    const Seams::Placer &seam_placer,
+    const bool prefer_clockwise_movements,
+    LayerResult &result
+)
+{
+    result.held_starts.clear();
+    // Whether a line is in a path or in a hole set which waits.
+    const auto taken = [&result](const ExtrusionLoop *loop) {
+        const auto contains = [loop](const auto &lines) {
+            return std::find(lines.begin(), lines.end(), loop) != lines.end();
+        };
+        return std::any_of(result.routes.begin(), result.routes.end(),
+                   [&](const Route &of) { return contains(of.members) || contains(of.joined); }) ||
+            std::any_of(result.visits.begin(), result.visits.end(), [loop](const auto &of) {
+                return std::any_of(of.second.begin(), of.second.end(), [loop](const HoleVisit &visit) {
+                    return std::any_of(visit.lines.begin(), visit.lines.end(),
+                        [loop](const PrintedLine &line) { return line.entity == loop; });
+                });
+            });
+    };
+    std::map<const ExtrusionEntityCollection *, WallSearch> searched; // the walls of the islands
+    for (std::size_t k = 0; k < outer.lines.size(); ++k) {
+        const ExtrusionLoop *loop{outer.lines[k].loop};
+        const auto held{joins.held.find(loop)};
+        if (held == joins.held.end() || taken(loop))
+            continue;
+        const Vec2d &at{held->second.tries.front()};
+        result.held_starts.emplace(loop, Point::new_scale(at.x(), at.y()));
+        const auto [search, made]{searched.try_emplace(outer.of[k].lines)};
+        if (made)
+            search->second = find_walls(*outer.of[k].lines, layer.height);
+        const PrintRegion &region{outer.of[k].holder->region()};
+        const SeamStart seam{seam_start(layer, region, *loop, seam_placer, prefer_clockwise_movements)};
+        const auto start_beside = [&](const std::vector<const ExtrusionLoop *> &wall) {
+            if (std::find(wall.begin(), wall.end(), loop) == wall.end())
+                return;
+            for (const ExtrusionLoop *line : wall)
+                if (!HoleWalls::is_outer_line(*line) && !taken(line)) {
+                    const SeamStart own{seam_start(layer, region, *line, seam_placer, prefer_clockwise_movements)};
+                    const LoopLine inner{loop_line(*line, own.clockwise)};
+                    const double moved{nearest_on(inner, at).second - nearest_on(inner, seam.point).second};
+                    double arc{std::fmod(nearest_on(inner, own.point).second + moved, inner.arc.back())};
+                    if (arc < 0.)
+                        arc += inner.arc.back();
+                    const Vec2d start{point_at_arc(inner, arc)};
+                    result.held_starts.emplace(line, Point::new_scale(start.x(), start.y()));
+                }
+        };
+        for (const Wall &wall : search->second.walls)
+            start_beside(wall.loops);
+        for (const std::vector<const ExtrusionLoop *> &chain : search->second.refused_chains)
+            start_beside(chain);
+        // It is told as a held path is.
+        const LoopLine line{loop_line(*loop, seam.clockwise)};
+        Findings &findings{result.findings[outer.of[k].choice.route]};
+        findings.held = std::max(findings.held.value_or(0.),
+            std::abs(std::remainder(
+                nearest_on(line, at).second - nearest_on(line, seam.point).second, line.arc.back())));
     }
 }
 
@@ -3874,6 +3947,7 @@ void plan_held_layers(
                     prefer_clockwise_movements, &checks, results[i], &joins[i], counted[i])})
                 results[i] = std::move(*visited);
         }
+        hold_lines_on_their_own(*layers[i], outer[i], joins[i], seam_placer, prefer_clockwise_movements, results[i]);
     };
     const auto finish_all = [&](const std::vector<std::size_t> &these) {
         each(0, these.size(), [&](const std::size_t k) { finish(these[k]); });
@@ -4068,6 +4142,7 @@ void Planner::init(
     m_orders.clear();
     m_halves.clear();
     m_unscarfed.clear();
+    m_held_starts.clear();
     m_infill_starts.clear();
     m_route_layers.clear();
     m_slowed.clear();
@@ -4157,6 +4232,7 @@ void Planner::init(
             }
             m_halves.insert(results[i].halved.begin(), results[i].halved.end());
             m_unscarfed.insert(results[i].unscarfed.begin(), results[i].unscarfed.end());
+            m_held_starts.insert(results[i].held_starts.begin(), results[i].held_starts.end());
             for (auto &[islands, order] : results[i].orders) {
                 const auto shared{std::make_shared<const std::vector<PrintedLine>>(std::move(order))};
                 for (const ExtrusionEntityCollection *island : islands)
@@ -4192,6 +4268,12 @@ const Route *Planner::find(const ExtrusionEntity *entity) const
 {
     const auto found{m_table.find(entity)};
     return found == m_table.end() ? nullptr : &m_routes[found->second];
+}
+
+const Point *Planner::held_start(const ExtrusionEntity *entity) const
+{
+    const auto found{m_held_starts.find(entity)};
+    return found == m_held_starts.end() ? nullptr : &found->second;
 }
 
 const std::vector<HoleVisit> *Planner::visits_of(const ExtrusionEntityCollection *island) const

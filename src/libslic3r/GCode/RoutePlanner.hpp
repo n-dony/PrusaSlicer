@@ -264,6 +264,10 @@ public:
     );
     const Route *find(const ExtrusionEntity *entity) const; // nullptr: not part of a route
     // The hole sets of this island which wait for its infill; nullptr: none. Its order holds the other lines.
+    // Where an outer line which is printed on its own starts, so that its seam is that of the layer below; nullptr:
+    // the seam setting places it.
+    const Point *held_start(const ExtrusionEntity *entity) const;
+
     const std::vector<HoleVisit> *visits_of(const ExtrusionEntityCollection *island) const;
     // 'Hole walls': the sets of the islands with a route which do not wait, and why.
     const HoleWalls::Report &hole_walls_report() const { return m_hole_walls; }
@@ -306,6 +310,8 @@ private:
     std::unordered_map<const ExtrusionEntityCollection *, std::shared_ptr<const std::vector<PrintedLine>>> m_orders;
     std::unordered_set<const ExtrusionEntity *> m_halves;
     std::unordered_set<const ExtrusionEntity *> m_unscarfed;
+    // Outer lines printed on their own, where they start.
+    std::unordered_map<const ExtrusionEntity *, Point> m_held_starts;
     std::unordered_map<const ExtrusionEntityCollection *, std::vector<HoleVisit>> m_visits;
     HoleWalls::Report m_hole_walls;
     // By the island of perimeters.

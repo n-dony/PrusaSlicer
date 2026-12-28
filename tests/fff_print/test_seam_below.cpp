@@ -10,6 +10,9 @@
 #include <limits>
 #include <memory>
 #include <optional>
+#include <boost/algorithm/string/predicate.hpp>
+#include <set>
+#include <stdexcept>
 #include <string>
 #include <utility>
 #include <vector>
@@ -1097,4 +1100,248 @@ TEST_CASE("Seam below: one thread and many give the same G-code", "[Routes][Seam
     const tbb::global_control one{tbb::global_control::max_allowed_parallelism, 1};
     const auto single{slice_mesh(config, mesh)};
     CHECK(body_of(single->gcode) == body_of(many->gcode));
+}
+
+// ---- Walls without a path ----
+
+namespace {
+
+// The one outer line of the only island of a layer.
+const ExtrusionLoop &outer_of(const Sliced &sliced, const std::size_t layer)
+{
+    for (const LayerRegion *region : sliced.print.objects().front()->layers()[layer]->regions())
+        for (const ExtrusionEntity *entity : region->perimeters().entities)
+            if (const auto *island{dynamic_cast<const ExtrusionEntityCollection *>(entity)})
+                for (const ExtrusionEntity *line : island->entities)
+                    if (const auto *loop{dynamic_cast<const ExtrusionLoop *>(line)};
+                        loop != nullptr && GCode::HoleWalls::is_outer_line(*loop))
+                        return *loop;
+    throw std::logic_error("no outer line");
+}
+
+// Where the outer perimeters of a layer start and end, local to the object.
+std::vector<Vec2d> printed_ends(const Sliced &sliced, const std::size_t layer)
+{
+    const Vec2d shift{unscaled(sliced.print.objects().front()->instances().front().shift)};
+    std::vector<Vec2d> result{external_joints(sliced.gcode).at(int(layer))};
+    for (Vec2d &point : result)
+        point -= shift;
+    return result;
+}
+
+double nearest_of(const std::vector<Vec2d> &points, const Vec2d &to)
+{
+    double result{1000.};
+    for (const Vec2d &point : points)
+        result = std::min(result, (point - to).norm());
+    return result;
+}
+
+// Where the nozzle is as each run of perimeter lines of a layer begins, overhang perimeters included.
+std::vector<Vec2d> perimeter_starts(const Sliced &sliced, const std::size_t layer, const bool inner = false)
+{
+    const Vec2d shift{unscaled(sliced.print.objects().front()->instances().front().shift)};
+    std::vector<Vec2d> result;
+    GcodeLine before;
+    bool inside{false};
+    for (const GcodeLine &line : parse(sliced.gcode)) {
+        const bool wanted{line.type == "External perimeter" || line.type == "Overhang perimeter" ||
+            (inner && boost::algorithm::ends_with(line.type, "nternal perimeter"))};
+        const bool perimeter{line.e > 0. && wanted &&
+            (line.x != before.x || line.y != before.y)};
+        if (perimeter && !inside && line.layer == int(layer))
+            result.push_back(Vec2d{before.x, before.y} - shift);
+        if (perimeter || line.x != before.x || line.y != before.y)
+            inside = perimeter;
+        before = line;
+    }
+    return result;
+}
+
+std::vector<Vec2d> perimeter_starts_of(const Sliced &sliced, const std::size_t layer)
+{
+    return perimeter_starts(sliced, layer, true);
+}
+
+// Sliced with links too long for any path between z 1 and 1.2.
+std::unique_ptr<Sliced> without_path_at_1mm(const Items &items, TriangleMesh mesh, const unsigned copies = 1)
+{
+    auto sliced{processed(items, std::move(mesh), [](ModelObject &object) {
+        ModelConfig &range{object.layer_config_ranges[{1.0, 1.2}]};
+        range.set_deserialize_strict("layer_height", "0.2");
+        range.set_deserialize_strict("continuous_route_link_length", "60");
+    }, copies)};
+    sliced->gcode = Test::gcode(sliced->print);
+    return sliced;
+}
+
+constexpr std::size_t Pathless{5}; // the layer at z 1 to 1.2
+
+} // namespace
+
+TEST_CASE("Seam below: a wall without a path holds, and the layer above holds it", "[Routes][SeamBelow][NoPath]")
+{
+    for (const std::string &generator : generators) {
+        INFO(generator);
+        const auto sliced{without_path_at_1mm(layered(generator, no_infill), make_cube(12., 12., 2.))};
+        const Planned planned{sliced->print};
+        REQUIRE(seams_on(*sliced, planned.planner, Pathless).empty());
+        const std::vector<SeamAt> below{seams_on(*sliced, planned.planner, Pathless - 1)},
+            above{seams_on(*sliced, planned.planner, Pathless + 1)};
+        REQUIRE(below.size() == 1);
+        REQUIRE(above.size() == 1);
+        const Point *start{planned.planner.held_start(&outer_of(*sliced, Pathless))};
+        REQUIRE(start != nullptr);
+        CHECK((unscaled(*start) - below.front().at).norm() < 0.5);
+        CHECK(nearest_of(printed_ends(*sliced, Pathless), unscaled(*start)) < 0.1);
+        CHECK((above.front().at - unscaled(*start)).norm() < 0.5);
+        // The held line counts.
+        CHECK(only_report(planned.planner, sliced->print.objects().front()).held.layers ==
+            layers_of(*sliced) - 1);
+    }
+}
+
+TEST_CASE("Seam below: a wall refused for its overhang and one which gave up its path hold",
+    "[Routes][SeamBelow][NoPath]")
+{
+    {
+        INFO("overhang");
+        const TriangleMesh mesh{slabs({{{0., 0., 0.}, {12., 12., 1.}}, {{0., 0., 1.}, {14.5, 12., 2.}}})};
+        const auto sliced{slice_mesh(config_with(layered("arachne", no_infill)), mesh)};
+        const Planned planned{sliced->print};
+        REQUIRE(seams_on(*sliced, planned.planner, Pathless).empty());
+        const std::vector<SeamAt> below{seams_on(*sliced, planned.planner, Pathless - 1)};
+        REQUIRE(below.size() == 1);
+        const Point *start{planned.planner.held_start(&outer_of(*sliced, Pathless))};
+        REQUIRE(start != nullptr);
+        // As near as the wider outline lets it.
+        CHECK((unscaled(*start) - below.front().at).norm() < 2.6);
+        CHECK(nearest_of(perimeter_starts(*sliced, Pathless), unscaled(*start)) < 0.1);
+    }
+    {
+        INFO("gave up its path");
+        // Two rings 0.15 mm apart: only one of them can have a path.
+        TriangleMesh rings{tube(11.7, 10., 2.)};
+        rings.merge(tube(9.85, 8.15, 2.));
+        const auto sliced{slice_mesh(config_with(layered("arachne", no_infill)), rings)};
+        const Planned planned{sliced->print};
+        for (std::size_t layer = 2; layer < layers_of(*sliced); ++layer) {
+            INFO("layer " << layer);
+            REQUIRE(seams_on(*sliced, planned.planner, layer).size() == 1);
+            std::size_t held{0};
+            for (const LayerRegion *region : sliced->print.objects().front()->layers()[layer]->regions())
+                for (const ExtrusionEntity *entity : region->perimeters().entities)
+                    if (const auto *island{dynamic_cast<const ExtrusionEntityCollection *>(entity)})
+                        for (const ExtrusionEntity *line : island->entities)
+                            if (const Point *start{planned.planner.held_start(line)};
+                                start != nullptr && GCode::HoleWalls::is_outer_line(*line)) {
+                                ++held;
+                                CHECK(nearest_of(printed_ends(*sliced, layer), unscaled(*start)) < 0.1);
+                            }
+            CHECK(held >= 1);
+        }
+    }
+}
+
+TEST_CASE("Seam below: with the nearest seam and scarf seams a wall without a path holds without a scarf",
+    "[Routes][SeamBelow][NoPath]")
+{
+    const Items items{plus(layered("arachne", no_infill),
+        {{"seam_position", "nearest"}, {"scarf_seam_placement", "contours"}, {"scarf_seam_start_height", "0"},
+            {"scarf_seam_only_on_smooth", "0"}})};
+    const auto sliced{without_path_at_1mm(items, make_cube(12., 12., 2.))};
+    const Planned planned{sliced->print};
+    REQUIRE(seams_on(*sliced, planned.planner, Pathless).empty());
+    const Point *start{planned.planner.held_start(&outer_of(*sliced, Pathless))};
+    REQUIRE(start != nullptr);
+    CHECK(nearest_of(printed_ends(*sliced, Pathless), unscaled(*start)) < 0.1);
+    // No scarf: the outer perimeter of that layer stays at one height.
+    std::set<double> heights;
+    for (const GcodeLine &line : parse(sliced->gcode))
+        if (line.layer == int(Pathless) && line.type == "External perimeter" && line.e > 0.)
+            heights.insert(line.z);
+    CHECK(heights.size() == 1);
+}
+
+TEST_CASE("Seam below: a held wall without a path keeps its seam gap, on every copy", "[Routes][SeamBelow][NoPath]")
+{
+    const auto sliced{
+        without_path_at_1mm(plus(layered("arachne", no_infill), {{"filament_seam_gap_distance", "1"}}),
+            make_cube(12., 12., 2.), 2)};
+    const Planned planned{sliced->print};
+    const Point *start{planned.planner.held_start(&outer_of(*sliced, Pathless))};
+    REQUIRE(start != nullptr);
+    std::vector<Vec2d> ends{external_joints(sliced->gcode).at(int(Pathless))};
+    REQUIRE(ends.size() == 4);
+    for (const PrintInstance &instance : sliced->print.objects().front()->instances()) {
+        const Vec2d place{unscaled(Point{*start + instance.shift})};
+        CHECK(nearest_of(ends, place) < 0.1);
+    }
+    // Start and end a seam gap apart.
+    CHECK((ends[1] - ends[0]).norm() == Approx(1.).margin(0.2));
+}
+
+namespace {
+
+// The inner lines of a layer which are loops.
+std::vector<const ExtrusionLoop *> inner_of(const Sliced &sliced, const std::size_t layer)
+{
+    std::vector<const ExtrusionLoop *> result;
+    for (const LayerRegion *region : sliced.print.objects().front()->layers()[layer]->regions())
+        for (const ExtrusionEntity *entity : region->perimeters().entities)
+            if (const auto *island{dynamic_cast<const ExtrusionEntityCollection *>(entity)})
+                for (const ExtrusionEntity *line : island->entities)
+                    if (const auto *loop{dynamic_cast<const ExtrusionLoop *>(line)};
+                        loop != nullptr && !GCode::HoleWalls::is_outer_line(*loop))
+                        result.push_back(loop);
+    return result;
+}
+
+double distance_beside(const ExtrusionLoop &loop, const Point &from, const Point &to)
+{
+    const Polygon polygon{loop.polygon()};
+    Point nearest{polygon.points.front()};
+    for (std::size_t i = 0; i < polygon.points.size(); ++i) {
+        Point on;
+        Line{polygon.points[i], polygon.points[(i + 1) % polygon.points.size()]}.distance_to_squared(from, &on);
+        if ((on - from).cast<double>().norm() < (nearest - from).cast<double>().norm())
+            nearest = on;
+    }
+    return unscaled((to - nearest).cast<double>().norm());
+}
+
+} // namespace
+
+TEST_CASE("Seam below: the inner lines of a held wall without a path start beside it, offset as set",
+    "[Routes][SeamBelow][NoPath]")
+{
+    const std::vector<std::pair<std::string, Items>> cases{
+        {"no offset", {{"internal_seam_offset", "0"}}},
+        {"staggered", {{"internal_seam_offset", "0"}, {"staggered_inner_seams", "1"}}},
+        {"internal seam offset", {{"internal_seam_offset", "2"}}}};
+    for (const auto &[name, items] : cases) {
+        INFO(name);
+        const auto sliced{without_path_at_1mm(plus(layered("arachne", no_infill), items), make_cube(12., 12., 2.))};
+        const Planned planned{sliced->print};
+        const Point *outer{planned.planner.held_start(&outer_of(*sliced, Pathless))};
+        REQUIRE(outer != nullptr);
+        const std::vector<const ExtrusionLoop *> inner{inner_of(*sliced, Pathless)};
+        REQUIRE(inner.size() == 2);
+        for (const ExtrusionLoop *line : inner) {
+            const unsigned depth{line->paths.front().attributes().perimeter_index.value_or(0)};
+            INFO("depth " << depth);
+            const Point *start{planned.planner.held_start(line)};
+            REQUIRE(start != nullptr);
+            CHECK(nearest_of(perimeter_starts_of(*sliced, Pathless), unscaled(*start)) < 0.1);
+            const double off{distance_beside(*line, *outer, *start)};
+            if (name == "no offset")
+                CHECK(off < 0.05);
+            else if (name == "staggered")
+                CHECK((off > 0.2 && off < 1.5));
+            else if (depth == 1)
+                CHECK(off == Approx(2.).margin(0.6));
+            else
+                CHECK(off < 0.3);
+        }
+    }
 }

@@ -2714,10 +2714,12 @@ struct SmoothPathGenerator
             const Point previous_point{
                 previous_position ? previous_position->local_point : Point::Zero()};
 
-            if (start_at != nullptr) {
-                // Walls of a hole which wait for the infill start where told: no seam rule and no scarf.
+            // Walls of a hole which wait for the infill start where told, as does a line whose seam is held from the
+            // layer below: no seam rule and no scarf.
+            const Point *told{start_at != nullptr ? start_at : routes.held_start(loop)};
+            if (told != nullptr) {
                 result = smooth_path_cache.resolve_or_fit_split_with_seam(
-                    *loop, extrusion_reference.flipped(), scaled_resolution, *start_at,
+                    *loop, extrusion_reference.flipped(), scaled_resolution, *told,
                     seam_point_merge_distance_threshold
                 );
             } else if (!config.spiral_vase && loop->role().is_perimeter() && layer != nullptr && region != nullptr) {
