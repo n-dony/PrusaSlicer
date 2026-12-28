@@ -274,7 +274,7 @@ void finish(Route &route, const Draft &draft, const double layer_height)
 Shape shape_of(const WallChoice &choice)
 {
     return {choice.link, choice.link * choice.overlap_percent / 100., choice.ramp, choice.taper_percent / 100.,
-        choice.steepness};
+        choice.steepness, true, choice.tuning};
 }
 
 // The loop as one closed line in mm, going round clockwise or not as asked.

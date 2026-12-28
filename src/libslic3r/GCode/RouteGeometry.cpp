@@ -324,15 +324,16 @@ JointRule joint_rule(const Shape &shape, const bool last_step, const std::size_t
     // Short or steep: the lines are changed over on little path.
     const bool short_transition{
         shape.link * DefaultSigmoidSteepness / shape.steepness < JointShortTransition};
-    JointRule rule{JointPlaceLag, last_step ? JointLastStepLag : JointPlaceLag,
-        last_step ? JointLastStepBeadLag : JointPlaceLag, JointParallelLag, JointHoleLag, JointFadeLag, JointReserve,
-        last_step && lines == 2 ? JointLastStepReserve : JointReserve,
-        short_transition ? JointOverStartReserve : 0.};
+    const Tuning &values{shape.tuning};
+    JointRule rule{values.joint_lag, last_step ? values.last_step_lag : values.joint_lag,
+        last_step ? values.last_step_bead_lag : values.joint_lag, values.joint_lag_inner, values.joint_lag_hole,
+        values.fade_lag, values.joint_extra, last_step && lines == 2 ? values.last_step_extra : values.joint_extra,
+        short_transition ? values.joint_extra : 0.};
     if (last_step && short_transition) {
-        rule.behind = JointLastStepBehindReserve;
+        rule.behind = values.last_step_behind_extra;
         rule.behind_length = shape.link;
     } else if (shape.ramp < JointShortRamp) {
-        rule.behind = JointBehindRampReserve;
+        rule.behind = values.joint_extra;
         rule.behind_length = MinRampBlock;
     }
     return rule;

@@ -245,6 +245,45 @@ constexpr double RegionLengthTie = 0.1;
 enum class UnjoinedLines { IfNeeded, AllInHalves, AllOnce };
 constexpr UnjoinedLines UnjoinedLinesPrinted{UnjoinedLines::IfNeeded};
 
+// The fine tuning settings are percent where the numbers above are shares: a share is its percent / 100.
+constexpr double DefaultJointExtraFlowPercent = 2.;           // JointReserve, JointBehindRampReserve, JointOverStartReserve
+constexpr double DefaultLastStepExtraFlowPercent = 5.;        // JointLastStepReserve
+constexpr double DefaultLastStepBehindExtraFlowPercent = 3.;  // JointLastStepBehindReserve
+constexpr double DefaultFaceEndFlowPercent = 5.;              // FaceEndFlow
+constexpr double DefaultThreadFlowPercent = 1.;               // MinFlowFraction, FaceEndStop
+constexpr double DefaultCrossingExtraFlowPercent = 3.5;       // CrossingReserve
+
+// The values of 'Continuous route: fine tuning', as the geometry takes them; percentages as shares.
+struct Tuning
+{
+    double joint_lag{JointPlaceLag}, joint_lag_inner{JointParallelLag}, joint_lag_hole{JointHoleLag},
+        fade_lag{JointFadeLag}, joint_extra{JointReserve}, last_step_lag{JointLastStepLag},
+        last_step_bead_lag{JointLastStepBeadLag}, last_step_extra{JointLastStepReserve},
+        last_step_behind_extra{JointLastStepBehindReserve};
+    double face_end_flow{FaceEndFlow}, face_end_outside{FaceEndOutside}, face_end_retreat{FaceEndRetreat},
+        thread_flow{MinFlowFraction}, ramp_step{RampStep}, link_step{LinkStep}, flat_after_ramp{MinRampBlock};
+    double late_step{LateStepLinks}, max_overhang_length{MaxOverhangLength}, join_reach{JoinReach},
+        join_min_gain{JoinGain};
+    double crossing_extra{CrossingReserve}, crossing_fade_lag{CrossingFadeLag}, crossing_back_lag{CrossingBackLag},
+        crossing_descent{CrossingDescent};
+
+    bool operator==(const Tuning &o) const
+    {
+        return joint_lag == o.joint_lag && joint_lag_inner == o.joint_lag_inner &&
+            joint_lag_hole == o.joint_lag_hole && fade_lag == o.fade_lag && joint_extra == o.joint_extra &&
+            last_step_lag == o.last_step_lag && last_step_bead_lag == o.last_step_bead_lag &&
+            last_step_extra == o.last_step_extra && last_step_behind_extra == o.last_step_behind_extra &&
+            face_end_flow == o.face_end_flow && face_end_outside == o.face_end_outside &&
+            face_end_retreat == o.face_end_retreat && thread_flow == o.thread_flow && ramp_step == o.ramp_step &&
+            link_step == o.link_step && flat_after_ramp == o.flat_after_ramp && late_step == o.late_step &&
+            max_overhang_length == o.max_overhang_length && join_reach == o.join_reach &&
+            join_min_gain == o.join_min_gain && crossing_extra == o.crossing_extra &&
+            crossing_fade_lag == o.crossing_fade_lag && crossing_back_lag == o.crossing_back_lag &&
+            crossing_descent == o.crossing_descent;
+    }
+    bool operator!=(const Tuning &o) const { return !(*this == o); }
+};
+
 } // namespace Slic3r::GCode::Routes
 
 #endif // libslic3r_RouteDefaults_hpp_
