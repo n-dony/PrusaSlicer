@@ -101,3 +101,21 @@ TEST_CASE("Settings panel: the thin wall order and the least joint flow are grey
                 }
             }
 }
+
+// Where the seam goes on a layer without infill is a matter of the join at the infill start.
+TEST_CASE("Settings panel: the seam on layers without infill is greyed without the join", "[ConfigManipulation]")
+{
+    for (const bool join : {false, true})
+        for (const bool spiral_vase : {false, true}) {
+            CAPTURE(join, spiral_vase);
+            DynamicPrintConfig config{DynamicPrintConfig::full_print_config()};
+            config.set_deserialize_strict({{"continuous_route", "half_height"},
+                {"continuous_route_join_at_infill", join ? "1" : "0"}, {"spiral_vase", spiral_vase ? "1" : "0"}});
+            std::map<std::string, bool> enabled;
+            ConfigManipulation manipulation{nullptr,
+                [&enabled](const std::string &key, const bool toggle, int) { enabled[key] = toggle; }, nullptr};
+            manipulation.toggle_print_fff_options(&config);
+            REQUIRE(enabled.count("continuous_route_seam_without_infill") == 1);
+            CHECK(enabled.at("continuous_route_seam_without_infill") == (join && !spiral_vase));
+        }
+}
