@@ -1555,6 +1555,7 @@ void TabPrint::build()
         optgroup->append_single_option_line("reverse_internal_perimeters_at", category_path + "reverse-internal-perimeters-at");
 
         optgroup->append_single_option_line("external_perimeters_first", category_path + "external-perimeters-first");
+        optgroup->append_single_option_line("hole_walls_order");
         optgroup->append_single_option_line("gap_fill_enabled", category_path + "fill-gaps");
         optgroup->append_single_option_line("perimeter_generator");
 

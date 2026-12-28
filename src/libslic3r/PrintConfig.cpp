@@ -241,6 +241,12 @@ static const t_config_enum_values s_keys_map_InternalSeamOffsetHoles {
 };
 CONFIG_OPTION_ENUM_DEFINE_STATIC_MAPS(InternalSeamOffsetHoles)
 
+static const t_config_enum_values s_keys_map_HoleWallsOrder {
+    { "before_infill",    int(HoleWallsOrder::BeforeInfill)   },
+    { "at_sparse_infill", int(HoleWallsOrder::AtSparseInfill) }
+};
+CONFIG_OPTION_ENUM_DEFINE_STATIC_MAPS(HoleWallsOrder)
+
 static const t_config_enum_values s_keys_map_ContinuousRoute {
     { "off",            int(ContinuousRoute::Off)         },
     { "half_loops",     int(ContinuousRoute::HalfLoops)   },
@@ -3533,6 +3539,20 @@ void PrintConfigDef::init_fff_params()
     });
     def->mode = comAdvanced;
     def->set_default_value(new ConfigOptionEnum<InternalSeamOffsetHoles>(isohAlternate));
+
+    def = this->add("hole_walls_order", coEnum);
+    def->label = L("Hole walls");
+    def->category = L("Layers and Perimeters");
+    def->tooltip = L("When the walls of a hole are printed.\n"
+                     "Before the infill: with all other walls.\n"
+                     "When sparse infill arrives: the infill pauses beside the hole, all walls of the hole are printed "
+                     "from there, and the infill goes on from the same spot.");
+    def->set_enum<HoleWallsOrder>({
+        { "before_infill",    L("Before the infill") },
+        { "at_sparse_infill", L("When sparse infill arrives") }
+    });
+    def->mode = comAdvanced;
+    def->set_default_value(new ConfigOptionEnum<HoleWallsOrder>(HoleWallsOrder::BeforeInfill));
 
     def = this->add("continuous_route", coEnum);
     def->label = L("Continuous route");

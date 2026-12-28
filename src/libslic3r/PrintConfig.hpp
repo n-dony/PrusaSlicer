@@ -145,6 +145,8 @@ enum SeamRotationHoleOffset { srhoOpposite, srhoSame };
 enum SeamRotationSublayers { srsGroup, srsLoop };
 enum StaggeredInnerSeamsMode { sismDepth, sismHalfLoop };
 enum InternalSeamOffsetHoles { isohAlternate, isohSame, isohOpposite };
+// When the walls of a hole are printed: with all other walls, or when the infill first arrives there.
+enum class HoleWallsOrder { BeforeInfill, AtSparseInfill };
 enum class ContinuousRoute { Off, HalfLoops, OneCrossing, HalfHeight, HalfHeightHalfLoops };
 // Whether the route lays its internal perimeters in two halves of the layer height.
 inline bool prints_half_heights(const ContinuousRoute route)
@@ -380,6 +382,7 @@ CONFIG_OPTION_ENUM_DECLARE_STATIC_MAPS(SeamRotationHoleOffset)
 CONFIG_OPTION_ENUM_DECLARE_STATIC_MAPS(SeamRotationSublayers)
 CONFIG_OPTION_ENUM_DECLARE_STATIC_MAPS(StaggeredInnerSeamsMode)
 CONFIG_OPTION_ENUM_DECLARE_STATIC_MAPS(InternalSeamOffsetHoles)
+CONFIG_OPTION_ENUM_DECLARE_STATIC_MAPS(HoleWallsOrder)
 CONFIG_OPTION_ENUM_DECLARE_STATIC_MAPS(ContinuousRoute)
 CONFIG_OPTION_ENUM_DECLARE_STATIC_MAPS(RouteProtection)
 CONFIG_OPTION_ENUM_DECLARE_STATIC_MAPS(RouteSmallLoops)
@@ -909,6 +912,7 @@ PRINT_CONFIG_CLASS_DEFINE(
     ((ConfigOptionFloatOrPercent,       overhang_speed_2))
     ((ConfigOptionFloatOrPercent,       overhang_speed_3))
     ((ConfigOptionBool,                 external_perimeters_first))
+    ((ConfigOptionEnum<HoleWallsOrder>, hole_walls_order))
     ((ConfigOptionBool,                 first_internal_perimeter_last))
     ((ConfigOptionBool,                 reverse_internal_perimeters))
     ((ConfigOptionInt,                  reverse_internal_perimeters_at))

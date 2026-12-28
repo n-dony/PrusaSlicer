@@ -120,3 +120,21 @@ TEST_CASE("Settings panel: the seam on layers without infill is greyed in spiral
             CHECK(enabled.at("continuous_route_seam_without_infill") == !spiral_vase);
         }
 }
+
+// The hole walls are no matter of the continuous route and have their effect without one. Spiral vase has no infill.
+TEST_CASE("Settings panel: the hole walls are shown, and greyed in spiral vase only", "[ConfigManipulation]")
+{
+    for (const char *route : {"off", "half_height"})
+        for (const bool spiral_vase : {false, true}) {
+            CAPTURE(route, spiral_vase);
+            DynamicPrintConfig config{DynamicPrintConfig::full_print_config()};
+            config.set_deserialize_strict(
+                {{"continuous_route", route}, {"spiral_vase", spiral_vase ? "1" : "0"}});
+            std::map<std::string, bool> enabled;
+            ConfigManipulation manipulation{nullptr,
+                [&enabled](const std::string &key, const bool toggle, int) { enabled[key] = toggle; }, nullptr};
+            manipulation.toggle_print_fff_options(&config);
+            REQUIRE(enabled.count("hole_walls_order") == 1);
+            CHECK(enabled.at("hole_walls_order") == !spiral_vase);
+        }
+}

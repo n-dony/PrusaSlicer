@@ -255,8 +255,10 @@ TEST_CASE("Routes choice: choice_from() reads each value", "[Routes][Choice]")
         {"continuous_route_steepness", "8"}, {"continuous_route_max_seam_move", "12.5"},
         {"continuous_route_max_step_move", "30"}, {"continuous_route_max_overhang", "90%"},
         {"continuous_route_join_at_infill", "1"}, {"continuous_route_thin_wall_order", "crossing"},
-        {"continuous_route_min_joint_flow", "20%"}})};
+        {"continuous_route_min_joint_flow", "20%"}, {"hole_walls_order", "at_sparse_infill"}})};
     CHECK(all.route == ContinuousRoute::OneCrossing);
+    CHECK(all.hole_walls == HoleWallsOrder::AtSparseInfill);
+    CHECK(defaults.hole_walls == HoleWallsOrder::BeforeInfill);
     CHECK(all.join_at_infill);
     CHECK_FALSE(defaults.join_at_infill);
     CHECK(all.protection == RouteProtection::Strict);
@@ -284,7 +286,7 @@ TEST_CASE("Routes choice: choice_from() reads each value", "[Routes][Choice]")
              {"continuous_route_steepness", "8"}, {"continuous_route_max_seam_move", "12.5"},
              {"continuous_route_max_step_move", "30"}, {"continuous_route_max_overhang", "90%"},
              {"continuous_route_join_at_infill", "1"}, {"continuous_route_thin_wall_order", "crossing"},
-             {"continuous_route_min_joint_flow", "20%"}}) {
+             {"continuous_route_min_joint_flow", "20%"}, {"hole_walls_order", "at_sparse_infill"}}) {
         INFO(key);
         CHECK_FALSE(choice_with({{key, value}}) == defaults);
     }
@@ -481,6 +483,57 @@ TEST_CASE("Routes choice: a height range and a modifier choose the thin wall ord
     }
 }
 
+TEST_CASE("Routes choice: a height range and a modifier choose the hole walls", "[Routes][Choice][HoleWalls]")
+{
+    const Items waiting{{"hole_walls_order", "at_sparse_infill"}};
+    const auto orders_on = [](const PrintObject &object, const std::size_t layer_index) {
+        std::vector<HoleWallsOrder> result;
+        const Layer &layer{*object.layers()[layer_index]};
+        for (const LayerRegion *region : layer.regions())
+            for (const ExtrusionEntity *entity : region->perimeters().entities)
+                if (const auto *island{dynamic_cast<const ExtrusionEntityCollection *>(entity)})
+                    result.push_back(choice_of(layer, *region, *island).hole_walls);
+        return result;
+    };
+    for (const std::string &generator : generators) {
+        INFO(generator);
+        const auto ranged{sliced_with(base(generator, "off"), cylinder(), [&](ModelObject &object) {
+            add_range(object, 1., 3., waiting);
+        })};
+        const PrintObject &object{object_of(*ranged)};
+        std::size_t inside{0}, outside{0};
+        for (std::size_t i = 0; i < object.layers().size(); ++i) {
+            INFO("layer " << i);
+            const std::vector<HoleWallsOrder> orders{orders_on(object, i)};
+            REQUIRE(orders.size() == 1);
+            const bool in{is_in(*object.layers()[i], 1., 3.)};
+            (in ? inside : outside) += 1;
+            CHECK(orders.front() == (in ? HoleWallsOrder::AtSparseInfill : HoleWallsOrder::BeforeInfill));
+        }
+        CHECK(inside > 0);
+        CHECK(outside > 0);
+
+        // A modifier over the larger part of the wall decides for it.
+        for (const auto &[from, wins] : {std::pair{-11., true}, std::pair{10. * std::cos(0.3 * PI), false}}) {
+            INFO("modifier from x = " << from);
+            const auto modified{sliced_with(base(generator, "half_height"), cylinder(2.), [&, from = from](ModelObject &of) {
+                add_modifier(of, from, waiting);
+            })};
+            for (std::size_t i = 1; i < object_of(*modified).layers().size(); ++i) {
+                INFO("layer " << i);
+                const std::vector<HoleWallsOrder> orders{orders_on(object_of(*modified), i)};
+                REQUIRE(orders.size() == 1);
+                CHECK(orders.front() == (wins ? HoleWallsOrder::AtSparseInfill : HoleWallsOrder::BeforeInfill));
+            }
+            // Its smaller part is not another continuous route: nothing is said of one.
+            const Planned planned{modified->print};
+            for (const auto &[object_key, reports] : planned.planner.reports())
+                for (const auto &[route, report] : reports)
+                    CHECK(report.covered_layers == 0);
+        }
+    }
+}
+
 // ---- STEP-49: every line is printed once ----
 
 TEST_CASE("Routes choice: a thin wall in a range with a route is printed once", "[Routes][Choice]")
@@ -649,8 +702,8 @@ TEST_CASE("Routes choice: range, object, part and modifier values are kept in a 
     set_all(object.config, {{"continuous_route", "half_height"}, {"continuous_route_link_length", "7"},
         {"continuous_route_small_loops", "u_turn"}, {"continuous_route_max_seam_move", "11"},
         {"continuous_route_max_step_move", "21"}, {"continuous_route_max_overhang", "61%"},
-        {"continuous_route_join_at_infill", "1"}});
-    add_range(object, 1., 2., {{"continuous_route", "half_loops"}, {"continuous_route_steepness", "8"},
+        {"continuous_route_join_at_infill", "1"}, {"hole_walls_order", "at_sparse_infill"}});
+    add_range(object, 1., 2., {{"hole_walls_order", "before_infill"}, {"continuous_route", "half_loops"}, {"continuous_route_steepness", "8"},
         {"continuous_route_small_loops", "halves"}, {"continuous_route_max_seam_move", "12"},
             {"continuous_route_max_step_move", "22"}, {"continuous_route_max_overhang", "62%"},
             {"continuous_route_join_at_infill", "0"}});
@@ -660,12 +713,12 @@ TEST_CASE("Routes choice: range, object, part and modifier values are kept in a 
         {{"continuous_route", "one_crossing"}, {"continuous_route_overlap", "60%"},
             {"continuous_route_small_loops", "crossing"}, {"continuous_route_max_seam_move", "13"},
             {"continuous_route_max_step_move", "23"}, {"continuous_route_max_overhang", "63%"},
-            {"continuous_route_join_at_infill", "1"}});
+            {"continuous_route_join_at_infill", "1"}, {"hole_walls_order", "at_sparse_infill"}});
     add_modifier(object, 0., {{"continuous_route", "off"}, {"continuous_route_protection", "strict"},
         {"continuous_route_ramp_length", "4"}, {"continuous_route_crossing_taper", "40%"},
         {"continuous_route_small_loops", "crossing_half"}, {"continuous_route_max_seam_move", "14"},
         {"continuous_route_max_step_move", "24"}, {"continuous_route_max_overhang", "64%"},
-        {"continuous_route_join_at_infill", "0"}});
+        {"continuous_route_join_at_infill", "0"}, {"hole_walls_order", "before_infill"}});
 
     const boost::filesystem::path file{
         boost::filesystem::temp_directory_path() / boost::filesystem::unique_path("routes-%%%%-%%%%.3mf")};
@@ -690,10 +743,10 @@ TEST_CASE("Routes choice: range, object, part and modifier values are kept in a 
     check(back.config, {{"continuous_route", "half_height"}, {"continuous_route_link_length", "7"},
         {"continuous_route_small_loops", "u_turn"}, {"continuous_route_max_seam_move", "11"},
         {"continuous_route_max_step_move", "21"}, {"continuous_route_max_overhang", "61%"},
-        {"continuous_route_join_at_infill", "1"}});
+        {"continuous_route_join_at_infill", "1"}, {"hole_walls_order", "at_sparse_infill"}});
     REQUIRE(back.layer_config_ranges.size() == 1);
     check(back.layer_config_ranges.begin()->second,
-        {{"continuous_route", "half_loops"}, {"continuous_route_steepness", "8"},
+        {{"hole_walls_order", "before_infill"}, {"continuous_route", "half_loops"}, {"continuous_route_steepness", "8"},
             {"continuous_route_small_loops", "halves"}, {"continuous_route_max_seam_move", "12"},
             {"continuous_route_max_step_move", "22"}, {"continuous_route_max_overhang", "62%"},
             {"continuous_route_join_at_infill", "0"}});
@@ -701,12 +754,12 @@ TEST_CASE("Routes choice: range, object, part and modifier values are kept in a 
     check(back.volumes[1]->config, {{"continuous_route", "one_crossing"}, {"continuous_route_overlap", "60%"},
         {"continuous_route_small_loops", "crossing"}, {"continuous_route_max_seam_move", "13"},
             {"continuous_route_max_step_move", "23"}, {"continuous_route_max_overhang", "63%"},
-            {"continuous_route_join_at_infill", "1"}});
+            {"continuous_route_join_at_infill", "1"}, {"hole_walls_order", "at_sparse_infill"}});
     check(back.volumes[2]->config, {{"continuous_route", "off"}, {"continuous_route_protection", "strict"},
         {"continuous_route_ramp_length", "4"}, {"continuous_route_crossing_taper", "40%"},
         {"continuous_route_small_loops", "crossing_half"}, {"continuous_route_max_seam_move", "14"},
         {"continuous_route_max_step_move", "24"}, {"continuous_route_max_overhang", "64%"},
-        {"continuous_route_join_at_infill", "0"}});
+        {"continuous_route_join_at_infill", "0"}, {"hole_walls_order", "before_infill"}});
 }
 
 // ---- STEP-50: a warning for each route ----

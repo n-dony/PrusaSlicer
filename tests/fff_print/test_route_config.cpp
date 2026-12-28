@@ -40,6 +40,8 @@ const std::vector<std::pair<std::string, std::string>> route_defaults = {
     {"continuous_route_seam_without_infill", "seam_settings"},
     {"continuous_route_thin_wall_order", "hole_last"},
     {"continuous_route_min_joint_flow", "15%"},
+    // No route setting, but read where the route settings are (WallChoice).
+    {"hole_walls_order", "before_infill"},
 };
 
 // Key and a value that is not the default.
@@ -59,6 +61,7 @@ const std::vector<std::pair<std::string, std::string>> route_changes = {
     {"continuous_route_seam_without_infill", "nozzle_arrival"},
     {"continuous_route_thin_wall_order", "crossing"},
     {"continuous_route_min_joint_flow", "20%"},
+    {"hole_walls_order", "at_sparse_infill"},
 };
 
 std::vector<std::string> route_keys()
@@ -357,6 +360,21 @@ TEST_CASE("Route per-object override", "[Routes][Config]")
         }
     }
     CHECK(overridden_count == 1);
+}
+
+TEST_CASE("Hole walls: the setting has two values, in the order of the menu", "[HoleWalls][Config]")
+{
+    const ConfigOptionDef *def{print_config_def.get("hole_walls_order")};
+    REQUIRE(def != nullptr);
+    CHECK(def->type == coEnum);
+    CHECK(def->mode == comAdvanced);
+    DynamicPrintConfig config = DynamicPrintConfig::full_print_config();
+    int value{0};
+    for (const std::string name : {"before_infill", "at_sparse_infill"}) {
+        INFO(name);
+        config.set_deserialize_strict("hole_walls_order", name);
+        CHECK(config.option("hole_walls_order")->getInt() == value++);
+    }
 }
 
 TEST_CASE("Route keys are not substituted into old projects", "[Routes][Config]")

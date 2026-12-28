@@ -71,6 +71,7 @@ WallChoice choice_from(const PrintRegionConfig &config)
         config.continuous_route_seam_without_infill.value,
         config.continuous_route_thin_wall_order.value,
         config.continuous_route_min_joint_flow.value,
+        config.hole_walls_order.value,
     };
 }
 
@@ -133,7 +134,9 @@ std::optional<WallChoice> smaller_part_choice(
 )
 {
     const std::vector<const LayerRegion *> regions{regions_with_slices(layer)};
-    const auto differs = [&chosen](const WallChoice &other) {
+    const auto differs = [&chosen](WallChoice other) {
+        // The hole walls are decided set by set (GCode/HoleWalls), not for the whole wall.
+        other.hole_walls = chosen.hole_walls;
         return other != chosen && (other.route != ContinuousRoute::Off || chosen.route != ContinuousRoute::Off);
     };
     // Nothing is measured where no region differs, which is nearly always.

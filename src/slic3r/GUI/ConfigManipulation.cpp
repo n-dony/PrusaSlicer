@@ -323,6 +323,8 @@ void ConfigManipulation::toggle_print_fff_options(DynamicPrintConfig* config)
         // A Half height route reads the holes choice on a thin wall, without an offset too. An object, a part, a modifier
         // or a height range can have one while the print has none.
         toggle_field("internal_seam_offset_holes", !config->opt_bool("spiral_vase"));
+        // Spiral vase has no infill for the walls of a hole to wait for.
+        toggle_field("hole_walls_order", !config->opt_bool("spiral_vase"));
         toggle_field("seam_rotation_define_by", rotating);
         toggle_field("seam_rotation_count", rotating && by_count);
         toggle_field("seam_rotation_order", rotating && by_count);
