@@ -411,6 +411,12 @@ TEST_CASE("Routes warnings: Half height says that its joints line up at the oute
                                 "'Half height + half loops'."};
     CHECK(has(lined, "'Half height + half loops' separates the joints from 3 perimeters on. " + no_offset));
     CHECK_FALSE(has(lined, "It needs"));
+    // A thin wall in the crossing order changes lines behind the seam as well, and the text says so.
+    const std::string behind{"A thin wall in the crossing order also changes perimeter behind the outer seam."};
+    CHECK_FALSE(has(lined, behind));
+    Report crossed{report};
+    crossed.crossing_layers = 9;
+    CHECK(has(warning_text("part", crossed, settings_of(ContinuousRoute::HalfHeight)), no_offset + " " + behind));
 
     // Half height keeps the route under Strict.
     Report unmet;

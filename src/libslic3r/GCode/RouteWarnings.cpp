@@ -426,7 +426,7 @@ std::string warning_text(const std::string &object_name, const Report &report, c
                                             "which would hold it. The route is kept. Half height prints half of the "
                                             "inner perimeters first."),
                             report.overhang_layers, report.overhang_z);
-    if (report.lined_up_layers > 0)
+    if (report.lined_up_layers > 0) {
         lines += "\n" + Slic3r::format(_u8L("The route is kept although all its joints line up on %1% layer(s)."),
                             report.lined_up_layers) +
             " " + (settings.route == ContinuousRoute::HalfHeight ?
@@ -435,6 +435,9 @@ std::string warning_text(const std::string &object_name, const Report &report, c
                                        "walls too. 'Half height + half loops' separates the joints from 3 "
                                        "perimeters on.")) :
                 _u8L("Another 'Internal seam offset' may separate them, except on a wall of two perimeters."));
+        if (report.crossing_layers > 0)
+            lines += " " + _u8L("A thin wall in the crossing order also changes perimeter behind the outer seam.");
+    }
     if (report.strict_unmet_layers > 0)
         lines += "\n" + Slic3r::format(_u8L("The route is kept although 'Strict' joint protection is not met on "
                                             "%1% layer(s)."),
