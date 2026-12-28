@@ -2130,3 +2130,200 @@ TEST_CASE("Hole walls: a ramp length below the shortest ramp is told", "[HoleWal
         CHECK_FALSE(says(hole_warnings(off->print), told));
     }
 }
+
+// The ramp plan, STEP-03: each waiting set of a Half height has its ramp.
+namespace {
+
+// The waiting sets of one island of one layer, with the fills their stops count along.
+struct PlannedSets
+{
+    std::size_t layer;
+    const LayerIsland *island;
+    const std::vector<HoleVisit> *visits;
+    std::vector<Order::FillLine> fills;
+};
+
+std::vector<PlannedSets> planned_sets(const Sliced &sliced, const Planned &planned)
+{
+    std::vector<PlannedSets> result;
+    const auto layers{sliced.print.objects().front()->layers()};
+    for (std::size_t index = 1; index < layers.size(); ++index)
+        for (const LayerSlice &slice : layers[index]->lslices_ex)
+            for (const LayerIsland &island : slice.islands)
+                for (const uint32_t id : island.perimeters) {
+                    const auto *perimeters{dynamic_cast<const ExtrusionEntityCollection *>(
+                        layers[index]->get_region(island.perimeters.region())->perimeters().entities[id])};
+                    if (const std::vector<HoleVisit> *visits{planned.planner.visits_of(perimeters)})
+                        result.push_back({index, &island, visits, Order::printed_fills(*layers[index], island, std::nullopt,
+                            planned.planner.infill_start_of(perimeters))});
+                }
+    return result;
+}
+
+// The waiting sets keep the rules of their ramps. Returns the number of ramps.
+std::size_t check_ramps(const Sliced &sliced)
+{
+    const Planned planned{sliced.print};
+    std::size_t ramps{0};
+    for (const PlannedSets &of : planned_sets(sliced, planned)) {
+        CAPTURE(of.layer);
+        for (const HoleVisit &visit : *of.visits) {
+            const Route *front{planned.planner.find(visit.lines.front().entity)};
+            const Route *back{planned.planner.find(visit.lines.back().entity)};
+            if (front == nullptr || !prints_half_heights(front->mode))
+                continue;
+            REQUIRE(back != nullptr);
+            REQUIRE(visit.starts);
+            REQUIRE(visit.ends);
+            const float first{front->path.front().path.front().height_fraction};
+            CHECK(first < 1.f);
+            CHECK(back->path.back().path.back().height_fraction == 1.f);
+            const Vec2d stop{unscaled(visit.stop.point)};
+            CAPTURE(visit.stop.line, visit.stop.at, (*visit.starts - stop).norm(), (*visit.ends - stop).norm());
+            // The path starts at the point of the walls which is closest to the stop.
+            double nearest{std::numeric_limits<double>::infinity()};
+            for (const Slic3r::GCode::Routes::PrintedLine &line : visit.lines)
+                for (const ExtrusionPath *path : Slic3r::GCode::Routes::paths_of(*line.entity))
+                    for (std::size_t n = 1; n < path->polyline.points.size(); ++n)
+                        nearest = std::min(nearest, segment_gap(stop, stop, unscaled(path->polyline.points[n - 1]),
+                            unscaled(path->polyline.points[n])));
+            CAPTURE(nearest);
+            CHECK((*visit.starts - stop).norm() < nearest + 0.11);
+            CHECK((*visit.ends - stop).norm() < 0.6);
+            if (visit.stop.at == 0.) {
+                CHECK_FALSE(visit.ramp);
+                continue;
+            }
+            REQUIRE(visit.ramp);
+            ++ramps;
+            CHECK(visit.ramp->length >= 1.5 - 1e-6);
+            CHECK(visit.ramp->length <= 3. + 1e-6);
+            CHECK(visit.ramp->from >= 0.);
+            // It ends and the nozzle runs level for 0.4 mm before the stop.
+            CHECK(visit.ramp->from + 0.15 + visit.ramp->length <= visit.stop.at - 0.4 + 1e-6);
+            CHECK(visit.ramp->drop == Approx((1. - first) * front->path.front().path_attributes.height));
+            // Not before an earlier stop on the line.
+            for (const HoleVisit &other : *of.visits)
+                if (other.stop.line == visit.stop.line && other.stop.at < visit.stop.at)
+                    CHECK(visit.ramp->from >= other.stop.at - 1e-6);
+        }
+    }
+    return ramps;
+}
+
+std::size_t counted(const Sliced &sliced, const HoleWalls::Outcome outcome)
+{
+    const Planned planned{sliced.print};
+    std::size_t result{0};
+    for (const auto &[object, counts] : planned.planner.hole_walls_report())
+        if (const auto found{counts.of.find(outcome)}; found != counts.of.end())
+            result += found->second.sets;
+    return result;
+}
+
+} // namespace
+
+TEST_CASE("Hole walls: in Half height each waiting set has a ramp or starts with its line", "[HoleWalls]")
+{
+    for (const std::string &generator : generators)
+        for (const bool join : {false, true})
+            for (const std::string pattern : {"grid", "gyroid"}) {
+                CAPTURE(generator, join, pattern);
+                const auto holed_sliced{plain_slice(half_height(generator, waiting, join, {}, pattern), holed())};
+                CAPTURE(hole_warnings(holed_sliced->print));
+                CHECK(check_ramps(*holed_sliced) > 0);
+                const auto two_sliced{plain_slice(half_height(generator, waiting, join, {}, pattern), two_holes())};
+                CAPTURE(hole_warnings(two_sliced->print));
+                CHECK(check_ramps(*two_sliced) > 0);
+            }
+}
+
+TEST_CASE("Hole walls: in Half height a hole without room for a ramp is printed before the infill", "[HoleWalls]")
+{
+    // A square hardly wider than the walls of its hole and its contour: the infill lines are too short.
+    const TriangleMesh mesh{plate(14., 14., {{{7., 7.}, 4.}})};
+    for (const std::string &generator : generators) {
+        CAPTURE(generator);
+        const auto after{plain_slice(half_height(generator, waiting, true), mesh)};
+        CAPTURE(hole_warnings(after->print));
+        CHECK(counted(*after, HoleWalls::Outcome::TooClose) > 0);
+        CHECK(says(hole_warnings(after->print), "too close to plastic which is there by then"));
+        check_ramps(*after);
+    }
+}
+
+// The centre lines of the walls and fills of all islands of a layer but `own`, mm.
+std::vector<Linef> other_islands(const Layer &layer, const LayerIsland &own)
+{
+    std::vector<Linef> result;
+    const auto add = [&result](const std::vector<Vec2d> &points) {
+        for (std::size_t i = 1; i < points.size(); ++i)
+            result.emplace_back(points[i - 1], points[i]);
+    };
+    for (const LayerSlice &slice : layer.lslices_ex)
+        for (const LayerIsland &island : slice.islands) {
+            if (&island == &own)
+                continue;
+            for (const uint32_t id : island.perimeters)
+                for (const ExtrusionEntity *line : dynamic_cast<const ExtrusionEntityCollection *>(
+                         layer.get_region(island.perimeters.region())->perimeters().entities[id])->entities)
+                    for (const ExtrusionPath *path : paths_of(*line)) {
+                        std::vector<Vec2d> points;
+                        for (const Point &point : path->polyline.points)
+                            points.push_back(unscaled(point));
+                        add(points);
+                    }
+            for (const Order::FillLine &fill : Order::printed_fills(layer, island, std::nullopt))
+                add(printed_points(fill));
+        }
+    return result;
+}
+
+TEST_CASE("Hole walls: in Half height no ramp runs beside another part", "[HoleWalls]")
+{
+    TriangleMesh mesh{plate(30., 30., {{{22., 15.}, 4.}})};
+    TriangleMesh beside{plate(10., 30., {})};
+    beside.translate(30.1f, 0.f, 0.f);
+    mesh.merge(beside);
+    for (const std::string &generator : generators)
+        for (const bool strip : {false, true}) {
+            CAPTURE(generator, strip);
+            // A second part 0.1 mm beside: with two perimeters and a brim, or with no walls on a strip of the first
+            // part beside it.
+            Items more{{"fill_angle", "90"}};
+            if (!strip)
+                more.insert(more.end(), {{"perimeters", "2"}, {"brim_width", "3"}});
+            const auto after{changed(half_height(generator, waiting, true, more), mesh,
+                [strip](ModelObject &object, ModelVolume &) {
+                    if (!strip)
+                        return;
+                    TriangleMesh part{make_cube(1.05, 30., 2.)};
+                    part.translate(29.f, 0.f, 0.f);
+                    ModelVolume *modifier{object.add_volume(std::move(part), ModelVolumeType::PARAMETER_MODIFIER)};
+                    modifier->config.set_key_value("perimeters", new ConfigOptionInt(0));
+                })};
+            const Planned planned{after->print};
+            const PrintObject &object{*after->print.objects().front()};
+            std::size_t ramps{0};
+            for (const PlannedSets &of : planned_sets(*after, planned)) {
+                CAPTURE(of.layer);
+                const std::vector<Linef> others{other_islands(*object.layers()[of.layer], *of.island)};
+                for (const HoleVisit &visit : *of.visits) {
+                    if (!visit.ramp)
+                        continue;
+                    ++ramps;
+                    Points printed;
+                    for (const Vec2d &point : printed_points(of.fills[visit.stop.line]))
+                        printed.push_back(Point::new_scale(point.x(), point.y()));
+                    const HoleWalls::RampMoves moves{HoleWalls::ramp_moves(printed, *visit.ramp, visit.stop.at, 0.1,
+                        0.2, visit.shape)};
+                    for (const HoleWalls::RampMove &move : moves.down)
+                        if (move.below > 0.001) {
+                            CAPTURE(move.to.x(), move.to.y(), move.below);
+                            CHECK(distance_to(others, move.to) >= 0.825 - 0.01);
+                        }
+                }
+            }
+            CHECK(ramps + counted(*after, HoleWalls::Outcome::TooClose) > 0);
+        }
+}

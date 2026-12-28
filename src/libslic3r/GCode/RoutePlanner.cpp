@@ -85,6 +85,8 @@ struct WallJoin
     // Of a hole set which waits for the infill: the path is to end at the stop, which is also where the nozzle
     // arrives. It is no join of the island's order and is told apart from it.
     bool visit{false};
+    // mm: the search for its place stops when the tip is this close to where it is meant to be.
+    double aim{JoinAim};
 };
 
 // Why an island has no join.
@@ -1455,6 +1457,8 @@ struct Path
 // Of the aim of a hole set's path at its stop: the most places tried, and the step, mm, to another where the path
 // cannot be built.
 constexpr int VisitRounds{8};
+// mm: the same for a set with a ramp, whose path is to start and end at the stop itself.
+constexpr double RampAim{0.1};
 constexpr double VisitNudge{0.7};
 
 // The most places of steps which build() may refuse before the wall gives up its innermost line.
@@ -1834,7 +1838,7 @@ Outcome plan_wall(
                 found = std::move(of);
                 joined = &way;
             }
-            if (std::abs(off) <= JoinAim)
+            if (std::abs(off) <= join->aim)
                 break;
             at += off * length / line.arc.back();
         }
@@ -3189,6 +3193,12 @@ std::optional<LayerResult> try_visits(
         std::vector<ExtrusionOrder::FillLine> fills;
         ExtrusionOrder::InfillStart start{};
         std::vector<HoleWalls::Stop> stops;
+        std::vector<double> entries; // mm along the line of each stop, where it first comes within reach
+        // Of a set joined to the infill with something lowered: its ramp, none where its line starts at the stop,
+        // and the first and last point of its paths.
+        std::vector<std::optional<HoleWalls::Ramp>> ramps;
+        std::vector<std::optional<Vec2d>> starts, ends;
+        std::vector<HoleWalls::RampShape> shapes; // the numbers of the settings of each set
     };
     std::vector<Of> of(split.size());
     std::vector<WallJoin> aimed;
@@ -3222,8 +3232,18 @@ std::optional<LayerResult> try_visits(
                 of[i].fills = ExtrusionOrder::printed_fills(layer, *island.island, std::nullopt, &*start);
             }
             of[i].stops.clear();
+            of[i].entries.clear();
+            of[i].ramps.clear();
+            of[i].starts.clear();
+            of[i].ends.clear();
+            of[i].shapes.clear();
         }
         of[i].stops.push_back({});
+        of[i].entries.push_back(0.);
+        of[i].ramps.emplace_back();
+        of[i].starts.emplace_back();
+        of[i].ends.emplace_back();
+        of[i].shapes.emplace_back();
         if (of[i].fills.empty())
             return HoleWalls::Outcome::NoInfill;
 
@@ -3249,11 +3269,17 @@ std::optional<LayerResult> try_visits(
         if (const std::optional<HoleWalls::Outcome> refused{HoleWalls::refused_by(arrival.role,
                 deciding_region(layer, *island.holder, set.lines).config().hole_walls_order.value)})
             return refused;
-        of[i].stops.back() = *arrival.stop;
+        // Half height: its walls start and end beside the hole, where the line comes no closer.
+        HoleWalls::Stop stop{*arrival.stop};
+        of[i].entries.back() = stop.at;
+        if (low)
+            if (const std::optional<HoleWalls::Stop> beside{HoleWalls::nearest_after(of[i].fills, set, stop)})
+                stop = *beside;
+        of[i].stops.back() = stop;
         // Lines in halves without a path do not start and end at one place.
         if (low && routes.empty())
             return HoleWalls::Outcome::NoPath;
-        const Vec2d target{unscaled(arrival.stop->point)};
+        const Vec2d target{unscaled(stop.point)};
         std::vector<WallJoin> to_stop;
         for (const Route *route : routes) {
             const auto record{std::find_if(plain.hole_records.begin(), plain.hole_records.end(),
@@ -3264,6 +3290,8 @@ std::optional<LayerResult> try_visits(
                 {{point_at_arc(record->line, nearest_on(record->line, target).second), 0., std::nullopt, target, true}},
                 target};
             join.visit = true;
+            if (low)
+                join.aim = RampAim;
             to_stop.push_back(std::move(join));
         }
         aimed.insert(aimed.end(), to_stop.begin(), to_stop.end());
@@ -3329,11 +3357,7 @@ std::optional<LayerResult> try_visits(
                 position = unscaled(paths.back()->polyline.last_point());
             }
         }
-        const double hop{first ? std::max((*first - at).norm(), (position - at).norm()) : 0.};
-        if (hop >= limit)
-            return HoleWalls::too_far(report[layer.object()], hop);
-        // No lowered move beside what is there when the set is printed: the infill up to the stop, the other walls
-        // of the island and the sets with earlier stops.
+        // What is lowered.
         std::vector<LoweredSegment> segments;
         for (const PrintedLine &line : taken)
             if (const Route *route{route_of(line)}) {
@@ -3342,22 +3366,101 @@ std::optional<LayerResult> try_visits(
             } else if (line.part == Part::Lower) {
                 add_lower_half(segments, *line.entity, layer.print_z);
             }
+        // With nothing lowered the travels to the walls and back stay without a retraction. With lowered paths the
+        // ways are laid: a ramp on the infill line, and two short steps with a thread.
+        const double hop{first ? std::max((*first - at).norm(), (position - at).norm()) : 0.};
+        if (segments.empty() && hop >= limit)
+            return HoleWalls::too_far(report[layer.object()], hop);
+        // The lines which are there when the set is printed: the infill up to the line of the stop, the other walls
+        // of the island and the sets with earlier stops.
         std::vector<FinishedLine> finished;
-        for (std::size_t n = 0; n <= stop.line && n < of[i].fills.size(); ++n)
-            add_finished(finished, *of[i].fills[n].entity, of[i].fills[n].flipped, layer.print_z, Material::Infill,
-                n < stop.line ? std::numeric_limits<double>::infinity() : stop.at);
+        for (std::size_t n = 0; n < stop.line && n < of[i].fills.size(); ++n)
+            add_finished(finished, *of[i].fills[n].entity, of[i].fills[n].flipped, layer.print_z, Material::Infill);
         std::unordered_set<const ExtrusionEntity *> later;
+        double earliest{0.}; // mm along the line of the stop: the last stop before this one
         for (std::size_t other = 0; other < island.sets.size(); ++other) {
             const HoleWalls::Stop &its{of[i].stops[other]};
             if (other == k || std::tie(its.line, its.at) > std::tie(stop.line, stop.at) ||
                 (std::tie(its.line, its.at) == std::tie(stop.line, stop.at) && other > k))
                 later.insert(island.sets[other].set.lines.begin(), island.sets[other].set.lines.end());
+            else if (its.line == stop.line)
+                earliest = std::max(earliest, its.at);
         }
         for (const ExtrusionEntity *line : island.lines->entities)
             if (later.count(line) == 0 && std::find(set.lines.begin(), set.lines.end(), line) == set.lines.end())
                 add_finished(finished, *line, false, layer.print_z, Material::Wall);
-        if (!segments.empty() && !stays_clear(segments, finished, flat_of(island.holder->region(), *lowered)))
+        const ExtrusionOrder::FillLine &arriving{of[i].fills[stop.line]};
+        const double flat{segments.empty() ? 0. : flat_of(island.holder->region(), *lowered)};
+        // The arriving line up to `length` mm, at the height of the layer.
+        const auto arrived = [&](const double length) {
+            std::vector<FinishedLine> result{finished};
+            add_finished(result, *arriving.entity, arriving.flipped, layer.print_z, Material::Infill, length);
+            return result;
+        };
+        if (segments.empty())
+            return std::nullopt;
+        const Route *front{route_of(taken.front())}, *back{route_of(taken.back())};
+        // A set with something lowered begins one drop low at the stop, and ends there at the height of the layer.
+        if (front == nullptr || back == nullptr || front->path.front().path.front().height_fraction >= 1.f ||
+            back->path.back().path.back().height_fraction < 1.f)
+            return HoleWalls::Outcome::NoPath;
+        const Vec2d starts{unscaled(front->path.front().path.front().point)};
+        const Vec2d ends{unscaled(back->path.back().path.back().point)};
+        const PrintRegion &deciding{deciding_region(layer, *island.holder, set.lines)};
+        // The steps between the line and the walls stay short.
+        const double width{paths_of(*arriving.entity).front()->width()};
+        const double step{clearance(flat, width) + JoinAim};
+        if ((starts - at).norm() > step || (ends - at).norm() > step)
+            return HoleWalls::Outcome::NoPath;
+        const GCode::SmoothPathElement &element{front->path.front()};
+        const double drop{(1. - element.path.front().height_fraction) * element.path_attributes.height};
+        const HoleWalls::RampShape shape{HoleWalls::ramp_shape(deciding.config())};
+        of[i].shapes[k] = shape;
+        std::vector<FinishedLine> behind{arrived(stop.at)};
+        if (stop.at > 0.) {
+            Points printed;
+            for (const ExtrusionPath *path : paths_of(*arriving.entity))
+                printed.insert(printed.end(), path->polyline.points.begin(), path->polyline.points.end());
+            if (arriving.flipped)
+                std::reverse(printed.begin(), printed.end());
+            const OwnRoute own{layer.object(), &layer, {island.lines->entities.begin(), island.lines->entities.end()},
+                fills_of(layer, *island.lines).entities};
+            const std::optional<HoleWalls::Ramp> ramp{HoleWalls::ramp_at(printed, of[i].entries[k], stop.at,
+                layer.print_z, drop, deciding.config().continuous_route_ramp_length.value, earliest,
+                [&](const std::vector<LoweredSegment> &pieces, const double from) {
+                    // The line's own last 1 mm before the ramp: the nozzle leaves it behind.
+                    return stays_clear(pieces, arrived(std::max(from - 1., earliest)), flat) &&
+                        lowered->material.too_close(pieces, own, flat).materials == 0;
+                },
+                shape)};
+            if (!ramp)
+                return HoleWalls::Outcome::TooClose;
+            of[i].ramps[k] = ramp;
+            // The arriving line with its ramp, whose pieces are as high as their higher end.
+            behind = arrived(ramp->from);
+            std::vector<FinishedLine> before_step{behind};
+            const std::vector<HoleWalls::RampMove> down{
+                HoleWalls::ramp_moves(printed, *ramp, stop.at, element.path_attributes.mm3_per_mm,
+                    element.path_attributes.height, shape).down};
+            double along{ramp->from};
+            const double last_mm{ramp->from + shape.lead + ramp->length - 1.};
+            for (std::size_t n = 1; n < down.size(); ++n) {
+                const FinishedLine piece{down[n - 1].to, down[n].to, width,
+                    layer.print_z - std::min(down[n - 1].below, down[n].below), Material::Infill};
+                behind.push_back(piece);
+                along += (down[n].to - down[n - 1].to).norm();
+                if (along <= last_mm)
+                    before_step.push_back(piece);
+            }
+            // The step from the stop to the path, one drop low.
+            const std::vector<LoweredSegment> to_path{{at, starts, layer.print_z - drop}};
+            if (!stays_clear(to_path, before_step, flat) || lowered->material.too_close(to_path, own, flat).materials != 0)
+                return HoleWalls::Outcome::TooClose;
+        }
+        if (!stays_clear(segments, behind, flat))
             return HoleWalls::Outcome::TooClose;
+        of[i].starts[k] = starts;
+        of[i].ends[k] = ends;
         return std::nullopt;
     });
     if (removed)
@@ -3372,7 +3475,8 @@ std::optional<LayerResult> try_visits(
         const HoleIsland &island{split[i]};
         std::vector<HoleVisit> visits;
         for (std::size_t k = 0; k < island.sets.size(); ++k)
-            visits.push_back({of[i].stops[k], final.taken.at(island.lines)[k]});
+            visits.push_back({of[i].stops[k], final.taken.at(island.lines)[k], of[i].ramps[k], of[i].starts[k],
+                of[i].ends[k], of[i].shapes[k]});
         final.visits.push_back({island.lines, std::move(visits)});
         final.starts.erase(std::remove_if(final.starts.begin(), final.starts.end(),
                                [&island](const auto &start) { return start.first == island.lines; }),

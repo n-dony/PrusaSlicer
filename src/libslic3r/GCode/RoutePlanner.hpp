@@ -221,6 +221,11 @@ struct HoleVisit
 {
     HoleWalls::Stop stop;           // its line: in printed_fills(layer, island, nothing, infill_start_of(the walls))
     std::vector<PrintedLine> lines; // taken out of the island's order, as they are printed
+    // Of a set with lowered paths: the ramp of the infill line down to the stop, none where the line starts there,
+    // and the first and last point of the paths, mm.
+    std::optional<HoleWalls::Ramp> ramp{};
+    std::optional<Vec2d> starts{}, ends{};
+    HoleWalls::RampShape shape{}; // the numbers of the ramp's settings
 };
 
 class Planner
