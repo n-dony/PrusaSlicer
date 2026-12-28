@@ -1574,7 +1574,7 @@ double follow_crossing(Points &points, const std::vector<Ring> &rings, const Pla
     const double k1{shape.link + CrossingStepExtra}, k3{span.x1 - span.x0};
     const double e{span.fade_lag};
     const double least{span.thread - CrossingThreadMargin};
-    const double reserve{1. + CrossingReserve};
+    const double reserve{1. + shape.tuning.crossing_extra};
     const auto wall = [&](const double s) {
         return span.place + on_external(s, outer.length(), internal.length(), internal.length());
     };
@@ -1711,7 +1711,7 @@ double follow_crossing(Points &points, const std::vector<Ring> &rings, const Pla
 
     // The outer line: its ramp, lap and second passage up to where the first piece leaves it.
     const Scarf scarf{&outer, from, ramp, outer.length() + partners.way(2, span.xs), over, steepness, false, e,
-        rule.reserve, ramp + rule.behind_length, rule.behind, CrossingReserve, shape.tuning};
+        rule.reserve, ramp + rule.behind_length, rule.behind, shape.tuning.crossing_extra, shape.tuning};
     follow_scarf(points, scarf, 2, t, wall(span.xs));
 
     // Where the bead of the first piece crosses onto the hole's strip, its share there changes within some tenths of
@@ -1822,7 +1822,7 @@ double follow_crossing(Points &points, const std::vector<Ring> &rings, const Pla
     }
 
     // The step off the hole's line onto the internal: the hole's fade narrows, the internal's half bead arrives.
-    const double back_lag{lag_share(CrossingBackLag, hole_y(span.x0), k3)};
+    const double back_lag{lag_share(shape.tuning.crossing_back_lag, hole_y(span.x0), k3)};
     const double half{span.x0 + k3 / 2.};
     const std::vector<double> back_ends{piece_ends(span.x0, span.x1, {half}, ramp_ends, shape.tuning.link_step)};
     {

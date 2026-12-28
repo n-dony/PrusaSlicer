@@ -217,14 +217,14 @@ std::optional<CrossingSpan> crossing_span(const CrossingWall &wall, const Shape 
 
     const double step_off{shape.link + CrossingBackExtra};
     CrossingSpan span{};
-    span.fade_lag = CrossingFadeLag * wall.external_spacing;
+    span.fade_lag = shape.tuning.crossing_fade_lag * wall.external_spacing;
     span.thread = min_flow + CrossingThreadMargin;
     span.flat = wall.nozzle_flat;
     // Where the outer line's fade is down to the least flow.
     span.xs = span.fade_lag +
         std::max(0., shape.ramp * (1. - 2. * min_flow * wall.hole_section / wall.external_section));
     span.d0 = span.xs + shape.link + CrossingStepExtra;
-    span.d1 = span.d0 + CrossingDescent * std::max(1., wall.height / CrossingDescentHeight) *
+    span.d1 = span.d0 + shape.tuning.crossing_descent * std::max(1., wall.height / CrossingDescentHeight) *
         std::max(1., wall.nozzle_flat / CrossingDescentFlat);
     span.h1 = span.d1 + shape.ramp;
 
