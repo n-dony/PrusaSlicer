@@ -2,8 +2,8 @@
 #define libslic3r_RouteDefaults_hpp_
 
 // All numbers of the continuous routes. The D numbers are those of the "Defaults" table of
-// docs/superpowers/plans/2026-12-24-continuous-routes-plan.md. A print result changes one line here.
-// Saved presets keep the value they were saved with.
+// docs/superpowers/plans/2026-12-24-continuous-routes-plan.md. A print result changes one line here. A constant
+// which is the default of a setting changes that default only: a saved preset or project keeps its own value.
 
 #include <limits>
 
