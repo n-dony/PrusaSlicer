@@ -4,6 +4,7 @@
 #include <vector>
 #include <cstddef>
 #include <functional>
+#include <limits>
 #include <map>
 #include <optional>
 #include <utility>
@@ -132,12 +133,24 @@ struct WallVisit
     std::size_t before;
     const PrintRegion *region;
     std::vector<Perimeter> perimeters;
+    // Half height: the nozzle is already down at the start of the first path, after the ramp of the infill line.
+    bool arrives_low{false};
+};
+
+// What the export needs of an element of an infill item which the ramp of a hole set makes: the plastic per mm of
+// its whole line, for automatic and volumetric speeds, and the speed it is not printed faster than, mm/s.
+struct RampElement
+{
+    double line_mm3_per_mm;
+    double most_speed{std::numeric_limits<double>::infinity()};
 };
 
 struct InfillRange {
     std::vector<SmoothPath> items;
     const PrintRegion *region;
     std::vector<WallVisit> visits{}; // ordered by `before`
+    // By the item: those of a ramp, one for each element.
+    std::map<std::size_t, std::vector<RampElement>> ramps{};
 };
 
 struct IslandExtrusions {

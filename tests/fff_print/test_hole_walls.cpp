@@ -767,6 +767,17 @@ std::string hole_warnings(const Print &print)
 
 bool says(const std::string &text, const std::string &part) { return text.find(part) != std::string::npos; }
 
+// The sets of the print which the planner counted with this outcome.
+std::size_t counted(const Sliced &sliced, const HoleWalls::Outcome outcome)
+{
+    const Planned planned{sliced.print};
+    std::size_t result{0};
+    for (const auto &[object, counts] : planned.planner.hole_walls_report())
+        if (const auto found{counts.of.find(outcome)}; found != counts.of.end())
+            result += found->second.sets;
+    return result;
+}
+
 // The G-code without its first line and the settings at its end.
 std::string body(const std::string &gcode)
 {
@@ -1158,11 +1169,100 @@ double clearance_of(const Sliced &sliced)
     return sliced.config.opt<ConfigOptionFloats>("nozzle_flat_diameter")->values.front() / 2. + 0.45 / 2. + 0.1;
 }
 
-struct MovedStop
+// The test layers are 0.2 mm high.
+double top_of(const int layer) { return 0.2 * (layer + 1); }
+
+bool lowered_move(const GcodeLine &line) { return line.layer > 0 && line.z < top_of(line.layer) - 0.001; }
+
+double length_of(const std::vector<GcodeLine> &lines, const std::size_t i)
 {
-    explicit MovedStop(const double mm) { HoleWalls::move_stop_for_test = mm; }
-    ~MovedStop() { HoleWalls::move_stop_for_test = 0.; }
+    return std::hypot(lines[i].x - lines[i - 1].x, lines[i].y - lines[i - 1].y);
+}
+
+// A move of a thread: about 1 % of the flow of a line.
+bool is_thread(const std::vector<GcodeLine> &lines, const std::size_t i)
+{
+    return lines[i].e < 0.004 * length_of(lines, i);
+}
+
+// The moves alone, so that the line before a move is where it starts from and what came before it.
+std::vector<GcodeLine> moves_in(const std::vector<GcodeLine> &lines)
+{
+    std::vector<GcodeLine> result;
+    std::copy_if(lines.begin(), lines.end(), std::back_inserter(result), [](const GcodeLine &line) {
+        return line.kind == MoveKind::Extrusion || line.kind == MoveKind::Travel || line.kind == MoveKind::Retraction;
+    });
+    return result;
+}
+
+// Lowered moves which come closer than `clearance` to an earlier extrusion of their layer which stands higher than
+// the nozzle. Of an infill line its own last stretch does not count: up to 1 mm before the ramp, and for the step to the
+// walls the last 1 mm of the ramp.
+struct Above
+{
+    std::size_t infill{0}, walls{0};
 };
+
+Above above_nozzle(const std::vector<GcodeLine> &gcode, const double clearance)
+{
+    const std::vector<GcodeLine> lines{moves_in(gcode)};
+    struct Laid
+    {
+        Vec2d a, b;
+        double top;
+        bool wall;
+        std::size_t line;
+    };
+    Above result;
+    std::vector<Laid> laid;
+    int layer{-1};
+    for (std::size_t i = 1; i < lines.size(); ++i) {
+        const GcodeLine &line{lines[i]};
+        if (line.layer != layer) {
+            laid.clear();
+            layer = line.layer;
+        }
+        if (layer < 0 || line.kind != MoveKind::Extrusion)
+            continue;
+        const Laid move{{lines[i - 1].x, lines[i - 1].y}, {line.x, line.y}, std::max(lines[i - 1].z, line.z),
+            is_wall(line), i};
+        const double nozzle{std::min(lines[i - 1].z, line.z)};
+        if (nozzle < top_of(layer) - 0.001) {
+            // Own stretch of an infill line: back along the unbroken moves before this one.
+            std::size_t first_own{i};
+            if (!move.wall) {
+                double way{0.};
+                const bool thread{is_thread(lines, i)};
+                // For the step: over the level stretch first, which is no higher than the nozzle.
+                std::size_t k{i - 1};
+                while (k > 1 && lines[k].kind == MoveKind::Extrusion && !is_wall(lines[k])) {
+                    const bool low{lines[k - 1].z < top_of(layer) - 0.001};
+                    if (thread) {
+                        if (std::abs(lines[k - 1].z - line.z) > 0.001)
+                            way += length_of(lines, k);
+                    } else if (!low) {
+                        way += length_of(lines, k);
+                    }
+                    first_own = k;
+                    if (way > 1.15)
+                        break;
+                    --k;
+                }
+            }
+            bool near_infill{false}, near_wall{false};
+            for (const Laid &other : laid) {
+                if (other.top <= nozzle + 0.001 || (!move.wall && !other.wall && other.line >= first_own))
+                    continue;
+                if (segment_gap(move.a, move.b, other.a, other.b) < clearance - 0.01)
+                    (other.wall ? near_wall : near_infill) = true;
+            }
+            result.infill += near_infill;
+            result.walls += near_wall;
+        }
+        laid.push_back(move);
+    }
+    return result;
+}
 
 // Each path of the walls lays the plastic it lays without the setting: within 0.1 %, and the reserve which a short
 // start lays where the other has a narrowed bead, about 0.01 mm3 whatever the length of the path.
@@ -1233,12 +1333,10 @@ TEST_CASE("Hole walls: in Half height the path of a hole is printed between two 
                 check_same_paths(*before, *after);
                 // No lowered nozzle beside infill which is there, and beside walls no more than before.
                 const double clearance{clearance_of(*after)};
-                CHECK(too_near(is, clearance).infill == 0);
-                CHECK(too_near(is, clearance).walls <= too_near(was, clearance).walls);
-                // A stop 0.3 mm further on is seen by that check.
-                const MovedStop moved{0.3};
-                const auto wrong{plain_slice(half_height(generator, waiting, join, {}, pattern), holed())};
-                CHECK(too_near(parse(wrong->gcode), clearance).infill > 0);
+                // The nozzle is lowered on the infill line itself: the heights say what is below it. A ramp which
+                // is laid too close to the hole is in the test of the ramp.
+                CHECK(above_nozzle(is, clearance).infill == 0);
+                CHECK(above_nozzle(is, clearance).walls <= above_nozzle(was, clearance).walls);
             }
 }
 
@@ -1709,9 +1807,11 @@ TEST_CASE("Hole walls: a bridge which arrives first is as before", "[HoleWalls]"
     }
 }
 
-TEST_CASE("Hole walls: in Half height with 'any infill' on solid layers no lowered move is beside solid infill",
+TEST_CASE("Hole walls: in Half height with 'any infill' on solid layers there is no room for a ramp",
     "[HoleWalls]")
 {
+    // Solid infill lies 0.41 mm apart and the lowered nozzle needs 0.8 mm: beside a line which is printed already
+    // the infill line cannot go down.
     for (const std::string &generator : generators)
         for (const bool join : {false, true})
             for (const std::string pattern : {"monotonic", "rectilinear"}) {
@@ -1723,12 +1823,12 @@ TEST_CASE("Hole walls: in Half height with 'any infill' on solid layers no lower
                 CHECK(body(sparse->gcode) == body(before->gcode));
                 const std::vector<GcodeLine> was{parse(before->gcode)}, is{parse(any->gcode)};
                 CAPTURE(hole_warnings(any->print));
-                CHECK(check_visits(is) == 8);
+                CHECK(check_visits(is) == 0);
+                CHECK(counted(*any, HoleWalls::Outcome::TooClose) >= 8);
+                CHECK(says(hole_warnings(any->print), "too close to plastic which is there by then"));
                 check_same_filament(any->gcode, before->gcode);
-                CHECK(retracted_in(is).all + 8 <= retracted_in(was).all);
-                check_same_paths(*before, *any);
-                CHECK(too_near(is, clearance_of(*any)).infill == 0);
-                CHECK(too_near(is, clearance_of(*any)).walls <= too_near(was, clearance_of(*any)).walls);
+                CHECK(retracted_in(is).all <= retracted_in(was).all);
+                CHECK(above_nozzle(is, clearance_of(*any)).infill == 0);
                 CHECK(layer_text(is, 9) == layer_text(was, 9));
             }
 }
@@ -2211,15 +2311,6 @@ std::size_t check_ramps(const Sliced &sliced)
     return ramps;
 }
 
-std::size_t counted(const Sliced &sliced, const HoleWalls::Outcome outcome)
-{
-    const Planned planned{sliced.print};
-    std::size_t result{0};
-    for (const auto &[object, counts] : planned.planner.hole_walls_report())
-        if (const auto found{counts.of.find(outcome)}; found != counts.of.end())
-            result += found->second.sets;
-    return result;
-}
 
 } // namespace
 
@@ -2326,4 +2417,309 @@ TEST_CASE("Hole walls: in Half height no ramp runs beside another part", "[HoleW
             }
             CHECK(ramps + counted(*after, HoleWalls::Outcome::TooClose) > 0);
         }
+}
+
+// The ramp plan, STEP-04: the G-code of the ramp.
+namespace {
+
+// The visits of walls which the infill ramps down to, each with the moves around it: from the last travel before the
+// walls to the first after them.
+struct Ramped
+{
+    int layer;
+    std::size_t walls_from, walls_to; // the first and the last move of the walls
+    std::size_t from, to;             // the unbroken extrusion around them
+};
+
+std::vector<Ramped> ramped_visits(const std::vector<GcodeLine> &lines)
+{
+    const auto broken = [&lines](const std::size_t i) {
+        return lines[i].kind == MoveKind::Travel || lines[i].kind == MoveKind::Retraction;
+    };
+    std::vector<Ramped> result;
+    for (std::size_t i = 1; i < lines.size(); ++i) {
+        // The first move of walls which starts low, after a low move of infill.
+        if (!(is_wall(lines[i]) && lowered_move(lines[i]) && lines[i - 1].kind == MoveKind::Extrusion &&
+                !is_wall(lines[i - 1]) && lines[i - 1].layer == lines[i].layer))
+            continue;
+        Ramped of{lines[i].layer, i, i, i, i};
+        while (of.walls_to + 1 < lines.size() && !(lines[of.walls_to + 1].kind == MoveKind::Extrusion &&
+                   !is_wall(lines[of.walls_to + 1])))
+            ++of.walls_to;
+        while (!is_wall(lines[of.walls_to]) || lines[of.walls_to].kind != MoveKind::Extrusion)
+            --of.walls_to;
+        while (of.from > 1 && !broken(of.from - 1) && lines[of.from - 1].layer == of.layer)
+            --of.from;
+        of.to = of.walls_to;
+        while (of.to + 1 < lines.size() && !broken(of.to + 1) && lines[of.to + 1].layer == of.layer)
+            ++of.to;
+        result.push_back(of);
+    }
+    return result;
+}
+
+double extruded_between(const std::vector<GcodeLine> &lines, const std::size_t from, const std::size_t to)
+{
+    double result{0.};
+    for (std::size_t i = std::max<std::size_t>(from, 1); i <= to; ++i)
+        if (lines[i].kind == MoveKind::Extrusion)
+            result += length_of(lines, i);
+    return result;
+}
+
+// Each visit with a ramp: the infill goes down, the walls start low, and the nozzle returns over the line at the
+// height of the layer and fills it, all without a travel. Returns their number.
+std::size_t check_ramped(const std::vector<GcodeLine> &gcode, const double drop = 0.1)
+{
+    const std::vector<GcodeLine> lines{moves_in(gcode)};
+    std::size_t count{0};
+    for (const Ramped &of : ramped_visits(lines)) {
+        CAPTURE(of.layer, lines[of.walls_from].x, lines[of.walls_from].y);
+        const double top{top_of(of.layer)};
+        CHECK(lines[of.walls_from].z == Approx(top - drop).margin(0.002));
+        CHECK(lines[of.walls_to].z == Approx(top).margin(0.002));
+        // The ramp: at least 1.5 mm, down from the height of the layer to the drop, only falling.
+        std::size_t start{of.walls_from - 1};
+        while (start > of.from && lines[start].z < top - 0.001)
+            --start;
+        CHECK(lines[start].z == Approx(top).margin(0.002));
+        for (std::size_t i = start + 1; i < of.walls_from; ++i)
+            CHECK(lines[i].z <= lines[i - 1].z + 0.002);
+        CHECK(extruded_between(lines, start + 1, of.walls_from - 1) > 1.5);
+        // Back over the ramp and forward again, at the height of the layer.
+        CHECK(extruded_between(lines, of.walls_to + 1, of.to) > 3.8);
+        for (std::size_t i = of.walls_to + 1; i <= of.to; ++i)
+            CHECK(lines[i].z == Approx(top).margin(0.002));
+        ++count;
+    }
+    return count;
+}
+
+// Where the ramp of a visit begins and ends on the infill line, as moves: R and the stop T beside the hole.
+struct Ends
+{
+    std::size_t r, t, refilled; // the last moves at full height before the ramp and before the step; the end of the refill
+};
+
+Ends ends_of(const std::vector<GcodeLine> &lines, const Ramped &of)
+{
+    Ends result{of.walls_from - 1, of.walls_from - 1, of.to};
+    while (result.r > of.from && lines[result.r].z < top_of(of.layer) - 0.001)
+        --result.r;
+    while (result.t > result.r && is_thread(lines, result.t))
+        --result.t;
+    const auto at = [&lines](const std::size_t i, const std::size_t other) {
+        return std::hypot(lines[i].x - lines[other].x, lines[i].y - lines[other].y) < 0.005;
+    };
+    bool back{false};
+    for (std::size_t i = of.walls_to + 1; i <= of.to; ++i) {
+        back = back || at(i, result.r);
+        if (back && at(i, result.t)) {
+            result.refilled = i;
+            break;
+        }
+    }
+    return result;
+}
+
+struct LateRamp
+{
+    explicit LateRamp(const double mm) { HoleWalls::late_ramp_for_test = mm; }
+    ~LateRamp() { HoleWalls::late_ramp_for_test = 0.; }
+};
+
+} // namespace
+
+TEST_CASE("Hole walls: in Half height the infill ramps down to the hole and is refilled, without a travel",
+    "[HoleWalls]")
+{
+    for (const std::string &generator : generators)
+        for (const bool join : {false, true})
+            for (const std::string pattern : {"grid", "gyroid"}) {
+                CAPTURE(generator, join, pattern);
+                const auto before{plain_slice(half_height(generator, "before_infill", join, {}, pattern), holed())};
+                const auto after{plain_slice(half_height(generator, waiting, join, {}, pattern), holed())};
+                const std::vector<GcodeLine> was{parse(before->gcode)}, is{parse(after->gcode)};
+                CAPTURE(hole_warnings(after->print));
+                CHECK(check_ramped(is) > 0);
+                check_visits(is);
+                check_same_filament(after->gcode, before->gcode);
+                CHECK(retracted_in(is).all <= retracted_in(was).all);
+                const double clearance{clearance_of(*after)};
+                const Above now{above_nozzle(is, clearance)}, old{above_nozzle(was, clearance)};
+                CHECK(now.infill == 0);
+                CHECK(now.walls <= old.walls);
+                // A ramp which ends closer to the hole, without being checked, is seen.
+                const LateRamp late{0.5};
+                const auto wrong{plain_slice(half_height(generator, waiting, join, {}, pattern), holed())};
+                const Above seen{above_nozzle(parse(wrong->gcode), clearance)};
+                CHECK(seen.infill + seen.walls > now.infill + now.walls);
+            }
+}
+
+TEST_CASE("Hole walls: the ramp of the infill keeps the Z jerk and the speeds of its line", "[HoleWalls]")
+{
+    for (const std::string length : {"1.5", "3"}) {
+        CAPTURE(length);
+        const Items more{{"machine_max_jerk_z", "0.4"}, {"continuous_route_ramp_length", length},
+            {"infill_speed", "60"}};
+        const auto after{plain_slice(half_height("arachne", waiting, true, more), holed())};
+        const std::vector<GcodeLine> lines{moves_in(parse(after->gcode))};
+        std::size_t limited{0}, ramps{0};
+        for (const Ramped &of : ramped_visits(lines)) {
+            ++ramps;
+            for (std::size_t i = of.from; i < of.walls_from; ++i) {
+                const double fall{lines[i - 1].z - lines[i].z};
+                if (fall < 1e-4 || length_of(lines, i) < 1e-3)
+                    continue;
+                // mm/s up and down; the G-code has three decimals of Z.
+                CHECK(lines[i].f / 60. * (fall - 0.001) / length_of(lines, i) <= 0.4);
+                limited += lines[i].f < 3600. - 1.;
+            }
+            for (std::size_t i = of.walls_to + 1; i <= of.to; ++i)
+                if (lines[i].kind == MoveKind::Extrusion)
+                    CHECK(lines[i].f <= 3600. + 1.);
+        }
+        CHECK(ramps > 0);
+        CHECK(limited > 0);
+    }
+    // Automatic speed and a volumetric limit: the way back is not faster than the line.
+    const Items automatic{{"infill_speed", "0"}, {"max_volumetric_speed", "4"},
+        {"max_volumetric_extrusion_rate_slope_positive", "0"}};
+    const auto after{plain_slice(half_height("arachne", waiting, true, automatic), holed())};
+    const std::vector<GcodeLine> lines{moves_in(parse(after->gcode))};
+    std::size_t ramps{0};
+    for (const Ramped &of : ramped_visits(lines)) {
+        ++ramps;
+        double line{0.};
+        for (std::size_t i = of.from; i < of.walls_from; ++i)
+            if (lines[i].kind == MoveKind::Extrusion && !is_thread(lines, i))
+                line = std::max(line, lines[i].f);
+        for (std::size_t i = of.walls_to + 1; i <= of.to; ++i)
+            if (lines[i].kind == MoveKind::Extrusion)
+                CHECK(lines[i].f <= line + 1.);
+    }
+    CHECK(ramps > 0);
+}
+
+TEST_CASE("Hole walls: both bead models fill the ramped line as the G-code lays it", "[HoleWalls]")
+{
+    const auto after{plain_slice(half_height("arachne", waiting, true, {}, "rectilinear"), holed())};
+    const std::vector<GcodeLine> lines{moves_in(parse(after->gcode))};
+    const double filament{M_PI * 1.75 * 1.75 / 4.};
+    std::size_t read{0};
+    for (const Ramped &of : ramped_visits(lines)) {
+        const Ends ends{ends_of(lines, of)};
+        const Vec2d r{lines[ends.r].x, lines[ends.r].y}, t{lines[ends.t].x, lines[ends.t].y};
+        const Vec2d way{(t - r).normalized()};
+        const Vec2d aside{-way.y(), way.x()};
+        const double reached{(t - r).norm()};
+        const auto local = [&](const std::size_t i) {
+            const Vec2d point{lines[i].x, lines[i].y};
+            return Vec2d{way.dot(point - r), aside.dot(point - r)};
+        };
+        // The line arrives straight, from 5 mm before the ramp on.
+        std::size_t before{ends.r};
+        bool straight{reached > 1.5};
+        while (before > of.from && local(before).x() > -5.) {
+            --before;
+            straight = straight && std::abs(local(before).y()) < 0.01;
+        }
+        const double bottom{top_of(of.layer) - 0.2};
+        std::vector<BeadMove> moves;
+        const auto add = [&](const std::size_t i) {
+            const Vec2d a{local(i - 1)}, b{local(i)};
+            const double length{(b - a).norm()};
+            if (lines[i].kind != MoveKind::Extrusion || is_wall(lines[i]) || length < 1e-4)
+                return;
+            moves.push_back({a.x(), a.y(), lines[i - 1].z - bottom, b.x(), b.y(), lines[i].z - bottom,
+                lines[i].e * filament / length});
+        };
+        for (std::size_t i = before + 1; i < of.walls_from; ++i) {
+            straight = straight && (i > ends.t || std::abs(local(i).y()) < 0.01);
+            add(i);
+        }
+        for (std::size_t i = of.walls_to + 1; i <= ends.refilled; ++i)
+            add(i);
+        // A line whose start is close to the ramp has the round end of its bead in the window.
+        if (!straight || moves.empty() || local(before).x() > -1.)
+            continue;
+        const double section{0.2 * (0.45 - 0.2 * (1. - PI / 4.))};
+        const BeadWall wall{{{0., section / 0.2}}, 0.2, -0.5, reached - 0.3};
+        for (const bool plan : {true, false}) {
+            CAPTURE(of.layer, plan, reached);
+            const bead_detail::Grid grid{plan ? bead_detail::plan_grid(moves, wall) :
+                                                bead_detail::older_grid(moves, wall)};
+            CHECK(band_fill(grid, wall, wall.lines.front(), 0., 0.1) >= 0.99);
+            CHECK(band_fill(grid, wall, wall.lines.front(), 0.1, 0.2) >= 0.99);
+        }
+        if (++read == 3)
+            break;
+    }
+    CHECK(read > 0);
+}
+
+TEST_CASE("Hole walls: the ramp stays free of arcs, and copies, wiping and the pressure equalizer keep it",
+    "[HoleWalls]")
+{
+    const std::vector<std::pair<std::string, Items>> options{
+        {"arcs", {{"arc_fitting", "emit_center"}}},
+        {"wipe", {{"wipe", "1"}}},
+        {"equalizer",
+            {{"max_volumetric_extrusion_rate_slope_positive", "5"}, {"max_volumetric_extrusion_rate_slope_negative", "5"}}},
+    };
+    for (const auto &[name, more] : options) {
+        CAPTURE(name);
+        const auto after{plain_slice(half_height("arachne", waiting, true, more, "gyroid"), holed())};
+        const std::vector<GcodeLine> lines{moves_in(parse(straightened(after->gcode)))},
+            raw{moves_in(parse(after->gcode))};
+        CHECK(check_ramped(lines) > 0);
+        // No arc from the start of the ramp to the walls, nor on the way back and forward.
+        for (const Ramped &of : ramped_visits(lines)) {
+            const Ends ends{ends_of(lines, of)};
+            for (std::size_t i = ends.r + 1; i <= ends.refilled; ++i)
+                if (i < of.walls_from || i > of.walls_to) {
+                    CHECK(raw[i].text.rfind("G2 ", 0) != 0);
+                    CHECK(raw[i].text.rfind("G3 ", 0) != 0);
+                }
+        }
+    }
+    const Items two{half_height("arachne", waiting, true)};
+    const std::vector<GcodeLine> copies{parse(gcode_of(two, holed(), 2))}, one{parse(gcode_of(two, holed()))};
+    CHECK(check_ramped(copies) == 2 * check_ramped(one));
+}
+
+TEST_CASE("Hole walls: role temperatures at the ramp", "[HoleWalls]")
+{
+    // The walls have no offset, the infill has: the temperature changes between the ramp and the walls.
+    for (const bool wait : {false, true}) {
+        CAPTURE(wait);
+        const Items more{{"infill_temperature_offset", "7"}, {"temperature_wait_for_region_change", wait ? "1" : "0"}};
+        const auto after{plain_slice(half_height("arachne", waiting, true, more), holed())};
+        const std::vector<GcodeLine> lines{parse(after->gcode)};
+        std::size_t ramps{0};
+        for (std::size_t i = 1; i + 2 < lines.size(); ++i) {
+            if (!(lines[i].kind == MoveKind::Temperature && lines[i].layer > 0))
+                continue;
+            // Between a low infill move and the low walls after it.
+            std::size_t before{i}, next{i};
+            while (before > 1 && lines[before].kind != MoveKind::Extrusion)
+                --before;
+            while (next + 1 < lines.size() && lines[next].kind != MoveKind::Extrusion)
+                ++next;
+            if (!(lowered_move(lines[before]) && !is_wall(lines[before]) && is_wall(lines[next]) && lowered_move(lines[next])))
+                continue;
+            ++ramps;
+            std::size_t moves{0};
+            for (std::size_t k = before + 1; k < next; ++k)
+                if (lines[k].kind == MoveKind::Travel) {
+                    ++moves;
+                    // Straight up and down on the same spot.
+                    CHECK(lines[k].x == Approx(lines[before].x).margin(0.002));
+                    CHECK(lines[k].y == Approx(lines[before].y).margin(0.002));
+                }
+            CHECK((moves > 0) == wait);
+        }
+        CHECK(ramps > 0);
+    }
 }

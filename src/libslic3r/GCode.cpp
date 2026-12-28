@@ -3844,7 +3844,9 @@ std::string GCodeGenerator::extrude_smooth_path(
     const std::size_t wipe_offset,
     const std::vector<RouteMotion> &route,
     const bool lower_half_start,
-    const bool half
+    const bool half,
+    const std::vector<GCode::ExtrusionOrder::RampElement> &ramp,
+    const bool arrives_low
 ) {
     std::string gcode;
 
@@ -3878,6 +3880,9 @@ std::string GCodeGenerator::extrude_smooth_path(
 
         emit_modifiers.route_start = !route.empty() && el_it == smooth_path.begin();
         emit_modifiers.lower_half_start = lower_half_start && el_it == smooth_path.begin();
+        emit_modifiers.arrives_low = arrives_low && el_it == smooth_path.begin();
+        if (!ramp.empty())
+            emit_modifiers.ramp = ramp[std::size_t(el_it - smooth_path.begin())];
         if (!route.empty())
             emit_modifiers.route = route[std::size_t(el_it - smooth_path.begin())];
 
@@ -3933,7 +3938,8 @@ std::string GCodeGenerator::extrude_infill_ranges(
             for (std::size_t i = 0; i <= infill_range.items.size(); ++i) {
                 // Walls of a hole which the infill has reached, then the infill's settings again.
                 for (; visit != infill_range.visits.end() && visit->before == i; ++visit) {
-                    gcode += this->extrude_perimeters(*visit->region, visit->perimeters, print_instance);
+                    gcode += this->extrude_perimeters(*visit->region, visit->perimeters, print_instance,
+                                                      visit->arrives_low);
                     this->m_config.apply(infill_range.region->config());
                 }
                 if (i == infill_range.items.size())
@@ -3942,7 +3948,9 @@ std::string GCodeGenerator::extrude_infill_ranges(
                 if (!path.empty() && path.front().path_attributes.pass_index.has_value()
                         && *path.front().path_attributes.pass_index == 0)
                     continue; // already printed in bridge foundation pre-pass
-                gcode += this->extrude_smooth_path(path, false, comment, -1.0);
+                const auto ramp{infill_range.ramps.find(i)};
+                gcode += this->extrude_smooth_path(path, false, comment, -1.0, 0, {}, false, false,
+                    ramp == infill_range.ramps.end() ? std::vector<GCode::ExtrusionOrder::RampElement>{} : ramp->second);
             }
         }
     }
@@ -3952,7 +3960,8 @@ std::string GCodeGenerator::extrude_infill_ranges(
 std::string GCodeGenerator::extrude_perimeters(
     const PrintRegion &region,
     const std::vector<GCode::ExtrusionOrder::Perimeter> &perimeters,
-    const InstanceToPrint &print_instance
+    const InstanceToPrint &print_instance,
+    const bool arrives_low
 ) {
     if (!perimeters.empty()) {
         m_config.apply(region.config());
@@ -3991,7 +4000,8 @@ std::string GCodeGenerator::extrude_perimeters(
             const std::vector<RouteMotion> motion{this->route_motion(*route, slowed)};
             if (slowed)
                 m_routes.count_slowed(perimeter.extrusion_entity);
-            gcode += this->extrude_smooth_path(perimeter.smooth_path, false, comment_perimeter, -1.0, 0, motion);
+            gcode += this->extrude_smooth_path(perimeter.smooth_path, false, comment_perimeter, -1.0, 0, motion,
+                                               false, false, {}, arrives_low && index == 0);
             // A route ends at the height of its layer. Should one not, the head must not wipe or travel
             // from below it.
             gcode += m_writer.travel_to_z(m_last_layer_z, "back to the height of the layer");
@@ -4436,14 +4446,17 @@ std::string GCodeGenerator::_extrude(
     // G-code), it goes to that height, straight down, and not while extruding. A lowered start goes down only
     // after the custom G-code and the temperature wait below, which run at the height of the layer.
     const bool may_start_low{emit_modifiers.route_start || emit_modifiers.lower_half_start};
+    // After the ramp of the infill the head is down at the start of the path already. It goes up only to insert
+    // custom G-code or to wait for a temperature, and down again on the same spot.
+    bool down_already{emit_modifiers.arrives_low};
     const bool lowered_start{may_start_low && path.front().height_fraction < 1.f};
     const std::string start_comment{emit_modifiers.lower_half_start ?
         "move to the height of the lower half" : "move to the start height of the route"};
-    if (may_start_low)
+    if (may_start_low && !down_already)
         gcode += m_writer.travel_to_z(m_last_layer_z, start_comment);
 
     // compensate retraction
-    if (!lowered_start)
+    if (!lowered_start || down_already)
         gcode += this->unretract();
 
     if (m_writer.multiple_extruders && !has_active_instance) {
@@ -4452,6 +4465,10 @@ std::string GCodeGenerator::_extrude(
 
     if (!m_pending_pre_extrusion_gcode.empty()) {
         // There is G-Code that is due to be inserted before an extrusion starts. Insert it.
+        if (down_already) {
+            gcode += m_writer.travel_to_z(m_last_layer_z, start_comment);
+            down_already = false;
+        }
         gcode += this->before_custom_gcode(m_pending_pre_extrusion_gcode);
         m_pending_pre_extrusion_gcode.clear();
         m_temperature_manager.invalidate(); // color_change_gcode may contain M104/M109
@@ -4475,7 +4492,8 @@ std::string GCodeGenerator::_extrude(
     if (speed == -1)
         speed = this->speed_of_role(path_attr.role);
     // The automatic speed is reckoned from the section of the line: a half of it runs as fast as the whole.
-    const double line_mm3_per_mm{(emit_modifiers.half_line ? 2. : 1.) * path_attr.mm3_per_mm};
+    const double line_mm3_per_mm{emit_modifiers.ramp ? emit_modifiers.ramp->line_mm3_per_mm :
+        (emit_modifiers.half_line ? 2. : 1.) * path_attr.mm3_per_mm};
     if (m_volumetric_speed != 0. && speed == 0)
         speed = m_volumetric_speed / line_mm3_per_mm;
     // So do the volumetric limits.
@@ -4488,13 +4506,20 @@ std::string GCodeGenerator::_extrude(
         // other). Its settings are still those of the extrusion before the next one.
         // Support layers are numbered from the lowest one there is, which may be high above the bed. Where the
         // settings differ, it may follow lines of another object at their offset.
-        if (m_layer->id() != 0 || (m_temperature_settings_differ && !on_first_print_layer(*m_layer)))
-            gcode += this->set_region_temperature(role, !emit_modifiers.route || emit_modifiers.route_start);
-        else
+        if (m_layer->id() != 0 || (m_temperature_settings_differ && !on_first_print_layer(*m_layer))) {
+            bool waits{false};
+            const std::string temperature{
+                this->set_region_temperature(role, !emit_modifiers.route || emit_modifiers.route_start, &waits)};
+            if (down_already && waits) {
+                gcode += m_writer.travel_to_z(m_last_layer_z, "up to wait for the temperature");
+                down_already = false;
+            }
+            gcode += temperature;
+        } else
             m_temperature_manager.settings_before = GCode::TemperatureSettings::from_config(m_config);
     }
 
-    if (lowered_start) {
+    if (lowered_start && !down_already) {
         // Custom G-code may have moved the head without the writer knowing: back to the start of the
         // path first, then down.
         gcode += m_writer.travel_to_xy_force(this->point_to_gcode(path.front().point), start_comment);
@@ -4535,6 +4560,8 @@ std::string GCodeGenerator::_extrude(
 
     // cap speed with max_volumetric_speed anyway (even if user is not using autospeed)
     speed = cap_speed(speed, m_config, m_writer.extruder()->id(), line_attributes);
+    if (emit_modifiers.ramp)
+        speed = std::min(speed, emit_modifiers.ramp->most_speed);
 
     double F = speed * 60;  // convert mm/sec to mm/min
 
@@ -4963,7 +4990,7 @@ std::string GCodeGenerator::retract_and_wipe(bool toolchange, bool reset_e)
     return gcode;
 }
 
-std::string GCodeGenerator::set_region_temperature(const ExtrusionRole role, const bool may_wait)
+std::string GCodeGenerator::set_region_temperature(const ExtrusionRole role, const bool may_wait, bool *waits)
 {
     using Nozzle = RegionTemperatureManager::Nozzle;
     const GCode::TemperatureSettings settings{GCode::TemperatureSettings::from_config(m_config)};
@@ -4986,6 +5013,8 @@ std::string GCodeGenerator::set_region_temperature(const ExtrusionRole role, con
             role, m_config, m_layer_index, m_is_topmost_object_layer))};
         if (m_temperature_manager.needs_temperature_change(target, changed ? 0. : settings.threshold)) {
             const std::string gcode{m_writer.set_temperature(target, settings.wait && may_wait)};
+            if (waits != nullptr)
+                *waits = settings.wait && may_wait && !gcode.empty();
             if (!gcode.empty()) {
                 m_temperature_manager.note_temperature_set(target);
                 nozzle = target != base ? Nozzle{Nozzle::State::Away, settings.wait} : Nozzle{};
@@ -5004,6 +5033,8 @@ std::string GCodeGenerator::set_region_temperature(const ExtrusionRole role, con
     std::string gcode;
     if (nozzle.state == Nozzle::State::Returned || (nozzle.wait && may_wait))
         gcode = m_writer.set_temperature(base, true);
+    if (waits != nullptr)
+        *waits = !gcode.empty();
     // Not every firmware has a command which waits. A base which was sent early needs no second command there.
     if (gcode.empty() && nozzle.state == Nozzle::State::Away)
         gcode = m_writer.set_temperature(base, false);

@@ -453,6 +453,10 @@ struct Waiting
     std::vector<Perimeter> perimeters{}; // smoothed from the stop, in the last round
     // As the planner of the routes chose it: the lines in the order and the parts in which they are printed.
     std::vector<Routes::PrintedLine> printed{};
+    // Of a set with lowered paths: its ramp, none where its line starts at the stop.
+    bool lowered{false};
+    std::optional<HoleWalls::Ramp> ramp{};
+    HoleWalls::RampShape shape{};
 };
 
 void count(const HoleWalls::Export &holes, const Layer &layer, const HoleWalls::Outcome outcome)
@@ -574,6 +578,9 @@ std::vector<Waiting> planned_visits(
             }
             waiting.stop = visit.stop;
             waiting.printed = visit.lines;
+            waiting.lowered = visit.starts.has_value();
+            waiting.ramp = visit.ramp;
+            waiting.shape = visit.shape;
             result.push_back(std::move(waiting));
         }
     }
@@ -652,6 +659,75 @@ std::vector<Perimeter> perimeters_of(
     return result;
 }
 
+// An infill item which a ramp makes, one element for each path of the line it runs along.
+struct RampItem
+{
+    SmoothPath path;
+    std::vector<RampElement> elements;
+};
+
+Geometry::ArcWelder::Segment ramp_point(const Point &point, const double height_fraction, const double e_fraction)
+{
+    return {point, 0.f, Geometry::ArcWelder::Orientation::CCW, float(height_fraction), float(e_fraction)};
+}
+
+// One pass of a ramp along `line`, the paths from the start of the ramp to the stop: `moves` with sections of a line
+// of section 1. `ends`: the first and the last point, exactly. `made` turns the attributes of a path into those of the
+// pass, and the share of a move into its flow.
+RampItem ramp_item(const ExtrusionPaths &line, const std::vector<HoleWalls::RampMove> &moves,
+    const std::pair<Point, Point> &ends, const bool reversed, const double height, const double most_speed,
+    const std::function<std::pair<ExtrusionAttributes, double>(const ExtrusionAttributes &)> &made)
+{
+    // The paths and where each ends along the line, mm.
+    std::vector<double> until;
+    for (const ExtrusionPath &path : line) {
+        until.push_back((until.empty() ? 0. : until.back()) + unscaled(path.length()));
+    }
+
+    RampItem item;
+    double along{reversed ? until.back() : 0.};
+    std::size_t of{std::numeric_limits<std::size_t>::max()};
+    Point before{ends.first};
+    for (std::size_t i = 1; i < moves.size(); ++i) {
+        const double step{(moves[i].to - moves[i - 1].to).norm()};
+        const double middle{along + (reversed ? -step : step) / 2.};
+        along += reversed ? -step : step;
+        const std::size_t path{std::min(line.size() - 1,
+            std::size_t(std::lower_bound(until.begin(), until.end(), middle) - until.begin()))};
+        const Point to{i + 1 == moves.size() ? ends.second : Point::new_scale(moves[i].to.x(), moves[i].to.y())};
+        const auto [attributes, share]{made(line[path].attributes())};
+        if (path != of) {
+            of = path;
+            item.path.push_back({attributes, {ramp_point(before, 1. - moves[i - 1].below / height, 1.)}});
+            item.elements.push_back({double(line[path].mm3_per_mm()), most_speed});
+        }
+        item.path.back().path.push_back(
+            ramp_point(to, 1. - moves[i].below / height, moves[i].section * share));
+        before = to;
+    }
+    return item;
+}
+
+// A straight thread of the line's flow, at one height.
+RampItem step_item(const ExtrusionPath &line, const Point &from, const Point &to, const double height_fraction,
+    const double thread)
+{
+    RampItem item;
+    item.path.push_back({line.attributes(),
+        {ramp_point(from, height_fraction, thread), ramp_point(to, height_fraction, thread)}});
+    item.elements.push_back({double(line.mm3_per_mm())});
+    return item;
+}
+
+void add_item(InfillRange &range, RampItem &&item)
+{
+    if (item.path.empty()) {
+        return;
+    }
+    range.ramps.emplace(range.items.size(), std::move(item.elements));
+    range.items.push_back(std::move(item.path));
+}
+
 // As extract_infill_ranges(), for an island with waiting sets: the fills as listed, each line with a stop cut there,
 // and the walls of the set between the two parts.
 std::vector<InfillRange> extract_infill_with_visits(
@@ -703,14 +779,74 @@ std::vector<InfillRange> extract_infill_with_visits(
         std::optional<ExtrusionPaths> rest; // of the line, as printed, after its last stop
         double done{0.};
         for (; next != waiting.end() && next->stop.line == i; ++next) {
-            if ((path != nullptr || several != nullptr) && next->stop.at > done) {
-                const ExtrusionPaths whole{rest ? *rest : path != nullptr ? ExtrusionPaths{*path} : several->paths};
-                auto [before, after]{HoleWalls::cut(whole, !rest && fill.flipped, next->stop.at - done)};
+            const bool cuttable{(path != nullptr || several != nullptr) && next->stop.at > done};
+            const auto whole = [&] {
+                return rest ? *rest : path != nullptr ? ExtrusionPaths{*path} : several->paths;
+            };
+            const HoleWalls::RampShape shape{next->shape};
+            if (next->ramp && cuttable) {
+                // A set with a ramp begins and ends with a path.
+                const Point first{next->perimeters.front().smooth_path.front().path.front().point};
+                const Point last{next->perimeters.back().smooth_path.back().path.back().point};
+                // Half height: the line goes down to the walls, and after them back over itself and on.
+                const double start{std::max(done, next->ramp->from + HoleWalls::late_ramp_for_test)};
+                auto [before, from_start]{HoleWalls::cut(whole(), !rest && fill.flipped, start - done)};
+                auto [middle, after]{HoleWalls::cut(from_start, false, next->stop.at - start)};
+                smooth_part(before);
+                Points points;
+                for (const ExtrusionPath &piece : middle) {
+                    points.insert(points.end(), piece.polyline.points.begin() + (points.empty() ? 0 : 1),
+                        piece.polyline.points.end());
+                }
+                const Point from{points.front()};
+                const Point stop{points.back()};
+                const double height{middle.front().height()};
+                const double drop{next->ramp->drop};
+                const HoleWalls::RampMoves moves{HoleWalls::ramp_moves(points,
+                    {0., next->ramp->length, drop}, next->stop.at - start, 1., height, shape)};
+                const std::vector<double> &jerk{print.config().machine_max_jerk_z.values};
+                const double most{!jerk.empty() && jerk.front() > 0. ? jerk.front() * next->ramp->length / drop :
+                    std::numeric_limits<double>::infinity()};
+                add_item(range, ramp_item(middle, moves.down, {from, stop}, false, height, most,
+                    [](const ExtrusionAttributes &of) { return std::make_pair(of, 1.); }));
+                add_item(range, step_item(middle.back(), stop, first, 1. - drop / height, shape.thread));
+                range.visits.push_back({range.items.size(), &island_region, std::move(next->perimeters), true});
+                add_item(range, step_item(middle.back(), last, stop, 1., shape.thread));
+                // The way back and the refill lie in the wedge of the drop, so their height is the drop.
+                const double wedge{(1. + shape.refill_extra) * drop / height};
+                const auto refill = [&](const ExtrusionAttributes &of) {
+                    ExtrusionAttributes attributes{of};
+                    attributes.height = float(drop);
+                    attributes.mm3_per_mm = of.mm3_per_mm * wedge;
+                    return std::make_pair(attributes, 1. / wedge);
+                };
+                add_item(range, ramp_item(middle, moves.back, {stop, from}, true, drop,
+                    std::numeric_limits<double>::infinity(), refill));
+                add_item(range, ramp_item(middle, moves.forward, {from, stop}, false, drop,
+                    std::numeric_limits<double>::infinity(), refill));
+                rest = std::move(after);
+                done = next->stop.at;
+                previous_position = get_gcode_point(InstancePoint{stop}, offset);
+                continue;
+            }
+            if (cuttable) {
+                auto [before, after]{HoleWalls::cut(whole(), !rest && fill.flipped, next->stop.at - done)};
                 smooth_part(before);
                 rest = std::move(after);
                 done = next->stop.at;
             }
+            const bool lowered{next->lowered};
+            const Point stop{next->stop.point};
+            const Point last{lowered ? next->perimeters.back().smooth_path.back().path.back().point : Point{0, 0}};
             range.visits.push_back({range.items.size(), &island_region, std::move(next->perimeters)});
+            if (lowered) {
+                // The line starts at the stop: a step from the walls to there.
+                const std::vector<const ExtrusionPath *> paths{Routes::paths_of(*fill.entity)};
+                const ExtrusionPath &at_stop{
+                    rest && !rest->empty() ? rest->front() : fill.flipped ? *paths.back() : *paths.front()};
+                add_item(range, step_item(at_stop, last, stop, 1., shape.thread));
+                previous_position = get_gcode_point(InstancePoint{stop}, offset);
+            }
         }
         if (rest) {
             smooth_part(*rest);

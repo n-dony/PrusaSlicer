@@ -124,6 +124,8 @@ struct Export
 
 // For tests only: mm by which the export moves each stop on along its line.
 inline double move_stop_for_test{0.};
+// For tests only: mm by which the export lays each ramp closer to its stop, unchecked.
+inline double late_ramp_for_test{0.};
 
 // Adds what `from` counted to `to`.
 void merge(Report &to, const Report &from);

@@ -346,7 +346,9 @@ private:
         const std::size_t wipe_offset = 0,
         const std::vector<RouteMotion> &route = {}, // empty: no route
         const bool lower_half_start = false, // the head is taken down at its start
-        const bool half = false              // one of the two halves of a line
+        const bool half = false,             // one of the two halves of a line
+        const std::vector<GCode::ExtrusionOrder::RampElement> &ramp = {}, // of a ramp's item, one for each element
+        const bool arrives_low = false       // the head is down at its start already
     );
     std::string extrude_skirt(
         GCode::SmoothPath smooth_path, const ExtrusionFlow &extrusion_flow_override
@@ -363,7 +365,8 @@ private:
     std::string extrude_perimeters(
         const PrintRegion &region,
         const std::vector<GCode::ExtrusionOrder::Perimeter> &perimeters,
-        const InstanceToPrint &print_instance
+        const InstanceToPrint &print_instance,
+        const bool arrives_low = false // the head is down at the start of the first path
     );
 
     std::string extrude_infill_ranges(
@@ -581,7 +584,8 @@ private:
     }
     // The temperature command due before an extrusion of this role, from the offset settings in force (m_config).
     // may_wait: false inside a continuous route, where the head would stand on the wall.
-    std::string set_region_temperature(ExtrusionRole role, bool may_wait);
+    // `waits`, where given: whether the command which is returned waits.
+    std::string set_region_temperature(ExtrusionRole role, bool may_wait, bool *waits = nullptr);
     // At the start of a layer on which no object or support layer has offsets on: the nozzles which were left
     // at an offset go back, before the layer's custom G-code and the wipe tower.
     std::string return_temperatures(const ObjectsLayerToPrint &layers);
@@ -643,6 +647,10 @@ private:
         bool lower_half_start{false};
         // The extrusion lays half the section of its line, as one of two halves of it.
         bool half_line{false};
+        // A piece of the ramp of a hole set: its speed is that of its whole line, held below a most speed.
+        std::optional<GCode::ExtrusionOrder::RampElement> ramp{};
+        // The first element of the walls of a hole after the ramp of the infill: the head is down at its start.
+        bool arrives_low{false};
     };
 
     // The speed of an extrusion of this role for which the caller gives none, mm/s; 0: automatic.
