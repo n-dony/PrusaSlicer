@@ -2886,3 +2886,82 @@ TEST_CASE("Hole walls: a thread stays inside the island", "[HoleWalls]")
     CHECK_FALSE(HoleWalls::thread_fits(shape, Point::new_scale(3., 5.), Point::new_scale(7., 5.)));
     CHECK_FALSE(HoleWalls::thread_fits(shape, Point::new_scale(3., 3.), Point::new_scale(12., 3.)));
 }
+
+// 'Same as the layer below' acts on areas without infill, a hole set waits only where infill arrives: no wall is
+// claimed by both, and holding seams takes nothing from the walls which wait.
+TEST_CASE("Hole walls: held seams and waiting hole walls never claim one wall", "[HoleWalls][SeamBelow]")
+{
+    // The outer lines which each layer is to hold, as the planner hands them over.
+    struct Handed
+    {
+        std::map<std::size_t, std::set<const ExtrusionEntity *>> of;
+        Handed()
+        {
+            Planner::change_held_for_test = [this](const PrintObject &, const std::size_t layer, HeldSeams &held) {
+                for (const auto &[line, seam] : held)
+                    of[layer].insert(line);
+            };
+        }
+        ~Handed() { Planner::change_held_for_test = {}; }
+    };
+    TriangleMesh two{holed()};
+    TriangleMesh other{holed()};
+    other.translate(34.f, 0.f, 0.f);
+    two.merge(other);
+    const Items no_tops{{"top_solid_layers", "0"}, {"bottom_solid_layers", "0"}};
+    for (const std::string &generator : generators)
+        for (const bool beside : {false, true}) {
+            CAPTURE(generator, beside);
+            const auto slice_with = [&](const std::string &choice) {
+                Items more{no_tops};
+                more.emplace_back("continuous_route_seam_without_infill", choice);
+                // Infill every second layer; or two plates, of which the right one has none.
+                if (!beside)
+                    more.emplace_back("infill_every_layers", "2");
+                return changed(half_height(generator, waiting, true, more), beside ? two : holed(),
+                    [beside](ModelObject &object, ModelVolume &) {
+                        if (!beside)
+                            return;
+                        const BoundingBoxf3 bounds{object.raw_mesh_bounding_box()};
+                        TriangleMesh over{make_cube(32., 34., 4.)};
+                        over.translate(float(bounds.center().x()), float(bounds.min.y() - 2.), float(bounds.min.z() - 1.));
+                        ModelVolume *modifier{object.add_volume(std::move(over), ModelVolumeType::PARAMETER_MODIFIER)};
+                        modifier->config.set_deserialize_strict("fill_density", "0%");
+                    });
+            };
+            const auto set{slice_with("seam_settings")};
+            const auto sliced{slice_with("layer_below")};
+            CAPTURE(hole_warnings(sliced->print));
+            Handed handed;
+            const Planned planned{sliced->print};
+            const PrintObject &object{*sliced->print.objects().front()};
+
+            std::size_t waiting_lines{0}, held_lines{0}, layers_with_both{0};
+            for (const auto &[layer, lines] : handed.of)
+                held_lines += lines.size();
+            for (const PlannedSets &of : planned_sets(*sliced, planned)) {
+                CAPTURE(of.layer);
+                layers_with_both += handed.of.count(of.layer) != 0;
+                for (const HoleVisit &visit : *of.visits)
+                    for (const Slic3r::GCode::Routes::PrintedLine &line : visit.lines) {
+                        ++waiting_lines;
+                        CHECK(handed.of[of.layer].count(line.entity) == 0);
+                        CHECK(planned.planner.held_start(line.entity) == nullptr);
+                    }
+            }
+            CHECK(waiting_lines > 0);
+            CHECK(held_lines > 0);
+            if (beside)
+                CHECK(layers_with_both > 0);
+
+            // The same holes wait as without holding, and between the infill line and their walls nothing moves
+            // without plastic.
+            const std::vector<GcodeLine> was{parse(set->gcode)}, is{parse(sliced->gcode)};
+            const std::size_t ramps{check_ramps(*sliced)};
+            CHECK(ramps > 0);
+            CHECK(ramps == check_ramps(*set));
+            CHECK(check_ramped(is) == check_ramped(was));
+            CHECK(check_ramped(is) == ramps);
+            CHECK(check_visits(is) == check_visits(was));
+        }
+}
