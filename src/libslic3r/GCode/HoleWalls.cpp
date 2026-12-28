@@ -24,6 +24,39 @@ namespace {
 
 // mm: a bend of the ramp this close to a point of the line is at that point, so that no move is shorter.
 constexpr double SamePlace{0.01};
+// The search for the stop: mm along the line between two places, the stretch over which the distance to the walls
+// must fall, the fall it must have there, and how far it looks ahead for a nearer place.
+constexpr double StopStep{0.01};
+constexpr double FallStretch{0.05};
+constexpr double LeastFall{0.005};
+constexpr double LookAhead{0.5};
+// mm: the step in which a ramp is shortened.
+constexpr double ShortenStep{0.1};
+
+// The points of a line and their places along it, mm.
+struct Walk
+{
+    std::vector<Vec2d> points;
+    std::vector<double> places;
+
+    explicit Walk(const Points &line)
+    {
+        for (const Point &point : line) {
+            const Vec2d to{unscaled(point)};
+            places.push_back(points.empty() ? 0. : places.back() + (to - points.back()).norm());
+            points.push_back(to);
+        }
+    }
+
+    Vec2d at(const double place) const
+    {
+        const auto next{std::lower_bound(places.begin() + 1, places.end() - 1, place)};
+        const std::size_t i{std::size_t(next - places.begin())};
+        const double step{places[i] - places[i - 1]};
+        const double t{step > 0. ? std::clamp((place - places[i - 1]) / step, 0., 1.) : 0.};
+        return points[i - 1] + t * (points[i] - points[i - 1]);
+    }
+};
 
 // The centre lines of the paths of a line, mm.
 void add_segments(std::vector<Linef> &segments, const ExtrusionEntity &line)
@@ -428,26 +461,96 @@ std::pair<ExtrusionPaths, ExtrusionPaths> cut(const ExtrusionPaths &paths, const
     return result;
 }
 
+std::optional<Stop> nearest_after(const std::vector<ExtrusionOrder::FillLine> &fills, const WallSet &set,
+    const Stop &entry)
+{
+    if (entry.at <= 0.)
+        return entry;
+    std::vector<Linef> walls;
+    for (const ExtrusionEntity *line : set.lines)
+        add_segments(walls, *line);
+    if (walls.empty() || entry.line >= fills.size())
+        return std::nullopt;
+    const Walk walk{printed_points(*fills[entry.line].entity, fills[entry.line].flipped)};
+    const AABBTreeLines::LinesDistancer<Linef> distancer{walls};
+    const auto distance = [&](const double place) { return distancer.distance_from_lines<false>(walk.at(place)); };
+    const double length{walk.places.back()};
+
+    // On while the line comes closer.
+    double stop{std::min(entry.at, length)};
+    while (stop < length && distance(stop) - distance(std::min(stop + FallStretch, length)) >= LeastFall)
+        stop = std::min(stop + StopStep, length);
+    // A line which only passes comes closer ever more slowly: the nearest place is a little further on.
+    for (bool nearer{true}; nearer;) {
+        nearer = false;
+        const double here{distance(stop)};
+        double best{here}, there{stop};
+        const auto look = [&](const double place) {
+            if (const double of{distance(place)}; of < best) {
+                best = of;
+                there = place;
+            }
+        };
+        const double end{std::min(stop + LookAhead, length)};
+        for (double place = stop + StopStep; place < end; place += StopStep)
+            look(place);
+        look(end);
+        for (const double place : walk.places)
+            if (place > stop && place <= end)
+                look(place);
+        if (here - best >= LeastFall) {
+            stop = there;
+            nearer = true;
+        }
+    }
+    return Stop{entry.line, stop, Point::new_scale(walk.at(stop))};
+}
+
+std::optional<Ramp> ramp_at(const Points &line, const double entry, const double at, const double print_z,
+    const double drop, const double wanted, const double earliest,
+    const std::function<bool(const std::vector<Routes::LoweredSegment> &, double)> &clear, const RampShape &shape)
+{
+    const Walk walk{line};
+    const double end{std::min(entry - shape.margin, at - shape.level)};
+    for (double length{std::max(wanted, shape.shortest)};; length = std::max(length - ShortenStep, shape.shortest)) {
+        const Ramp ramp{end - length - shape.lead, length, drop};
+        if (ramp.from >= earliest - 1e-6) {
+            // The nozzle goes down from `top` to the end of the ramp and stays there.
+            const double top{ramp.from + shape.lead};
+            const auto below = [&](const double place) { return drop * std::clamp((place - top) / length, 0., 1.); };
+            std::vector<double> places{top, end, at};
+            for (const double place : walk.places)
+                if (place > top && place < at)
+                    places.push_back(place);
+            std::sort(places.begin(), places.end());
+            std::vector<Routes::LoweredSegment> lowered;
+            for (std::size_t i = 1; i < places.size(); ++i) {
+                const double step{places[i] - places[i - 1]};
+                const int count{std::max(1, int(std::ceil(step / shape.piece - 1e-6)))};
+                for (int k = 0; k < count; ++k) {
+                    const double from{places[i - 1] + step * k / count}, to{places[i - 1] + step * (k + 1) / count};
+                    if (to > from)
+                        lowered.push_back({walk.at(from), walk.at(to), print_z - below(to)});
+                }
+            }
+            if (clear(lowered, ramp.from))
+                return ramp;
+        }
+        if (length <= shape.shortest)
+            return std::nullopt;
+    }
+}
+
 RampMoves ramp_moves(const Points &line, const Ramp &ramp, const double at, const double section, const double height,
     const RampShape &shape)
 {
-    std::vector<double> along{0.};
-    for (std::size_t i = 1; i < line.size(); ++i)
-        along.push_back(along.back() + unscaled((line[i] - line[i - 1]).cast<double>().norm()));
-    const auto point_at = [&line, &along](const double place) {
-        std::size_t i{1};
-        while (i + 1 < line.size() && along[i] < place)
-            ++i;
-        const Vec2d a{unscaled(line[i - 1])}, b{unscaled(line[i])};
-        const double step{along[i] - along[i - 1]};
-        return Vec2d{a + (step > 0. ? std::clamp((place - along[i - 1]) / step, 0., 1.) : 0.) * (b - a)};
-    };
+    const Walk walk{line};
 
     // Places x, mm from the start of the ramp, at which pieces end: the ends, the points of the line, and where the
     // height or the flow bends.
     const double whole{at - ramp.from};
     std::vector<double> places{0., whole};
-    for (const double place : along)
+    for (const double place : walk.places)
         if (place - ramp.from > SamePlace && at - place > SamePlace)
             places.push_back(place - ramp.from);
     for (const double place : {shape.lead, ramp.length, ramp.length + shape.lead})
@@ -472,17 +575,17 @@ RampMoves ramp_moves(const Points &line, const Ramp &ramp, const double at, cons
     const double thread{shape.thread * section};
 
     RampMoves result;
-    result.down.push_back({point_at(ramp.from), 0., 0.});
-    result.back.push_back({point_at(at), 0., 0.});
-    result.forward.push_back({point_at(ramp.from), 0., 0.});
+    result.down.push_back({walk.at(ramp.from), 0., 0.});
+    result.back.push_back({walk.at(at), 0., 0.});
+    result.forward.push_back({walk.at(ramp.from), 0., 0.});
     for (std::size_t i = 1; i < ends.size(); ++i) {
-        const Vec2d to{point_at(ramp.from + ends[i])};
+        const Vec2d to{walk.at(ramp.from + ends[i])};
         const double middle{(ends[i - 1] + ends[i]) / 2.};
         result.down.push_back({to, below(ends[i]), section - wedge(middle)});
         result.forward.push_back({to, 0., std::max((1. + shape.refill_extra) * wedge(middle) - thread, thread)});
     }
     for (std::size_t i = ends.size(); i-- > 1;)
-        result.back.push_back({point_at(ramp.from + ends[i - 1]), 0., thread});
+        result.back.push_back({walk.at(ramp.from + ends[i - 1]), 0., thread});
     return result;
 }
 

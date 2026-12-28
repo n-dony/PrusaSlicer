@@ -13,6 +13,7 @@
 #include "libslic3r/ExtrusionEntity.hpp"
 #include "libslic3r/ExtrusionRole.hpp"
 #include "libslic3r/GCode/ExtrusionOrder.hpp"
+#include "libslic3r/GCode/RouteClearance.hpp"
 #include "libslic3r/GCode/RouteDefaults.hpp"
 #include "libslic3r/Point.hpp"
 #include "libslic3r/PrintConfig.hpp"
@@ -192,6 +193,19 @@ struct RampMoves
 
 // `line`: the infill line as printed. `at`: the stop, mm along it. `section`, `height`: of the line, mm2 and mm.
 RampMoves ramp_moves(const Points &line, const Ramp &ramp, double at, double section, double height,
+    const RampShape &shape);
+
+// The stop beside the hole: from where the line first comes within reach of the set (`entry`), on along the line
+// until it comes no closer. A stop before its line stays there.
+std::optional<Stop> nearest_after(const std::vector<ExtrusionOrder::FillLine> &fills, const WallSet &set,
+    const Stop &entry);
+
+// The ramp to a stop `at` mm along the line, which comes within clearance of the set at `entry`. The ramp ends before
+// that, and shape.level before the stop at the latest; it is `wanted` long, or shorter down to shape.shortest, and
+// starts at `earliest` mm along the line at the earliest. `clear` gets the lowered pieces from where the nozzle begins
+// to go down to the stop, at their heights in a layer of top `print_z`, and the start of the ramp. Nothing: no room.
+std::optional<Ramp> ramp_at(const Points &line, double entry, double at, double print_z, double drop, double wanted,
+    double earliest, const std::function<bool(const std::vector<Routes::LoweredSegment> &, double from)> &clear,
     const RampShape &shape);
 
 } // namespace Slic3r::GCode::HoleWalls

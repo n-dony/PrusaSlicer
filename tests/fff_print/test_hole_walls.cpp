@@ -1963,3 +1963,124 @@ TEST_CASE("Hole walls: the bead model sees a refill in the wrong order and one w
     without.refill_extra = 0.;
     CHECK(share_filled(ramped_line(short_ramp, without), short_ramp, true) < 0.99);
 }
+
+// The ramp plan, STEP-02: the stop beside the hole and the room for the ramp.
+namespace {
+
+// A line of infill or a wall, 0.45 mm wide.
+ExtrusionPath path_through(const std::vector<Vec2d> &points, const ExtrusionRole role = ExtrusionRole::InternalInfill)
+{
+    ExtrusionPath result{ExtrusionAttributes{role, ExtrusionFlow{0.05, 0.45f, 0.15f}}};
+    result.polyline = Polyline{scaled_line(points)};
+    return result;
+}
+
+// The stop beside `wall` of a line which comes to it, mm along it and there.
+std::pair<double, Vec2d> stop_beside(const ExtrusionPath &wall, const ExtrusionPath &line)
+{
+    const HoleWalls::WallSet set{{&wall}};
+    const std::vector<Order::FillLine> fills{{&line, false, nullptr, line.first_point(), line.last_point()}};
+    const HoleWalls::Arrival arrival{HoleWalls::arrival_at(fills, set, 0.825)};
+    REQUIRE(arrival.stop);
+    const std::optional<HoleWalls::Stop> stop{HoleWalls::nearest_after(fills, set, *arrival.stop)};
+    REQUIRE(stop);
+    CHECK(stop->line == 0);
+    return {stop->at, unscaled(stop->point)};
+}
+
+// The ramp to `at` on a straight line along x from 0, the nozzle within clearance of the hole from `at` - 0.75 on,
+// beside these lines of finished material.
+std::optional<HoleWalls::Ramp> ramp_beside(const std::vector<std::pair<Vec2d, Vec2d>> &finished, const double at,
+    const double earliest = 0.)
+{
+    std::vector<FinishedLine> lines;
+    for (const auto &[from, to] : finished)
+        lines.push_back({from, to, 0.45, 0.3});
+    return HoleWalls::ramp_at(scaled_line({{0., 0.}, {20., 0.}}), at - 0.75, at, 0.3, 0.075, 3., earliest,
+        [&lines](const std::vector<LoweredSegment> &segments, double) {
+            return stays_clear(segments, lines, 1.);
+        },
+        HoleWalls::RampShape{});
+}
+
+std::vector<std::pair<Vec2d, Vec2d>> crossing_at(const double x) { return {{{x, -2.}, {x, 2.}}}; }
+
+} // namespace
+
+TEST_CASE("Hole walls: the stop is where the infill comes no closer to the hole", "[HoleWalls]")
+{
+    const ExtrusionPath straight{path_through({{10., -10.}, {10., 10.}}, ExtrusionRole::Perimeter)};
+    // Straight at the wall, then along it.
+    const auto [turning, corner]{stop_beside(straight, path_through({{0., 0.}, {9.64, 0.}, {9.64, 5.}}))};
+    CHECK(turning == Approx(9.64).margin(0.01));
+    // At 45 and 20 degrees to the wall, ending beside it.
+    for (const double angle : {45., 20.}) {
+        CAPTURE(angle);
+        const Vec2d way{std::sin(angle * M_PI / 180.), std::cos(angle * M_PI / 180.)}, end{9.64, 0.};
+        const auto [at, there]{stop_beside(straight, path_through({end - 7. * way, end}))};
+        CHECK(at == Approx(7.).margin(0.02));
+    }
+    // Past a round hole, 0.6 mm from its wall at the nearest.
+    std::vector<Vec2d> round;
+    for (int i = 0; i <= 360; ++i)
+        round.emplace_back(3. * std::cos(-2. * M_PI * i / 360.), 3. * std::sin(-2. * M_PI * i / 360.));
+    const auto [passing, there]{stop_beside(path_through(round, ExtrusionRole::Perimeter),
+        path_through({{-10., 3.6}, {10., 3.6}}))};
+    CHECK(std::abs(there.x()) < 0.05);
+    CHECK(passing == Approx(10.).margin(0.05));
+    // A line which is at its stop from its start stays there.
+    const ExtrusionPath beside{path_through({{9.4, 0.}, {9.4, 5.}})};
+    const std::vector<Order::FillLine> fills{{&beside, false, nullptr, beside.first_point(), beside.last_point()}};
+    const std::optional<HoleWalls::Stop> at_start{
+        HoleWalls::nearest_after(fills, {{&straight}}, {0, 0., beside.first_point()})};
+    REQUIRE(at_start);
+    CHECK(at_start->at == 0.);
+}
+
+TEST_CASE("Hole walls: the ramp takes the room there is before the hole", "[HoleWalls]")
+{
+    const double at{15.};
+    // Nothing in the way: the wanted length, ending before the line is within clearance of the hole.
+    const std::optional<HoleWalls::Ramp> free{ramp_beside({}, at)};
+    REQUIRE(free);
+    CHECK(free->length == Approx(3.));
+    CHECK(free->from + free->length + 0.15 == Approx(at - 0.8));
+    CHECK(free->drop == 0.075);
+    const std::optional<HoleWalls::Ramp> far{ramp_beside(crossing_at(at - 6.), at)};
+    REQUIRE(far);
+    CHECK(far->length == Approx(3.));
+    const std::optional<HoleWalls::Ramp> nearer{ramp_beside(crossing_at(at - 3.5), at)};
+    REQUIRE(nearer);
+    CHECK(nearer->length == Approx(1.8));
+    CHECK(nearer->from + 0.15 >= at - 3.5 + 0.825);
+    CHECK_FALSE(ramp_beside(crossing_at(at - 2.), at));
+    // Within clearance of the stretch on which only the flow falls, at full height.
+    const std::optional<HoleWalls::Ramp> lead{ramp_beside(crossing_at(at - 4.7), at)};
+    REQUIRE(lead);
+    CHECK(lead->length == Approx(3.));
+    // A wall beside the ramp.
+    CHECK_FALSE(ramp_beside({{{0., 0.7}, {20., 0.7}}}, at));
+    // The line starts 2 mm before the stop.
+    CHECK_FALSE(ramp_beside({}, 2.));
+    // A second hole on the same line: not before the first stop.
+    const std::optional<HoleWalls::Ramp> second{ramp_beside({}, 13., 10.)};
+    REQUIRE(second);
+    CHECK(second->from >= 10.);
+    CHECK(second->length == Approx(2.));
+}
+
+TEST_CASE("Hole walls: on a straight arrival the ramp ends more than the clearance from the hole", "[HoleWalls]")
+{
+    const ExtrusionPath wall{path_through({{10., -10.}, {10., 10.}}, ExtrusionRole::Perimeter)};
+    const ExtrusionPath line{path_through({{0., 0.}, {9.64, 0.}})};
+    const std::vector<Order::FillLine> fills{{&line, false, nullptr, line.first_point(), line.last_point()}};
+    const HoleWalls::Arrival arrival{HoleWalls::arrival_at(fills, {{&wall}}, 0.825)};
+    REQUIRE(arrival.stop);
+    const std::optional<HoleWalls::Stop> stop{HoleWalls::nearest_after(fills, {{&wall}}, *arrival.stop)};
+    REQUIRE(stop);
+    const std::optional<HoleWalls::Ramp> ramp{HoleWalls::ramp_at(line.polyline.points, arrival.stop->at, stop->at, 0.3,
+        0.075, 3., 0., [](const std::vector<LoweredSegment> &, double) { return true; },
+        HoleWalls::RampShape{})};
+    REQUIRE(ramp);
+    CHECK(10. - (ramp->from + 0.15 + ramp->length) >= 0.825 + 0.04);
+}
