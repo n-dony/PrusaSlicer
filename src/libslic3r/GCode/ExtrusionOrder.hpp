@@ -78,11 +78,6 @@ struct InstanceToPrint
 
 namespace Slic3r::GCode::ExtrusionOrder {
 
-struct InfillRange {
-    std::vector<SmoothPath> items;
-    const PrintRegion *region;
-};
-
 // Where the infill of an island is to start, as a continuous route tells it. Both points are local to the object.
 struct InfillStart {
     Point chain_from; // an end point of the first line, exactly: the chain of the fills starts there
@@ -127,6 +122,20 @@ struct Perimeter {
     const PrintRegion *region{nullptr};
 };
 
+// The walls of a hole set, printed between two parts of the infill: before items[before] of its InfillRange.
+struct WallVisit
+{
+    std::size_t before;
+    const PrintRegion *region;
+    std::vector<Perimeter> perimeters;
+};
+
+struct InfillRange {
+    std::vector<SmoothPath> items;
+    const PrintRegion *region;
+    std::vector<WallVisit> visits{}; // ordered by `before`
+};
+
 struct IslandExtrusions {
     const PrintRegion *region;
     std::vector<Perimeter> perimeters;
@@ -165,8 +174,10 @@ struct InstancePoint {
 };
 
 using PathSmoothingResult = std::pair<GCode::SmoothPath, std::size_t>;
+// `start_at`: where a closed line is to start, local to the object, whatever the seam settings say; nullptr: as they do.
 using PathSmoothingFunction = std::function<PathSmoothingResult(
-    const Layer *, const PrintRegion *, const ExtrusionEntityReference &, const unsigned extruder_id, std::optional<InstancePoint> &previous_position, std::optional<std::size_t> sub_pass
+    const Layer *, const PrintRegion *, const ExtrusionEntityReference &, const unsigned extruder_id, std::optional<InstancePoint> &previous_position, std::optional<std::size_t> sub_pass,
+    const Point *start_at
 )>;
 
 struct BrimPath {

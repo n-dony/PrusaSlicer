@@ -367,7 +367,8 @@ private:
 
     std::string extrude_infill_ranges(
         const std::vector<InfillRange> &infill_ranges,
-        const std::string &commment
+        const std::string &commment,
+        const InstanceToPrint &print_instance
     );
 
     void initialize_instance(

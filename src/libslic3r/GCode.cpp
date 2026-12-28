@@ -2683,7 +2683,8 @@ struct SmoothPathGenerator
         const ExtrusionEntityReference &extrusion_reference,
         const unsigned extruder_id,
         std::optional<InstancePoint> &previous_position,
-        std::optional<std::size_t> sub_pass
+        std::optional<std::size_t> sub_pass,
+        const Point *start_at
     ) {
         const ExtrusionEntity *extrusion_entity{&extrusion_reference.extrusion_entity()};
 
@@ -2706,7 +2707,13 @@ struct SmoothPathGenerator
             const Point previous_point{
                 previous_position ? previous_position->local_point : Point::Zero()};
 
-            if (!config.spiral_vase && loop->role().is_perimeter() && layer != nullptr && region != nullptr) {
+            if (start_at != nullptr) {
+                // Walls of a hole which wait for the infill start where told: no seam rule and no scarf.
+                result = smooth_path_cache.resolve_or_fit_split_with_seam(
+                    *loop, extrusion_reference.flipped(), scaled_resolution, *start_at,
+                    seam_point_merge_distance_threshold
+                );
+            } else if (!config.spiral_vase && loop->role().is_perimeter() && layer != nullptr && region != nullptr) {
                 boost::variant<Point, Seams::Scarf::Scarf> seam{
                     this->seam_placer
                         .place_seam(layer, region, *loop, extrusion_reference.flipped(), previous_point, sub_pass)};
@@ -3673,15 +3680,15 @@ std::string GCodeGenerator::extrude_slices(
     for (const SliceExtrusions &slice_extrusions : slices_extrusions) {
         for (const IslandExtrusions &island_extrusions : slice_extrusions.common_extrusions) {
             if (island_extrusions.infill_first) {
-                gcode += this->extrude_infill_ranges(island_extrusions.infill_ranges, "infill");
+                gcode += this->extrude_infill_ranges(island_extrusions.infill_ranges, "infill", print_instance);
                 gcode += this->extrude_perimeters(*island_extrusions.region, island_extrusions.perimeters, print_instance);
             } else {
                 gcode += this->extrude_perimeters(*island_extrusions.region, island_extrusions.perimeters, print_instance);
-                gcode += this->extrude_infill_ranges(island_extrusions.infill_ranges, "infill");
+                gcode += this->extrude_infill_ranges(island_extrusions.infill_ranges, "infill", print_instance);
             }
         }
 
-        gcode += this->extrude_infill_ranges(slice_extrusions.ironing_extrusions, "ironing");
+        gcode += this->extrude_infill_ranges(slice_extrusions.ironing_extrusions, "ironing", print_instance);
     }
 
     return gcode;
@@ -3906,13 +3913,23 @@ std::string GCodeGenerator::extrude_skirt(
 
 std::string GCodeGenerator::extrude_infill_ranges(
     const std::vector<InfillRange> &infill_ranges,
-    const std::string &comment
+    const std::string &comment,
+    const InstanceToPrint &print_instance
 ) {
     std::string gcode{};
     for (const InfillRange &infill_range : infill_ranges) {
-        if (!infill_range.items.empty()) {
+        if (!infill_range.items.empty() || !infill_range.visits.empty()) {
             this->m_config.apply(infill_range.region->config());
-            for (const GCode::SmoothPath &path : infill_range.items) {
+            auto visit{infill_range.visits.begin()};
+            for (std::size_t i = 0; i <= infill_range.items.size(); ++i) {
+                // Walls of a hole which the infill has reached, then the infill's settings again.
+                for (; visit != infill_range.visits.end() && visit->before == i; ++visit) {
+                    gcode += this->extrude_perimeters(*visit->region, visit->perimeters, print_instance);
+                    this->m_config.apply(infill_range.region->config());
+                }
+                if (i == infill_range.items.size())
+                    break;
+                const GCode::SmoothPath &path{infill_range.items[i]};
                 if (!path.empty() && path.front().path_attributes.pass_index.has_value()
                         && *path.front().path_attributes.pass_index == 0)
                     continue; // already printed in bridge foundation pre-pass

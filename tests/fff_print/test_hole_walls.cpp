@@ -4,10 +4,12 @@
 #include <catch2/catch_approx.hpp>
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstddef>
 #include <functional>
 #include <limits>
+#include <map>
 #include <memory>
 #include <optional>
 #include <string>
@@ -396,4 +398,241 @@ TEST_CASE("Hole walls: the printed fills are in the order of the G-code", "[Hole
                 CHECK(found > 0);
         }
     }
+}
+
+// ---- Walls in the middle of the infill ----
+
+namespace {
+
+struct Hook
+{
+    explicit Hook(decltype(HoleWalls::stop_for_test) of) { HoleWalls::stop_for_test = std::move(of); }
+    ~Hook() { HoleWalls::stop_for_test = nullptr; }
+};
+
+std::optional<HoleWalls::Stop> at_arrival(const std::vector<Order::FillLine> &fills, const HoleWalls::WallSet &set)
+{
+    return HoleWalls::arrival_at(fills, set, 0.45).stop;
+}
+
+// A square with one hole whose walls are not slowed as small perimeters.
+TriangleMesh wide_holed() { return plate(30., 30., {{{15., 14.}, 7.}}); }
+
+// Every role with its own speed, acceleration and temperature, and a retraction which a hop does not reach.
+Items telling(const std::string &generator, const Items &more = {})
+{
+    Items items{infilled(generator, "grid", {{"infill_speed", "60"}, {"infill_acceleration", "900"},
+        {"infill_temperature_offset", "7"}, {"retract_length", "1"}, {"retract_before_travel", "1.5"}})};
+    items.insert(items.end(), more.begin(), more.end());
+    return items;
+}
+
+std::string gcode_of(const Items &items, TriangleMesh mesh, const unsigned copies = 1)
+{
+    auto sliced{std::make_unique<Sliced>()};
+    sliced->config = config_with(items);
+    Test::init_print({std::move(mesh)}, sliced->print, sliced->model, sliced->config, false, copies);
+    return Test::gcode(sliced->print);
+}
+
+// Walls printed between two pieces of infill of one layer.
+struct Visit
+{
+    int layer;
+    std::size_t first, last; // line numbers: the last infill extrusion before, the first after
+    Vec2d paused, resumed;
+    std::size_t retractions{0};
+    std::map<std::string, double> filament; // of the walls, by type
+};
+
+bool is_infill(const GcodeLine &line)
+{
+    return line.kind == MoveKind::Extrusion && line.type == "Internal infill";
+}
+
+std::vector<Visit> visits_in(const std::vector<GcodeLine> &lines)
+{
+    std::vector<Visit> result;
+    std::optional<std::size_t> infill, wall;
+    for (std::size_t i = 1; i < lines.size(); ++i) {
+        // A new layer, or the next copy (with gcode_label_objects).
+        if (lines[i].layer != lines[i - 1].layer || lines[i].text.rfind("; stop printing object", 0) == 0) {
+            infill.reset();
+            wall.reset();
+        }
+        if (is_wall(lines[i]) && infill)
+            wall = i;
+        if (!is_infill(lines[i]))
+            continue;
+        if (infill && wall) {
+            Visit visit{lines[i].layer, *infill, i, {lines[*infill].x, lines[*infill].y},
+                {lines[i - 1].x, lines[i - 1].y}};
+            for (std::size_t k = *infill + 1; k < i; ++k) {
+                visit.retractions += lines[k].kind == MoveKind::Retraction;
+                if (is_wall(lines[k]))
+                    visit.filament[lines[k].type] += lines[k].e;
+            }
+            result.push_back(std::move(visit));
+        }
+        infill = i;
+        wall.reset();
+    }
+    return result;
+}
+
+// Filament by layer of the walls and of the infill, mm.
+std::map<std::pair<int, bool>, double> filament_of(const std::vector<GcodeLine> &lines)
+{
+    std::map<std::pair<int, bool>, double> result;
+    for (const GcodeLine &line : lines)
+        if (line.kind == MoveKind::Extrusion)
+            result[{line.layer, is_wall(line)}] += line.e;
+    return result;
+}
+
+void check_same_filament(const std::string &gcode, const std::string &reference)
+{
+    const auto of{filament_of(parse(gcode))}, expected{filament_of(parse(reference))};
+    REQUIRE(of.size() == expected.size());
+    for (const auto &[at, filament] : expected) {
+        CAPTURE(at.first, at.second);
+        REQUIRE(of.count(at) == 1);
+        CHECK(of.at(at) == Approx(filament).epsilon(0.001));
+    }
+}
+
+// G2 and G3 as straight moves: parse() knows only those, and a test of retractions needs no more.
+std::string straightened(std::string gcode)
+{
+    for (const std::string arc : {"\nG2 ", "\nG3 "})
+        for (std::size_t at = gcode.find(arc); at != std::string::npos; at = gcode.find(arc, at + 1))
+            gcode[at + 2] = '1';
+    return gcode;
+}
+
+} // namespace
+
+TEST_CASE("Hole walls: the walls of a hole are printed between two parts of an infill line", "[HoleWalls]")
+{
+    for (const std::string &generator : generators) {
+        CAPTURE(generator);
+        const std::string plain{gcode_of(telling(generator), wide_holed())};
+        const Hook hook{at_arrival};
+        const std::string gcode{gcode_of(telling(generator), wide_holed())};
+        const std::vector<GcodeLine> lines{parse(gcode)};
+        const std::vector<Visit> visits{visits_in(lines)};
+        CHECK(visits_in(parse(plain)).empty());
+        // One hole, one visit on each layer: the hook takes solid infill as well.
+        CHECK(visits.size() == 10);
+        for (const Visit &visit : visits) {
+            CAPTURE(visit.layer, visit.paused.x(), visit.paused.y(), visit.resumed.x(), visit.resumed.y());
+            CHECK((visit.paused - visit.resumed).norm() < 0.01);
+            CHECK(visit.retractions == 0);
+            REQUIRE(visit.filament.size() == 3);
+            CHECK(visit.filament.count("External perimeter") == 1);
+        }
+        check_same_filament(gcode, plain);
+
+        // Each extrusion with the speed, the acceleration and the temperature of its role.
+        const std::map<std::string, std::array<double, 3>> of_role{
+            {"Internal infill", {3600., 900., 207.}}, {"External perimeter", {1800., 800., 190.}},
+            {"First internal perimeter", {2100., 1200., 205.}}, {"Second internal perimeter", {2400., 1500., 210.}}};
+        std::size_t checked{0};
+        for (const GcodeLine &line : lines) {
+            if (line.layer < 1 || line.kind != MoveKind::Extrusion || of_role.count(line.type) == 0)
+                continue;
+            CAPTURE(line.layer, line.type, line.text);
+            const std::array<double, 3> &expected{of_role.at(line.type)};
+            CHECK(line.f == Approx(expected[0]));
+            CHECK(line.acceleration == Approx(expected[1]));
+            CHECK(line.temperature == Approx(expected[2]));
+            ++checked;
+        }
+        CHECK(checked > 100);
+    }
+}
+
+TEST_CASE("Hole walls: copies, and walls before the first line of the infill", "[HoleWalls]")
+{
+    for (const std::string &generator : generators) {
+        CAPTURE(generator);
+        {
+            const Items labelled{telling(generator, {{"gcode_label_objects", "octoprint"}})};
+            const std::string plain{gcode_of(labelled, wide_holed(), 2)};
+            CHECK(visits_in(parse(plain)).empty());
+            const Hook hook{at_arrival};
+            const std::string gcode{gcode_of(labelled, wide_holed(), 2)};
+            const std::vector<Visit> visits{visits_in(parse(gcode))};
+            CHECK(visits.size() == 20);
+            for (const Visit &visit : visits) {
+                CAPTURE(visit.layer);
+                CHECK((visit.paused - visit.resumed).norm() < 0.01);
+                CHECK(visit.retractions == 0);
+            }
+            check_same_filament(gcode, plain);
+        }
+        const std::string plain{gcode_of(telling(generator), wide_holed())};
+        const Hook hook{[](const std::vector<Order::FillLine> &fills, const HoleWalls::WallSet &) {
+            return std::optional<HoleWalls::Stop>{HoleWalls::Stop{0, 0., fills.front().from}};
+        }};
+        const std::string gcode{gcode_of(telling(generator), wide_holed())};
+        check_same_filament(gcode, plain);
+        CHECK(visits_in(parse(gcode)).empty());
+        // The hole's walls are the last thing before the infill.
+        std::map<int, std::string> before_infill, last;
+        for (const GcodeLine &line : parse(gcode))
+            if (line.kind == MoveKind::Extrusion) {
+                if (is_infill(line) && before_infill.count(line.layer) == 0)
+                    before_infill[line.layer] = last[line.layer];
+                last[line.layer] = line.type;
+            }
+        CHECK(before_infill.size() == 10);
+        for (const auto &[layer, type] : before_infill) {
+            CAPTURE(layer);
+            CHECK(type == "External perimeter");
+        }
+    }
+}
+
+TEST_CASE("Hole walls: the first point of an island with nothing but hole walls before its infill", "[HoleWalls]")
+{
+    const auto path_at = [](const double x) {
+        GCode::SmoothPath path{GCode::SmoothPathElement{
+            ExtrusionAttributes{ExtrusionRole::Perimeter, ExtrusionFlow{0.1, 0.45f, 0.2f}}, {}}};
+        path.front().path.push_back({Point::new_scale(x, 0.)});
+        path.front().path.push_back({Point::new_scale(x + 1., 0.)});
+        return path;
+    };
+    Order::InfillRange range{{path_at(5.)}, nullptr};
+    range.visits.push_back({0, nullptr, {Order::Perimeter{path_at(2.), false, nullptr, 0}}});
+    Order::ExtruderExtrusions extrusions{0};
+    extrusions.normal_extrusions.push_back({Point{0, 0}, {}, {{{{nullptr, {}, {range}, false}}, {}}}});
+    const std::optional<Order::FirstPoint> first{Order::get_first_point(std::vector{extrusions})};
+    REQUIRE(first);
+    CHECK(first->segment.point == Point::new_scale(2., 0.));
+    CHECK_FALSE(Order::is_empty(extrusions.normal_extrusions.front().slices_extrusions));
+}
+
+TEST_CASE("Hole walls: no retraction in the hops with the options which change travels", "[HoleWalls]")
+{
+    const std::vector<Items> options{
+        {{"avoid_crossing_perimeters", "1"}},
+        {{"max_volumetric_extrusion_rate_slope_positive", "5"}, {"max_volumetric_extrusion_rate_slope_negative", "5"}},
+        {{"arc_fitting", "emit_center"}},
+        {{"wipe", "1"}},
+    };
+    for (const std::string &generator : generators)
+        for (const Items &more : options) {
+            CAPTURE(generator, more.front().first);
+            const Hook hook{at_arrival};
+            std::string gcode;
+            REQUIRE_NOTHROW(gcode = gcode_of(telling(generator, more), wide_holed()));
+            const std::vector<Visit> visits{visits_in(parse(straightened(gcode)))};
+            CHECK(visits.size() == 10);
+            for (const Visit &visit : visits) {
+                CAPTURE(visit.layer);
+                CHECK(visit.retractions == 0);
+                CHECK((visit.paused - visit.resumed).norm() < 0.01);
+            }
+        }
 }

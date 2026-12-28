@@ -2,6 +2,7 @@
 #define libslic3r_HoleWalls_hpp_
 
 #include <cstddef>
+#include <functional>
 #include <optional>
 #include <utility>
 #include <vector>
@@ -50,6 +51,11 @@ struct Arrival
 // Where the fills first come within `reach` (mm, between centre lines) of the set. Only a plain line of infill is
 // cut; before a closed line, a multi-path and gap fill the set comes before the whole line.
 Arrival arrival_at(const std::vector<ExtrusionOrder::FillLine> &fills, const WallSet &set, double reach);
+
+// For tests only: when set, the export has every hole set of an island wait for which this gives a stop in the
+// fills, whatever the setting says.
+inline std::function<std::optional<Stop>(const std::vector<ExtrusionOrder::FillLine> &, const WallSet &)>
+    stop_for_test{};
 
 // The two parts of a path, as printed (`flipped`: from its last point), cut `at` mm along it.
 std::pair<ExtrusionPath, ExtrusionPath> cut(const ExtrusionPath &path, bool flipped, double at);
