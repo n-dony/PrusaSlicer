@@ -243,7 +243,8 @@ CONFIG_OPTION_ENUM_DEFINE_STATIC_MAPS(InternalSeamOffsetHoles)
 
 static const t_config_enum_values s_keys_map_HoleWallsOrder {
     { "before_infill",    int(HoleWallsOrder::BeforeInfill)   },
-    { "at_sparse_infill", int(HoleWallsOrder::AtSparseInfill) }
+    { "at_sparse_infill", int(HoleWallsOrder::AtSparseInfill) },
+    { "at_infill",        int(HoleWallsOrder::AtInfill)       }
 };
 CONFIG_OPTION_ENUM_DEFINE_STATIC_MAPS(HoleWallsOrder)
 
@@ -3546,10 +3547,17 @@ void PrintConfigDef::init_fff_params()
     def->tooltip = L("When the walls of a hole are printed.\n"
                      "Before the infill: with all other walls.\n"
                      "When sparse infill arrives: the infill pauses beside the hole, all walls of the hole are printed "
-                     "from there, and the infill goes on from the same spot.");
+                     "from there, and the infill goes on from the same spot.\n"
+                     "When any infill arrives: the same with solid infill, but not on top surfaces and bridges.\n"
+                     "The seam of such a hole is where the infill arrives. Seam position, rotating seam, staggered "
+                     "seams, internal seam offset and scarf seam are not followed there, and seams may line up. A "
+                     "painted seam holds: that hole is printed before the infill. So are holes no infill reaches, holes "
+                     "on layers without infill, and holes close to an outer wall. It has no effect with 'Infill before "
+                     "perimeters'.");
     def->set_enum<HoleWallsOrder>({
         { "before_infill",    L("Before the infill") },
-        { "at_sparse_infill", L("When sparse infill arrives") }
+        { "at_sparse_infill", L("When sparse infill arrives") },
+        { "at_infill",        L("When any infill arrives") }
     });
     def->mode = comAdvanced;
     def->set_default_value(new ConfigOptionEnum<HoleWallsOrder>(HoleWallsOrder::BeforeInfill));

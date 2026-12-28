@@ -300,6 +300,18 @@ std::vector<WallSet> hole_sets(const ExtrusionEntityCollection &island, const do
     return result;
 }
 
+std::optional<Outcome> refused_by(const ExtrusionRole role, const HoleWallsOrder order)
+{
+    if (role == ExtrusionRole::InternalInfill || role == ExtrusionRole::GapFill)
+        return std::nullopt;
+    // A pause would leave a mark on a face which is seen, and a bridge needs the finished wall to hold on to.
+    if (role.is_external() || role.is_bridge())
+        return Outcome::VisibleFirst;
+    if (order == HoleWallsOrder::AtInfill && role.is_solid_infill())
+        return std::nullopt;
+    return Outcome::SolidFirst;
+}
+
 Arrival arrival_at(const std::vector<ExtrusionOrder::FillLine> &fills, const WallSet &set, const double reach)
 {
     std::vector<Linef> walls;
@@ -319,7 +331,9 @@ Arrival arrival_at(const std::vector<ExtrusionOrder::FillLine> &fills, const Wal
         const ExtrusionEntity &line{*fills[i].entity};
         const Points points{printed_points(line, fills[i].flipped)};
         const bool gap{line.role() == ExtrusionRole::GapFill};
-        const bool cuttable{dynamic_cast<const ExtrusionPath *>(&line) != nullptr && !gap};
+        const bool cuttable{!gap &&
+            (dynamic_cast<const ExtrusionPath *>(&line) != nullptr ||
+                dynamic_cast<const ExtrusionMultiPath *>(&line) != nullptr)};
         double length{0.};
         for (std::size_t j = 1; j < points.size(); ++j) {
             const Vec2d a{unscaled(points[j - 1])}, b{unscaled(points[j])};
@@ -373,6 +387,34 @@ std::pair<ExtrusionPath, ExtrusionPath> cut(const ExtrusionPath &path, const boo
     }
     second.points.insert(second.points.end(), points.begin() + std::min(i, points.size()), points.end());
     return {ExtrusionPath{std::move(first), path.attributes()}, ExtrusionPath{std::move(second), path.attributes()}};
+}
+
+std::pair<ExtrusionPaths, ExtrusionPaths> cut(const ExtrusionPaths &paths, const bool flipped, const double at)
+{
+    ExtrusionPaths printed{paths};
+    if (flipped) {
+        std::reverse(printed.begin(), printed.end());
+        for (ExtrusionPath &path : printed)
+            path.reverse();
+    }
+    std::pair<ExtrusionPaths, ExtrusionPaths> result;
+    double done{0.};
+    for (ExtrusionPath &path : printed) {
+        const double length{unscaled(path.length())};
+        if (done + length <= at) {
+            result.first.push_back(std::move(path));
+        } else if (done >= at) {
+            result.second.push_back(std::move(path));
+        } else {
+            auto [head, tail]{cut(path, false, at - done)};
+            if (head.polyline.size() > 1)
+                result.first.push_back(std::move(head));
+            if (tail.polyline.size() > 1)
+                result.second.push_back(std::move(tail));
+        }
+        done += length;
+    }
+    return result;
 }
 
 } // namespace Slic3r::GCode::HoleWalls

@@ -318,6 +318,40 @@ TEST_CASE("Hole walls: which walls are a hole set", "[HoleWalls]")
     }
 }
 
+// Solid infill comes as lines of several paths.
+TEST_CASE("Hole walls: a line of several paths is cut into two which print as it did", "[HoleWalls]")
+{
+    ExtrusionPath one{ExtrusionAttributes{ExtrusionRole::SolidInfill, ExtrusionFlow{0.12, 0.45f, 0.3f}}};
+    one.polyline = Polyline{Point::new_scale(0., 0.), Point::new_scale(3., 0.), Point::new_scale(3., 4.)};
+    ExtrusionPath two{ExtrusionAttributes{ExtrusionRole::SolidInfill, ExtrusionFlow{0.10, 0.40f, 0.3f}}};
+    two.polyline = Polyline{Point::new_scale(3., 4.), Point::new_scale(8., 4.)};
+    const ExtrusionPaths paths{one, two};
+    for (const bool flipped : {false, true})
+        for (const double at : {0.7, 3., 4.5, 5., 7., 11.3}) {
+            CAPTURE(flipped, at);
+            const auto [first, second]{HoleWalls::cut(paths, flipped, at)};
+            REQUIRE(!first.empty());
+            REQUIRE(!second.empty());
+            double before{0.}, after{0.}, plastic{0.};
+            for (const ExtrusionPath &part : first) {
+                before += unscaled(part.length());
+                plastic += unscaled(part.length()) * part.mm3_per_mm();
+                CHECK(part.polyline.size() >= 2);
+            }
+            for (const ExtrusionPath &part : second) {
+                after += unscaled(part.length());
+                plastic += unscaled(part.length()) * part.mm3_per_mm();
+                CHECK(part.polyline.size() >= 2);
+            }
+            CHECK(before == Approx(at).margin(1e-5));
+            CHECK(before + after == Approx(12.).margin(1e-5));
+            CHECK(plastic == Approx(7. * 0.12 + 5. * 0.10).margin(1e-5));
+            CHECK(first.front().first_point() == (flipped ? two.last_point() : one.first_point()));
+            CHECK(first.back().last_point() == second.front().first_point());
+            CHECK(second.back().last_point() == (flipped ? one.first_point() : two.last_point()));
+        }
+}
+
 TEST_CASE("Hole walls: a path is cut into two which print as it did", "[HoleWalls]")
 {
     ExtrusionPath path{ExtrusionAttributes{ExtrusionRole::InternalInfill, ExtrusionFlow{0.12, 0.45f, 0.3f}}};
@@ -452,7 +486,8 @@ struct Visit
 
 bool is_infill(const GcodeLine &line)
 {
-    return line.kind == MoveKind::Extrusion && line.type == "Internal infill";
+    // Sparse and internal solid infill; top surfaces and bridges are no infill the walls of a hole could wait for.
+    return line.kind == MoveKind::Extrusion && (line.type == "Internal infill" || line.type == "Solid infill");
 }
 
 std::vector<Visit> visits_in(const std::vector<GcodeLine> &lines)
@@ -1545,4 +1580,154 @@ TEST_CASE("Hole walls: with Half height + half loops the hole is printed before 
         }
         CHECK(says(hole_warnings(after->print), "printed before the infill"));
     }
+}
+
+namespace {
+
+// The end points of the infill of a layer, in the order printed.
+std::vector<Vec2d> infill_ends(const std::vector<GcodeLine> &lines, const int layer)
+{
+    std::vector<Vec2d> result;
+    for (const GcodeLine &line : lines)
+        if (line.layer == layer && line.kind == MoveKind::Extrusion && is_infill(line))
+            result.emplace_back(line.x, line.y);
+    return result;
+}
+
+// Every layer solid, with one layer of bottom and of top surface.
+Items all_solid(const std::string &top_pattern)
+{
+    return {{"solid_infill_every_layers", "1"}, {"top_solid_layers", "1"}, {"bottom_solid_layers", "1"},
+        {"top_fill_pattern", top_pattern}};
+}
+
+} // namespace
+
+TEST_CASE("Hole walls: which infill may be paused for the walls of a hole", "[HoleWalls]")
+{
+    using HoleWalls::Outcome;
+    const std::vector<std::pair<ExtrusionRole, std::pair<std::optional<Outcome>, std::optional<Outcome>>>> roles{
+        // role, {when sparse infill arrives, when any infill arrives}
+        {ExtrusionRole::InternalInfill, {std::nullopt, std::nullopt}},
+        {ExtrusionRole::GapFill, {std::nullopt, std::nullopt}},
+        {ExtrusionRole::SolidInfill, {Outcome::SolidFirst, std::nullopt}},
+        {ExtrusionRole::InfillOverBridge, {Outcome::SolidFirst, std::nullopt}},
+        {ExtrusionRole::TopSolidInfill, {Outcome::VisibleFirst, Outcome::VisibleFirst}},
+        {ExtrusionRole::Ironing, {Outcome::VisibleFirst, Outcome::VisibleFirst}},
+        {ExtrusionRole::BridgeInfill, {Outcome::VisibleFirst, Outcome::VisibleFirst}},
+    };
+    for (std::size_t i = 0; i < roles.size(); ++i) {
+        CAPTURE(i);
+        CHECK(HoleWalls::refused_by(roles[i].first, HoleWallsOrder::AtSparseInfill) == roles[i].second.first);
+        CHECK(HoleWalls::refused_by(roles[i].first, HoleWallsOrder::AtInfill) == roles[i].second.second);
+    }
+}
+
+TEST_CASE("Hole walls: with 'any infill' the walls of a hole wait for solid infill too", "[HoleWalls]")
+{
+    for (const std::string &generator : generators)
+        for (const std::string pattern : {"monotonic", "rectilinear"}) {
+            CAPTURE(generator, pattern);
+            const Items more{all_solid(pattern)};
+            const auto before{plain_slice(route_off(generator, "before_infill", more), holed())};
+            const auto sparse{plain_slice(route_off(generator, waiting, more), holed())};
+            const auto any{plain_slice(route_off(generator, "at_infill", more), holed())};
+            CHECK(body(sparse->gcode) == body(before->gcode));
+            const std::vector<GcodeLine> was{parse(before->gcode)}, is{parse(any->gcode)};
+            CAPTURE(hole_warnings(any->print));
+            CHECK(check_visits(is) == 8);
+            check_same_filament(any->gcode, before->gcode);
+            CHECK(retracted_in(is).all + 8 <= retracted_in(was).all);
+            // The top surface is visible: it is as it was.
+            CHECK(layer_text(is, 9) == layer_text(was, 9));
+            // The solid lines keep their order; a line with a stop is printed in two parts.
+            for (int layer = 1; layer < 9; ++layer) {
+                CAPTURE(layer);
+                const std::vector<Vec2d> old{infill_ends(was, layer)}, now{infill_ends(is, layer)};
+                REQUIRE(!old.empty());
+                std::size_t found{0};
+                for (const Vec2d &point : now)
+                    if (found < old.size() && (point - old[found]).norm() < 0.002)
+                        ++found;
+                CHECK(found == old.size());
+                CHECK(now.size() <= old.size() + 1);
+            }
+        }
+}
+
+TEST_CASE("Hole walls: with 'any infill' the walls of a hole come before the ring of concentric solid infill",
+    "[HoleWalls]")
+{
+    const Items more{{"bottom_solid_layers", "1"}, {"bottom_fill_pattern", "concentric"}};
+    for (const std::string &generator : generators) {
+        CAPTURE(generator);
+        const auto before{plain_slice(route_off(generator, "before_infill", more), holed())};
+        const auto sparse{plain_slice(route_off(generator, waiting, more), holed())};
+        const auto any{plain_slice(route_off(generator, "at_infill", more), holed())};
+        const std::vector<GcodeLine> was{parse(before->gcode)}, is{parse(any->gcode)};
+        CHECK(layer_text(parse(sparse->gcode), 0) == layer_text(was, 0));
+        const std::vector<Visit> visits{visits_in(is)};
+        CHECK(std::any_of(visits.begin(), visits.end(), [](const Visit &visit) { return visit.layer == 0; }));
+        check_same_filament(any->gcode, before->gcode);
+    }
+}
+
+TEST_CASE("Hole walls: a bridge which arrives first is as before", "[HoleWalls]")
+{
+    // A slab with a hole on a frame and on a block around the hole, with air between the two.
+    TriangleMesh mesh{plate(30., 30., {{{15., 15.}, 12.}}, 1.)};
+    TriangleMesh block{plate(11., 11., {{{5.5, 5.5}, 4.}}, 1.)};
+    block.translate(9.5f, 9.5f, 0.f);
+    TriangleMesh slab{plate(30., 30., {{{15., 15.}, 4.}}, 1.)};
+    slab.translate(0.f, 0.f, 1.f);
+    mesh.merge(block);
+    mesh.merge(slab);
+    // No sparse infill: the bridge is all the infill of its layer, so it is what comes to the hole.
+    const Items more{{"bottom_solid_layers", "1"}, {"fill_density", "0"}};
+    for (const std::string &generator : generators) {
+        CAPTURE(generator);
+        const auto before{plain_slice(route_off(generator, "before_infill", more), mesh)};
+        const auto any{plain_slice(route_off(generator, "at_infill", more), mesh)};
+        const std::vector<GcodeLine> was{parse(before->gcode)}, is{parse(any->gcode)};
+        CAPTURE(hole_warnings(any->print));
+        // The layer on the air has bridge infill up to the walls of the hole, and no wall of it bridges.
+        const Vec2d hole{middle_of(was, 5)};
+        double gap{std::numeric_limits<double>::infinity()};
+        for (std::size_t i = 1; i < was.size(); ++i) {
+            if (was[i].layer != 5 || was[i].kind != MoveKind::Extrusion || was[i].type != "Bridge infill")
+                continue;
+            for (std::size_t k = 1; k < was.size(); ++k)
+                if (was[k].layer == 5 && was[k].kind == MoveKind::Extrusion && is_wall(was[k]) &&
+                    (Vec2d{was[k].x, was[k].y} - hole).norm() < 5.7)
+                    gap = std::min(gap, segment_gap({was[i - 1].x, was[i - 1].y}, {was[i].x, was[i].y},
+                                            {was[k - 1].x, was[k - 1].y}, {was[k].x, was[k].y}));
+        }
+        CHECK(gap < 0.45);
+        CHECK_FALSE(says(hole_warnings(any->print), "a wall there bridges"));
+        CHECK(layer_text(is, 5) == layer_text(was, 5));
+    }
+}
+
+TEST_CASE("Hole walls: in Half height with 'any infill' on solid layers no lowered move is beside solid infill",
+    "[HoleWalls]")
+{
+    for (const std::string &generator : generators)
+        for (const bool join : {false, true})
+            for (const std::string pattern : {"monotonic", "rectilinear"}) {
+                CAPTURE(generator, join, pattern);
+                const Items more{all_solid(pattern)};
+                const auto before{plain_slice(half_height(generator, "before_infill", join, more), holed())};
+                const auto sparse{plain_slice(half_height(generator, waiting, join, more), holed())};
+                const auto any{plain_slice(half_height(generator, "at_infill", join, more), holed())};
+                CHECK(body(sparse->gcode) == body(before->gcode));
+                const std::vector<GcodeLine> was{parse(before->gcode)}, is{parse(any->gcode)};
+                CAPTURE(hole_warnings(any->print));
+                CHECK(check_visits(is) == 8);
+                check_same_filament(any->gcode, before->gcode);
+                CHECK(retracted_in(is).all + 8 <= retracted_in(was).all);
+                check_same_paths(*before, *any);
+                CHECK(too_near(is, clearance_of(*any)).infill == 0);
+                CHECK(too_near(is, clearance_of(*any)).walls <= too_near(was, clearance_of(*any)).walls);
+                CHECK(layer_text(is, 9) == layer_text(was, 9));
+            }
 }

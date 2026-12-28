@@ -146,7 +146,7 @@ enum SeamRotationSublayers { srsGroup, srsLoop };
 enum StaggeredInnerSeamsMode { sismDepth, sismHalfLoop };
 enum InternalSeamOffsetHoles { isohAlternate, isohSame, isohOpposite };
 // When the walls of a hole are printed: with all other walls, or when the infill first arrives there.
-enum class HoleWallsOrder { BeforeInfill, AtSparseInfill };
+enum class HoleWallsOrder { BeforeInfill, AtSparseInfill, AtInfill };
 enum class ContinuousRoute { Off, HalfLoops, OneCrossing, HalfHeight, HalfHeightHalfLoops };
 // Whether the route lays its internal perimeters in two halves of the layer height.
 inline bool prints_half_heights(const ContinuousRoute route)

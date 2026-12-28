@@ -3246,10 +3246,9 @@ std::optional<LayerResult> try_visits(
         const HoleWalls::Arrival arrival{HoleWalls::arrival_at(of[i].fills, set, reach)};
         if (!arrival.stop)
             return HoleWalls::Outcome::NoInfill;
-        if (arrival.role != ExtrusionRole::InternalInfill && arrival.role != ExtrusionRole::GapFill)
-            return arrival.role == ExtrusionRole::TopSolidInfill || arrival.role.is_bridge() ?
-                HoleWalls::Outcome::VisibleFirst :
-                HoleWalls::Outcome::SolidFirst;
+        if (const std::optional<HoleWalls::Outcome> refused{HoleWalls::refused_by(arrival.role,
+                deciding_region(layer, *island.holder, set.lines).config().hole_walls_order.value)})
+            return refused;
         of[i].stops.back() = *arrival.stop;
         // Lines in halves without a path do not start and end at one place.
         if (low && routes.empty())

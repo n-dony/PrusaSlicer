@@ -14,6 +14,7 @@
 #include "libslic3r/ExtrusionRole.hpp"
 #include "libslic3r/GCode/ExtrusionOrder.hpp"
 #include "libslic3r/Point.hpp"
+#include "libslic3r/PrintConfig.hpp"
 
 namespace Slic3r {
 class ExtrusionEntityCollection;
@@ -61,7 +62,7 @@ struct Arrival
 };
 
 // Where the fills first come within `reach` (mm, between centre lines) of the set. Only a plain line of infill is
-// cut; before a closed line, a multi-path and gap fill the set comes before the whole line.
+// cut; before a closed line and gap fill the set comes before the whole line.
 Arrival arrival_at(const std::vector<ExtrusionOrder::FillLine> &fills, const WallSet &set, double reach);
 
 // The outer line of a wall: with an external path, or a path of perimeter index 0.
@@ -100,6 +101,9 @@ struct ObjectCounts
 
 using Report = std::map<const PrintObject *, ObjectCounts>;
 
+// Why infill of this role is not paused for the walls of a hole with this setting; nothing: it is.
+std::optional<Outcome> refused_by(ExtrusionRole role, HoleWallsOrder order);
+
 // What the export gives the choice of the sets, and where it counts them.
 struct Export
 {
@@ -133,6 +137,8 @@ inline std::function<std::optional<Stop>(const std::vector<ExtrusionOrder::FillL
 
 // The two parts of a path, as printed (`flipped`: from its last point), cut `at` mm along it.
 std::pair<ExtrusionPath, ExtrusionPath> cut(const ExtrusionPath &path, bool flipped, double at);
+// The same for a line of several paths, one after the other. No part has a path of a single point.
+std::pair<ExtrusionPaths, ExtrusionPaths> cut(const ExtrusionPaths &paths, bool flipped, double at);
 
 } // namespace Slic3r::GCode::HoleWalls
 

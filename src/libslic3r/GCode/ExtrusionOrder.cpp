@@ -681,11 +681,6 @@ std::vector<InfillRange> extract_infill_with_visits(
         }
         InfillRange &range{result.back()};
         const auto smooth = [&](const ExtrusionEntityReference &reference) {
-            // A part of a cut line can be nothing but the point of the cut.
-            if (const auto *part{dynamic_cast<const ExtrusionPath *>(&reference.extrusion_entity())};
-                part != nullptr && part->polyline.points.size() < 2) {
-                return;
-            }
             std::optional<InstancePoint> last_position{get_instance_point(previous_position, offset)};
             // A closed line is split where the list says.
             if (dynamic_cast<const ExtrusionLoop *>(&reference.extrusion_entity()) != nullptr) {
@@ -698,18 +693,32 @@ std::vector<InfillRange> extract_infill_with_visits(
             previous_position = get_gcode_point(last_position, offset);
         };
         const auto *path{dynamic_cast<const ExtrusionPath *>(fill.entity)};
-        std::optional<ExtrusionPath> rest; // of the line, as printed, after its last stop
+        const auto *several{dynamic_cast<const ExtrusionMultiPath *>(fill.entity)};
+        // A part of a cut line: one path, several, or none where it is nothing but the point of the cut.
+        const auto smooth_part = [&](const ExtrusionPaths &part) {
+            if (part.size() == 1) {
+                smooth(ExtrusionEntityReference{part.front(), false});
+            } else if (!part.empty()) {
+                smooth(ExtrusionEntityReference{ExtrusionMultiPath{part}, false});
+            }
+        };
+        std::optional<ExtrusionPaths> rest; // of the line, as printed, after its last stop
         double done{0.};
         for (; next != waiting.end() && next->stop.line == i; ++next) {
-            if (path != nullptr && next->stop.at > done) {
-                auto [before, after]{HoleWalls::cut(rest ? *rest : *path, !rest && fill.flipped, next->stop.at - done)};
-                smooth(ExtrusionEntityReference{before, false});
+            if ((path != nullptr || several != nullptr) && next->stop.at > done) {
+                const ExtrusionPaths whole{rest ? *rest : path != nullptr ? ExtrusionPaths{*path} : several->paths};
+                auto [before, after]{HoleWalls::cut(whole, !rest && fill.flipped, next->stop.at - done)};
+                smooth_part(before);
                 rest = std::move(after);
                 done = next->stop.at;
             }
             range.visits.push_back({range.items.size(), &island_region, std::move(next->perimeters)});
         }
-        smooth(rest ? ExtrusionEntityReference{*rest, false} : ExtrusionEntityReference{*fill.entity, fill.flipped});
+        if (rest) {
+            smooth_part(*rest);
+        } else {
+            smooth(ExtrusionEntityReference{*fill.entity, fill.flipped});
+        }
     }
     result.erase(std::remove_if(result.begin(), result.end(),
                      [](const InfillRange &range) { return range.items.empty() && range.visits.empty(); }),
@@ -869,10 +878,9 @@ std::vector<IslandExtrusions> extract_island_extrusions(
                 std::optional<HoleWalls::Outcome> outcome;
                 if (!arrival.stop) {
                     outcome = HoleWalls::Outcome::NoInfill;
-                } else if (arrival.role != ExtrusionRole::InternalInfill && arrival.role != ExtrusionRole::GapFill) {
-                    outcome = arrival.role == ExtrusionRole::TopSolidInfill || arrival.role.is_bridge() ?
-                        HoleWalls::Outcome::VisibleFirst :
-                        HoleWalls::Outcome::SolidFirst;
+                } else if (const std::optional<HoleWalls::Outcome> refused{HoleWalls::refused_by(arrival.role,
+                               Routes::deciding_region(layer, layerm, set.set.lines).config().hole_walls_order.value)}) {
+                    outcome = refused;
                 } else {
                     set.stop = *arrival.stop;
                     set.perimeters = perimeters_of(set, print, layer, region, extruder_id, offset, smooth_path);
