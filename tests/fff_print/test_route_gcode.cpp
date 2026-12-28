@@ -3228,7 +3228,8 @@ TEST_CASE("Routes crossing: the G-code of a thin wall in the new order", "[Route
 }
 
 // The thinnest and the thickest layers: every wall is printed, in the new order or with the hole last and counted, and
-// the joint reaches as far behind the seam as crossing_span() says of these lines.
+// the joint reaches as far behind the seam as crossing_span() says of these lines, a length on the internal which is
+// told as one on the outer line.
 TEST_CASE("Routes crossing: layers of 0.05 and 0.3 mm", "[Routes][Gcode][CrossingOrder]")
 {
     const auto height{GENERATE(as<std::string>{}, "0.05", "0.3")};
@@ -3260,5 +3261,6 @@ TEST_CASE("Routes crossing: layers of 0.05 and 0.3 mm", "[Routes][Gcode][Crossin
         Shape{5., 3.75, 3., 0., 12.}, 0.15)};
     REQUIRE(span.has_value());
     WARN(height << " mm layers: the joint reaches " << report.crossing_hole_join.mm << " mm behind the seam");
-    CHECK(report.crossing_hole_join.mm == Approx(span->x1).margin(0.2));
+    // The lines are circles round one middle: their lengths are as the roots of their areas.
+    CHECK(report.crossing_hole_join.mm == Approx(span->x1 * std::sqrt(lines[2].first / lines[1].first)).margin(0.2));
 }

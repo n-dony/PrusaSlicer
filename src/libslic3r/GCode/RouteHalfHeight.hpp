@@ -62,6 +62,10 @@ struct CrossingPlan
 // internal in the upper half, where the path ends. Nothing and why: NotOneInternal, ShortLink or ShortHole.
 CrossingPlan half_height_crossing(const Request &request, const CrossingSpan &span);
 
+// The way behind the seam up to which the joint of the crossing order reaches, mm of the outer line: span.x1 is a
+// length on the internal, which is shorter on a round wall. For a request half_height_crossing() has planned.
+double crossing_reach(const Request &request, const CrossingSpan &span);
+
 // STEP-06: where the path of a plan of half_height() may start, in the wall coordinate: from its last tip forwards to
 // a link before its first lower link leaves. `from` <= `to`, less than a lap apart. Nothing for a plan which has no
 // short form: of a thin wall, or with one inner line only.
@@ -77,7 +81,7 @@ void land(Plan &plan, const Request &request);
 
 // Thin walls: half_height() joins the hole's external at the outer seam, beside the other joins. True if
 // the holes setting, or a seam painted on the hole, asks for a place away from them (hole_joint_place()).
-// `reach`: mm behind the seam up to which the joins lie, of the crossing order; without it a link behind the ramp.
+// `reach`: of the crossing order, up to which the joins lie (crossing_reach()); without it a link behind the ramp.
 bool hole_join_asked_elsewhere(const Request &request, std::optional<double> reach = std::nullopt);
 
 // HalfTooThin if half a layer is below the minimum layer height of the extruder (1-based).

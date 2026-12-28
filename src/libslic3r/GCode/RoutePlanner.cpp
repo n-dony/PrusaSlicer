@@ -1565,7 +1565,7 @@ CrossingTry crossing_path(const std::vector<LoopLine> &lines, const std::size_t 
     }
     if (const std::optional<CrossingUnfit> unfit{crossing_unfit(lines, *span, shape, seam, ask.hangs)})
         return refused(*unfit);
-    if (stretch_blocked(lines.back(), seam - shape.link, seam + span->x1, ask.painted))
+    if (stretch_blocked(lines.back(), seam - shape.link, seam + crossing_reach(result.request, *span), ask.painted))
         return refused(CrossingUnfit::Blocked);
     Refusal refusal{Refusal::None};
     result.path.built = build(lines, *planned.plan, shape, seam, &refusal, result.request.lengths);
@@ -1897,8 +1897,8 @@ Outcome plan_wall(
         return std::find(wall.loops.begin(), wall.loops.end(), entity) != wall.loops.end();
     })};
     route.carrier = static_cast<const ExtrusionLoop *>(*first);
-    const std::optional<double> reach{
-        planned.plan->crossing ? std::optional<double>{planned.plan->crossing->x1} : std::nullopt};
+    const std::optional<double> reach{planned.plan->crossing ?
+        std::optional<double>{crossing_reach(request, *planned.plan->crossing)} : std::nullopt};
     Draft draft{built->samples, std::move(lines)};
     if (reach) {
         // From a link before the seam to the end of the joint.

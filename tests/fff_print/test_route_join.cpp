@@ -20,8 +20,10 @@
 
 #include <oneapi/tbb/global_control.h>
 
+#include "libslic3r/Flow.hpp"
 #include "libslic3r/GCode/ExtrusionOrder.hpp"
 #include "libslic3r/GCode/RouteDefaults.hpp"
+#include "libslic3r/GCode/RouteHalfHeight.hpp"
 #include "libslic3r/GCode/RouteJoin.hpp"
 #include "libslic3r/Model.hpp"
 #include "libslic3r/Tesselate.hpp"
@@ -1708,6 +1710,60 @@ TEST_CASE("Routes crossing: a painted place behind the seam keeps the hole last"
         CHECK(clear.hole_last.empty());
         CHECK(clear.crossing_layers == clear.routed_layers);
     }
+}
+
+// The joint ends x1 mm of the internal behind the seam. That is further on the outer line, which is longer on a round
+// wall: paint which touches only that last piece is seen, paint behind the joint is not.
+TEST_CASE("Routes crossing: paint on the last mm of the joint keeps the hole last", "[Routes][CrossingOrder]")
+{
+    // A small hole, where the two lengths differ most.
+    const double outer{6.79}, hole{5.5};
+    const auto mesh = [&]() { return tube(outer, hole, 2., 720); };
+    const Items items{joined("half_height", "arachne", false, {{"layer_height", "0.15"}, {"first_layer_height", "0.2"},
+        {"continuous_route_thin_wall_order", "crossing"}})};
+
+    // The three lines of the wall as sliced, the hole's first: their length and what they are.
+    const auto plain{slice_mesh(config_with(items), mesh())};
+    std::vector<std::pair<double, ExtrusionAttributes>> lines;
+    for (const LayerRegion *region : plain->print.objects().front()->layers().back()->regions())
+        for (const ExtrusionEntity *entity : region->perimeters().flatten().entities)
+            if (const auto *loop{dynamic_cast<const ExtrusionLoop *>(entity)})
+                lines.emplace_back(unscaled<double>(loop->length()), loop->paths.front().attributes());
+    REQUIRE(lines.size() == 3);
+    std::sort(lines.begin(), lines.end(), [](const auto &a, const auto &b) { return a.first < b.first; });
+    const auto spacing = [&lines](const std::size_t line) {
+        return double(Flow::rounded_rectangle_extrusion_spacing(lines[line].second.width, lines[line].second.height));
+    };
+    const std::optional<CrossingSpan> span{crossing_span(
+        {lines[2].second.mm3_per_mm, lines[1].second.mm3_per_mm, lines[0].second.mm3_per_mm, spacing(2), spacing(1),
+            spacing(0), lines[2].second.width, 0.15, 1.},
+        Shape{5., 3.75, 3., 0., 12.}, 0.15)};
+    REQUIRE(span.has_value());
+    // The end of the joint, mm of the outer line behind the seam.
+    const double end{span->x1 * lines[2].first / lines[1].first};
+    REQUIRE(end - span->x1 > 1.5);
+
+    // A blocker on the outer face from `from` to `to` mm of the outer line behind the rear seam, anticlockwise.
+    const double radius{lines[2].first / (2. * M_PI)};
+    const auto blocked = [&](const double from, const double to) {
+        return [from, to, radius, outer, hole](const Vec2d &middle) {
+            const double behind{std::atan2(middle.y(), middle.x()) - M_PI / 2.};
+            return middle.norm() > (outer + hole) / 2. &&
+                std::abs(std::remainder(behind - (from + to) / 2. / radius, 2. * M_PI)) < (to - from) / 2. / radius;
+        };
+    };
+    const auto on_end{painted_where(items, mesh(), TriangleStateType::BLOCKER, blocked(end - 1., end))};
+    const Planned planned{on_end->print};
+    const Report &report{only_report(planned.planner, on_end->print.objects().front())};
+    CHECK(report.crossing_layers == 0);
+    REQUIRE(report.hole_last.count(CrossingUnfit::Blocked) == 1);
+    CHECK(report.hole_last.at(CrossingUnfit::Blocked).layers == report.routed_layers);
+
+    const auto behind_end{painted_where(items, mesh(), TriangleStateType::BLOCKER, blocked(end + 0.6, end + 1.6))};
+    const Planned there{behind_end->print};
+    const Report &free{only_report(there.planner, behind_end->print.objects().front())};
+    CHECK(free.hole_last.empty());
+    CHECK(free.crossing_layers == free.routed_layers);
 }
 
 TEST_CASE("Routes crossing: painted seams stay, and a hole seam elsewhere is counted", "[Routes][CrossingOrder]")

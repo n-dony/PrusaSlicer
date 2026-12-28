@@ -279,10 +279,15 @@ CrossingPlan half_height_crossing(const Request &request, const CrossingSpan &sp
         on_external(request.shape.link, length, request.lengths[1], request.lengths[2]) / 2. + length};
     plan.links.push_back({second + wall((span.xs + span.d1) / 2.), 2, 0, LinkKind::Joint, Level::Full});
     plan.links.push_back({second + length + wall((span.x0 + span.x1) / 2.), 0, 1, LinkKind::Joint, Level::Upper});
-    plan.end = second + 2. * length + wall(span.x1);
+    plan.end = second + 2. * length + crossing_reach(request, span);
     plan.crossing = span;
     plan.crossing->place = second;
     return {std::move(plan), std::nullopt};
+}
+
+double crossing_reach(const Request &request, const CrossingSpan &span)
+{
+    return on_external(span.x1, request.lengths.back(), request.lengths[1], request.lengths[1]);
 }
 
 namespace {
