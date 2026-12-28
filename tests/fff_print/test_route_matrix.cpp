@@ -21,6 +21,7 @@
 #include <cmath>
 #include <cstddef>
 #include <map>
+#include <numeric>
 #include <regex>
 #include <set>
 #include <string>
@@ -221,7 +222,8 @@ SO::AddVolumes test_mesh(const Test::TestMesh which, const double height)
     return [mesh](ModelObject &object) { object.add_volume(TriangleMesh{mesh}); };
 }
 
-SO::AddVolumes shape_of(const Shape_ shape)
+// `eccentricity`: where the hole of the eccentric ring is off centre to.
+SO::AddVolumes shape_of(const Shape_ shape, const Vec2f &eccentricity = {0.f, 0.8f})
 {
     constexpr double height{1.2}, radius{10.};
     switch (shape) {
@@ -234,10 +236,10 @@ SO::AddVolumes shape_of(const Shape_ shape)
     case Ring3: return SO::ring(3., radius, height);
     case Ring6: return SO::ring(6., radius, height);
     case Eccentric: // 1.6 mm thick on one side, 3.2 mm on the other
-        return [](ModelObject &object) {
+        return [eccentricity](ModelObject &object) {
             object.add_volume(make_cylinder(radius, height));
             TriangleMesh hole{make_cylinder(7.6, height + 2.)};
-            hole.translate(0.f, 0.8f, -1.f);
+            hole.translate(eccentricity.x(), eccentricity.y(), -1.f);
             object.add_volume(std::move(hole), ModelVolumeType::NEGATIVE_VOLUME);
         };
     case TwoHoles:
@@ -483,6 +485,56 @@ std::pair<std::size_t, std::size_t> most_joined(const std::vector<Cover> &all, c
     return {loops, pairs};
 }
 
+// The way each loop of a wall is to run: that of the lines beside it, from the reference external, the last one,
+// outwards. Between the lines of a contour and of a hole there are crescents, whose winding says nothing of it: the
+// side beside the hole's line runs with that line, against its own winding.
+std::vector<Line2> running_loops(const std::vector<Line2> &loops)
+{
+    std::vector<Line2> result;
+    for (const Line2 &loop : loops)
+        result.emplace_back(loop.points);
+    std::vector<std::size_t> done{loops.size() - 1};
+    std::vector<std::size_t> open(loops.size() - 1);
+    std::iota(open.begin(), open.end(), std::size_t{0});
+    while (!open.empty()) {
+        // Of the loops left, the one of which the most lies beside those done.
+        std::size_t next{0};
+        double longest{-1.}, agreement{0.};
+        for (std::size_t o = 0; o < open.size(); ++o) {
+            const std::vector<Vec2d> &points{result[open[o]].points};
+            double length{0.}, sum{0.};
+            for (std::size_t i = 1; i < points.size(); ++i) {
+                const Vec2d side{points[i] - points[i - 1]};
+                const Vec2d middle{(points[i] + points[i - 1]) / 2.};
+                double distance{0.6};
+                Vec2d direction{Vec2d::Zero()};
+                for (const std::size_t beside : done)
+                    if (const Line2::Near near{result[beside].near(middle)}; near.distance < distance) {
+                        distance = near.distance;
+                        direction = near.direction;
+                    }
+                if (distance < 0.6) {
+                    length += side.norm();
+                    sum += side.dot(direction);
+                }
+            }
+            if (length > longest) {
+                next = o;
+                longest = length;
+                agreement = sum;
+            }
+        }
+        if (agreement < 0.) {
+            std::vector<Vec2d> turned{result[open[next]].points};
+            std::reverse(turned.begin(), turned.end());
+            result[open[next]] = Line2{std::move(turned)};
+        }
+        done.push_back(open[next]);
+        open.erase(open.begin() + next);
+    }
+    return result;
+}
+
 // Checks one stretch of G-code against the route it prints. Returns true if all its joints line up.
 bool check_route(
     const Case &c,
@@ -546,7 +598,8 @@ bool check_route(
         return result;
     };
 
-    // Always advancing: no move goes against the loop beside it.
+    // Always advancing: no move goes against the line beside it.
+    const std::vector<Line2> running{running_loops(loops)};
     double with{1.}, against{-1.};
     Vec2d with_at{Vec2d::Zero()}, against_at{Vec2d::Zero()};
     double forwards{0.}, backwards{0.};
@@ -555,10 +608,10 @@ bool check_route(
         if (along.norm() < 0.05)
             continue;
         const Vec2d middle{(move.from + move.to) / 2.};
-        double cosine{along.normalized().dot(loops[nearest_loop(middle)].near(middle).direction)};
+        double cosine{along.normalized().dot(running[nearest_loop(middle)].near(middle).direction)};
         // A thin sliver loop (STEP-46 joins them) has its two sides closer than a bead: the nearest one says
         // nothing. A move which goes with some line this close goes forwards.
-        for (const Line2 &loop : loops)
+        for (const Line2 &loop : running)
             for (std::size_t i = 1; i < loop.points.size() && cosine < 0.; ++i) {
                 const Vec2d side{loop.points[i] - loop.points[i - 1]};
                 const double u{std::clamp((middle - loop.points[i - 1]).dot(side) / side.squaredNorm(), 0., 1.)};
@@ -805,11 +858,11 @@ Warned warned_of(const Print &print)
 
 // ---- One case
 
-Seen check_case(const Case &c)
+Seen check_case(const Case &c, const Vec2f &eccentricity = {0.f, 0.8f})
 {
     Seen seen;
     const DynamicPrintConfig config{config_of(c, false)};
-    const std::vector<SO::Object> objects{SO::Object{shape_of(c.shape)}};
+    const std::vector<SO::Object> objects{SO::Object{shape_of(c.shape, eccentricity)}};
     const auto sliced{SO::apply_print(config, objects)};
     const auto plain{SO::apply_print(config_of(c, true), objects)};
     const std::string gcode{Test::gcode(sliced->print)};
@@ -1032,6 +1085,20 @@ TEST_CASE("Routes matrix: shapes and settings, read from the G-code", "[Routes][
     }
     // Little is routed in a case with offset 0; the list must not have become one where nothing is.
     CHECK(routed_cases >= 25);
+}
+
+// Between the lines of the contour and those of the hole an eccentric ring has crescents. Such a loop runs the way
+// of the lines beside it, which is not the way of its own winding.
+TEST_CASE("Routes matrix: a crescent runs the way of the lines beside it", "[Routes][Matrix]")
+{
+    const Case &c{cases[80]};
+    REQUIRE(c.shape == Eccentric);
+    for (const double turn : {30., 60., 150.}) {
+        INFO("hole off centre towards " << turn << " degrees");
+        const Vec2f towards{float(std::cos(turn * PI / 180.)), float(std::sin(turn * PI / 180.))};
+        const Seen seen{check_case(c, 0.8f * towards)};
+        CHECK(seen.routed_layers > 0);
+    }
 }
 
 // The wall of a round hole is the same all the way round, so where its seam is cannot decide whether it
