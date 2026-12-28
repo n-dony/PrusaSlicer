@@ -715,7 +715,7 @@ RampItem step_item(const ExtrusionPath &line, const Point &from, const Point &to
     RampItem item;
     item.path.push_back({line.attributes(),
         {ramp_point(from, height_fraction, thread), ramp_point(to, height_fraction, thread)}});
-    item.elements.push_back({double(line.mm3_per_mm())});
+    item.elements.push_back({double(line.mm3_per_mm()), std::numeric_limits<double>::infinity(), true});
     return item;
 }
 

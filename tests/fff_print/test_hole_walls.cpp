@@ -2739,3 +2739,42 @@ TEST_CASE("Hole walls: each of the numbers of the ramp takes its lowest and its 
             CHECK(config.validate() == "");
         }
 }
+
+namespace {
+
+// The commands which wait while the head stands where the walls ended, and those which wait at all.
+std::pair<std::size_t, std::size_t> waits_after_walls(const std::string &gcode)
+{
+    std::size_t on_walls{0}, all{0};
+    bool at_wall{false};
+    const std::vector<GcodeLine> lines{parse(gcode)};
+    for (const GcodeLine &line : lines) {
+        if (line.layer < 1)
+            continue;
+        if (line.kind == MoveKind::Extrusion || line.kind == MoveKind::Travel)
+            at_wall = is_wall(line);
+        else if (line.text.rfind("M109", 0) == 0) {
+            ++all;
+            on_walls += at_wall;
+        }
+    }
+    return {on_walls, all};
+}
+
+} // namespace
+
+TEST_CASE("Hole walls: no wait for a temperature where the walls of a hole end", "[HoleWalls]")
+{
+    // The infill has its own temperature, so that there is one to wait for between the walls and the infill.
+    const Items more{{"infill_temperature_offset", "7"}, {"temperature_wait_for_region_change", "1"}};
+    for (const std::string &generator : generators) {
+        CAPTURE(generator);
+        const auto halves{plain_slice(half_height(generator, waiting, true, more), holed())};
+        const auto flat{plain_slice(route_off(generator, waiting, more), holed())};
+        for (const auto *sliced : {halves.get(), flat.get()}) {
+            const auto [on_walls, all]{waits_after_walls(sliced->gcode)};
+            CHECK(all > 0);
+            CHECK(on_walls == 0);
+        }
+    }
+}

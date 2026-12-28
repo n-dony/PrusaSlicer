@@ -143,6 +143,9 @@ struct RampElement
 {
     double line_mm3_per_mm;
     double most_speed{std::numeric_limits<double>::infinity()};
+    // No temperature command before it: a thread between the infill and the walls of a hole, at whose start the head
+    // would stand and wait on a wall. The element after it has the command.
+    bool keeps_temperature{false};
 };
 
 struct InfillRange {

@@ -4500,7 +4500,8 @@ std::string GCodeGenerator::_extrude(
     ExtrusionAttributes line_attributes{path_attr};
     line_attributes.mm3_per_mm = line_mm3_per_mm;
 
-    if (m_config.autoemit_temperature_commands && m_writer.extruder() && m_layer != nullptr) {
+    if (m_config.autoemit_temperature_commands && m_writer.extruder() && m_layer != nullptr &&
+        !(emit_modifiers.ramp && emit_modifiers.ramp->keeps_temperature)) {
         const ExtrusionRole role{emit_modifiers.route ? emit_modifiers.route->temperature_role : path_attr.role};
         // The first layer of every object keeps its own temperature (also of objects printed one after the
         // other). Its settings are still those of the extrusion before the next one.
