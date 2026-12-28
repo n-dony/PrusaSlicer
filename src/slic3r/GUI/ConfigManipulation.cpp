@@ -343,11 +343,9 @@ void ConfigManipulation::toggle_print_fff_options(DynamicPrintConfig* config)
                          "continuous_route_crossing_taper", "continuous_route_steepness",
                          "continuous_route_max_seam_move", "continuous_route_max_step_move",
                          "continuous_route_max_overhang", "continuous_route_join_at_infill",
+                         "continuous_route_seam_without_infill",
                          "continuous_route_thin_wall_order", "continuous_route_min_joint_flow" })
             toggle_field(el, can_route);
-        // Where the seam goes on a layer without infill is a matter of the join.
-        toggle_field("continuous_route_seam_without_infill",
-            can_route && config->opt_bool("continuous_route_join_at_infill"));
     }
     toggle_field("reverse_internal_perimeters_at", have_perimeters && config->opt_bool("reverse_internal_perimeters"));
 
