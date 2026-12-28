@@ -1,5 +1,6 @@
 // Continuous routes: the fine tuning values (plan 2026-12-28-route-values-as-settings).
 
+#include <catch2/catch_approx.hpp>
 #include <catch2/catch_test_macros.hpp>
 
 #include <cstddef>
@@ -174,5 +175,200 @@ TEST_CASE("A default tuning changes nothing", "[Routes][Tuning]")
         INFO("lines " << wall.lines << (wall.thin ? ", thin" : "") << (wall.half_loops ? ", half loops" : ""));
         const Shape five{5., 3.75, 3., 0., 12.};
         CHECK(same(built_of(wall, shape_with(Tuning{})), built_of(wall, five)));
+    }
+}
+
+// ---- The thread, the pieces, the ramp and the end on a face
+
+TEST_CASE("A thread, piece, ramp or face end value changes the path", "[Routes][Tuning]")
+{
+    struct Acts
+    {
+        const char *name;
+        double Tuning::*value;
+        double other;
+        TestWall wall;
+    };
+    const TestWall two{2}, three{3}, thin{3, true};
+    for (const Acts &acts : {Acts{"face_end_flow", &Tuning::face_end_flow, 0.3, thin},
+             Acts{"face_end_outside", &Tuning::face_end_outside, 0.2, thin},
+             Acts{"face_end_retreat", &Tuning::face_end_retreat, 4., thin},
+             Acts{"thread_flow", &Tuning::thread_flow, 0.08, thin},
+             Acts{"ramp_step", &Tuning::ramp_step, 0.1, two},
+             Acts{"link_step", &Tuning::link_step, 0.4, three},
+             Acts{"flat_after_ramp", &Tuning::flat_after_ramp, 2., two}}) {
+        INFO(acts.name);
+        Tuning other;
+        other.*acts.value = acts.other;
+        CHECK_FALSE(same(built_of(acts.wall, shape_with(Tuning{})), built_of(acts.wall, shape_with(other))));
+    }
+}
+
+TEST_CASE("The pieces on the ramp and in the links are as long as their values", "[Routes][Tuning]")
+{
+    // The lengths of the moves which climb, and of those of a link, and the first flat one behind the last climb.
+    struct Pieces
+    {
+        double longest_ramp{0.}, longest_link{0.}, shortest_link{1e9}, flat_behind{0.};
+        std::size_t links{0};
+    };
+    const auto pieces = [](const Built &built) {
+        Pieces result;
+        bool climbed{false};
+        for (std::size_t i = 1; i < built.samples.size(); ++i) {
+            const Sample &from{built.samples[i - 1]}, &to{built.samples[i]};
+            const double length{(to.point - from.point).norm()};
+            if (to.z > from.z + 1e-9) {
+                result.longest_ramp = std::max(result.longest_ramp, length);
+                climbed = true;
+            } else if (climbed && result.flat_behind == 0.) {
+                result.flat_behind = length;
+            }
+            if (to.between) {
+                result.longest_link = std::max(result.longest_link, length);
+                result.shortest_link = std::min(result.shortest_link, length);
+                ++result.links;
+            }
+        }
+        return result;
+    };
+    const TestWall three{3};
+    const Pieces usual{pieces(built_of(three, shape_with(Tuning{})))};
+    CHECK(usual.longest_ramp <= RampStep + 1e-9);
+    CHECK(usual.flat_behind >= MinRampBlock - 1e-3);
+
+    Tuning fine;
+    fine.ramp_step = 0.1;
+    fine.link_step = MinLinkStep;
+    fine.flat_after_ramp = 3.;
+    const Pieces finer{pieces(built_of(three, shape_with(fine)))};
+    CHECK(finer.longest_ramp <= 0.1 + 1e-9);
+    CHECK(finer.flat_behind >= 3. - 1e-3);
+    CHECK(finer.shortest_link >= MinLinkStep - 1e-9);
+    // The value is what the moves of a link are: more of them, not merged in pairs again.
+    CHECK(finer.longest_link < 2. * MinLinkStep);
+    CHECK(double(finer.links) > 1.2 * double(usual.links));
+
+    Tuning coarse;
+    coarse.link_step = 1.;
+    const Pieces coarser{pieces(built_of(three, shape_with(coarse)))};
+    CHECK(coarser.longest_link > 0.9);
+    CHECK(coarser.longest_link <= 1. * (LinkStep + MinLinkStep) / LinkStep + 1e-3); // as today, scaled
+}
+
+TEST_CASE("On a finely faceted wall the moves of a link are as long as their value too", "[Routes][Tuning]")
+{
+    // Round lines of 720 sides: the vertices lie 0.04 mm apart and cut a link far shorter than any value.
+    std::vector<LoopLine> loops;
+    for (int k = 2; k >= 0; --k) {
+        const double radius{5. - k * Spacing};
+        std::vector<Vec2d> points;
+        for (int i = 0; i <= 720; ++i)
+            points.push_back(radius * Vec2d{std::sin(2. * PI * i / 720), -std::cos(2. * PI * i / 720)});
+        points.back() = points.front();
+        const ExtrusionAttributes attributes{k == 0 ? ExtrusionRole::ExternalPerimeter : ExtrusionRole::Perimeter,
+            ExtrusionFlow{LayerHeight * Spacing, float(Spacing + LayerHeight * (1. - PI / 4.)), float(LayerHeight)}};
+        loops.push_back(make_loop_line(points, std::vector<ExtrusionAttributes>(720, attributes)));
+    }
+    // The mean length of the moves of its links.
+    const auto in_links = [&loops](const double link_step) {
+        Tuning tuning;
+        tuning.link_step = link_step;
+        Request request{{loops[0].arc.back(), loops[1].arc.back(), loops[2].arc.back()}, 0., shape_with(tuning, 5., 1.)};
+        const PlanResult planned{half_height(request)};
+        REQUIRE(planned.plan.has_value());
+        const std::optional<Built> built{build(loops, *planned.plan, request.shape, 0.)};
+        REQUIRE(built.has_value());
+        double sum{0.};
+        std::size_t count{0};
+        for (std::size_t i = 1; i < built->samples.size(); ++i)
+            if (built->samples[i].between && built->samples[i - 1].between) {
+                sum += (built->samples[i].point - built->samples[i - 1].point).norm();
+                ++count;
+            }
+        REQUIRE(count > 0);
+        return sum / double(count);
+    };
+    const double usual{in_links(LinkStep)};
+    CHECK(usual < 0.25);
+    CHECK(in_links(0.5) > 0.35);
+    CHECK(in_links(1.) > 0.7);
+}
+
+TEST_CASE("The thread is the least plastic of a move inside a route", "[Routes][Tuning]")
+{
+    const std::vector<LoopLine> loops{square_wall(3, true)};
+    Tuning thick;
+    thick.thread_flow = 0.05;
+    const Built built{built_of({3, true}, shape_with(thick))};
+    const double least{[&loops](const GCode::SmoothPath &path) {
+        double result{1e9};
+        for (const GCode::SmoothPathElement &element : path)
+            for (std::size_t i = 1; i < element.path.size(); ++i)
+                result = std::min(result, double(element.path[i].e_fraction));
+        return result;
+    }(to_smooth_path(built.samples, loops, LayerHeight, nullptr, thick.thread_flow))};
+    CHECK(least == Catch::Approx(0.05).margin(1e-6));
+
+    // A step off which is late goes on over the finished outer line with the thread.
+    const std::vector<LoopLine> two{square_wall(2, false)};
+    Request request{{two[0].arc.back(), two[1].arc.back()}, 0., shape_with(thick)};
+    PlanResult planned{half_height(request)};
+    REQUIRE(planned.plan.has_value());
+    for (Link &link : planned.plan->links)
+        if (link.kind == LinkKind::Joint && link.level_after == Level::Upper)
+            link.slide = 3.;
+    const std::optional<Built> late{build(two, *planned.plan, request.shape, 0.)};
+    REQUIRE(late.has_value());
+    const double full{LayerHeight * Spacing};
+    std::size_t threads{0};
+    for (const Sample &sample : late->samples)
+        if (sample.loop == 1 && !sample.between && sample.z == 1.)
+            threads += std::abs(sample.section - thick.thread_flow * full) < 1e-9;
+    CHECK(threads > 0);
+
+    // The least thread still has plastic in the G-code, which has 5 decimals of 1.75 mm filament.
+    Tuning thin;
+    thin.thread_flow = 0.005;
+    const Built finest{built_of({3, true}, shape_with(thin))};
+    for (const GCode::SmoothPathElement &element :
+         to_smooth_path(finest.samples, loops, LayerHeight, nullptr, thin.thread_flow))
+        for (std::size_t i = 1; i < element.path.size(); ++i) {
+            const double length{unscaled((element.path[i].point - element.path[i - 1].point).cast<double>().norm())};
+            const double filament{
+                length * element.path_attributes.mm3_per_mm * element.path[i].e_fraction / (PI * 1.75 * 1.75 / 4.)};
+            CHECK(filament >= 0.000005);
+        }
+}
+
+TEST_CASE("A long flat move behind the ramp does not pass the place where the path comes round", "[Routes][Tuning]")
+{
+    // A pin with two round lines, 6.6 mm round. The least link and ramp leave less than 5 mm of flat before the
+    // path comes round to the link it came in by.
+    std::vector<LoopLine> loops;
+    for (const double radius : {1.05 - Spacing, 1.05}) {
+        std::vector<Vec2d> points;
+        for (int i = 0; i <= 90; ++i)
+            points.push_back(radius * Vec2d{std::sin(2. * PI * i / 90), -std::cos(2. * PI * i / 90)});
+        points.back() = points.front();
+        const ExtrusionAttributes attributes{radius == 1.05 ? ExtrusionRole::ExternalPerimeter : ExtrusionRole::Perimeter,
+            ExtrusionFlow{LayerHeight * Spacing, float(Spacing + LayerHeight * (1. - PI / 4.)), float(LayerHeight)}};
+        loops.push_back(make_loop_line(points, std::vector<ExtrusionAttributes>(90, attributes)));
+    }
+    for (const double flat : {MinRampBlock, 5.}) {
+        INFO("flat " << flat);
+        Tuning tuning;
+        tuning.flat_after_ramp = flat;
+        Request request{{loops[0].arc.back(), loops[1].arc.back()}, 0., shape_with(tuning, 1., 1.)};
+        const PlanResult planned{half_height(request)};
+        REQUIRE(planned.plan.has_value());
+        const std::optional<Built> built{build(loops, *planned.plan, request.shape, 0.)};
+        REQUIRE(built.has_value());
+        // Every move goes on round the pin.
+        for (std::size_t i = 1; i < built->samples.size(); ++i) {
+            const Vec2d from{built->samples[i - 1].point}, to{built->samples[i].point};
+            INFO("move " << i << " from " << from.transpose() << " to " << to.transpose());
+            CHECK(cross2(from, to) > -1e-6);
+        }
     }
 }

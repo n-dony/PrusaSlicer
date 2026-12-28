@@ -213,6 +213,7 @@ struct Draft
     std::vector<LoopLine> lines; // those of build(), the members of the route
     // Where no small loop is picked up: on the joint of the crossing order. Empty: nowhere.
     std::function<bool(const Vec2d &)> closed{};
+    double thread_flow{MinFlowFraction}; // Tuning, of the wall of the path
 };
 
 // What one layer adds to the table and to the reports of its object.
@@ -261,7 +262,7 @@ void add_beyond(Beyond &to, const Beyond &beyond)
 // Puts the path of a route into elements.
 void finish(Route &route, const Draft &draft, const double layer_height)
 {
-    route.path = to_smooth_path(draft.samples, draft.lines, layer_height, &route.limits);
+    route.path = to_smooth_path(draft.samples, draft.lines, layer_height, &route.limits, draft.thread_flow);
     route.max_mm3_per_mm = 0.;
     for (const GCode::SmoothPathElement &element : route.path) {
         float flow{0.f};
@@ -970,7 +971,8 @@ void join_small_loops(
             continue;
         }
         const PickupResult picked{pick_up(
-            draft.samples, draft.lines, loop_line(loop, loop.is_clockwise()), hosts, place.loop->shape, draft.closed)};
+            draft.samples, draft.lines, loop_line(loop, loop.is_clockwise()), hosts, place.loop->shape, draft.closed,
+            draft.thread_flow)};
         Findings &findings{result.findings[place.loop->route]};
         switch (picked.failure) {
         case PickupFailure::None:
@@ -2035,6 +2037,7 @@ Outcome plan_wall(
             return behind <= way;
         };
     }
+    draft.thread_flow = shape.tuning.thread_flow;
     finish(route, draft, layer.height);
     result.drafts.push_back(std::move(draft));
     result.routes.push_back(std::move(route));

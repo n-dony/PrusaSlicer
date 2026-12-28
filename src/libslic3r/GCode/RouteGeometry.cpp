@@ -334,7 +334,7 @@ JointRule joint_rule(const Shape &shape, const bool last_step, const std::size_t
         rule.behind_length = shape.link;
     } else if (shape.ramp < JointShortRamp) {
         rule.behind = values.joint_extra;
-        rule.behind_length = MinRampBlock;
+        rule.behind_length = values.flat_after_ramp;
     }
     return rule;
 }
@@ -372,14 +372,15 @@ Station station(const Ring &walk, const Ring &other, const double s)
 // The stations from the centre of a link to half a link length on the middle line, forwards or backwards.
 // The centre is not included.
 std::optional<std::vector<Station>> half_link(
-    const Ring &walk, const Ring &other, const Station &centre, const double half, const int direction
+    const Ring &walk, const Ring &other, const Station &centre, const double half, const int direction,
+    const double link_step
 )
 {
     std::vector<Station> stations;
     Station previous{centre};
     double covered{0.};
     while (true) {
-        const double step{std::min(LinkStep, walk.to_vertex(previous.walk, direction))};
+        const double step{std::min(link_step, walk.to_vertex(previous.walk, direction))};
         Station next{station(walk, other, previous.walk + direction * step)};
         const Vec2d moved{(next.point + next.partner_point) - (previous.point + previous.partner_point)};
         const double advance{moved.norm() / 2.}; // of the middle line
@@ -406,13 +407,14 @@ struct Trace
 };
 
 std::optional<Trace> trace(
-    const Ring &walk, const Ring &other, const double centre, const double link, const bool walks_from
+    const Ring &walk, const Ring &other, const double centre, const double link, const bool walks_from,
+    const double link_step
 )
 {
     Station middle{station(walk, other, centre)};
     middle.middle = link / 2.;
-    std::optional<std::vector<Station>> before{half_link(walk, other, middle, link / 2., -1)};
-    const std::optional<std::vector<Station>> after{half_link(walk, other, middle, link / 2., 1)};
+    std::optional<std::vector<Station>> before{half_link(walk, other, middle, link / 2., -1, link_step)};
+    const std::optional<std::vector<Station>> after{half_link(walk, other, middle, link / 2., 1, link_step)};
     if (!before || !after)
         return std::nullopt;
 
@@ -473,20 +475,20 @@ double half_way(const Ring &ring, const Trace &way, const bool leaves, const dou
 // The link which ends (`ends`) or starts on `external`, one of its two loops, at arc `wanted` of it.
 std::optional<Trace> anchored(
     const Ring &walk, const Ring &other, const Ring &external, const double wanted, const double link,
-    const bool walks_from, const bool ends
+    const bool walks_from, const bool ends, const double link_step
 )
 {
     const double anchor{&walk == &external ? wanted : walk.nearest(external.point(wanted))};
     // The centre: half a link back from the end, or on from the start.
     const std::optional<std::vector<Station>> half{
-        half_link(walk, other, station(walk, other, anchor), link / 2., ends ? -1 : 1)};
+        half_link(walk, other, station(walk, other, anchor), link / 2., ends ? -1 : 1, link_step)};
     if (!half)
         return std::nullopt;
     double centre{half->back().walk};
     std::optional<Trace> nearest;
     double nearest_miss{std::numeric_limits<double>::infinity()};
     for (int i = 0; i < 8; ++i) {
-        std::optional<Trace> way{trace(walk, other, centre, link, walks_from)};
+        std::optional<Trace> way{trace(walk, other, centre, link, walks_from, link_step)};
         if (!way)
             return std::nullopt;
         const Sides end{sides(*way, ends ? way->stations.back() : way->stations.front())};
@@ -670,9 +672,12 @@ struct Span
 // rounding of G-code cannot bend them into a kink. Of the two ends the one held less goes, two corners
 // both stay. The last point of an element of one height is held like a corner: a segment never takes the
 // height of another element. What is merged keeps its volume and takes the speed and fan of its most
-// overhanging piece.
-std::vector<Sample> merge_short(const Points &points, const std::vector<LoopLine> &loops)
+// overhanging piece. Where moves of a link longer than usual are asked for (`link_step`), those inside a link are
+// merged further, in the ratio of MinLinkStep to LinkStep: the vertices of a finely faceted wall would else cut a
+// link short whatever the value.
+std::vector<Sample> merge_short(const Points &points, const std::vector<LoopLine> &loops, const double link_step)
 {
+    const double in_link{MinLinkStep * std::max(1., link_step / LinkStep)};
     std::vector<Sample> samples{points.samples.front()};
     std::vector<Mark> marks{points.marks.front()};
     std::vector<Span> pieces{{}}; // the segment ending there
@@ -685,7 +690,8 @@ std::vector<Sample> merge_short(const Points &points, const std::vector<LoopLine
         const double step{(sample.point - points.samples[i - 1].point).norm()};
         span.add({step, step * sample.section, step, sample.bend, overhang_of(sample, loops), sample.between});
         bool dropped{false};
-        while ((marks.back().link || mark.link) && (sample.point - samples.back().point).norm() < MinLinkStep) {
+        const double shortest{sample.between && samples.back().between ? in_link : MinLinkStep};
+        while ((marks.back().link || mark.link) && (sample.point - samples.back().point).norm() < shortest) {
             if (mark.keep != Keep::Corner && mark.keep <= marks.back().keep) {
                 dropped = true;
                 break;
@@ -751,10 +757,11 @@ std::vector<Piece> cut_at(
 }
 
 // The step from `done` to `done + step` of a follow() that starts at arc `from`, cut at the two ends of
-// the fade and, inside it, into pieces of at most LinkStep. A long straight side would else hold one
+// the fade and, inside it, into pieces of at most link_step. A long straight side would else hold one
 // flow value over the whole of it.
 std::vector<Piece> pieces_of(
-    const Ring &ring, const Joint *joint, const double from, const double done, const double step
+    const Ring &ring, const Joint *joint, const double from, const double done, const double step,
+    const double link_step
 )
 {
     if (joint == nullptr)
@@ -770,7 +777,7 @@ std::vector<Piece> pieces_of(
     double at{done};
     for (const double cut : cuts) {
         const bool faded{std::abs(ring.shortest(joint->centre, from + (at + cut) / 2.)) < joint->reach()};
-        const int count{faded ? std::max(1, int(std::ceil((cut - at) / LinkStep - ArcTolerance))) : 1};
+        const int count{faded ? std::max(1, int(std::ceil((cut - at) / link_step - ArcTolerance))) : 1};
         for (int i = 1; i <= count; ++i)
             pieces.push_back({at + (cut - at) * i / count, faded});
         at = cut;
@@ -786,6 +793,7 @@ struct Doubled
     double twice;  // mm passed twice: what the step off it lies behind a lap
     double over;   // mm, the length over which the plastic goes from one pass to the other
     double steepness;
+    double thread{MinFlowFraction}, link_step{LinkStep}; // Tuning
 
     // Where the pass which arrives begins to take over, and the lap later where the one which leaves has done so.
     double from() const { return (twice - over) / 2.; }
@@ -811,6 +819,7 @@ void follow(
     const double t1,
     const Joint *joint,
     const Bead bead,
+    const double link_step,
     const Doubled *doubled = nullptr,
     const double from_x = 0.,
     const Stretch *more = nullptr
@@ -819,7 +828,7 @@ void follow(
     const auto add = [&](const double done, const double inside, const bool faded) {
         const std::size_t segment{ring.segment(from + inside)};
         const auto at = [&](const double way) { return distance > 0. ? t0 + (t1 - t0) * way / distance : t1; };
-        double share{doubled != nullptr ? std::max(MinFlowFraction, doubled->share(from_x + inside)) :
+        double share{doubled != nullptr ? std::max(doubled->thread, doubled->share(from_x + inside)) :
             joint == nullptr ? 1. : joint->flow(from + inside, at(inside) < joint->between)};
         if (more != nullptr && more->holds(ring, from + inside))
             share *= 1. + more->extra;
@@ -836,7 +845,7 @@ void follow(
         const double step{std::min(ring.to_vertex(from + done, 1), distance - done)};
         double previous{done};
         std::vector<Piece> pieces{doubled != nullptr ? pieces_of(*doubled, from_x, done, step) :
-                                                       pieces_of(ring, joint, from, done, step)};
+                                                       pieces_of(ring, joint, from, done, step, link_step)};
         if (more != nullptr)
             pieces = cut_at(pieces, ring, *more, from, done);
         for (const Piece &piece : pieces) {
@@ -848,15 +857,15 @@ void follow(
 }
 
 // The step from `done` to `done + step` of a follow() on a doubled loop: where the plastic goes over, pieces of
-// at most LinkStep, at the same places of the loop on both passes.
+// at most its link_step, at the same places of the loop on both passes.
 std::vector<Piece> pieces_of(const Doubled &doubled, const double from_x, const double done, const double step)
 {
     const double begin{from_x + done}, end{from_x + done + step};
     std::vector<double> cuts{end};
     for (const double lap : {0., doubled.length}) {
-        const int count{std::max(1, int(std::ceil(doubled.over / LinkStep - ArcTolerance)))};
+        const int count{std::max(1, int(std::ceil(doubled.over / doubled.link_step - ArcTolerance)))};
         for (int i = 0; i <= count; ++i) {
-            const double cut{lap + doubled.from() + std::min(doubled.over, i * LinkStep)};
+            const double cut{lap + doubled.from() + std::min(doubled.over, i * doubled.link_step)};
             if (cut > begin + ArcTolerance && cut < end - ArcTolerance)
                 cuts.push_back(cut);
         }
@@ -886,6 +895,7 @@ struct ShortStart
     double over_link;
     // x and u (0 to 1 along the link) of the lower link which leaves the first loop.
     std::vector<std::pair<double, double>> leaving{};
+    double link_step{LinkStep}; // Tuning
 
     // Of the lower half, as a share of its half bead: rising from the start.
     double rise(const double x) const { return (1. + reserve) * sigmoid(x / link, steepness); }
@@ -935,7 +945,7 @@ void follow_short(
             if (const double at{lap + x - x0}; at > ArcTolerance && at < distance - ArcTolerance)
                 cuts.push_back(at);
         };
-        const int count{std::max(1, int(std::ceil(start.link / LinkStep - ArcTolerance)))};
+        const int count{std::max(1, int(std::ceil(start.link / start.link_step - ArcTolerance)))};
         for (int i = 0; i <= count; ++i)
             cut(start.link * i / count);
         if (upper)
@@ -975,10 +985,10 @@ void follow_short(
 }
 
 // Where the points of a ramp or of its fade lie, from its start (vertices() of the prototype): even segments
-// of at most RampStep.
-std::vector<double> ramp_cuts(const double length)
+// of at most ramp_step.
+std::vector<double> ramp_cuts(const double length, const double ramp_step)
 {
-    const int count{std::max(1, int(std::ceil(length / RampStep - ArcTolerance)))};
+    const int count{std::max(1, int(std::ceil(length / ramp_step - ArcTolerance)))};
     std::vector<double> cuts;
     for (int i = 0; i <= count; ++i)
         cuts.push_back(length * i / count);
@@ -1025,6 +1035,7 @@ struct Scarf
     double behind_to{0.}, behind{0.};
     // Of the crossing order of a thin wall: the extra plastic from the low link on. Without it that of the ramp.
     std::optional<double> lap_reserve{};
+    Tuning tuning{}; // thread flow, piece lengths, the flat behind the ramp
 
     double z(const double x) const { return std::min(1., 0.5 + 0.5 * x / ramp); }
 
@@ -1036,7 +1047,7 @@ struct Scarf
         if (x < ramp)
             return (1. + reserve) * (1. + x / ramp) / 2.;
         if (late && x >= lap + ramp)
-            return MinFlowFraction;
+            return tuning.thread_flow;
         // What the ramp left open, fade_lag mm later than it was left; the two are cut at the same places.
         if (x >= lap)
             return (1. + on_lap) * std::clamp(1. - (x - lap - fade_lag) / ramp, 0., 1.) / 2.;
@@ -1112,11 +1123,14 @@ void follow_scarf(Points &points, const Scarf &scarf, const std::size_t loop, co
 {
     const Ring &ring{*scarf.external};
     const double lap{ring.length()};
-    const double flat_from{scarf.ramp + MinRampBlock};
     const double over_from{scarf.over.front().first};
+    // As long as asked, but not past where the path comes round to the link it came in by: a short lap leaves less,
+    // and the move takes what there is, at least MinRampBlock as ever.
+    const double flat_from{
+        scarf.ramp + std::min(scarf.tuning.flat_after_ramp, std::max(MinRampBlock, over_from - scarf.ramp))};
 
     // The ramp and the first flat segment after it: a vertex of the loop only where the shape needs it.
-    std::vector<double> places{ramp_cuts(scarf.ramp)};
+    std::vector<double> places{ramp_cuts(scarf.ramp, scarf.tuning.ramp_step)};
     places.push_back(flat_from);
     std::vector<double> all{0.};
     for (std::size_t i = 1; i < places.size(); ++i) {
@@ -1131,7 +1145,7 @@ void follow_scarf(Points &points, const Scarf &scarf, const std::size_t loop, co
     std::vector<double> fixed;
     if (scarf.behind > 0. && scarf.behind_to > flat_from + MinLinkStep && scarf.behind_to < over_from - MinLinkStep)
         fixed.push_back(scarf.behind_to);
-    for (double x = over_from; x < lap - MinLinkStep; x += LinkStep)
+    for (double x = over_from; x < lap - MinLinkStep; x += scarf.tuning.link_step)
         fixed.push_back(x);
     fixed.push_back(lap);
     for (const double place : fixed) {
@@ -1231,13 +1245,13 @@ double ramp(
             sigmoid(behind(u, lag_share(place_lag, step.spacing, shape.link)), shape.steepness)};
         const double across{sigmoid((u_before + u) / 2., shape.steepness)};
         u_before = u;
-        if (off != nullptr && 1. - across < FaceEndStop)
+        if (off != nullptr && 1. - across < shape.tuning.thread_flow)
             break;
         const ExtrusionAttributes &attributes{ring.attributes(arc)};
         const double missing{end == End::Start ? 1. - place : place};
         double aside{missing / 2. * spacing(attributes)};
         if (off != nullptr)
-            aside = std::min(aside, FaceEndOutside);
+            aside = std::min(aside, shape.tuning.face_end_outside);
         const Ring::Beside beside{ring.beside(arc, away * aside)};
         // Inside a corner the mitre moves back as the distance grows, and the loop stands still while the
         // ramp goes on. So at a corner and next after it, only a point that goes mostly forwards along the
@@ -1250,7 +1264,7 @@ double ramp(
         }
         after_corner = beside.corner;
         const double profile{end == End::Start ? across : 1. - across};
-        const double share{(1. + rule.reserve) * (off != nullptr ? std::max(profile, FaceEndFlow) : profile)};
+        const double share{(1. + rule.reserve) * (off != nullptr ? std::max(profile, shape.tuning.face_end_flow) : profile)};
         const Keep keep{walked.at_sharp_vertex(step.walk) ? Keep::Corner :
             i == 0 || i + 1 == way.stations.size() ? Keep::LinkEnd : Keep::No};
         points.add({beside.point, centre + (u - 0.5) * span, share * bead.height * attributes.mm3_per_mm, bead.z,
@@ -1265,7 +1279,7 @@ double ramp(
         for (int i = 1; i <= Pieces; ++i) {
             const double done{double(i) / Pieces};
             const double across{done * done * (3. - 2. * done)};
-            off->push_back(ring.beside(end_arc + done * FaceEndRetreat,
+            off->push_back(ring.beside(end_arc + done * shape.tuning.face_end_retreat,
                 away * (end_aside * (1. - across) - pitch * across)).point);
         }
     }
@@ -1697,7 +1711,7 @@ double follow_crossing(Points &points, const std::vector<Ring> &rings, const Pla
 
     // The outer line: its ramp, lap and second passage up to where the first piece leaves it.
     const Scarf scarf{&outer, from, ramp, outer.length() + partners.way(2, span.xs), over, steepness, false, e,
-        rule.reserve, ramp + rule.behind_length, rule.behind, CrossingReserve};
+        rule.reserve, ramp + rule.behind_length, rule.behind, CrossingReserve, shape.tuning};
     follow_scarf(points, scarf, 2, t, wall(span.xs));
 
     // Where the bead of the first piece crosses onto the hole's strip, its share there changes within some tenths of
@@ -1726,8 +1740,8 @@ double follow_crossing(Points &points, const std::vector<Ring> &rings, const Pla
     // stretches are cut there too: then what each leaves out of a piece is what was laid there.
     const double on_outer{e + ramp}; // where the outer line's fade is over
     const std::vector<double> first_ends{with_fine(piece_ends(span.xs, span.d1,
-        {span.xs + CrossingThreadGrow, on_outer, span.d0}, {}, LinkStep), crossing_cuts)};
-    const std::vector<double> ramp_ends{piece_ends(span.d1, span.h1, {}, {}, LinkStep)};
+        {span.xs + CrossingThreadGrow, on_outer, span.d0}, {}, shape.tuning.link_step), crossing_cuts)};
+    const std::vector<double> ramp_ends{piece_ends(span.d1, span.h1, {}, {}, shape.tuning.link_step)};
 
     // The first piece of the internal.
     const double onto{bend_of(2, span.xs, k1, low_y(span.xs) - outer_y(span.xs), across(span.xs, 0.), true,
@@ -1778,7 +1792,7 @@ double follow_crossing(Points &points, const std::vector<Ring> &rings, const Pla
         // Short pieces on the ramp, and on to the step off.
         for (const double s : ramp_ends)
             others.push_back(way_of(s));
-        for (double way = again(span.h1) + LinkStep; way < end; way += LinkStep)
+        for (double way = again(span.h1) + shape.tuning.link_step; way < end; way += shape.tuning.link_step)
             others.push_back(way);
         corners.push_back(end);
         std::vector<double> fine;
@@ -1810,7 +1824,7 @@ double follow_crossing(Points &points, const std::vector<Ring> &rings, const Pla
     // The step off the hole's line onto the internal: the hole's fade narrows, the internal's half bead arrives.
     const double back_lag{lag_share(CrossingBackLag, hole_y(span.x0), k3)};
     const double half{span.x0 + k3 / 2.};
-    const std::vector<double> back_ends{piece_ends(span.x0, span.x1, {half}, ramp_ends, LinkStep)};
+    const std::vector<double> back_ends{piece_ends(span.x0, span.x1, {half}, ramp_ends, shape.tuning.link_step)};
     {
         const double bend{bend_of(0, span.x0, k3, hole_y(span.x0), across(span.x0, 0.), true, steepness, back_lag)};
         lay(span.x0, back_ends, {span.x1}, true,
@@ -1886,7 +1900,7 @@ double follow_crossing(Points &points, const std::vector<Ring> &rings, const Pla
                 return integral(a, b, [&](const double s) {
                     const double full{section(1, s)};
                     return reserve *
-                        std::max(MinFlowFraction * full, full / 2. * (1. - sigmoid((s - span.x0) / k3, steepness)));
+                        std::max(shape.tuning.thread_flow * full, full / 2. * (1. - sigmoid((s - span.x0) / k3, steepness)));
                 });
             });
     }
@@ -2095,8 +2109,8 @@ bool StepFinder::fits(const std::size_t i, const double centre) const
         if (!(share >= 0.5 && share <= 1.5))
             return false;
     }
-    return trace(outer, ring, centre, m_data->shape.link, true).has_value() ||
-        trace(ring, outer, inner, m_data->shape.link, false).has_value();
+    return trace(outer, ring, centre, m_data->shape.link, true, m_data->shape.tuning.link_step).has_value() ||
+        trace(ring, outer, inner, m_data->shape.link, false, m_data->shape.tuning.link_step).has_value();
 }
 
 double StepFinder::external_span(const double seam) const
@@ -2112,7 +2126,7 @@ StepFinder::External StepFinder::external_fits(const double seam, const double l
 {
     const std::size_t top{m_data->rings.size() - 1}, beside{top - 1};
     const Ring &external{m_data->rings[top]};
-    const double link{m_data->shape.link}, ramp{m_data->shape.ramp};
+    const double link{m_data->shape.link}, ramp{m_data->shape.ramp}, link_step{m_data->shape.tuning.link_step};
     if (m_data->own_direction(beside)) {
         const double share{m_data->share_at_seam(seam)};
         if (!(share >= 0.5 && share <= 1.5))
@@ -2124,12 +2138,12 @@ StepFinder::External StepFinder::external_fits(const double seam, const double l
     for (const std::size_t walk : {top, beside}) {
         const std::size_t other{walk == top ? beside : top};
         if (!trace(m_data->rings[walk], m_data->rings[other], this->place(walk, seam - onto / 2.), link,
-                walk == beside))
+                walk == beside, link_step))
             continue;
         if (!onto_only)
             onto_only = walk;
         if (trace(m_data->rings[walk], m_data->rings[other], this->place(walk, seam + ramp + onto / 2. + late),
-                link, walk == top)) {
+                link, walk == top, link_step)) {
             walked = walk;
             break;
         }
@@ -2139,14 +2153,14 @@ StepFinder::External StepFinder::external_fits(const double seam, const double l
     const std::size_t walk{walked ? *walked : *onto_only};
     const Ring &partner{m_data->rings[walk == top ? beside : top]};
     const std::optional<Trace> on{
-        anchored(m_data->rings[walk], partner, external, external.wrap(seam), link, walk == beside, true)};
+        anchored(m_data->rings[walk], partner, external, external.wrap(seam), link, walk == beside, true, link_step)};
     if (!on)
         return {false, false};
     if (!walked)
         return {true, false};
     const double from{sides(*on, on->stations.back()).to_arc};
     return {true, anchored(m_data->rings[walk], partner, external, external.wrap(from + ramp + late), link,
-                      walk == top, false)
+                      walk == top, false, link_step)
                       .has_value()};
 }
 
@@ -2274,7 +2288,8 @@ std::optional<Built> build(
             const std::size_t loop{lower ? link.to : link.from};
             const double twice{std::abs(link.slide)};
             doubled[lower ? 0 : 1][loop] = Doubled{
-                rings[loop].length(), twice, std::max(shape.link, twice - shape.link), shape.steepness};
+                rings[loop].length(), twice, std::max(shape.link, twice - shape.link), shape.steepness,
+                shape.tuning.thread_flow, shape.tuning.link_step};
         }
     const auto half_of = [](const Level level) { return level == Level::Upper ? std::size_t{1} : std::size_t{0}; };
 
@@ -2283,7 +2298,8 @@ std::optional<Built> build(
     const auto along = [&](const std::size_t index, const std::size_t walked) {
         const Link &link{plan.links[index]};
         const std::size_t other{walked == link.from ? link.to : link.from};
-        return trace(rings[walked], rings[other], centre_of(walked, index, link.at), shape.link, walked == link.from);
+        return trace(rings[walked], rings[other], centre_of(walked, index, link.at), shape.link, walked == link.from,
+            shape.tuning.link_step);
     };
     std::vector<Trace> ways;
     std::vector<std::size_t> walks;
@@ -2327,7 +2343,8 @@ std::optional<Built> build(
                                                                        reference_t0 + link.at + (onto ? half : -half))};
             const std::size_t walked{walks.back()};
             std::optional<Trace> way{anchored(rings[walked], rings[walked == link.from ? link.to : link.from],
-                rings.back(), wanted, shape.link, walked == link.from, onto)};
+                rings.back(), wanted, shape.link, walked == link.from, onto,
+                shape.tuning.link_step)};
             if (!way)
                 return failed();
             ways.back() = std::move(*way);
@@ -2428,7 +2445,7 @@ std::optional<Built> build(
         }
         // The path is on an external only between the two links of its joint.
         follow(points, ring, loop, from, std::max(0., distance), t, next_t, joints[loop] ? &*joints[loop] : nullptr,
-            bead_of(level), twice ? &*twice : nullptr,
+            bead_of(level), shape.tuning.link_step, twice ? &*twice : nullptr,
             twice ? ring.shortest(onto_at[half_of(level)][loop], from) : 0.,
             over_start && level == Level::Upper && loop == plan.first_loop ? &*over_start : nullptr);
         return true;
@@ -2459,7 +2476,7 @@ std::optional<Built> build(
         // STEP-06: along the first loop from the start, the flow rising over one link length.
         const double rise{on_external(shape.link, length, lengths.empty() ? rings[loop].length() : lengths[loop],
             lengths.empty() ? rings[loop].length() : lengths[loop])};
-        short_start = ShortStart{from, shape.link, shape.steepness, rule.reserve, rule.over_start};
+        short_start = ShortStart{from, shape.link, shape.steepness, rule.reserve, rule.over_start, {}, shape.tuning.link_step};
         follow_short(points, rings[loop], loop, from, shape.link, t, t + rise, *short_start, false, 0.);
         from = rings[loop].wrap(from + shape.link);
         ahead = shape.link;
@@ -2498,7 +2515,7 @@ std::optional<Built> build(
             // The external of Half height: one lap and the ramp from where the link onto it ended.
             fade_lag = rule.fade_lag * spacing(source.attributes(from));
             const Scarf scarf{&source, from, shape.ramp, length + source.shortest(from, exit), over, shape.steepness,
-                link.slide > 0., fade_lag, rule.reserve, shape.ramp + rule.behind_length, rule.behind};
+                link.slide > 0., fade_lag, rule.reserve, shape.ramp + rule.behind_length, rule.behind, {}, shape.tuning};
             if (over.empty() || scarf.length < length)
                 return std::nullopt;
             follow_scarf(points, scarf, loop, t, link.at - span / 2.);
@@ -2613,7 +2630,7 @@ std::optional<Built> build(
                 }
             }
             if (leaves || arrives)
-                section = std::max(section, MinFlowFraction * target.attributes(on_target(step)).mm3_per_mm);
+                section = std::max(section, shape.tuning.thread_flow * target.attributes(on_target(step)).mm3_per_mm);
             if (fills) {
                 // STEP-06: no lower half lies under the end of this link: it lays a full bead there, its plastic,
                 // height and width going over from the half bead as on the link onto a hole's line. `height` is
@@ -2688,7 +2705,7 @@ std::optional<Built> build(
     if (points.samples.size() < 2)
         return std::nullopt;
     points.marks.front().keep = points.marks.back().keep = Keep::Corner;
-    built.samples = merge_short(points, loops);
+    built.samples = merge_short(points, loops, shape.tuning.link_step);
     if (plan.crossing)
         keep_clear(built.samples, rings.back(), plan.crossing->flat);
     // After the merging, which gives a segment the mean section of its pieces.
@@ -2706,7 +2723,7 @@ std::optional<Built> build(
 
 SmoothPath to_smooth_path(
     const std::vector<Sample> &samples, const std::vector<LoopLine> &loops, const double layer_height,
-    std::vector<Limit> *limits
+    std::vector<Limit> *limits, const double thread_flow
 )
 {
     SmoothPath path;
@@ -2738,7 +2755,7 @@ SmoothPath to_smooth_path(
                 Geometry::ArcWelder::Orientation::CCW, height_fraction(previous.z), 1.f});
             loop = sample.loop;
         }
-        const double flow{std::max(sample.section / path.back().path_attributes.mm3_per_mm, MinFlowFraction)};
+        const double flow{std::max(sample.section / path.back().path_attributes.mm3_per_mm, thread_flow)};
         path.back().path.push_back({Point{scaled<coord_t>(sample.point)}, 0.f, Geometry::ArcWelder::Orientation::CCW,
             height_fraction(sample.z), float(flow)});
     }
