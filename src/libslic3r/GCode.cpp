@@ -4637,9 +4637,12 @@ std::string GCodeGenerator::_extrude(
                     // the width of the tag: inside a route the tag says the width that the flow gives.
                     if (emit_modifiers.route) {
                         // On the ramp of Half height the bead is as much lower as the nozzle is. The fraction
-                        // there runs from 0.5 to 1; the half beads of the lower level have 0.
+                        // there runs from 0.5 to 1; the half beads of the lower level have 0. A path lower than
+                        // the layer says the height of its bead itself: the crossing order of thin walls goes
+                        // down with a half bead and writes the ramp of the hole's line with its own height.
                         const double ramp{0.5 * (std::prev(it)->height_fraction + it->height_fraction)};
-                        const double height{m_last_height * (ramp > 0.25 ? std::min(ramp, 1.) : 1.)};
+                        const bool lowered{ramp > 0.25 && m_last_height > m_layer->height - EPSILON};
+                        const double height{m_last_height * (lowered ? std::min(ramp, 1.) : 1.)};
                         const double section{path_attr.mm3_per_mm * it->e_fraction};
                         const float width{float(std::round(1000. * (section / height + height * (1. - 0.25 * PI))) / 1000.)};
                         if (width != m_last_width) {

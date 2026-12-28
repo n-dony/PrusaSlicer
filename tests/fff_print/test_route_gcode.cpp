@@ -3161,6 +3161,19 @@ TEST_CASE("Routes crossing: the G-code of a thin wall in the new order", "[Route
         if (move.layer >= 1)
             of_layer[move.layer].push_back(move);
     REQUIRE(of_layer.size() == layers_of(*sliced) - 1);
+    // The preview draws the written width and height. The widest line the slicer itself draws in this wall.
+    double widest{0.};
+    for (const Move &move : extrusions_of(slice_mesh(crossing_with("hole_last",
+             {{"continuous_route", "off"}, {"max_volumetric_speed", "3.2"}}), thin_ring(Hole))->gcode))
+        if (move.layer >= 1)
+            widest = std::max(widest, double(move.width));
+    double written{0.};
+    for (const auto &[layer, path] : of_layer)
+        for (const Move &move : path)
+            written = std::max(written, double(move.width));
+    INFO("widest written " << written << " mm, widest of the wall " << widest << " mm");
+    // The bead of a link may be somewhat wider, never a multiple.
+    CHECK(written <= 1.3 * widest);
     for (const auto &[layer, path] : of_layer) {
         INFO("layer " << layer);
         const double top{path.front().layer_z};
