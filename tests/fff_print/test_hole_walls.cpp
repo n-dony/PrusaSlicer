@@ -491,6 +491,17 @@ bool is_infill(const GcodeLine &line)
     return line.kind == MoveKind::Extrusion && (line.type == "Internal infill" || line.type == "Solid infill");
 }
 
+double length_of(const std::vector<GcodeLine> &lines, const std::size_t i)
+{
+    return std::hypot(lines[i].x - lines[i - 1].x, lines[i].y - lines[i - 1].y);
+}
+
+// A move of a thread: about 1 % of the flow of a line.
+bool is_thread(const std::vector<GcodeLine> &lines, const std::size_t i)
+{
+    return lines[i].e < 0.004 * length_of(lines, i);
+}
+
 std::vector<Visit> visits_in(const std::vector<GcodeLine> &lines)
 {
     std::vector<Visit> result;
@@ -503,7 +514,8 @@ std::vector<Visit> visits_in(const std::vector<GcodeLine> &lines)
         }
         if (is_wall(lines[i]) && infill)
             wall = i;
-        if (!is_infill(lines[i]))
+        // A thread to the walls or back is a part of the way, not of the infill.
+        if (!is_infill(lines[i]) || is_thread(lines, i))
             continue;
         if (infill && wall) {
             Visit visit{lines[i].layer, *infill, i, {lines[*infill].x, lines[*infill].y},
@@ -599,14 +611,16 @@ TEST_CASE("Hole walls: the walls of a hole are printed between two parts of an i
             {"Internal infill", {3600., 900., 207.}}, {"External perimeter", {1800., 800., 190.}},
             {"First internal perimeter", {2100., 1200., 205.}}, {"Second internal perimeter", {2400., 1500., 210.}}};
         std::size_t checked{0};
-        for (const GcodeLine &line : lines) {
+        for (std::size_t i = 1; i < lines.size(); ++i) {
+            const GcodeLine &line{lines[i]};
             if (line.layer < 1 || line.kind != MoveKind::Extrusion || of_role.count(line.type) == 0)
                 continue;
             CAPTURE(line.layer, line.type, line.text);
             const std::array<double, 3> &expected{of_role.at(line.type)};
             CHECK(line.f == Approx(expected[0]));
             CHECK(line.acceleration == Approx(expected[1]));
-            CHECK(line.temperature == Approx(expected[2]));
+            // The thread from the walls back to the infill keeps the temperature of the walls.
+            CHECK((line.temperature == Approx(expected[2]) || is_thread(lines, i)));
             ++checked;
         }
         CHECK(checked > 100);
@@ -1174,16 +1188,6 @@ double top_of(const int layer) { return 0.2 * (layer + 1); }
 
 bool lowered_move(const GcodeLine &line) { return line.layer > 0 && line.z < top_of(line.layer) - 0.001; }
 
-double length_of(const std::vector<GcodeLine> &lines, const std::size_t i)
-{
-    return std::hypot(lines[i].x - lines[i - 1].x, lines[i].y - lines[i - 1].y);
-}
-
-// A move of a thread: about 1 % of the flow of a line.
-bool is_thread(const std::vector<GcodeLine> &lines, const std::size_t i)
-{
-    return lines[i].e < 0.004 * length_of(lines, i);
-}
 
 // The moves alone, so that the line before a move is where it starts from and what came before it.
 std::vector<GcodeLine> moves_in(const std::vector<GcodeLine> &lines)
@@ -1687,9 +1691,10 @@ namespace {
 std::vector<Vec2d> infill_ends(const std::vector<GcodeLine> &lines, const int layer)
 {
     std::vector<Vec2d> result;
-    for (const GcodeLine &line : lines)
-        if (line.layer == layer && line.kind == MoveKind::Extrusion && is_infill(line))
-            result.emplace_back(line.x, line.y);
+    for (std::size_t i = 1; i < lines.size(); ++i)
+        if (lines[i].layer == layer && lines[i].kind == MoveKind::Extrusion && is_infill(lines[i]) &&
+            !is_thread(lines, i))
+            result.emplace_back(lines[i].x, lines[i].y);
     return result;
 }
 
@@ -2788,4 +2793,106 @@ TEST_CASE("Hole walls: no wait for a temperature where the walls of a hole end",
             CHECK(on_walls == 0);
         }
     }
+}
+
+namespace {
+
+// The ways from the infill to the walls of a hole and back, checked: each is a thread of plastic of the line's
+// height, without a travel and without a retraction. Only where the next infill line starts beside the hole, the way
+// to the walls is the travel between two lines. Returns the visits whose way to the walls is a thread.
+std::size_t check_threads(const std::string &gcode)
+{
+    const std::vector<GcodeLine> lines{moves_in(parse(gcode))};
+    const auto at = [&lines](const std::size_t i) { return Vec2d{lines[i].x, lines[i].y}; };
+    std::size_t result{0};
+    for (const Visit &visit : visits_in(lines)) {
+        CAPTURE(visit.layer, visit.starts_at.x(), visit.starts_at.y(), visit.ends_at.x(), visit.ends_at.y());
+        std::size_t first{visit.first + 1};
+        while (first < visit.last && !is_wall(lines[first]))
+            ++first;
+        std::size_t last{visit.last};
+        while (last > first && !is_wall(lines[last]))
+            --last;
+        REQUIRE(last > first);
+        // Back: a thread to where the infill goes on.
+        const std::size_t out{last + 1};
+        CHECK(lines[out].kind == MoveKind::Extrusion);
+        CHECK(is_thread(lines, out));
+        CHECK(lines[out].z == Approx(lines[last].z).margin(0.001));
+        const Vec2d goes_on{at(out)};
+        // There: a thread from where the line stopped, or the travel from the line before, which may be long enough
+        // to retract as any travel.
+        std::size_t before{first - 1};
+        bool travelled{false}, retracted{false};
+        while (lines[before].kind != MoveKind::Extrusion) {
+            travelled = travelled || lines[before].kind == MoveKind::Travel;
+            retracted = retracted || lines[before].kind == MoveKind::Retraction;
+            --before;
+        }
+        if (travelled) {
+            CHECK((at(before) - goes_on).norm() > 0.01);
+            continue;
+        }
+        CHECK_FALSE(retracted);
+        CHECK(is_thread(lines, before));
+        CHECK((at(before - 1) - goes_on).norm() < 0.01);
+        ++result;
+    }
+    return result;
+}
+
+} // namespace
+
+TEST_CASE("Hole walls: walls which are not lowered are reached and left with a thread", "[HoleWalls]")
+{
+    for (const std::string &generator : generators)
+        for (const std::string pattern : {"grid", "rectilinear", "gyroid"}) {
+            CAPTURE(generator, pattern);
+            for (const bool two : {false, true}) {
+                CAPTURE(two);
+                const TriangleMesh mesh{two ? two_holes() : holed()};
+                const auto before{plain_slice(route_off(generator, "before_infill", {}, pattern), mesh)};
+                const auto after{plain_slice(route_off(generator, waiting, {}, pattern), mesh)};
+                CAPTURE(hole_warnings(after->print));
+                CHECK(check_threads(after->gcode) > 0);
+                check_same_filament(after->gcode, before->gcode);
+                CHECK(retracted_in(parse(after->gcode)).all <= retracted_in(parse(before->gcode)).all);
+            }
+            // Half height: the lowered ones, after their ramp, and the first layer, which is not in halves.
+            const auto halves{plain_slice(half_height(generator, waiting, true, {}, pattern), holed())};
+            CHECK(check_threads(halves->gcode) > 0);
+        }
+}
+
+TEST_CASE("Hole walls: the flow of the thread holds with the route off", "[HoleWalls]")
+{
+    // The filament per mm of the thread from the walls of the first hole back to the infill.
+    const auto flow = [](const std::string &generator, const std::string &share) {
+        const auto sliced{plain_slice(route_off(generator, waiting, {{"hole_walls_thread_flow", share}}), holed())};
+        const std::vector<GcodeLine> lines{moves_in(parse(sliced->gcode))};
+        const std::vector<Visit> visits{visits_in(lines)};
+        REQUIRE(!visits.empty());
+        std::size_t last{visits.front().last};
+        while (last > visits.front().first && !is_wall(lines[last]))
+            --last;
+        return lines[last + 1].e / length_of(lines, last + 1);
+    };
+    for (const std::string &generator : generators) {
+        CAPTURE(generator);
+        CHECK(flow(generator, "5") == Approx(5. * flow(generator, "1")).epsilon(0.1));
+    }
+}
+
+TEST_CASE("Hole walls: a thread stays inside the island", "[HoleWalls]")
+{
+    ExPolygon shape;
+    shape.contour.points = {Point::new_scale(0., 0.), Point::new_scale(10., 0.), Point::new_scale(10., 10.),
+        Point::new_scale(0., 10.)};
+    Polygon hole;
+    hole.points = {Point::new_scale(4., 4.), Point::new_scale(4., 6.), Point::new_scale(6., 6.), Point::new_scale(6., 4.)};
+    shape.holes.push_back(hole);
+    CHECK(HoleWalls::thread_fits(shape, Point::new_scale(2., 5.), Point::new_scale(3.5, 5.)));
+    CHECK(HoleWalls::thread_fits(shape, Point::new_scale(2., 3.5), Point::new_scale(8., 3.5)));
+    CHECK_FALSE(HoleWalls::thread_fits(shape, Point::new_scale(3., 5.), Point::new_scale(7., 5.)));
+    CHECK_FALSE(HoleWalls::thread_fits(shape, Point::new_scale(3., 3.), Point::new_scale(12., 3.)));
 }

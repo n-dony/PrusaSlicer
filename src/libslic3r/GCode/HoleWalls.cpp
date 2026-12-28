@@ -209,6 +209,11 @@ void merge(Report &to, const Report &from)
     }
 }
 
+bool thread_fits(const ExPolygon &boundary, const Point &from, const Point &to)
+{
+    return boundary.contains(Line{from, to});
+}
+
 bool any_hole_walls(const PrintObject &object)
 {
     for (const PrintRegion &region : object.all_regions())

@@ -366,7 +366,8 @@ private:
         const PrintRegion &region,
         const std::vector<GCode::ExtrusionOrder::Perimeter> &perimeters,
         const InstanceToPrint &print_instance,
-        const bool arrives_low = false // the head is down at the start of the first path
+        const bool arrives_low = false, // the head is down at the start of the first path
+        const bool leaves_with_thread = false // a thread follows the last one
     );
 
     std::string extrude_infill_ranges(

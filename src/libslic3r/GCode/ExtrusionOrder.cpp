@@ -516,8 +516,10 @@ std::vector<Waiting> waiting_sets(
             }
         }
         for (HoleWalls::WallSet &set : HoleWalls::hole_sets(*eec, widest + HoleWalls::ApartMargin)) {
+            HoleWalls::RampShape shape;
             if (!test) {
                 const PrintRegion &deciding{Routes::deciding_region(layer, layerm, set.lines)};
+                shape = HoleWalls::ramp_shape(deciding.config());
                 if (deciding.config().hole_walls_order.value == HoleWallsOrder::BeforeInfill) {
                     continue;
                 }
@@ -528,6 +530,7 @@ std::vector<Waiting> waiting_sets(
                 }
             }
             result.push_back({std::move(set), widest});
+            result.back().shape = shape;
         }
     }
     return result;
@@ -734,6 +737,7 @@ std::vector<InfillRange> extract_infill_with_visits(
     const Print &print,
     const Layer &layer,
     const PrintRegion &island_region,
+    const ExPolygon &boundary, // of the island
     const std::vector<FillLine> &fills,
     std::vector<Waiting> &waiting,
     const Point &offset,
@@ -810,8 +814,12 @@ std::vector<InfillRange> extract_infill_with_visits(
                 add_item(range, ramp_item(middle, moves.down, {from, stop}, false, height, most,
                     [](const ExtrusionAttributes &of) { return std::make_pair(of, 1.); }));
                 add_item(range, step_item(middle.back(), stop, first, 1. - drop / height, shape.thread));
-                range.visits.push_back({range.items.size(), &island_region, std::move(next->perimeters), true});
-                add_item(range, step_item(middle.back(), last, stop, 1., shape.thread));
+                const bool thread_back{HoleWalls::thread_fits(boundary, last, stop)};
+                range.visits.push_back(
+                    {range.items.size(), &island_region, std::move(next->perimeters), true, thread_back});
+                if (thread_back) {
+                    add_item(range, step_item(middle.back(), last, stop, 1., shape.thread));
+                }
                 // The way back and the refill lie in the wedge of the drop, so their height is the drop.
                 const double wedge{(1. + shape.refill_extra) * drop / height};
                 const auto refill = [&](const ExtrusionAttributes &of) {
@@ -835,15 +843,25 @@ std::vector<InfillRange> extract_infill_with_visits(
                 rest = std::move(after);
                 done = next->stop.at;
             }
-            const bool lowered{next->lowered};
+            if (next->perimeters.empty()) {
+                continue;
+            }
+            // Walls which are not lowered, and lowered ones of a line which starts at the stop: the ways are threads
+            // of plastic at the height of the layer.
             const Point stop{next->stop.point};
-            const Point last{lowered ? next->perimeters.back().smooth_path.back().path.back().point : Point{0, 0}};
-            range.visits.push_back({range.items.size(), &island_region, std::move(next->perimeters)});
-            if (lowered) {
-                // The line starts at the stop: a step from the walls to there.
-                const std::vector<const ExtrusionPath *> paths{Routes::paths_of(*fill.entity)};
-                const ExtrusionPath &at_stop{
-                    rest && !rest->empty() ? rest->front() : fill.flipped ? *paths.back() : *paths.front()};
+            const Point first{next->perimeters.front().smooth_path.front().path.front().point};
+            const Point last{next->perimeters.back().smooth_path.back().path.back().point};
+            const std::vector<const ExtrusionPath *> paths{Routes::paths_of(*fill.entity)};
+            const ExtrusionPath &at_stop{
+                rest && !rest->empty() ? rest->front() : fill.flipped ? *paths.back() : *paths.front()};
+            // At the start of a line the head comes from the line before, as to any line.
+            if (!next->lowered && next->stop.at > 0. && HoleWalls::thread_fits(boundary, stop, first)) {
+                add_item(range, step_item(at_stop, stop, first, 1., shape.thread));
+            }
+            const bool thread_back{HoleWalls::thread_fits(boundary, last, stop)};
+            range.visits.push_back(
+                {range.items.size(), &island_region, std::move(next->perimeters), false, thread_back});
+            if (thread_back) {
                 add_item(range, step_item(at_stop, last, stop, 1., shape.thread));
                 previous_position = get_gcode_point(InstancePoint{stop}, offset);
             }
@@ -965,8 +983,8 @@ std::vector<IslandExtrusions> extract_island_extrusions(
             island_extrusions.infill_ranges = waiting.empty() ?
                 extract_infill_ranges(print, layer, island, offset, previous_position, should_pick_infill, smooth_path,
                     extruder_id, start) :
-                extract_infill_with_visits(print, layer, region, fills, waiting, offset, previous_position,
-                    smooth_path, extruder_id);
+                extract_infill_with_visits(print, layer, region, island.boundary, fills, waiting, offset,
+                    previous_position, smooth_path, extruder_id);
             continue;
         }
 
@@ -1041,8 +1059,8 @@ std::vector<IslandExtrusions> extract_island_extrusions(
                     count(*holes, layer, HoleWalls::Outcome::Waits);
                 }
             }
-            island_extrusions.infill_ranges = extract_infill_with_visits(print, layer, region, fills, waiting, offset,
-                previous_position, smooth_path, extruder_id);
+            island_extrusions.infill_ranges = extract_infill_with_visits(print, layer, region, island.boundary,
+                fills, waiting, offset, previous_position, smooth_path, extruder_id);
         }
     }
     return result;

@@ -3939,7 +3939,7 @@ std::string GCodeGenerator::extrude_infill_ranges(
                 // Walls of a hole which the infill has reached, then the infill's settings again.
                 for (; visit != infill_range.visits.end() && visit->before == i; ++visit) {
                     gcode += this->extrude_perimeters(*visit->region, visit->perimeters, print_instance,
-                                                      visit->arrives_low);
+                                                      visit->arrives_low, visit->leaves_with_thread);
                     this->m_config.apply(infill_range.region->config());
                 }
                 if (i == infill_range.items.size())
@@ -3961,7 +3961,8 @@ std::string GCodeGenerator::extrude_perimeters(
     const PrintRegion &region,
     const std::vector<GCode::ExtrusionOrder::Perimeter> &perimeters,
     const InstanceToPrint &print_instance,
-    const bool arrives_low
+    const bool arrives_low,
+    const bool leaves_with_thread
 ) {
     if (!perimeters.empty()) {
         m_config.apply(region.config());
@@ -4050,6 +4051,8 @@ std::string GCodeGenerator::extrude_perimeters(
             && m_layer != nullptr
             && m_config.perimeters.value > 1
             && is_extruding
+            // The thread leaves the loop inwards itself.
+            && !(leaves_with_thread && index + 1 == perimeters.size())
         ) {
             // Only wipe inside if the wipe along the perimeter is disabled.
             // Make a little move inwards before leaving loop.

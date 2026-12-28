@@ -122,6 +122,10 @@ struct Export
     bool may_wait{true}; // false: these walls are printed for wiping
 };
 
+// Whether a thread of plastic from `from` to `to` stays inside an island: it must not span a hole or leave the
+// outline.
+bool thread_fits(const ExPolygon &boundary, const Point &from, const Point &to);
+
 // For tests only: mm by which the export moves each stop on along its line.
 inline double move_stop_for_test{0.};
 // For tests only: mm by which the export lays each ramp closer to its stop, unchecked.
