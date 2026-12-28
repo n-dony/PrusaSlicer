@@ -106,6 +106,8 @@ struct LayerJoins
     // Where the nozzle comes from to this layer, and, while that is not known, why.
     std::optional<Vec2d> position{};
     ArrivalUnknown unknown{ArrivalUnknown::Before};
+    // The seams which are held on this layer, without infill in their islands.
+    HeldSeams held{};
 };
 
 // A hole set which may wait on a layer, and the walls of islands which have such sets.
@@ -164,6 +166,11 @@ struct RouteNotes
     std::optional<double> crossing_reach{};
     std::optional<CrossingUnfit> hole_last{};
     double crossing_needs{}, joint_flow{};
+    // Of a path whose seam is held: the way of its seam from where the setting puts it and from the held place, mm;
+    // of one which was to be held: why it is not.
+    std::optional<double> held{};
+    double held_off{};
+    std::optional<HoldFailure> hold_failed{};
 };
 
 // What one layer adds to the report of its object, of the islands which take one route.
@@ -196,6 +203,9 @@ struct Findings
     std::optional<double> join_moved, join_beyond, join_arrived;
     bool join_arrival{}; // as Report::join_arrival
     std::set<ArrivalUnknown> join_unknown; // as Report::join_unknown
+    std::optional<double> held; // as Report::held
+    double held_off{};          // as Report::held_off
+    std::map<HoldFailure, double> hold_failed; // as Report::hold_failed
     bool join_painted{}, join_blocked{}, join_unfit{}, join_far{}, join_apart{};
     std::size_t join_short{}, join_clamped{};
     bool covered{};  // as Report::covered_layers
@@ -1419,6 +1429,12 @@ void count_routes(const std::vector<bool> &given_up, LayerResult &result)
         if (notes.join_moved && notes.join_arrived)
             findings.join_arrived = std::max(findings.join_arrived.value_or(0.), *notes.join_moved);
         findings.join_far = findings.join_far || notes.join_far;
+        if (notes.held) {
+            findings.held = std::max(findings.held.value_or(0.), *notes.held);
+            findings.held_off = std::max(findings.held_off, notes.held_off);
+        }
+        if (notes.hold_failed)
+            findings.hold_failed.try_emplace(*notes.hold_failed, 0.);
         if (notes.join_start)
             result.starts.emplace_back(notes.island, *notes.join_start);
         kept.push_back(std::move(result.routes[i]));
@@ -1673,7 +1689,8 @@ Outcome plan_wall(
     const bool report_no_path,    // count why there is no path
     LayerResult &result,
     Beyond &beyond,               // what had no place within its limit; it is counted here
-    const WallJoin *join          // where this wall may join the infill; nullptr: it does not
+    const WallJoin *join,         // where this wall may join the infill; nullptr: it does not
+    const HeldSeam *held          // where its seam is held; nullptr: it is not
 )
 {
     const ExtrusionEntityCollection &island{*of.lines};
@@ -1785,6 +1802,18 @@ Outcome plan_wall(
         return result;
     };
 
+    // Whether this attempt takes the wall out of the crossing order, which it has where its seam is not moved. Neither
+    // the join nor a held seam does that.
+    std::optional<bool> crosses;
+    const auto leaves_crossing = [&](const Attempt &of) {
+        if (!of.hole_last)
+            return false;
+        if (!crosses) {
+            const Attempt plain{attempt(seam.point, 0.)};
+            crosses = plain.path.built && !plain.hole_last;
+        }
+        return *crosses;
+    };
     // The join at the infill start: the first of its places at which the path is built as meant.
     std::optional<Attempt> found;
     const JoinTry *joined{nullptr};
@@ -1850,18 +1879,6 @@ Outcome plan_wall(
             return std::remainder(
                 nearest_on(line, way.target).second - nearest_on(line, tip.point).second, line.arc.back());
         };
-        // Whether this try takes the wall out of the crossing order, which it has where its seam is not moved. The
-        // join does not do that.
-        std::optional<bool> crosses;
-        const auto leaves_crossing = [&](const Attempt &of) {
-            if (!of.hole_last)
-                return false;
-            if (!crosses) {
-                const Attempt plain{attempt(seam.point, 0.)};
-                crosses = plain.path.built && !plain.hole_last;
-            }
-            return *crosses;
-        };
         double best{std::numeric_limits<double>::infinity()};
         for (const JoinTry &way : join->tries) {
             Attempt of{attempt(way.seam, way.moved)};
@@ -1908,6 +1925,29 @@ Outcome plan_wall(
             }
         }
     }
+    // A held seam: the first of its places at which the path is as good as where the setting puts it, with no line
+    // left out, no paint and not out of the crossing order. Not where the join moves the seam.
+    const bool holds_here{held != nullptr && (join == nullptr || (!join->visit && join->tries.empty()))};
+    bool is_held{false};
+    if (holds_here) {
+        const LoopLine external{loop_line(*wall.loops.back(), seam.clockwise)};
+        const double set{nearest_on(external, seam.point).second};
+        std::optional<Attempt> plain;
+        for (const Vec2d &place : held->tries) {
+            Attempt of{attempt(place, std::remainder(nearest_on(external, place).second - set, external.arc.back()))};
+            if (!of.path.built || blocked(of) || leaves_crossing(of))
+                continue;
+            if (of.lines.size() < wall.loops.size()) {
+                if (!plain)
+                    plain = attempt(seam.point, 0.);
+                if (plain->path.built && plain->lines.size() > of.lines.size())
+                    continue;
+            }
+            found = std::move(of);
+            is_held = true;
+            break;
+        }
+    }
     if (!found)
         found = attempt(seam.point, 0.);
     // A wall which has no path either way is told as such and no more.
@@ -1949,9 +1989,10 @@ Outcome plan_wall(
     if (result.recording && halves && choice.join_at_infill && !found->lines.empty()) {
         const double ahead{shape.link}, behind{shape.ramp + shape.link};
         const LoopLine &external{found->lines.back()};
+        // A held seam counts as the one of the setting: the join does not move it.
         WallRecord record{wall.loops.back(),
-            {result.records.size(), external, found->lines.front(), nearest_on(external, seam.point).second, behind,
-                ahead},
+            {result.records.size(), external, found->lines.front(),
+                is_held ? found->seam_arc : nearest_on(external, seam.point).second, behind, ahead},
             menu, choice.limits.seam, found->seam_arc,
             seam.painted || (found->request.thin && found->request.thin->painted), wall.two_externals,
             wall.loops.size() == island.entities.size(), arrives};
@@ -2017,6 +2058,7 @@ Outcome plan_wall(
     route.all_round = std::min(wall.all_round, wall.loops.size());
     route.moved = moves.moved;
     route.mode = menu;
+    route.seam = point_at_arc(lines.back(), found->seam_arc);
     for (const Vec2d &point : built->retreat)
         route.retreat.push_back(Point{scaled<coord_t>(point)});
     const auto first{std::find_if(island.entities.begin(), island.entities.end(), [&wall](const ExtrusionEntity *entity) {
@@ -2056,6 +2098,14 @@ Outcome plan_wall(
     of_route.joint_flow = reach ? choice.min_joint_flow_percent : 0.;
     of_route.hole_last = found->hole_last;
     of_route.crossing_needs = found->crossing_needs;
+    if (is_held) {
+        const LoopLine &external{result.drafts.back().lines.back()};
+        of_route.held = std::abs(std::remainder(
+            found->seam_arc - nearest_on(external, seam.point).second, external.arc.back()));
+        of_route.held_off = (*result.routes.back().seam - held->place).norm();
+    } else if (holds_here) {
+        of_route.hold_failed = HoldFailure::Unfit;
+    }
     if (joined && !join->visit) {
         // From where the seam setting puts it to where the path has it, the shorter way round.
         const LoopLine &external{result.drafts.back().lines.back()};
@@ -2524,7 +2574,8 @@ LayerResult plan_layer_with(
     const LoweredChecks *lowered,
     const std::vector<WallJoin> &joins,
     const bool record, // what choose_joins() needs
-    const HoleSplit *split = nullptr // hole sets which wait: their lines are taken out of the orders
+    const HoleSplit *split = nullptr, // hole sets which wait: their lines are taken out of the orders
+    const HeldSeams *held = nullptr   // the seams which are held
 )
 {
     const Layer &layer{*object.layers()[layer_index]};
@@ -2614,12 +2665,18 @@ LayerResult plan_layer_with(
             [external](const WallJoin &join) { return join.external == external; })};
         return found == joins.end() ? nullptr : &*found;
     };
+    const auto held_on = [held](const ExtrusionLoop *external) -> const HeldSeam * {
+        if (held == nullptr)
+            return nullptr;
+        const auto found{held->find(external)};
+        return found == held->end() ? nullptr : &found->second;
+    };
     const auto plan = [&](const Wall &wall, const std::size_t island, const bool report_no_path) {
         const std::size_t routes{result.routes.size()};
         Beyond beyond;
         const WallJoin *join{join_on(wall.loops.back())};
         const Outcome outcome{plan_wall(wall, islands[island], layer, seam_placer, prefer_clockwise_movements,
-            lowered, report_no_path, result, beyond, join)};
+            lowered, report_no_path, result, beyond, join, held_on(wall.loops.back()))};
         if (outcome == Outcome::Refused || beyond.seam > 0. || beyond.hidden > 0. || beyond.at_paint > 0.)
             judged.insert(wall.loops.back());
         if (outcome == Outcome::Routed)
@@ -2708,6 +2765,9 @@ LayerResult plan_layer_with(
                     // The lines which are beside each other are those where the join is.
                     if (const WallJoin *join{join_on(&external)}; join != nullptr && !join->tries.empty())
                         seam.point = join->tries.front().seam;
+                    else if (const HeldSeam *at{held_on(&external)};
+                             at != nullptr && !(join != nullptr && join->visit))
+                        seam.point = at->tries.front();
                     return seam;
                 },
                 shape.link, shape.ramp, thin_loops, island.choice.limits);
@@ -2934,9 +2994,14 @@ LayerResult plan_layer(
     std::vector<WallJoin> walls{joins.walls};
     std::set<ContinuousRoute> unfit, apart;
     LayerResult result;
+    // With held seams, the layer without joins is what has them: the joins are measured against it.
+    const HeldSeams *held{joins.held.empty() ? nullptr : &joins.held};
+    if (held != nullptr)
+        plain = plan_layer_with(
+            object, layer_index, seam_placer, prefer_clockwise_movements, lowered, {}, false, split, held);
     while (!walls.empty()) {
         result = plan_layer_with(
-            object, layer_index, seam_placer, prefer_clockwise_movements, lowered, walls, false, split);
+            object, layer_index, seam_placer, prefer_clockwise_movements, lowered, walls, false, split, held);
         // No line which the island has in a path without the join is left out with it. Nor is a seam moved for an
         // order which the island does not have.
         std::set<const ExtrusionEntityCollection *> dropped;
@@ -3471,6 +3536,17 @@ void add_layer(Report &report, const Findings &found, const Layer &layer, const 
     count_layer(report.join_apart, found.join_apart);
     for (const ArrivalUnknown cause : found.join_unknown)
         count_layer(report.join_unknown[cause], true);
+    // A held seam counts although it may be where the setting puts it.
+    if (found.held) {
+        count_layer(report.held, true);
+        report.held.mm = std::max(report.held.mm, *found.held);
+    }
+    report.held_off = std::max(report.held_off, found.held_off);
+    for (const auto &[cause, mm] : found.hold_failed) {
+        Report::MovedSteps &of{report.hold_failed[cause]};
+        count_layer(of, true);
+        of.mm = std::max(of.mm, mm);
+    }
     report.join_short += found.join_short;
     report.join_clamped += found.join_clamped;
     if (found.crossing)
@@ -3566,6 +3642,9 @@ void Planner::init(
         std::vector<LayerJoins> joins;
         if (joining) {
             joins = choose_joins(print, *object, results, throw_if_canceled);
+            if (change_held_for_test)
+                for (std::size_t i = 1; i < layers.size(); ++i)
+                    change_held_for_test(*object, i, joins[i].held);
             tbb::parallel_for(tbb::blocked_range<std::size_t>(1, layers.size()),
                 [&](const tbb::blocked_range<std::size_t> &range) {
                     for (std::size_t i = range.begin(); i < range.end(); ++i) {

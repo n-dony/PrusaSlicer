@@ -33,6 +33,7 @@
 #include "route_fixtures.hpp"
 
 using namespace RouteTest;
+using namespace RouteTest::Parts;
 using Catch::Approx;
 namespace Order = Slic3r::GCode::ExtrusionOrder;
 
@@ -48,22 +49,6 @@ Items infilled(const std::string &generator, const Items &more = {})
         {"use_relative_e_distances", "1"}, {"layer_gcode", "G92 E0"}};
     items.insert(items.end(), more.begin(), more.end());
     return items;
-}
-
-using Change = std::function<void(ModelObject &)>;
-
-std::unique_ptr<Sliced> processed(
-    const Items &items, TriangleMesh mesh, const Change &change = {}, const unsigned copies = 1)
-{
-    auto sliced{std::make_unique<Sliced>()};
-    sliced->config = config_with(items);
-    Test::init_print({std::move(mesh)}, sliced->print, sliced->model, sliced->config, false, copies);
-    if (change) {
-        change(*sliced->model.objects.front());
-        sliced->print.apply(sliced->model, sliced->config);
-    }
-    sliced->print.process();
-    return sliced;
 }
 
 TriangleMesh box(const double x = 12., const double y = 12., const double z = 2.) { return make_cube(x, y, z); }
@@ -158,12 +143,6 @@ std::string told(Print &print,
             map.insert_or_assign(perimeters, start);
     };
     return Test::gcode(print);
-}
-
-bool is_fill(const GcodeLine &line)
-{
-    return line.kind == MoveKind::Extrusion &&
-        (line.type.find("infill") != std::string::npos || line.type == "Gap fill");
 }
 
 struct Fills
@@ -605,17 +584,6 @@ namespace {
 
 const std::vector<std::string> half_heights{"half_height", "half_height_half_loops"};
 
-// Three perimeters, sparse infill and the seam at the rear, joined at the infill start or not.
-Items joined(const std::string &route, const std::string &generator, const bool join, const Items &more = {})
-{
-    Items items{{"perimeter_generator", generator}, {"continuous_route", route}, {"fill_density", "20%"},
-        {"solid_infill_below_area", "0"}, {"seam_position", "rear"}, {"retract_before_travel", "1.5"},
-        {"retract_length", "0.8"}, {"use_relative_e_distances", "1"}, {"layer_gcode", "G92 E0"},
-        {"continuous_route_join_at_infill", join ? "1" : "0"}};
-    items.insert(items.end(), more.begin(), more.end());
-    return items;
-}
-
 // `items`, and the seam of walls on layers without infill where the nozzle arrives, where that is asked for.
 Items with_arrival(Items items, const bool arrival = true)
 {
@@ -625,164 +593,6 @@ Items with_arrival(Items items, const bool arrival = true)
 }
 
 TriangleMesh cylinder_of(const double radius = 10., const double height = 2.) { return make_cylinder(radius, height); }
-
-// A polygon from z 0 to `height`.
-TriangleMesh prism(const std::vector<Vec2d> &outline, const double height)
-{
-    ExPolygon shape;
-    for (const Vec2d &point : outline)
-        shape.contour.points.emplace_back(Point::new_scale(point.x(), point.y()));
-    indexed_triangle_set its;
-    for (const double z : {0., height}) {
-        const std::vector<Vec3d> vertices{triangulate_expolygon_3d(shape, z, z > 0. ? NORMALS_UP : NORMALS_DOWN)};
-        for (std::size_t i = 0; i + 2 < vertices.size(); i += 3) {
-            const int first{int(its.vertices.size())};
-            for (std::size_t k = 0; k < 3; ++k)
-                its.vertices.emplace_back(vertices[i + k].cast<float>());
-            its.indices.emplace_back(first, first + 1, first + 2);
-        }
-    }
-    its_merge(its, wall_strip(shape.contour, 0., height));
-    its_merge_vertices(its);
-    return TriangleMesh{its};
-}
-
-// A block with a narrow fin which has a wider head: some of the fin's lines are in no path.
-TriangleMesh finned()
-{
-    return prism({{0., 0.}, {14.45, 0.}, {14.45, 8.45}, {8.22, 8.45}, {8.22, 9.35}, {9.22, 9.35}, {9.22, 11.72},
-                     {5.22, 11.72}, {5.22, 9.35}, {6.22, 9.35}, {6.22, 8.45}, {0., 8.45}},
-        4.);
-}
-
-// Two blocks held together by a neck of 1.8 mm.
-TriangleMesh necked()
-{
-    return prism({{0., 0.}, {15., 0.}, {15., 9.1}, {31., 9.1}, {31., 0.}, {46., 0.}, {46., 20.}, {31., 20.},
-                     {31., 10.9}, {15., 10.9}, {15., 20.}, {0., 20.}},
-        4.);
-}
-
-// The way of the travel moves of each layer, mm.
-std::map<int, double> travels(const std::string &gcode)
-{
-    std::map<int, double> result;
-    GcodeLine before;
-    for (const GcodeLine &line : parse(gcode)) {
-        if (line.e <= 0.)
-            result[line.layer] += std::hypot(line.x - before.x, line.y - before.y);
-        before = line;
-    }
-    return result;
-}
-
-// A cone which widens upwards, from z 0 to `height`.
-TriangleMesh widening(const double bottom, const double top, const double height, const int sides = 180)
-{
-    indexed_triangle_set its;
-    for (const auto &[radius, z] : {std::pair{bottom, 0.}, std::pair{top, height}})
-        for (int i = 0; i < sides; ++i)
-            its.vertices.emplace_back(float(radius * std::cos(2. * M_PI * i / sides)),
-                float(radius * std::sin(2. * M_PI * i / sides)), float(z));
-    const int below{2 * sides}, above{2 * sides + 1};
-    its.vertices.emplace_back(0.f, 0.f, 0.f);
-    its.vertices.emplace_back(0.f, 0.f, float(height));
-    for (int i = 0; i < sides; ++i) {
-        const int j{(i + 1) % sides};
-        its.indices.emplace_back(i, j, sides + j);
-        its.indices.emplace_back(i, sides + j, sides + i);
-        its.indices.emplace_back(below, j, i);
-        its.indices.emplace_back(above, sides + i, sides + j);
-    }
-    return TriangleMesh{its};
-}
-
-// A round tube from z 0 to `height`: a thin wall, both sides of which show.
-TriangleMesh tube(const double outer, const double inner, const double height, const int sides = 180)
-{
-    ExPolygon shape;
-    Polygon hole;
-    for (int i = 0; i < sides; ++i) {
-        const double angle{2. * M_PI * i / sides};
-        shape.contour.points.emplace_back(Point::new_scale(outer * std::cos(angle), outer * std::sin(angle)));
-        hole.points.emplace_back(Point::new_scale(inner * std::cos(-angle), inner * std::sin(-angle)));
-    }
-    shape.holes.push_back(hole);
-    indexed_triangle_set its;
-    for (const double z : {0., height}) {
-        const std::vector<Vec3d> vertices{triangulate_expolygon_3d(shape, z, z > 0. ? NORMALS_UP : NORMALS_DOWN)};
-        for (std::size_t i = 0; i + 2 < vertices.size(); i += 3) {
-            const int first{int(its.vertices.size())};
-            for (std::size_t k = 0; k < 3; ++k)
-                its.vertices.emplace_back(vertices[i + k].cast<float>());
-            its.indices.emplace_back(first, first + 1, first + 2);
-        }
-    }
-    its_merge(its, wall_strip(shape.contour, 0., height));
-    its_merge(its, wall_strip(shape.holes.front(), 0., height));
-    its_merge_vertices(its);
-    return TriangleMesh{its};
-}
-
-// A square with a square hole, the hole's side half of that of the square.
-TriangleMesh framed()
-{
-    ExPolygon shape;
-    for (const Vec2d &point : {Vec2d{0., 0.}, {24., 0.}, {24., 24.}, {0., 24.}})
-        shape.contour.points.emplace_back(Point::new_scale(point.x(), point.y()));
-    Polygon hole;
-    for (const Vec2d &point : {Vec2d{6., 6.}, {6., 18.}, {18., 18.}, {18., 6.}})
-        hole.points.emplace_back(Point::new_scale(point.x(), point.y()));
-    shape.holes.push_back(hole);
-    indexed_triangle_set its;
-    for (const double z : {0., 2.}) {
-        const std::vector<Vec3d> vertices{triangulate_expolygon_3d(shape, z, z > 0. ? NORMALS_UP : NORMALS_DOWN)};
-        for (std::size_t i = 0; i + 2 < vertices.size(); i += 3) {
-            const int first{int(its.vertices.size())};
-            for (std::size_t k = 0; k < 3; ++k)
-                its.vertices.emplace_back(vertices[i + k].cast<float>());
-            its.indices.emplace_back(first, first + 1, first + 2);
-        }
-    }
-    its_merge(its, wall_strip(shape.contour, 0., 2.));
-    for (const Polygon &of_hole : shape.holes)
-        its_merge(its, wall_strip(of_hole, 0., 2.));
-    its_merge_vertices(its);
-    return TriangleMesh{its};
-}
-
-// From the last wall extrusion to the first fill extrusion which follows it.
-struct Arrival
-{
-    Vec2d tip, from; // where the walls end and the infill starts
-    bool retracted{false};
-    double gap() const { return (from - tip).norm(); }
-};
-
-std::map<int, std::vector<Arrival>> arrivals(const std::string &gcode)
-{
-    std::map<int, std::vector<Arrival>> result;
-    std::optional<Arrival> waiting;
-    int layer{-1};
-    GcodeLine before;
-    for (const GcodeLine &line : parse(gcode)) {
-        if (line.layer != layer)
-            waiting.reset();
-        layer = line.layer;
-        if (is_wall(line)) {
-            waiting = Arrival{{line.x, line.y}, {}, false};
-        } else if (waiting) {
-            waiting->retracted = waiting->retracted || line.e < 0. || line.text.rfind("G10", 0) == 0;
-            if (is_fill(line)) {
-                waiting->from = {before.x, before.y};
-                result[layer].push_back(*waiting);
-                waiting.reset();
-            }
-        }
-        before = line;
-    }
-    return result;
-}
 
 double mean_gap(const std::map<int, std::vector<Arrival>> &of)
 {
@@ -795,17 +605,6 @@ double mean_gap(const std::map<int, std::vector<Arrival>> &of)
                 ++count;
             }
     return count == 0 ? 0. : sum / count;
-}
-
-// The wall moves of each layer.
-std::map<int, std::vector<std::string>> walls_of_layers(const std::string &gcode)
-{
-    std::map<int, std::vector<std::string>> result;
-    for (const GcodeLine &line : parse(gcode))
-        if (is_wall(line))
-            result[line.layer].push_back(std::to_string(line.x) + " " + std::to_string(line.y) + " " +
-                std::to_string(line.z) + " " + std::to_string(line.e) + " " + line.type);
-    return result;
 }
 
 // Of each layer, the way from the last extrusion of the layer below it to its first wall.
@@ -831,20 +630,6 @@ std::map<int, double> ways_in(const std::string &gcode)
     return result;
 }
 
-// The paths of the islands of a layer.
-std::vector<const Route *> paths_of_layer(const Sliced &sliced, const Planner &planner, const std::size_t layer)
-{
-    std::vector<const Route *> result;
-    for (const LayerRegion *region : sliced.print.objects().front()->layers()[layer]->regions())
-        for (const ExtrusionEntity *entity : region->perimeters().entities)
-            if (const auto *island{dynamic_cast<const ExtrusionEntityCollection *>(entity)})
-                for (const ExtrusionEntity *line : island->entities)
-                    if (const Route *route{planner.find(line)};
-                        route != nullptr && std::find(result.begin(), result.end(), route) == result.end())
-                        result.push_back(route);
-    return result;
-}
-
 std::vector<std::string> path_points(const Route &route)
 {
     std::vector<std::string> result;
@@ -861,94 +646,6 @@ double moved_round(const Arrival &on, const Arrival &off, const Vec2d &centre, c
     const Vec2d a{on.tip - centre}, b{off.tip - centre};
     return std::abs(std::atan2(a.x() * b.y() - a.y() * b.x(), a.dot(b))) * radius;
 }
-
-// Sliced with `state` painted on the side facets whose middle, in the object, `on` takes.
-std::unique_ptr<Sliced> painted_where(const Items &items, TriangleMesh mesh, const TriangleStateType state,
-    const std::function<bool(const Vec2d &)> &on, const unsigned copies = 1)
-{
-    auto sliced{std::make_unique<Sliced>()};
-    sliced->config = config_with(items);
-    ModelObject *object{sliced->model.add_object()};
-    object->name = "part.stl";
-    ModelVolume *volume{object->add_volume(std::move(mesh))};
-    for (unsigned copy = 0; copy < copies; ++copy)
-        object->add_instance();
-    TriangleSelector selector{volume->mesh()};
-    const indexed_triangle_set &its{volume->mesh().its};
-    std::size_t count{0};
-    for (std::size_t i = 0; i < its.indices.size(); ++i) {
-        const Vec3f &a{its.vertices[its.indices[i][0]]};
-        const Vec3f &b{its.vertices[its.indices[i][1]]};
-        const Vec3f &c{its.vertices[its.indices[i][2]]};
-        // The volume has centred its mesh.
-        const Vec2d middle{(volume->get_matrix() * ((a + b + c) / 3.f).cast<double>()).head<2>()};
-        if (std::abs((b - a).cross(c - a).normalized().z()) > .5f || !on(middle))
-            continue;
-        selector.set_facet(int(i), state);
-        ++count;
-    }
-    REQUIRE(count > 0);
-    REQUIRE(volume->seam_facets.set(selector));
-    Test::init_print(std::vector<TriangleMesh>{}, sliced->print, sliced->model, sliced->config);
-    sliced->gcode = Test::gcode(sliced->print);
-    return sliced;
-}
-
-// Sliced with an enforcer on the side facets whose middle lies within `around` of `seam`, in x and in y.
-std::unique_ptr<Sliced> painted(const Items &items, TriangleMesh mesh, const Vec2d &seam, const Vec2d &around)
-{
-    return painted_where(items, std::move(mesh), TriangleStateType::ENFORCER,
-        [seam, around](const Vec2d &middle) { return ((middle - seam).cwiseAbs() - around).maxCoeff() <= 0.; });
-}
-
-// Of each layer, where the lines of the outer perimeter start and end.
-std::map<int, std::vector<Vec2d>> external_joints(const std::string &gcode)
-{
-    std::map<int, std::vector<Vec2d>> result;
-    std::optional<Vec2d> on;
-    int layer{-1};
-    GcodeLine before;
-    for (const GcodeLine &line : parse(gcode)) {
-        const bool external{line.e > 0. && line.layer == layer && line.type == "External perimeter" &&
-            (line.x != before.x || line.y != before.y)};
-        if (external && !on)
-            result[line.layer].push_back({before.x, before.y});
-        if (external)
-            on = Vec2d{line.x, line.y};
-        else if (on && (line.x != before.x || line.y != before.y || line.layer != layer)) {
-            result[layer].push_back(*on);
-            on.reset();
-        }
-        layer = line.layer;
-        before = line;
-    }
-    return result;
-}
-
-// The same, the places of each layer in an order of their own: which path is printed first is not looked at.
-std::map<int, std::vector<std::pair<double, double>>> external_places(const std::string &gcode)
-{
-    std::map<int, std::vector<std::pair<double, double>>> result;
-    for (const auto &[layer, places] : external_joints(gcode)) {
-        for (const Vec2d &place : places)
-            result[layer].emplace_back(place.x(), place.y());
-        std::sort(result[layer].begin(), result[layer].end());
-    }
-    return result;
-}
-
-bool prints_infill(const Sliced &sliced, const std::size_t layer)
-{
-    const Layer &of{*sliced.print.objects().front()->layers()[layer]};
-    return std::any_of(of.lslices_ex.begin(), of.lslices_ex.end(), [&of](const LayerSlice &slice) {
-        return std::any_of(slice.islands.begin(), slice.islands.end(), [&of](const LayerIsland &island) {
-            return !Order::infill_starts(of, island, Point{0, 0}).empty();
-        });
-    });
-}
-
-// The routes of every layer above the first are there, each of them.
-std::size_t layers_of(const Sliced &sliced) { return sliced.print.objects().front()->layers().size(); }
 
 } // namespace
 

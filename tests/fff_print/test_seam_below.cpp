@@ -10,15 +10,18 @@
 #include <limits>
 #include <memory>
 #include <optional>
+#include <string>
 #include <utility>
 #include <vector>
 
 #include "libslic3r/ExtrusionEntity.hpp"
+#include "libslic3r/GCode/HoleWalls.hpp"
 #include "libslic3r/GCode/RouteDefaults.hpp"
 #include "libslic3r/GCode/SeamBelow.hpp"
+#include "route_fixtures.hpp"
 
-using namespace Slic3r;
-using namespace Slic3r::GCode::Routes;
+using namespace RouteTest;
+using namespace RouteTest::Parts;
 using Catch::Approx;
 
 namespace {
@@ -254,4 +257,369 @@ TEST_CASE("Seam below: the places of a line which are tried", "[Routes][SeamBelo
     SECTION("no limit") {
         check_arcs(held_tries(line, 60., 0., Unlimited, 5., nowhere), {60., 65., 55.});
     }
+}
+
+// ---- A path at a held place ----
+
+namespace {
+
+const std::vector<std::string> generators{"classic", "arachne"};
+const std::vector<std::string> half_heights{"half_height", "half_height_half_loops"};
+
+// The join on, the seam at the rear and no infill anywhere.
+Items bare(const std::string &route, const std::string &generator, const Items &more = {})
+{
+    Items items{{"fill_density", "0%"}, {"top_solid_layers", "0"}, {"bottom_solid_layers", "0"}};
+    items.insert(items.end(), more.begin(), more.end());
+    return joined(route, generator, true, items);
+}
+
+// The point of the loop nearest to the place far out from its middle at `angle`.
+Vec2d at_angle(const ExtrusionLoop &loop, const double angle)
+{
+    const Polygon polygon{loop.polygon()};
+    const Vec2d far{unscaled(get_extents(polygon).center()) + 1000. * Vec2d{std::cos(angle), std::sin(angle)}};
+    return unscaled(polygon.point_projection(Point::new_scale(far.x(), far.y())));
+}
+
+// Holds the seams which `places` gives for the outer lines of each layer, while it lives.
+struct Holding
+{
+    using Places = std::function<std::optional<HeldSeam>(const ExtrusionLoop &, std::size_t layer)>;
+    explicit Holding(Places places)
+    {
+        Planner::change_held_for_test = [places](const PrintObject &object, const std::size_t layer, HeldSeams &held) {
+            for (const LayerRegion *region : object.layers()[layer]->regions())
+                for (const ExtrusionEntity *entity : region->perimeters().entities)
+                    if (const auto *island{dynamic_cast<const ExtrusionEntityCollection *>(entity)})
+                        for (const ExtrusionEntity *line : island->entities)
+                            if (const auto *loop{dynamic_cast<const ExtrusionLoop *>(line)};
+                                loop != nullptr && GCode::HoleWalls::is_outer_line(*loop))
+                                if (const std::optional<HeldSeam> seam{places(*loop, layer)})
+                                    held[loop] = *seam;
+        };
+    }
+    ~Holding() { Planner::change_held_for_test = {}; }
+};
+
+HeldSeam held_at(const Vec2d &place) { return {place, {place}}; }
+
+// Each path of `after` lays the plastic of that of `before`, within 0.25 %.
+void check_same_plastic(const Sliced &before, const Planner &without, const Sliced &after, const Planner &with)
+{
+    REQUIRE(layers_of(before) == layers_of(after));
+    for (std::size_t layer = 1; layer < layers_of(after); ++layer) {
+        INFO("layer " << layer);
+        const std::vector<const Route *> was{paths_of_layer(before, without, layer)},
+            is{paths_of_layer(after, with, layer)};
+        REQUIRE(was.size() == is.size());
+        for (std::size_t i = 0; i < was.size(); ++i)
+            // A link or the ramp takes a little more or less plastic where the line bends: with another seam place,
+            // about 0.02 mm3.
+            CHECK(volume_of(*is[i]) == Approx(volume_of(*was[i])).epsilon(0.0025));
+    }
+}
+
+// The lines of the one island of a layer in the order in which they are printed, by their place in the island.
+std::vector<std::size_t> printed_order(const Sliced &sliced, const Planner &planner, const std::size_t layer)
+{
+    std::vector<std::size_t> result;
+    for (const LayerRegion *region : sliced.print.objects().front()->layers()[layer]->regions())
+        for (const ExtrusionEntity *entity : region->perimeters().entities)
+            if (const auto *island{dynamic_cast<const ExtrusionEntityCollection *>(entity)})
+                if (const std::vector<PrintedLine> *order{planner.order_of(island)})
+                    for (const PrintedLine &line : *order)
+                        result.push_back(std::size_t(
+                            std::find(island->entities.begin(), island->entities.end(), line.entity) -
+                            island->entities.begin()));
+    return result;
+}
+
+// Two blocks side by side, 2 mm apart.
+TriangleMesh two_blocks()
+{
+    TriangleMesh mesh{make_cube(12., 12., 2.)};
+    TriangleMesh other{make_cube(12., 12., 2.)};
+    other.translate(14.f, 0.f, 0.f);
+    mesh.merge(other);
+    return mesh;
+}
+
+// A modifier over the right block: no infill there.
+void right_block_without_infill(ModelObject &object)
+{
+    const BoundingBoxf3 bounds{object.raw_mesh_bounding_box()};
+    TriangleMesh mesh{make_cube(12.2, 14., 4.)};
+    mesh.translate(float(bounds.center().x()), float(bounds.min.y() - 1.), float(bounds.min.z() - 1.));
+    ModelVolume *volume{object.add_volume(std::move(mesh), ModelVolumeType::PARAMETER_MODIFIER)};
+    volume->config.set_deserialize_strict("fill_density", "0%");
+}
+
+bool is_right(const ExtrusionLoop &loop) { return get_extents(loop.polygon()).center().x() > 0; }
+
+const Items crossing_order{{"layer_height", "0.15"}, {"first_layer_height", "0.2"},
+    {"continuous_route_thin_wall_order", "crossing"}};
+
+} // namespace
+
+TEST_CASE("Seam below: a path is planned with its seam at the held place", "[Routes][SeamBelow]")
+{
+    // A tube with two walls, each of its own.
+    const auto angle = [](const ExtrusionLoop &loop) { return loop.is_clockwise() ? 2. : -1.; };
+    for (const std::string &route : half_heights)
+        for (const std::string &generator : generators) {
+            INFO(route << ", " << generator);
+            const auto free{slice_mesh(config_with(bare(route, generator)), tube(15., 9., 2.))};
+            const Planned without{free->print};
+            const Holding holding{[&](const ExtrusionLoop &loop, std::size_t) {
+                return std::optional<HeldSeam>{held_at(at_angle(loop, angle(loop)))};
+            }};
+            const auto held{slice_mesh(config_with(bare(route, generator)), tube(15., 9., 2.))};
+            const Planned with{held->print};
+            const Vec2d shift{unscaled(held->print.objects().front()->instances().front().shift)};
+            const auto joints{external_joints(held->gcode)};
+            for (std::size_t layer = 1; layer < layers_of(*held); ++layer) {
+                INFO("layer " << layer);
+                const std::vector<const Route *> paths{paths_of_layer(*held, with.planner, layer)};
+                REQUIRE(paths.size() == 2);
+                for (const Route *path : paths) {
+                    REQUIRE(path->seam);
+                    const Vec2d place{at_angle(*path->members.back(), angle(*path->members.back()))};
+                    CHECK((*path->seam - place).norm() < 0.05);
+                    double nearest{1e9};
+                    for (const Vec2d &joint : joints.at(int(layer)))
+                        nearest = std::min(nearest, (joint - shift - place).norm());
+                    // The outer line of the path begins and ends half a link from the seam.
+                    CHECK(nearest < 3.);
+                }
+            }
+            const Report &report{only_report(with.planner, held->print.objects().front())};
+            CHECK(report.held.layers == layers_of(*held) - 1);
+            // Counted from where the seam setting puts it, which is at the rear.
+            CHECK(report.held.mm > 20.);
+            CHECK(report.held_off < 0.05);
+            CHECK(report.hold_failed.empty());
+            CHECK(report.join_moved.layers == 0);
+            check_same_plastic(*free, without.planner, *held, with.planner);
+        }
+}
+
+TEST_CASE("Seam below: two walls of one island are held and keep their order", "[Routes][SeamBelow]")
+{
+    for (const std::string &route : half_heights)
+        for (const std::string &generator : generators) {
+            INFO(route << ", " << generator);
+            const auto free{slice_mesh(config_with(bare(route, generator)), framed())};
+            const Planned without{free->print};
+            const Holding holding{[](const ExtrusionLoop &loop, std::size_t) {
+                return std::optional<HeldSeam>{held_at(at_angle(loop, loop.is_clockwise() ? 0.4 : -0.4))};
+            }};
+            const auto held{slice_mesh(config_with(bare(route, generator)), framed())};
+            const Planned with{held->print};
+            for (std::size_t layer = 1; layer < layers_of(*held); ++layer) {
+                INFO("layer " << layer);
+                const std::vector<const Route *> paths{paths_of_layer(*held, with.planner, layer)};
+                REQUIRE(paths.size() == 2);
+                for (const Route *path : paths) {
+                    REQUIRE(path->seam);
+                    CHECK((*path->seam -
+                              at_angle(*path->members.back(), path->members.back()->is_clockwise() ? 0.4 : -0.4))
+                              .norm() < 0.05);
+                }
+                CHECK(printed_order(*held, with.planner, layer) == printed_order(*free, without.planner, layer));
+            }
+            check_same_plastic(*free, without.planner, *held, with.planner);
+        }
+}
+
+TEST_CASE("Seam below: beside a held wall an island with infill still joins it", "[Routes][SeamBelow]")
+{
+    for (const std::string &route : half_heights)
+        for (const std::string &generator : generators) {
+            INFO(route << ", " << generator);
+            const Items items{joined(route, generator, true, {{"top_solid_layers", "0"}, {"bottom_solid_layers", "0"}})};
+            const Holding holding{[](const ExtrusionLoop &loop, std::size_t) {
+                return is_right(loop) ? std::optional<HeldSeam>{held_at(at_angle(loop, -0.5 * PI))} : std::nullopt;
+            }};
+            const auto held{processed(items, two_blocks(), right_block_without_infill)};
+            held->gcode = Test::gcode(held->print);
+            const Planned with{held->print};
+            const auto arrived{arrivals(held->gcode)};
+            for (std::size_t layer = 1; layer < layers_of(*held); ++layer) {
+                INFO("layer " << layer);
+                const std::vector<const Route *> paths{paths_of_layer(*held, with.planner, layer)};
+                REQUIRE(paths.size() == 2);
+                for (const Route *path : paths)
+                    if (is_right(*path->members.back())) {
+                        REQUIRE(path->seam);
+                        CHECK((*path->seam - at_angle(*path->members.back(), -0.5 * PI)).norm() < 0.05);
+                    }
+                // The walls of the block with infill end where its infill starts.
+                REQUIRE(arrived.count(int(layer)) == 1);
+                CHECK(arrived.at(int(layer)).back().gap() < 0.9);
+            }
+            const Report &report{only_report(with.planner, held->print.objects().front())};
+            CHECK(report.held.layers == layers_of(*held) - 1);
+            CHECK(report.join_moved.layers > 0);
+        }
+}
+
+TEST_CASE("Seam below: a held wall in one order with an island with infill leaves its join alone",
+    "[Routes][SeamBelow]")
+{
+    // A thin ring without infill 0.15 mm around a thick one: their lines are printed in one order.
+    TriangleMesh rings{tube(11.7, 10., 2.)};
+    rings.merge(tube(9.85, 5., 2.));
+    const auto outer_ring = [](const ExtrusionLoop &loop) {
+        return !loop.is_clockwise() && get_extents(loop.polygon()).size().x() > scaled<coord_t>(20.);
+    };
+    for (const std::string &route : half_heights)
+        for (const std::string &generator : generators) {
+            INFO(route << ", " << generator);
+            const Items items{joined(route, generator, true, {{"top_solid_layers", "0"}, {"bottom_solid_layers", "0"}})};
+            const auto free{slice_mesh(config_with(items), rings)};
+            const Planned without{free->print};
+            const Holding holding{[&](const ExtrusionLoop &loop, std::size_t) {
+                return outer_ring(loop) ? std::optional<HeldSeam>{held_at(at_angle(loop, -0.5 * PI))} : std::nullopt;
+            }};
+            const auto held{slice_mesh(config_with(items), rings)};
+            const Planned with{held->print};
+            const std::size_t middle{layers_of(*held) / 2};
+            std::vector<const std::vector<PrintedLine> *> orders;
+            for (const LayerRegion *region : held->print.objects().front()->layers()[middle]->regions())
+                for (const ExtrusionEntity *entity : region->perimeters().entities)
+                    orders.push_back(with.planner.order_of(static_cast<const ExtrusionEntityCollection *>(entity)));
+            REQUIRE(orders.size() == 2);
+            REQUIRE(orders[0] != nullptr);
+            REQUIRE(orders[0] == orders[1]);
+            const Report &report{only_report(with.planner, held->print.objects().front())},
+                &free_report{only_report(without.planner, free->print.objects().front())};
+            CHECK(report.held.layers == layers_of(*held) - 1);
+            CHECK(report.join_moved.layers == free_report.join_moved.layers);
+            CHECK(report.join_apart.layers == free_report.join_apart.layers);
+            const auto arrived{arrivals(held->gcode)}, was{arrivals(free->gcode)};
+            for (std::size_t layer = 1; layer < layers_of(*held); ++layer) {
+                INFO("layer " << layer);
+                REQUIRE(arrived.count(int(layer)) == 1);
+                CHECK(arrived.at(int(layer)).back().gap() ==
+                    Approx(was.at(int(layer)).back().gap()).margin(0.01));
+                // With half loops the walls of the thick ring still end where its infill starts.
+                if (route == "half_height_half_loops")
+                    CHECK(arrived.at(int(layer)).back().gap() < 0.9);
+            }
+        }
+}
+
+TEST_CASE("Seam below: a held place where no path fits gives the next one, or the setting place",
+    "[Routes][SeamBelow]")
+{
+    // Painted as no place for a seam in front.
+    const auto in_front{[](const Vec2d &middle) {
+        return middle.y() < 0. && std::abs(std::remainder(std::atan2(middle.y(), middle.x()) + PI / 2., 2. * PI)) < 0.3;
+    }};
+    for (const std::string &route : half_heights)
+        for (const std::string &generator : generators)
+            for (const bool other_place : {true, false}) {
+                INFO(route << ", " << generator << (other_place ? ", another place" : ", none"));
+                const auto free{painted_where(
+                    bare(route, generator), tube(15., 9., 2.), TriangleStateType::BLOCKER, in_front)};
+                const Planned without{free->print};
+                const Holding holding{[other_place](const ExtrusionLoop &loop, std::size_t) {
+                    if (loop.is_clockwise())
+                        return std::optional<HeldSeam>{};
+                    HeldSeam seam{held_at(at_angle(loop, -0.5 * PI))};
+                    if (other_place)
+                        seam.tries.push_back(at_angle(loop, 0.));
+                    return std::optional<HeldSeam>{seam};
+                }};
+                const auto held{painted_where(
+                    bare(route, generator), tube(15., 9., 2.), TriangleStateType::BLOCKER, in_front)};
+                const Planned with{held->print};
+                const Report &report{only_report(with.planner, held->print.objects().front())};
+                for (std::size_t layer = 1; layer < layers_of(*held); ++layer) {
+                    INFO("layer " << layer);
+                    const std::vector<const Route *> paths{paths_of_layer(*held, with.planner, layer)},
+                        was{paths_of_layer(*free, without.planner, layer)};
+                    REQUIRE(paths.size() == 2);
+                    REQUIRE(was.size() == 2);
+                    for (std::size_t i = 0; i < paths.size(); ++i) {
+                        if (paths[i]->members.back()->is_clockwise())
+                            continue;
+                        const Vec2d expected{other_place ? at_angle(*paths[i]->members.back(), 0.) : *was[i]->seam};
+                        CHECK((*paths[i]->seam - expected).norm() < 0.05);
+                    }
+                }
+                if (other_place) {
+                    CHECK(report.hold_failed.empty());
+                    CHECK(report.held.layers == layers_of(*held) - 1);
+                    CHECK(report.held_off > 10.);
+                } else {
+                    CHECK(report.held.layers == 0);
+                    REQUIRE(report.hold_failed.count(HoldFailure::Unfit) == 1);
+                    CHECK(report.hold_failed.at(HoldFailure::Unfit).layers == layers_of(*held) - 1);
+                }
+                check_same_plastic(*free, without.planner, *held, with.planner);
+            }
+}
+
+TEST_CASE("Seam below: a held place at a sharp corner", "[Routes][SeamBelow]")
+{
+    // The corner of the square in front to the left, and a link length from it either way.
+    const auto places = [](const ExtrusionLoop &loop) {
+        const Vec2d corner{at_angle(loop, -0.75 * PI)};
+        return std::vector<Vec2d>{corner, corner + Vec2d{5., 0.}, corner + Vec2d{0., 5.}};
+    };
+    for (const std::string &route : half_heights)
+        for (const std::string &generator : generators) {
+            INFO(route << ", " << generator);
+            const auto free{slice_mesh(config_with(bare(route, generator)), make_cube(12., 12., 2.))};
+            const Planned without{free->print};
+            const Holding holding{[&](const ExtrusionLoop &loop, std::size_t) {
+                return std::optional<HeldSeam>{HeldSeam{places(loop).front(), places(loop)}};
+            }};
+            const auto held{slice_mesh(config_with(bare(route, generator)), make_cube(12., 12., 2.))};
+            const Planned with{held->print};
+            const Report &report{only_report(with.planner, held->print.objects().front())};
+            for (std::size_t layer = 1; layer < layers_of(*held); ++layer) {
+                INFO("layer " << layer);
+                const std::vector<const Route *> paths{paths_of_layer(*held, with.planner, layer)},
+                    was{paths_of_layer(*free, without.planner, layer)};
+                REQUIRE(paths.size() == 1);
+                REQUIRE(was.size() == 1);
+                const std::vector<Vec2d> tries{places(*paths.front()->members.back())};
+                const bool at_a_try{std::any_of(tries.begin(), tries.end(),
+                    [&](const Vec2d &place) { return (*paths.front()->seam - place).norm() < 0.05; })};
+                if (!at_a_try) {
+                    CHECK((*paths.front()->seam - *was.front()->seam).norm() < 0.05);
+                    CHECK(report.hold_failed.count(HoldFailure::Unfit) == 1);
+                }
+                CHECK(paths.front()->members.size() == was.front()->members.size());
+            }
+            check_same_plastic(*free, without.planner, *held, with.planner);
+        }
+}
+
+TEST_CASE("Seam below: a thin wall in the crossing order stays in it at a held place",
+    "[Routes][SeamBelow][CrossingOrder]")
+{
+    const Items items{bare("half_height", "arachne", crossing_order)};
+    const auto free{slice_mesh(config_with(items), tube(15., 13.71, 4.))};
+    const Planned without{free->print};
+    const Holding holding{[](const ExtrusionLoop &loop, const std::size_t layer) {
+        return loop.is_clockwise() ? std::optional<HeldSeam>{} :
+                                     std::optional<HeldSeam>{held_at(at_angle(loop, 0.7 * double(layer)))};
+    }};
+    const auto held{slice_mesh(config_with(items), tube(15., 13.71, 4.))};
+    const Planned with{held->print};
+    const Report &report{only_report(with.planner, held->print.objects().front())};
+    CHECK(report.crossing_layers == report.routed_layers);
+    CHECK(report.hole_last.empty());
+    CHECK(report.held.layers == layers_of(*held) - 1);
+    for (std::size_t layer = 1; layer < layers_of(*held); ++layer) {
+        INFO("layer " << layer);
+        const std::vector<const Route *> paths{paths_of_layer(*held, with.planner, layer)};
+        REQUIRE(paths.size() == 1);
+        CHECK((*paths.front()->seam - at_angle(*paths.front()->members.back(), 0.7 * double(layer))).norm() < 0.05);
+    }
+    check_same_plastic(*free, without.planner, *held, with.planner);
 }

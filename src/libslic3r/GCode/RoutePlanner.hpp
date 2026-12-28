@@ -55,6 +55,27 @@ struct Route
     // Where the path ends on a face (Half height, a thin wall): the nozzle goes on to these points without plastic, over
     // the finished wall, and retracts at the last.
     Points retreat{};
+    // Where the path has its seam: the point of its outer line, mm.
+    std::optional<Vec2d> seam{};
+};
+
+// 'Seam on layers without infill' is 'Same as the layer below': where an outer line is to have its seam, and the
+// places at which its path is tried with it.
+struct HeldSeam
+{
+    Vec2d place;              // mm, on the line: the seam of the same wall on the layer below
+    std::vector<Vec2d> tries; // the best first (held_tries()); not empty
+};
+// By the outer line.
+using HeldSeams = std::unordered_map<const ExtrusionLoop *, HeldSeam>;
+
+// Why a seam on a layer without infill is not that of the layer below.
+enum class HoldFailure {
+    Painted, // it was painted elsewhere
+    Blocked, // the whole perimeter is painted as no place for a seam
+    Limit,   // the seam move limit
+    Unfit,   // no unbroken path fits there
+    Unknown, // the place on the layer below is not known
 };
 
 // Why a small loop which was to be joined to a path is not (STEP-55).
@@ -137,6 +158,12 @@ struct Report
     // Of walls which ask for it: the layers without infill on which the choice does nothing, as it is not known where
     // the nozzle comes from, by the cause.
     std::map<ArrivalUnknown, LayersOf> join_unknown;
+    // 'Same as the layer below': the layers on which a path has its seam where it is held, with the farthest way from
+    // where the seam setting puts it, mm; the farthest way of such a seam from the held place, mm; and the layers on
+    // which a seam is not held, by the cause, with the farthest way one would have needed for the seam move limit.
+    MovedSteps held;
+    double held_off{};
+    std::map<HoldFailure, MovedSteps> hold_failed;
     // STEP-07: walls which start where the nozzle arrives, and of them those for which that place is outside where a
     // short start may be, so that they start at the nearest place which may.
     std::size_t join_short{}, join_clamped{};
@@ -262,6 +289,8 @@ public:
     // For tests only: when set, init() hands it the starts of the infill, so that a test can set them.
     inline static std::function<void(std::unordered_map<const ExtrusionEntityCollection *, ExtrusionOrder::InfillStart> &)>
         change_infill_starts_for_test{};
+    // For tests only: when set, init() hands it the held seams of each layer which joins, so that a test can set them.
+    inline static std::function<void(const PrintObject &, std::size_t layer, HeldSeams &)> change_held_for_test{};
     // How init() has lines in no path printed (STEP-47). Changed by tests and measurements only.
     inline static UnjoinedLines unjoined_lines{UnjoinedLinesPrinted};
 
