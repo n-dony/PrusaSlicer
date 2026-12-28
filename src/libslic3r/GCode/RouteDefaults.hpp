@@ -72,6 +72,10 @@ constexpr double ShortGain{0.1};
 // Where the seam goes where the nozzle arrives ('Continuous route: seam on layers without infill'): it is moved for
 // the travel only, not for less than this, mm.
 constexpr double JoinGain{1.};
+// 'Same as the layer below' (SeamBelow), mm: a wall is that of the layer below only where its line passes this near
+// to the seam below, else it is a new wall; and the places along a line are searched in steps of this length.
+constexpr double HoldReach{5.};
+constexpr double HoldStep{1.};
 // The end of a path on a face (audit 2026-12-27-049). Half height ends on the hole's external of a thin wall: its end
 // bead narrowed there to a thread of 1 % on the face itself, with the retraction on it. Where an end bead lies on a face,
 // it lays no less than this share of the line, up to where the narrowing bead would have FaceEndStop of it left (stopping
