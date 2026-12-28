@@ -2,6 +2,7 @@
 
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/catch_approx.hpp>
+#include <catch2/generators/catch_generators.hpp>
 
 #include <algorithm>
 #include <cmath>
@@ -1367,13 +1368,27 @@ TEST_CASE("Routes join: the setting of a height range holds in its layers only",
     CHECK(inside == 10);
 }
 
-TEST_CASE("Routes join: on a layer without infill no seam moves", "[Routes][Join]")
+// What the crossing order of a thin wall needs here: three lines of 0.45 mm and layers thin enough for them.
+const Items crossing_order{
+    {"layer_height", "0.15"}, {"first_layer_height", "0.2"}, {"continuous_route_thin_wall_order", "crossing"}};
+
+// `items`, and those of the crossing order where it is asked for.
+Items in_order(Items items, const bool crossing)
+{
+    if (crossing)
+        items.insert(items.end(), crossing_order.begin(), crossing_order.end());
+    return items;
+}
+
+TEST_CASE("Routes join: on a layer without infill no seam moves", "[Routes][Join][CrossingOrder]")
 {
     struct Part
     {
         const char *name;
         TriangleMesh mesh;
         Items items;
+        // A thin wall in the crossing order, which is of Half height, and of three lines, as Arachne lays them here.
+        bool crossing{false};
     };
     const Items empty{{"fill_density", "0%"}, {"top_solid_layers", "0"}, {"bottom_solid_layers", "0"}};
     Items two_walls{empty};
@@ -1382,12 +1397,15 @@ TEST_CASE("Routes join: on a layer without infill no seam moves", "[Routes][Join
         {"infill every second layer", cylinder_of(10., 4.),
             {{"infill_every_layers", "2"}, {"fill_pattern", "rectilinear"}}},
         {"a thin wall", tube(15., 13.3, 4.), {}},
+        {"a thin wall in the crossing order", tube(15., 13.71, 4.), crossing_order, true},
         {"two walls", tube(15., 9., 4.), two_walls},
         {"lines on their own", necked(), empty}};
     for (const std::string &route : half_heights)
         for (const std::string &generator : generators)
             for (const Part &part : parts)
                 for (const std::string seam : {"rear", "rotating"}) {
+                    if (part.crossing && (route != "half_height" || generator != "arachne"))
+                        continue;
                     INFO(route << ", " << generator << ", " << part.name << ", " << seam);
                     Items items{part.items};
                     items.insert(items.end(), {{"seam_position", seam}, {"seam_rotation_count", "8"},
@@ -1416,13 +1434,20 @@ TEST_CASE("Routes join: on a layer without infill no seam moves", "[Routes][Join
                     CHECK(report.join_moved.layers <= layers_of(*on) - 1 - bare);
                     CHECK(report.join_unfit.layers == 0);
                     CHECK(report.join_apart.layers <= layers_of(*on) - 1 - bare);
+                    CHECK(report.crossing_layers == (part.crossing ? report.routed_layers : 0));
                 }
 }
 
-TEST_CASE("Routes join: a thin wall without infill has nothing to warn of the join", "[Routes][Join]")
+TEST_CASE("Routes join: a thin wall without infill has nothing to warn of the join", "[Routes][Join][CrossingOrder]")
 {
-    const auto mesh = []() { return tube(15., 13.3, 4.); };
-    const auto nothing_changes = [](const Sliced &off, const Sliced &on) {
+    const bool crossing{GENERATE(false, true)};
+    INFO((crossing ? "crossing" : "hole last"));
+    const auto mesh = [crossing]() { return tube(15., crossing ? 13.71 : 13.3, 4.); };
+    const auto items = [crossing](const bool join, Items more = {}) {
+        return joined("half_height", crossing ? "arachne" : "classic", join, in_order(std::move(more), crossing));
+    };
+    // `in_new_order`: the wall is printed in the crossing order where that is asked for.
+    const auto nothing_changes = [crossing](const Sliced &off, const Sliced &on, const bool in_new_order = true) {
         CHECK(body_of(on.gcode) == body_of(off.gcode));
         const Planned planned{on.print};
         const Report &report{only_report(planned.planner, on.print.objects().front())};
@@ -1430,27 +1455,30 @@ TEST_CASE("Routes join: a thin wall without infill has nothing to warn of the jo
         CHECK(report.join_painted.layers == 0);
         CHECK(report.join_blocked.layers == 0);
         CHECK(report.join_beyond.layers == 0);
+        CHECK(report.routed_layers > 0);
+        CHECK(report.crossing_layers == (crossing && in_new_order ? report.routed_layers : 0));
     };
     SECTION("painted on the hole's side") {
         const auto in_front{[](const Vec2d &middle) {
-            return middle.norm() < 14. && std::abs(std::remainder(std::atan2(middle.y(), middle.x()) + M_PI / 2., 2. * M_PI)) < 0.2;
+            return middle.norm() < 14.4 && std::abs(std::remainder(std::atan2(middle.y(), middle.x()) + M_PI / 2., 2. * M_PI)) < 0.2;
         }};
-        const auto off{painted_where(joined("half_height", "classic", false), mesh(), TriangleStateType::ENFORCER, in_front)};
-        const auto on{painted_where(joined("half_height", "classic", true), mesh(), TriangleStateType::ENFORCER, in_front)};
+        const auto off{painted_where(items(false), mesh(), TriangleStateType::ENFORCER, in_front)};
+        const auto on{painted_where(items(true), mesh(), TriangleStateType::ENFORCER, in_front)};
         nothing_changes(*off, *on);
     }
     SECTION("blocked on the hole's side but at the rear") {
         const auto blocked{[](const Vec2d &middle) {
-            return middle.norm() < 14. && std::abs(std::remainder(std::atan2(middle.y(), middle.x()) - M_PI / 2., 2. * M_PI)) > 1.2;
+            return middle.norm() < 14.4 && std::abs(std::remainder(std::atan2(middle.y(), middle.x()) - M_PI / 2., 2. * M_PI)) > 1.2;
         }};
-        const auto off{painted_where(joined("half_height", "classic", false), mesh(), TriangleStateType::BLOCKER, blocked)};
-        const auto on{painted_where(joined("half_height", "classic", true), mesh(), TriangleStateType::BLOCKER, blocked)};
-        nothing_changes(*off, *on);
+        const auto off{painted_where(items(false), mesh(), TriangleStateType::BLOCKER, blocked)};
+        const auto on{painted_where(items(true), mesh(), TriangleStateType::BLOCKER, blocked)};
+        // The joint of the crossing order reaches further behind the seam than the rear is free: the hole stays last.
+        nothing_changes(*off, *on, false);
     }
     SECTION("the move limit") {
         const Items limited{{"continuous_route_max_seam_move", "4"}};
-        const auto off{slice_mesh(config_with(joined("half_height", "classic", false, limited)), mesh())};
-        const auto on{slice_mesh(config_with(joined("half_height", "classic", true, limited)), mesh())};
+        const auto off{slice_mesh(config_with(items(false, limited)), mesh())};
+        const auto on{slice_mesh(config_with(items(true, limited)), mesh())};
         nothing_changes(*off, *on);
     }
 }
@@ -1642,5 +1670,83 @@ TEST_CASE("Routes join: a wall which has no path at all is not told as one which
         REQUIRE(report.normal.count(Reason::NoRoom) == 1);
         CHECK(report.routed_layers == 0);
         CHECK(report.join_unfit.layers == 0);
+    }
+}
+
+// The crossing order looks at the paint from a link before the outer seam to the end of its joint, some 25 mm behind
+// it, on both faces; the seam stays where it is.
+TEST_CASE("Routes crossing: a painted place behind the seam keeps the hole last", "[Routes][CrossingOrder]")
+{
+    const double outer{11.29}, hole{10.};
+    const auto mesh = [&]() { return tube(outer, hole, 2.); };
+    const auto items = [](const bool crossing) {
+        return joined("half_height", "arachne", false, {{"layer_height", "0.15"}, {"first_layer_height", "0.2"},
+            {"seam_position", "rear"}, {"continuous_route_thin_wall_order", crossing ? "crossing" : "hole_last"}});
+    };
+    // A blocker on one face, `behind` mm of the outer face behind the rear seam, in print direction: anticlockwise.
+    const auto blocked = [&](const bool on_hole, const double behind) {
+        return [on_hole, behind, outer, hole](const Vec2d &middle) {
+            const double angle{std::atan2(middle.y(), middle.x())};
+            return (middle.norm() < (outer + hole) / 2.) == on_hole &&
+                std::abs(std::remainder(angle - M_PI / 2. - behind / outer, 2. * M_PI)) < 0.1;
+        };
+    };
+    for (const bool on_hole : {false, true}) {
+        INFO((on_hole ? "on the hole's face" : "on the outer face"));
+        const auto near_{painted_where(items(true), mesh(), TriangleStateType::BLOCKER, blocked(on_hole, 15.))};
+        const auto last{painted_where(items(false), mesh(), TriangleStateType::BLOCKER, blocked(on_hole, 15.))};
+        CHECK(body_of(near_->gcode) == body_of(last->gcode));
+        const Planned planned{near_->print};
+        const Report &report{only_report(planned.planner, near_->print.objects().front())};
+        CHECK(report.crossing_layers == 0);
+        REQUIRE(report.hole_last.count(CrossingUnfit::Blocked) == 1);
+        CHECK(report.hole_last.at(CrossingUnfit::Blocked).layers == report.routed_layers);
+
+        const auto far_{painted_where(items(true), mesh(), TriangleStateType::BLOCKER, blocked(on_hole, 40.))};
+        const Planned there{far_->print};
+        const Report &clear{only_report(there.planner, far_->print.objects().front())};
+        CHECK(clear.hole_last.empty());
+        CHECK(clear.crossing_layers == clear.routed_layers);
+    }
+}
+
+TEST_CASE("Routes crossing: painted seams stay, and a hole seam elsewhere is counted", "[Routes][CrossingOrder]")
+{
+    const double outer{11.29}, hole{10.};
+    const auto items{joined("half_height", "arachne", false, {{"layer_height", "0.15"}, {"first_layer_height", "0.2"},
+        {"seam_position", "rear"}, {"continuous_route_thin_wall_order", "crossing"}})};
+    const auto at = [&](const bool on_hole, const double angle) {
+        return [on_hole, angle, outer, hole](const Vec2d &middle) {
+            return (middle.norm() < (outer + hole) / 2.) == on_hole &&
+                std::abs(std::remainder(std::atan2(middle.y(), middle.x()) - angle, 2. * M_PI)) < 0.1;
+        };
+    };
+    SECTION("on the outer face") {
+        const auto sliced{painted_where(items, tube(outer, hole, 2.), TriangleStateType::ENFORCER, at(false, M_PI))};
+        const Planned planned{sliced->print};
+        const Report &report{only_report(planned.planner, sliced->print.objects().front())};
+        CHECK(report.crossing_layers == report.routed_layers);
+        // The outer line's joints are at the painted place, the leftmost.
+        const auto joints{external_joints(sliced->gcode)};
+        const Vec2d centre{100., 100.};
+        REQUIRE(joints.size() > 5);
+        for (const auto &[layer, places] : joints)
+            for (const Vec2d &place : places)
+                // The hole's line is an external perimeter too.
+                if (layer > 0 && (place - centre).norm() > (outer + hole) / 2.) {
+                    INFO("layer " << layer);
+                    const Vec2d way{place - centre};
+                    CHECK(std::abs(std::remainder(std::atan2(way.y(), way.x()) - M_PI, 2. * M_PI)) < 9. / outer);
+                }
+    }
+    SECTION("on the hole's face, away from the outer seam") {
+        const auto sliced{painted_where(items, tube(outer, hole, 2.), TriangleStateType::ENFORCER, at(true, -M_PI / 2.))};
+        const Planned planned{sliced->print};
+        const Report &report{only_report(planned.planner, sliced->print.objects().front())};
+        CHECK(report.crossing_layers == report.routed_layers);
+        CHECK(report.crossing_hole_join.layers == report.routed_layers);
+        CHECK(report.crossing_hole_join.mm > 25.);
+        CHECK(report.crossing_hole_join.mm < 27.);
+        CHECK(report.hole_join_layers == 0);
     }
 }

@@ -118,6 +118,22 @@ struct Report
     // STEP-07: walls which start where the nozzle arrives, and of them those for which that place is outside where a
     // short start may be, so that they start at the nearest place which may.
     std::size_t join_short{}, join_clamped{};
+    // The crossing order of a thin wall (Half height, 'Continuous route: thin wall order'): the layers on which a thin
+    // wall is printed in it, and those on which one which asks for it is printed with the hole last, by the cause,
+    // with the first z of each.
+    std::size_t crossing_layers{};
+    std::map<CrossingUnfit, LayersOf> hole_last;
+    // mm: the longest line which the crossing needed of a wall refused for a short one.
+    double crossing_needs{};
+    // Layers with a wall in the crossing order whose hole seam is asked for elsewhere than at its joint, and the
+    // most that joint reaches behind the outer seam there, mm.
+    MovedSteps crossing_hole_join;
+    // %: the highest 'minimum joint flow' of the walls in the crossing order.
+    double joint_flow{};
+    // Layers on which the thin walls are printed in other orders than on the layer below which has some.
+    std::size_t order_changes{};
+    // Of that layer: whether walls are in the crossing order on it and whether walls keep the hole last.
+    std::pair<bool, bool> last_orders{};
     // The same of steps which had no place within their limit (MoveLimits), with the farthest way one would have
     // needed: those of a wall which has no path for it, and of inner perimeters which are in none. at_paint: walls
     // without a path as the step off the external behind a painted seam is past the hidden limit.

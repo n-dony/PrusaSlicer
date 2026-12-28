@@ -344,7 +344,7 @@ void land(Plan &plan, const Request &request)
     plan.lands = true;
 }
 
-bool hole_join_asked_elsewhere(const Request &request)
+bool hole_join_asked_elsewhere(const Request &request, const std::optional<double> reach)
 {
     if (!request.thin)
         return false;
@@ -352,7 +352,7 @@ bool hole_join_asked_elsewhere(const Request &request)
     const double onto{span(request, request.lengths.size() - 2)};
     // The joins at the seam reach from the start of the link onto the contour's external, a link before the
     // seam, to the end of the links of the upper half, the ramp and a link behind it.
-    return wrapped(hole_joint_place(request) + onto, length) > request.shape.ramp + 2. * onto;
+    return wrapped(hole_joint_place(request) + onto, length) > onto + reach.value_or(request.shape.ramp + onto);
 }
 
 std::optional<Reason> half_height_refusal(const PrintConfig &config, const int extruder, const double layer_height)

@@ -19,6 +19,7 @@
 
 #include "libslic3r/AABBTreeLines.hpp"
 #include "libslic3r/BoundingBox.hpp"
+#include "libslic3r/Flow.hpp"
 #include "libslic3r/GCode/RouteChoice.hpp"
 #include "libslic3r/GCode/RouteClearance.hpp"
 #include "libslic3r/GCode/RouteDefaults.hpp"
@@ -123,6 +124,11 @@ struct RouteNotes
     std::optional<ExtrusionOrder::InfillStart> join_start{};
     bool join_first{}; // the path is to be printed first
     const ExtrusionEntityCollection *island{}; // of the wall
+    // The thin wall order 'crossing': how far the joint of a path in it reaches behind the seam, mm, or why a wall
+    // which asks for it keeps the hole last; the length a line needed for it, mm, and the least joint flow, %.
+    std::optional<double> crossing_reach{};
+    std::optional<CrossingUnfit> hole_last{};
+    double crossing_needs{}, joint_flow{};
 };
 
 // What one layer adds to the report of its object, of the islands which take one route.
@@ -133,6 +139,11 @@ struct Findings
     bool lined_up{}; // a route is kept although all its joints line up (STEP-17)
     bool strict_unmet{}; // a route is kept although Strict is not met
     bool hole_join{};    // a route of Half height joins the hole at the seam, another place being asked for
+    // As Report::crossing_layers and the following.
+    bool crossing{};
+    std::set<CrossingUnfit> hole_last;
+    double crossing_needs{}, joint_flow{};
+    std::optional<double> crossing_hole_join;
     TooClose too_close; // what stands too close for the lowered nozzle of a route
     std::optional<NoRoomWall> no_room; // as in Report
     std::optional<InternalSeamOffsetHoles> no_room_holes, strict_holes; // as in Report
@@ -163,6 +174,8 @@ struct Draft
 {
     std::vector<Sample> samples;
     std::vector<LoopLine> lines; // those of build(), the members of the route
+    // Where no small loop is picked up: on the joint of the crossing order. Empty: nowhere.
+    std::function<bool(const Vec2d &)> closed{};
 };
 
 // What one layer adds to the table and to the reports of its object.
@@ -327,14 +340,14 @@ void add_no_room(
 
 // With the internal seam offset off the Rotating seam places the seams of holes itself, by "Seam on holes"
 // (STEP-38). A seam painted on the hole wins over it.
-bool rotating_asks_elsewhere(Request request, const PrintObjectConfig &config)
+bool rotating_asks_elsewhere(Request request, const PrintObjectConfig &config, const std::optional<double> reach)
 {
     if (!request.thin || request.thin->painted || config.seam_position.value != spRotating ||
         config.seam_rotation_hole_offset.value != srhoOpposite ||
         Seams::Offset::Settings::from_config(config).enabled)
         return false;
     request.thin->holes = HoleSeam::Opposite;
-    return hole_join_asked_elsewhere(request);
+    return hole_join_asked_elsewhere(request, reach);
 }
 
 // The seam of an external as its wall is printed, of a scarf at its full-height point (D19).
@@ -910,7 +923,7 @@ void join_small_loops(
             continue;
         }
         const PickupResult picked{pick_up(
-            draft.samples, draft.lines, loop_line(loop, loop.is_clockwise()), hosts, place.loop->shape)};
+            draft.samples, draft.lines, loop_line(loop, loop.is_clockwise()), hosts, place.loop->shape, draft.closed)};
         Findings &findings{result.findings[place.loop->route]};
         switch (picked.failure) {
         case PickupFailure::None:
@@ -1335,7 +1348,18 @@ void count_routes(const std::vector<bool> &given_up, LayerResult &result)
         findings.strict_unmet = findings.strict_unmet || notes.strict_unmet;
         if (notes.strict_unmet)
             note_holes(findings.strict_holes, notes.holes);
-        findings.hole_join = findings.hole_join || notes.hole_join;
+        findings.hole_join = findings.hole_join || (notes.hole_join && !notes.crossing_reach);
+        if (notes.crossing_reach) {
+            findings.crossing = true;
+            findings.joint_flow = std::max(findings.joint_flow, notes.joint_flow);
+            if (notes.hole_join)
+                findings.crossing_hole_join =
+                    std::max(findings.crossing_hole_join.value_or(0.), *notes.crossing_reach);
+        }
+        if (notes.hole_last) {
+            findings.hole_last.insert(*notes.hole_last);
+            findings.crossing_needs = std::max(findings.crossing_needs, notes.crossing_needs);
+        }
         findings.overhang = findings.overhang || notes.overhang;
         if (notes.outer_only)
             findings.reasons.insert(Reason::OuterOnly); // D16
@@ -1474,6 +1498,86 @@ Path half_height_path(
     }
 }
 
+// What the crossing order of a thin wall needs besides its lines (plan 2026-12-27-thin-wall-crossing-order).
+struct CrossingAsk
+{
+    double min_flow; // the least plastic of a piece of the joint, in full lines of the hole
+    double flat;     // mm: of the nozzle
+    double height;   // mm: of the layer
+    bool hangs;      // the hole's line or the internal hangs out by more than half
+    std::function<bool(const Vec2d &)> painted; // places painted as no place for a seam, of both faces
+};
+
+// The path of a thin wall in the crossing order with the request it is made from, or why the wall keeps the hole last.
+struct CrossingTry
+{
+    std::optional<CrossingUnfit> unfit{};
+    Path path{};
+    Request request{};
+    double needs{}; // mm: the length a line needs, of a wall refused as ShortHole
+};
+
+// What `line` is beside the point `at`.
+const ExtrusionAttributes &attributes_beside(const LoopLine &line, const Vec2d &at)
+{
+    const double arc{nearest_on(line, at).second};
+    const auto after{std::upper_bound(line.arc.begin() + 1, line.arc.end() - 1, arc)};
+    return line.attributes[std::size_t(after - line.arc.begin()) - 1];
+}
+
+// The hole's line, the internal and the outer line are `lines`. Nothing of them, of `request` or of the seam is
+// changed: the order with the hole last starts from them as they are. No step is moved and no line left out.
+CrossingTry crossing_path(const std::vector<LoopLine> &lines, const std::size_t all_round, const Request &request,
+    const double seam, const CrossingAsk &ask)
+{
+    const auto refused = [](const CrossingUnfit cause) { return CrossingTry{cause}; };
+    if (lines.size() != 3)
+        return refused(CrossingUnfit::NotOneInternal);
+    const Shape &shape{request.shape};
+    if (shape.link < JointRuleMinLink)
+        return refused(CrossingUnfit::ShortLink);
+    const LinkLengths at_seam{link_lengths(lines, std::min(all_round, lines.size()), seam, shape.link, shape.ramp)};
+    if (at_seam.fitting < lines.size())
+        return refused(CrossingUnfit::NoPath);
+    CrossingTry result;
+    result.request = request;
+    result.request.lengths = at_seam.lengths;
+
+    // The lines as they are where the outer line has its seam.
+    const Vec2d at{point_at_arc(lines.back(), seam)};
+    const ExtrusionAttributes &hole{attributes_beside(lines[0], at)}, &internal{attributes_beside(lines[1], at)},
+        &outer{attributes_beside(lines[2], at)};
+    const auto spacing = [](const ExtrusionAttributes &of) {
+        return double(Flow::rounded_rectangle_extrusion_spacing(of.width, of.height));
+    };
+    const std::optional<CrossingSpan> span{crossing_span(
+        {outer.mm3_per_mm, internal.mm3_per_mm, hole.mm3_per_mm, spacing(outer), spacing(internal), spacing(hole),
+            outer.width, ask.height, ask.flat},
+        shape, ask.min_flow)};
+    if (!span)
+        return refused(CrossingUnfit::NoPlace);
+    const CrossingPlan planned{half_height_crossing(result.request, *span)};
+    if (!planned.plan) {
+        CrossingTry short_line{refused(*planned.unfit)};
+        if (planned.unfit == CrossingUnfit::ShortHole)
+            short_line.needs = shape.link + span->x1 + CrossingHoleMargin;
+        return short_line;
+    }
+    if (const std::optional<CrossingUnfit> unfit{crossing_unfit(lines, *span, shape, seam, ask.hangs)})
+        return refused(*unfit);
+    if (stretch_blocked(lines.back(), seam - shape.link, seam + span->x1, ask.painted))
+        return refused(CrossingUnfit::Blocked);
+    Refusal refusal{Refusal::None};
+    result.path.built = build(lines, *planned.plan, shape, seam, &refusal, result.request.lengths);
+    if (!result.path.built)
+        return refused(CrossingUnfit::NoPath);
+    if (const std::optional<CrossingUnfit> unfit{
+            crossing_unfit(lines, *span, shape, seam, ask.hangs, &*result.path.built)})
+        return refused(*unfit);
+    result.path.planned = {*planned.plan, Refusal::None};
+    return result;
+}
+
 // The path of a wall in the modes which read the offset: as planned; if a link does not fit, with its step moved
 // (STEP-46).
 Path offset_path(
@@ -1545,6 +1649,22 @@ Outcome plan_wall(
     const Shape shape{shape_of(choice)};
     const Seams::Offset::Settings offset{Seams::Offset::Settings::from_config(config)};
 
+    // The joints of the path lie on the outer line from a link before the seam to a link behind the ramp. None of
+    // that stretch may be painted as no place for a seam.
+    // Of a thin wall the other side shows too.
+    std::function<bool(const Vec2d &)> paint{seam.blocked};
+    if (wall.two_externals)
+        if (auto other{seam_placer.blocked_places(&layer, *wall.loops.front())})
+            paint = paint ? [first = paint, other](const Vec2d &at) { return first(at) || other(at); } : other;
+    // The thin wall order 'crossing': of thin walls in Half height.
+    std::optional<CrossingAsk> crossing;
+    if (menu == ContinuousRoute::HalfHeight && wall.two_externals &&
+        choice.thin_wall_order == RouteThinWallOrder::Crossing) {
+        const bool three{wall.loops.size() == 3};
+        crossing = CrossingAsk{choice.min_joint_flow_percent / 100., flat_of(region, *lowered), layer.height,
+            three && (hangs_past_half(*wall.loops[0], layer) || hangs_past_half(*wall.loops[1], layer)), paint};
+    }
+
     // The search of a path with the seam at `point`, `gone` mm from where the seam setting puts it.
     struct Attempt
     {
@@ -1555,6 +1675,9 @@ Outcome plan_wall(
         Moves moves;
         Path path;
         bool no_offset;
+        // Of a wall which asks for the crossing order and keeps the hole last: why, and the length it needs.
+        std::optional<CrossingUnfit> hole_last{};
+        double crossing_needs{};
     };
     const auto attempt = [&](const Vec2d &point, const double gone) {
         Attempt result{wall, {}, {}, 0., {}, {}, false};
@@ -1590,6 +1713,16 @@ Outcome plan_wall(
         // no offset.
         result.no_offset =
             menu != ContinuousRoute::HalfHeight && !(request.offset > 0.) && uses_offset(request);
+        if (crossing) {
+            CrossingTry tried{crossing_path(lines, result.wall.all_round, request, seam_arc, *crossing)};
+            if (!tried.unfit) {
+                result.path = std::move(tried.path);
+                request = std::move(tried.request);
+                return result;
+            }
+            result.hole_last = tried.unfit;
+            result.crossing_needs = tried.needs;
+        }
         if (!result.no_offset)
             result.path = menu == ContinuousRoute::HalfHeight ?
                 half_height_path(lines, result.wall, request, seam_arc, seam.painted, choice.limits, result.moves,
@@ -1602,13 +1735,7 @@ Outcome plan_wall(
     std::optional<Attempt> found;
     const JoinTry *joined{nullptr};
     bool refused_blocked{false};
-    // The joints of the path lie on the outer line from a link before the seam to a link behind the ramp. None of
-    // that stretch may be painted as no place for a seam.
-    // Of a thin wall the other side shows too.
-    std::function<bool(const Vec2d &)> paint{seam.blocked};
-    if (wall.two_externals)
-        if (auto other{seam_placer.blocked_places(&layer, *wall.loops.front())})
-            paint = paint ? [first = paint, other](const Vec2d &at) { return first(at) || other(at); } : other;
+    // A path of the crossing order is only built where its longer joint is not painted.
     const auto blocked = [&](const Attempt &of) {
         return stretch_blocked(
             of.lines.back(), of.seam_arc - shape.link, of.seam_arc + shape.ramp + shape.link, paint);
@@ -1770,7 +1897,18 @@ Outcome plan_wall(
         return std::find(wall.loops.begin(), wall.loops.end(), entity) != wall.loops.end();
     })};
     route.carrier = static_cast<const ExtrusionLoop *>(*first);
+    const std::optional<double> reach{
+        planned.plan->crossing ? std::optional<double>{planned.plan->crossing->x1} : std::nullopt};
     Draft draft{built->samples, std::move(lines)};
+    if (reach) {
+        // From a link before the seam to the end of the joint.
+        draft.closed = [outer = draft.lines.back(), from = found->seam_arc - shape.link, way = shape.link + *reach](
+                           const Vec2d &point) {
+            double behind{std::fmod(nearest_on(outer, point).second - from, outer.arc.back())};
+            behind += behind < 0. ? outer.arc.back() : 0.;
+            return behind <= way;
+        };
+    }
     finish(route, draft, layer.height);
     result.drafts.push_back(std::move(draft));
     result.routes.push_back(std::move(route));
@@ -1779,7 +1917,7 @@ Outcome plan_wall(
         strict_unmet,
         // Warned only (STEP-37): no setting is changed.
         menu == ContinuousRoute::HalfHeight &&
-            (hole_join_asked_elsewhere(request) || rotating_asks_elsewhere(request, config)),
+            (hole_join_asked_elsewhere(request, reach) || rotating_asks_elsewhere(request, config, reach)),
         wall.inner_left_out,
         // In both Half heights the lower halves of the inner lines are there before the outer line.
         !halves && outer_line_hangs_over(wall, layer, region),
@@ -1788,6 +1926,10 @@ Outcome plan_wall(
     };
     of_route.island = of.lines;
     of_route.join_first = join != nullptr && join->first;
+    of_route.crossing_reach = reach;
+    of_route.joint_flow = reach ? choice.min_joint_flow_percent : 0.;
+    of_route.hole_last = found->hole_last;
+    of_route.crossing_needs = found->crossing_needs;
     if (joined) {
         // From where the seam setting puts it to where the path has it, the shorter way round.
         const LoopLine &external{result.drafts.back().lines.back()};
@@ -2667,6 +2809,26 @@ void add_layer(Report &report, const Findings &found, const Layer &layer, const 
     count_layer(report.join_apart, found.join_apart);
     report.join_short += found.join_short;
     report.join_clamped += found.join_clamped;
+    if (found.crossing)
+        ++report.crossing_layers;
+    for (const CrossingUnfit cause : found.hole_last) {
+        Report::LayersOf &of{report.hole_last[cause]};
+        if (of.layers++ == 0)
+            of.z = z;
+    }
+    report.crossing_needs = std::max(report.crossing_needs, found.crossing_needs);
+    report.joint_flow = std::max(report.joint_flow, found.joint_flow);
+    if (found.crossing_hole_join) {
+        count_layer(report.crossing_hole_join, true);
+        report.crossing_hole_join.mm = std::max(report.crossing_hole_join.mm, *found.crossing_hole_join);
+    }
+    // Of the walls which ask for the crossing order: whether the layer has other orders than the one below it.
+    if (found.crossing || !found.hole_last.empty()) {
+        const std::pair<bool, bool> orders{found.crossing, !found.hole_last.empty()};
+        if (report.last_orders != std::pair<bool, bool>{} && orders != report.last_orders)
+            ++report.order_changes;
+        report.last_orders = orders;
+    }
     if (found.painted && report.painted_layers++ == 0)
         report.painted_z = z;
     if (found.covered && report.covered_layers++ == 0)

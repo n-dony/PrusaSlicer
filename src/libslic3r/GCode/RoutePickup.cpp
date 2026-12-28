@@ -498,7 +498,8 @@ bool has_external(const LoopLine &line)
 
 PickupResult pick_up(
     std::vector<Sample> &samples, std::vector<LoopLine> &lines, const LoopLine &small,
-    const std::vector<std::size_t> &hosts, const PickupShape shape
+    const std::vector<std::size_t> &hosts, const PickupShape shape,
+    const std::function<bool(const Vec2d &)> &closed
 )
 {
     if (small.attributes.empty())
@@ -538,6 +539,8 @@ PickupResult pick_up(
                 const std::optional<Place> place{place_at(
                     host, loop, stretch.along, loop.wrap(stretch.middle + side * stretch.along * slide))};
                 if (!place || slide + place->spacing / 2. + PickupMargin > stretch.length / 2. + Tolerance)
+                    continue;
+                if (closed && (closed(place->p1) || closed(place->centre) || closed(place->p2)))
                     continue;
                 std::vector<Pass> passes{passes_of(samples, arcs, number, place->centre)};
                 leave_out_empty(passes, samples, host);

@@ -77,7 +77,8 @@ std::optional<Landing> landing_of(const Plan &plan, const Request &request);
 // by the places of its links, slid ones included. Without request.lands or a short form the plan stays as it is.
 void land(Plan &plan, const Request &request);
 
-bool hole_join_asked_elsewhere(const Request &request);
+// `reach`: mm behind the seam up to which the joins lie, of the crossing order; without it a link behind the ramp.
+bool hole_join_asked_elsewhere(const Request &request, std::optional<double> reach = std::nullopt);
 
 // HalfTooThin if half a layer is below the minimum layer height of the extruder (1-based).
 std::optional<Reason> half_height_refusal(const PrintConfig &config, int extruder, double layer_height);

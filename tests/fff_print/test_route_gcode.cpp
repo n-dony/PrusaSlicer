@@ -1026,20 +1026,9 @@ Items travel_items(const bool ramping_lift, const bool retract_at_layer_change, 
     };
 }
 
-// A ring of 2 mm height, or of `height`, between two circles around the same centre.
-TriangleMesh ring_mesh(const double outer_radius, const double inner_radius, const double height = 2.)
+// The outline with its holes, `height` mm high.
+TriangleMesh prism_of(const ExPolygon &shape, const double height)
 {
-    const auto circle = [](const double radius, const bool clockwise) {
-        Polygon result;
-        for (int i = 0; i < 180; ++i) {
-            const double angle{(clockwise ? -2. : 2.) * PI * i / 180};
-            result.points.emplace_back(Point::new_scale(radius * std::cos(angle), radius * std::sin(angle)));
-        }
-        return result;
-    };
-    ExPolygon shape;
-    shape.contour = circle(outer_radius, false);
-    shape.holes = {circle(inner_radius, true)};
     indexed_triangle_set its;
     const auto add_triangles = [&its](const std::vector<Vec3d> &vertices) {
         for (std::size_t i = 0; i + 2 < vertices.size(); i += 3) {
@@ -1056,6 +1045,23 @@ TriangleMesh ring_mesh(const double outer_radius, const double inner_radius, con
         its_merge(its, wall_strip(hole, 0., height));
     its_merge_vertices(its);
     return TriangleMesh{its};
+}
+
+// A ring of 2 mm height, or of `height`, between two circles around the same centre.
+TriangleMesh ring_mesh(const double outer_radius, const double inner_radius, const double height = 2.)
+{
+    const auto circle = [](const double radius, const bool clockwise) {
+        Polygon result;
+        for (int i = 0; i < 180; ++i) {
+            const double angle{(clockwise ? -2. : 2.) * PI * i / 180};
+            result.points.emplace_back(Point::new_scale(radius * std::cos(angle), radius * std::sin(angle)));
+        }
+        return result;
+    };
+    ExPolygon shape;
+    shape.contour = circle(outer_radius, false);
+    shape.holes = {circle(inner_radius, true)};
+    return prism_of(shape, height);
 }
 
 // A ring which is two walls of two loops, side by side with next to no space between them.
@@ -2887,4 +2893,241 @@ TEST_CASE("Routes G-code: a path which ends on a hole face stops short of a thre
             }
             CHECK(routes == layers_of(*sliced) - 1);
         }
+}
+
+// ---- The crossing order of a thin wall (plan 2026-12-27-thin-wall-crossing-order, STEP-07 and -08) ----
+
+namespace {
+
+// Half height on a thin wall of three lines of 0.45 mm: at 0.15 mm layers the nozzle still has room to go down.
+// Without `order` the setting stays as it is by default.
+DynamicPrintConfig crossing_with(const std::string &order, const Items &items = {})
+{
+    // No internal seam offset: the hole's join is asked at the outer seam, where the crossing order has its joint.
+    Items base{{"layer_height", "0.15"}, {"first_layer_height", "0.2"}, {"perimeter_generator", "arachne"},
+        {"seam_position", "rear"}, {"internal_seam_offset", "0"}};
+    if (!order.empty())
+        base.emplace_back("continuous_route_thin_wall_order", order);
+    return half_height_with(with(base, items));
+}
+
+// A round wall with a hole of this radius; three lines are 1.29 mm of wall.
+TriangleMesh thin_ring(const double hole, const double wall = 1.29, const double height = 2.)
+{
+    return ring_mesh(hole + wall, hole, height);
+}
+
+// The same wall round a square; `corner`: the radius of the corners of its hole, mm, 0 sharp ones.
+TriangleMesh thin_square(const double side, const double corner = 0., const double wall = 1.29, const double height = 2.)
+{
+    const auto square = [](const double half, const double radius, const bool clockwise) {
+        Polygon result;
+        const std::array<Vec2d, 4> centres{Vec2d{half - radius, -half + radius}, Vec2d{half - radius, half - radius},
+            Vec2d{-half + radius, half - radius}, Vec2d{-half + radius, -half + radius}};
+        for (int at = 0; at < 4; ++at)
+            for (int i = 0; i <= (radius > 0. ? 12 : 0); ++i) {
+                const double angle{PI / 2. * (at - 1 + i / 12.)};
+                const Vec2d point{centres[at] + radius * Vec2d{std::cos(angle), std::sin(angle)}};
+                result.points.emplace_back(Point::new_scale(point.x(), point.y()));
+            }
+        if (clockwise)
+            result.reverse();
+        return result;
+    };
+    ExPolygon shape;
+    shape.contour = square(side / 2. + wall, corner > 0. ? corner + wall : 0., false);
+    shape.holes = {square(side / 2., corner, true)};
+    return prism_of(shape, height);
+}
+
+// The extrusions of each layer: where each ends, at which height and with how much filament.
+std::map<int, std::vector<std::string>> extrusions_by_layer(const std::string &gcode)
+{
+    std::map<int, std::vector<std::string>> result;
+    for (const Move &move : extrusions_of(gcode))
+        result[move.layer].push_back(std::to_string(move.to.x()) + " " + std::to_string(move.to.y()) + " " +
+            std::to_string(move.z_to) + " " + std::to_string(move.e));
+    return result;
+}
+
+std::unique_ptr<Sliced> slice_changed(
+    const DynamicPrintConfig &config, TriangleMesh mesh, const std::function<void(ModelObject &)> &change)
+{
+    auto sliced{std::make_unique<Sliced>()};
+    sliced->config = config;
+    Test::init_print({std::move(mesh)}, sliced->print, sliced->model, sliced->config);
+    change(*sliced->model.objects.front());
+    sliced->print.apply(sliced->model, sliced->config);
+    sliced->gcode = Test::gcode(sliced->print);
+    return sliced;
+}
+
+} // namespace
+
+// The causes for the hole last with their layers, for the messages of a failure.
+std::string causes_of(const Report &report)
+{
+    std::string result{"refused:"};
+    for (const auto &[cause, of] : report.hole_last)
+        result += " cause " + std::to_string(int(cause)) + " on " + std::to_string(of.layers) + " layers from " +
+            std::to_string(of.z) + ";";
+    return result + " routed " + std::to_string(report.routed_layers) + ", crossing " +
+        std::to_string(report.crossing_layers) + [&report]() {
+            std::string normal;
+            for (const auto &[reason, of] : report.normal)
+                normal += ", normal " + std::to_string(int(reason)) + " on " + std::to_string(of.first);
+            return normal;
+        }();
+}
+
+TEST_CASE("Routes crossing: a thin ring takes the new order on every layer", "[Routes][Gcode][CrossingOrder]")
+{
+    const auto crossing{slice_mesh(crossing_with("crossing"), thin_ring(10.))};
+    const auto last{slice_mesh(crossing_with("hole_last"), thin_ring(10.))};
+    const auto as_set{slice_mesh(crossing_with(""), thin_ring(10.))};
+    const Planned planned{crossing->print};
+    const Report &report{report_of(planned, *crossing)};
+    INFO(causes_of(report));
+    CHECK(report.normal.empty());
+    REQUIRE(report.routed_layers == layers_of(*crossing) - 1);
+    CHECK(report.crossing_layers == report.routed_layers);
+    CHECK(report.hole_last.empty());
+    CHECK(report.order_changes == 0);
+    CHECK(report.crossing_hole_join.layers == 0);
+    CHECK(report.joint_flow == 15.);
+    const Planned other{last->print};
+    CHECK(report_of(other, *last).crossing_layers == 0);
+    CHECK(report_of(other, *last).hole_last.empty());
+    CHECK(body_of(last->gcode) == body_of(as_set->gcode));
+    CHECK(body_of(crossing->gcode) != body_of(last->gcode));
+}
+
+// Arachne widens the internal of this wall in thicker layers, so there is room for the way down there too.
+TEST_CASE("Routes crossing: a wall of 1.29 mm takes the new order in layers of 0.2 mm", "[Routes][Gcode][CrossingOrder]")
+{
+    const auto crossing{slice_mesh(crossing_with("crossing", {{"layer_height", "0.2"}}), thin_ring(10.))};
+    const Planned planned{crossing->print};
+    const Report &report{report_of(planned, *crossing)};
+    INFO(causes_of(report));
+    CHECK(report.crossing_layers == report.routed_layers);
+    CHECK(report.routed_layers > 0);
+}
+
+// The internal seam offset asks for the hole's join away from the seam: the new order has it at the seam all the
+// same, and says so.
+TEST_CASE("Routes crossing: a hole join asked elsewhere is counted", "[Routes][Gcode][CrossingOrder]")
+{
+    const Items offset{{"internal_seam_offset", "50%"}};
+    const auto crossing{slice_mesh(crossing_with("crossing", offset), thin_ring(10.))};
+    const Planned planned{crossing->print};
+    const Report &report{report_of(planned, *crossing)};
+    INFO(causes_of(report));
+    CHECK(report.crossing_layers == report.routed_layers);
+    CHECK(report.crossing_hole_join.layers == report.routed_layers);
+    CHECK(report.crossing_hole_join.mm > 25.);
+    CHECK(report.crossing_hole_join.mm < 27.);
+    CHECK(report.hole_join_layers == 0);
+}
+
+TEST_CASE("Routes crossing: a wall which does not allow the new order keeps the hole last and is counted",
+    "[Routes][Gcode][CrossingOrder]")
+{
+    struct Case
+    {
+        std::string name;
+        TriangleMesh mesh;
+        Items items;
+        CrossingUnfit cause;
+    };
+    const std::vector<Case> cases{
+        {"a hole of radius 4 mm", thin_ring(4.), {}, CrossingUnfit::ShortHole},
+        {"four lines", thin_ring(10., 1.71), {}, CrossingUnfit::NotOneInternal},
+        {"a square of 20 mm with corners of 1 mm radius", thin_square(20., 1.), {}, CrossingUnfit::Corner},
+        {"links of 2.5 mm", thin_ring(10.), {{"continuous_route_link_length", "2.5"}}, CrossingUnfit::ShortLink},
+        {"a nozzle flat of 1.2 mm", thin_ring(10.), {{"nozzle_flat_diameter", "1.2"}}, CrossingUnfit::NoPlace},
+    };
+    for (const Case &tested : cases) {
+        INFO(tested.name);
+        const auto crossing{slice_mesh(crossing_with("crossing", tested.items), tested.mesh)};
+        const auto last{slice_mesh(crossing_with("hole_last", tested.items), tested.mesh)};
+        CHECK(body_of(crossing->gcode) == body_of(last->gcode));
+        const Planned planned{crossing->print};
+        const Report &report{report_of(planned, *crossing)};
+        INFO(causes_of(report));
+        REQUIRE(report.routed_layers > 0);
+        CHECK(report.crossing_layers == 0);
+        REQUIRE(report.hole_last.size() == 1);
+        REQUIRE(report.hole_last.count(tested.cause) == 1);
+        CHECK(report.hole_last.at(tested.cause).layers == report.routed_layers);
+        CHECK(report.hole_last.at(tested.cause).z > 0.);
+        // The length a line needs: the link, the joint behind the seam and 2 mm.
+        if (tested.cause == CrossingUnfit::ShortHole) {
+            CHECK(report.crossing_needs > 30.);
+            CHECK(report.crossing_needs < 35.);
+        }
+    }
+}
+
+// Sharp corners: Arachne's lines there are not one in the other, and the wall has no path whatever the order is.
+TEST_CASE("Routes crossing: a square with sharp corners is printed as with the hole last", "[Routes][Gcode][CrossingOrder]")
+{
+    const auto crossing{slice_mesh(crossing_with("crossing"), thin_square(20.))};
+    const auto last{slice_mesh(crossing_with("hole_last"), thin_square(20.))};
+    CHECK(body_of(crossing->gcode) == body_of(last->gcode));
+    const Planned planned{crossing->print};
+    CHECK(report_of(planned, *crossing).crossing_layers == 0);
+}
+
+TEST_CASE("Routes crossing: a height range and a modifier hold in their part only", "[Routes][Gcode][CrossingOrder]")
+{
+    const TriangleMesh mesh{thin_ring(10., 1.29, 4.)};
+    const auto last{slice_mesh(crossing_with("hole_last"), mesh)};
+    const auto modifier{GENERATE(false, true)};
+    INFO((modifier ? "a modifier" : "a height range"));
+    const auto changed{slice_changed(crossing_with("hole_last"), mesh, [modifier](ModelObject &object) {
+        if (modifier) {
+            const BoundingBoxf3 box{object.raw_mesh_bounding_box()};
+            TriangleMesh part{make_cube(box.size().x() + 2., box.size().y() + 2., 2.)};
+            part.translate(float(box.min.x() - 1.), float(box.min.y() - 1.), float(box.min.z() + 1.));
+            ModelVolume *volume{object.add_volume(std::move(part), ModelVolumeType::PARAMETER_MODIFIER)};
+            volume->config.set_deserialize_strict("continuous_route_thin_wall_order", "crossing");
+        } else {
+            ModelConfig &range{object.layer_config_ranges[{1., 3.}]};
+            range.set_deserialize_strict("layer_height", "0.15");
+            range.set_deserialize_strict("continuous_route_thin_wall_order", "crossing");
+        }
+    })};
+    const auto walls{extrusions_by_layer(changed->gcode)}, unchanged{extrusions_by_layer(last->gcode)};
+    std::size_t inside{0};
+    const PrintObject &object{*changed->print.objects().front()};
+    for (std::size_t layer = 1; layer < object.layers().size(); ++layer) {
+        INFO("layer " << layer);
+        const double z{object.layers()[layer]->slice_z};
+        if (z >= 1. && z < 3.) {
+            CHECK(walls.at(int(layer)) != unchanged.at(int(layer)));
+            ++inside;
+        } else {
+            CHECK(walls.at(int(layer)) == unchanged.at(int(layer)));
+        }
+    }
+    REQUIRE(inside > 10);
+    const Planned planned{changed->print};
+    CHECK(report_of(planned, *changed).crossing_layers == inside);
+    // Nothing is asked for below and above: that is no change of order.
+    CHECK(report_of(planned, *changed).order_changes == 0);
+}
+
+TEST_CASE("Routes crossing: layers which stop allowing the new order are counted", "[Routes][Gcode][CrossingOrder]")
+{
+    const auto changed{slice_changed(crossing_with("crossing"), thin_ring(10., 1.29, 4.), [](ModelObject &object) {
+        ModelConfig &range{object.layer_config_ranges[{1., 3.}]};
+        range.set_deserialize_strict("layer_height", "0.15");
+        range.set_deserialize_strict("continuous_route_link_length", "2.5");
+    })};
+    const Planned planned{changed->print};
+    const Report &report{report_of(planned, *changed)};
+    REQUIRE(report.hole_last.count(CrossingUnfit::ShortLink) == 1);
+    CHECK(report.crossing_layers + report.hole_last.at(CrossingUnfit::ShortLink).layers == report.routed_layers);
+    CHECK(report.crossing_layers > 0);
+    CHECK(report.order_changes == 2);
 }

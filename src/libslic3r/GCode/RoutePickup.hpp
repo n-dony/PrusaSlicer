@@ -2,6 +2,7 @@
 #define libslic3r_RoutePickup_hpp_
 
 #include <cstddef>
+#include <functional>
 #include <vector>
 
 #include "libslic3r/GCode/RouteGeometry.hpp"
@@ -50,9 +51,11 @@ struct PickupResult
 // crossed steps it may change along the step: a volumetric limit has to take the flow of the points
 // (section / attributes) into account.
 // Several small loops of a wall are picked up one call after the other.
+// Nothing is picked up where `closed` says so of a point of the host, as on the joint of the crossing order.
 PickupResult pick_up(
     std::vector<Sample> &samples, std::vector<LoopLine> &lines, const LoopLine &small,
-    const std::vector<std::size_t> &hosts, PickupShape shape
+    const std::vector<std::size_t> &hosts, PickupShape shape,
+    const std::function<bool(const Vec2d &)> &closed = {}
 );
 
 } // namespace Slic3r::GCode::Routes

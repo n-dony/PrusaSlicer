@@ -1288,3 +1288,25 @@ TEST_CASE("A crossed step carries no more than the lines leave at its place", "[
             }
         }
 }
+
+TEST_CASE("No small loop is picked up where the path closes its host", "[Routes][Pickup][CrossingOrder]")
+{
+    std::vector<LoopLine> lines{fin_first_internal()};
+    std::vector<Sample> samples{halves_of(lines)};
+    const std::vector<Sample> before{samples};
+    const LoopLine small{fin_small_loop()};
+
+    // As the joint of the crossing order closes a stretch: here all round the fin.
+    const PickupResult refused{pick_up(samples, lines, small, {0}, PickupShape::UTurn,
+        [](const Vec2d &point) { return (point - Vec2d{0., 2.5}).norm() < 1.5; })};
+    CHECK_FALSE(refused.joined);
+    CHECK(refused.failure == PickupFailure::StepInTheWay);
+    CHECK(lines.size() == 1);
+    CHECK(same_path(samples, before));
+
+    // Closed far from the fin: taken as without.
+    std::vector<LoopLine> others{fin_first_internal()};
+    std::vector<Sample> path{halves_of(others)};
+    CHECK(pick_up(path, others, small, {0}, PickupShape::UTurn,
+        [](const Vec2d &point) { return (point - Vec2d{30., 30.}).norm() < 1.; }).joined);
+}
