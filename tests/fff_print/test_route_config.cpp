@@ -170,7 +170,7 @@ TEST_CASE("Route seam without infill values", "[Routes][Config]")
 {
     require_route_keys();
     // In the order of the enum values.
-    const std::vector<std::string> values{"seam_settings", "nozzle_arrival"};
+    const std::vector<std::string> values{"seam_settings", "nozzle_arrival", "layer_below"};
     for (std::size_t i = 0; i < values.size(); ++i) {
         INFO(values[i]);
         DynamicPrintConfig cfg = DynamicPrintConfig::full_print_config();

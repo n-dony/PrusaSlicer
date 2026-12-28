@@ -159,7 +159,7 @@ enum class RouteProtection { NoOpening, Strict };
 enum class RouteThinWallOrder { HoleLast, Crossing };
 // With the join at the infill: what places the seam of a wall on a layer without infill. SeamSettings: the seam
 // position setting. NozzleArrival: it goes where the nozzle comes from.
-enum class RouteSeamWithoutInfill { SeamSettings, NozzleArrival };
+enum class RouteSeamWithoutInfill { SeamSettings, NozzleArrival, LayerBelow };
 // STEP-51: how a small loop beside a route is printed: a closed inner line with no room inside it.
 enum class RouteSmallLoops { After, UTurn, Crossing, CrossingHalf, Halves };
 // Whether the loop is to be joined to the path beside it.

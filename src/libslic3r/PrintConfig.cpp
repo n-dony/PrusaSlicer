@@ -280,7 +280,8 @@ CONFIG_OPTION_ENUM_DEFINE_STATIC_MAPS(RouteThinWallOrder)
 
 static const t_config_enum_values s_keys_map_RouteSeamWithoutInfill {
     { "seam_settings",  int(RouteSeamWithoutInfill::SeamSettings) },
-    { "nozzle_arrival", int(RouteSeamWithoutInfill::NozzleArrival) }
+    { "nozzle_arrival", int(RouteSeamWithoutInfill::NozzleArrival) },
+    { "layer_below",    int(RouteSeamWithoutInfill::LayerBelow) }
 };
 CONFIG_OPTION_ENUM_DEFINE_STATIC_MAPS(RouteSeamWithoutInfill)
 
@@ -3756,7 +3757,8 @@ void PrintConfigDef::init_fff_params()
                      "known.");
     def->set_enum<RouteSeamWithoutInfill>({
         { "seam_settings",  L("As the seam settings say") },
-        { "nozzle_arrival", L("Where the nozzle arrives") }
+        { "nozzle_arrival", L("Where the nozzle arrives") },
+        { "layer_below", L("Same as the layer below") }
     });
     def->mode = comAdvanced;
     def->set_default_value(new ConfigOptionEnum<RouteSeamWithoutInfill>(RouteSeamWithoutInfill::SeamSettings));
