@@ -2671,8 +2671,19 @@ TEST_CASE("Hole walls: the ramp stays free of arcs, and copies, wiping and the p
     for (const auto &[name, more] : options) {
         CAPTURE(name);
         const auto after{plain_slice(half_height("arachne", waiting, true, more, "gyroid"), holed())};
-        const std::vector<GcodeLine> lines{moves_in(parse(straightened(after->gcode)))},
-            raw{moves_in(parse(after->gcode))};
+        // The moves with their arcs straightened, and beside each the line as the slicer wrote it: parse() does not
+        // count an arc as a move.
+        const std::vector<GcodeLine> written{parse(after->gcode)}, straight{parse(straightened(after->gcode))};
+        REQUIRE(written.size() == straight.size());
+        std::vector<GcodeLine> lines, raw;
+        for (std::size_t i = 0; i < straight.size(); ++i)
+            if (straight[i].kind == MoveKind::Extrusion || straight[i].kind == MoveKind::Travel ||
+                straight[i].kind == MoveKind::Retraction) {
+                lines.push_back(straight[i]);
+                raw.push_back(written[i]);
+            }
+        if (name == "arcs")
+            CHECK((after->gcode.find("\nG2 ") != std::string::npos || after->gcode.find("\nG3 ") != std::string::npos));
         CHECK(check_ramped(lines) > 0);
         // No arc from the start of the ramp to the walls, nor on the way back and forward.
         for (const Ramped &of : ramped_visits(lines)) {
