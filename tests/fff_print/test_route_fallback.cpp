@@ -629,6 +629,34 @@ TEST_CASE("Routes fallback: a largest overhang outside its limits in a height ra
     }
 }
 
+TEST_CASE("Routes fallback: a fine tuning value outside its limits in a height range stops slicing",
+          "[Routes][Fallback][Tuning]")
+{
+    for (const std::string value : {"0.09", "0.1", "1", "1.1"}) {
+        INFO(value);
+        const bool bad{value == "0.09" || value == "1.1"};
+        Sliced sliced;
+        sliced.config = config_with({});
+        Test::init_print({make_cylinder(10., 4.)}, sliced.print, sliced.model, sliced.config);
+        ModelConfig &range{sliced.model.objects.front()->layer_config_ranges[{1., 3.}]};
+        range.set_deserialize_strict("layer_height", "0.2");
+        range.set_deserialize_strict("continuous_route_ramp_step", value);
+        sliced.print.apply(sliced.model, sliced.config);
+        const std::string error{sliced.print.validate()};
+        INFO(error);
+        CHECK(Test::contains(error, "'Continuous route: ramp piece length': 0.1 to 1") == bad);
+        CHECK(error.empty() != bad);
+
+        // Were it sliced all the same, the range has no route.
+        const PrintObject &object{object_of(sliced)};
+        std::size_t refused{0};
+        for (const PrintRegion &region : object.all_regions())
+            refused += setting_refusals(choice_from(region.config()), region, object.config()) ==
+                std::vector<Reason>{Reason::BadValue};
+        CHECK(refused == (bad ? 1 : 0));
+    }
+}
+
 TEST_CASE("Routes fallback: fuzzy skin refuses the walls that have it", "[Routes][Fallback]")
 {
     check_all_refused(*process({{"fuzzy_skin", "external"}, {"fuzzy_skin_thickness", "0.05"}},

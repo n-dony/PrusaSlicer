@@ -1685,6 +1685,28 @@ TEST_CASE("Routes join: where the nozzle arrives, a seam is moved only where the
         }
 }
 
+TEST_CASE("Routes join: where the nozzle arrives, the least travel saved decides whether a seam is moved",
+    "[Routes][Join][Tuning]")
+{
+    const Items items{{"fill_density", "0%"}, {"top_solid_layers", "0"}, {"bottom_solid_layers", "0"}};
+    const auto mesh = []() { return tube(15., 13.3, 4.); };
+    const auto as_set{slice_mesh(config_with(joined("half_height", "classic", true, items)), mesh())};
+    const auto before{external_places(as_set->gcode)};
+    const auto moved = [&](const std::string &gain) {
+        Items asked{with_arrival(items)};
+        asked.emplace_back("continuous_route_join_min_gain", gain);
+        const auto arrived{slice_mesh(config_with(joined("half_height", "classic", true, asked)), mesh())};
+        const auto after{external_places(arrived->gcode)};
+        std::size_t count{0};
+        for (const auto &[layer, places] : before)
+            count += after.at(layer) != places;
+        return count;
+    };
+    CHECK(moved("0") >= 15);
+    // No move on this tube saves 50 mm.
+    CHECK(moved("50") == 0);
+}
+
 TEST_CASE("Routes join: where the nozzle arrives holds in the layers and objects which ask for it", "[Routes][Join]")
 {
     const Items items{{"fill_density", "0%"}, {"top_solid_layers", "0"}, {"bottom_solid_layers", "0"}};

@@ -196,6 +196,12 @@ std::string route_error(const Print &print, const PrintObject &object)
             return invalid(_u8L("Continuous route: hidden step limit"), _u8L("0 or more"));
         if (max_overhang_is_bad(choice.max_overhang_percent))
             return invalid(_u8L("Continuous route: largest overhang"), _u8L("50% to 100%"));
+        if (const std::string *key{route_tuning_outside_limits(region.config())}) {
+            const ConfigOptionDef &def{*print_config_def.get(*key)};
+            const std::string unit{def.type == coPercent ? "%" : ""};
+            return invalid(_u8L(def.label.c_str()), Slic3r::format(_u8L("%1% to %2%"),
+                Slic3r::format("%1%%2%", def.min, unit), Slic3r::format("%1%%2%", def.max, unit)));
+        }
     }
     if (!routed)
         return {};
@@ -229,7 +235,7 @@ std::vector<Reason> setting_refusals(const WallChoice &choice, const PrintRegion
     if (link_is_bad(choice) || percent_is_bad(choice.overlap_percent) || ramp_is_bad(choice) ||
         percent_is_bad(choice.taper_percent) || steepness_is_bad(choice) ||
         move_limit_is_bad(choice.limits.seam) || move_limit_is_bad(choice.limits.hidden) ||
-        max_overhang_is_bad(choice.max_overhang_percent))
+        max_overhang_is_bad(choice.max_overhang_percent) || choice.tuning_outside_limits)
         reasons.push_back(Reason::BadValue);
     // Combined loops are missing on some layers and doubled on others. A group never crosses from one region
     // into another.

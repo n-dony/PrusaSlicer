@@ -187,7 +187,8 @@ std::string advice_text(const Reason reason, const Report &report, const Warning
         return _u8L("Set 'Internal seam offset' above 0.");
     case Reason::BadValue:
         return Slic3r::format(_u8L("Link length: at least 1 mm. Overlap and crossing taper: 0 to 100%%. "
-                                   "Ramp length: at least 1 mm. Curve steepness: %1% to %2%."),
+                                   "Ramp length: at least 1 mm. Curve steepness: %1% to %2%. "
+                                   "Fine tuning values: within the range of their fields."),
             MinSigmoidSteepness, MaxSigmoidSteepness);
     case Reason::TwoExternalsOnly:
         return _u8L("A route needs an internal perimeter between them.");

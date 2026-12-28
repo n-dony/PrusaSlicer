@@ -348,6 +348,8 @@ void ConfigManipulation::toggle_print_fff_options(DynamicPrintConfig* config)
                          "continuous_route_seam_without_infill",
                          "continuous_route_thin_wall_order", "continuous_route_min_joint_flow" })
             toggle_field(el, can_route);
+        for (const std::string &key : route_tuning_keys())
+            toggle_field(key, can_route);
     }
     toggle_field("reverse_internal_perimeters_at", have_perimeters && config->opt_bool("reverse_internal_perimeters"));
 

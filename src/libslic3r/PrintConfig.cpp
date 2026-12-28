@@ -3859,6 +3859,113 @@ void PrintConfigDef::init_fff_params()
     def->mode = comAdvanced;
     def->set_default_value(new ConfigOptionFloat(GCode::Routes::DefaultSigmoidSteepness));
 
+    // 'Continuous route: fine tuning', Expert: numbers of the routes, whose defaults RouteDefaults.hpp holds. The
+    // keys and their order: route_tuning_keys().
+    const auto add_tuning = [this](const char *key, const char *label, ConfigOption *value, const double min,
+                                   const double max, const char *sidetext, const char *tooltip) {
+        ConfigOptionDef *def = this->add(key, value->type());
+        def->label = label;
+        def->category = L("Layers and Perimeters");
+        def->tooltip = tooltip;
+        def->sidetext = sidetext;
+        def->min = float(min);
+        def->max = float(max);
+        def->mode = comExpert;
+        def->set_default_value(value);
+    };
+    add_tuning("continuous_route_joint_lag", L("Continuous route: joint lag"),
+        new ConfigOptionFloat(GCode::Routes::JointPlaceLag), 0, 2, "",
+        L("By how many line spacings the nozzle crosses later than its plastic, at the outer line. Higher "
+          "closes a gap beside the link, too high bulges the far face. 0: no lag."));
+    add_tuning("continuous_route_joint_lag_inner", L("Continuous route: joint lag, inner lines"),
+        new ConfigOptionFloat(GCode::Routes::JointParallelLag), 0, 2, "",
+        L("The same between two inner perimeters."));
+    add_tuning("continuous_route_joint_lag_hole", L("Continuous route: joint lag, hole"),
+        new ConfigOptionFloat(GCode::Routes::JointHoleLag), 0, 2, "",
+        L("The same on the link onto the perimeter of a hole. More opens a gap on wide lines."));
+    add_tuning("continuous_route_fade_lag", L("Continuous route: ramp fade lag"),
+        new ConfigOptionFloat(GCode::Routes::JointFadeLag), 0, 2, "",
+        L("Both Half heights: the fade over the ramp ends this many line spacings past the ramp. Higher fills "
+          "the hollow behind the ramp, too high makes a bump."));
+    add_tuning("continuous_route_joint_extra_flow", L("Continuous route: joint extra flow"),
+        new ConfigOptionPercent(GCode::Routes::DefaultJointExtraFlowPercent), 0, 20, L("%"),
+        L("Extra plastic at the joints: on the links, the end beads, the ramp and its fade. 0: none."));
+    add_tuning("continuous_route_last_step_lag", L("Continuous route: last step lag"),
+        new ConfigOptionFloat(GCode::Routes::JointLastStepLag), 0, 2, "",
+        L("Where the path ends on the perimeter onto which it leaves the outer one: the lag of that step, in "
+          "line spacings."));
+    add_tuning("continuous_route_last_step_bead_lag", L("Continuous route: last step, end bead lag"),
+        new ConfigOptionFloat(GCode::Routes::JointLastStepBeadLag), 0, 2, "",
+        L("The same place: the lag of the end bead."));
+    add_tuning("continuous_route_last_step_extra_flow", L("Continuous route: last step extra flow"),
+        new ConfigOptionPercent(GCode::Routes::DefaultLastStepExtraFlowPercent), 0, 20, L("%"),
+        L("The same place, in a wall of two perimeters: extra plastic on the step."));
+    add_tuning("continuous_route_last_step_behind_extra_flow", L("Continuous route: last step, extra flow beside it"),
+        new ConfigOptionPercent(GCode::Routes::DefaultLastStepBehindExtraFlowPercent), 0, 20, L("%"),
+        L("The same place, with a short or steep link: extra plastic on the outer perimeter beside the step."));
+    add_tuning("continuous_route_face_end_flow", L("Continuous route: end on a face, least flow"),
+        new ConfigOptionPercent(GCode::Routes::DefaultFaceEndFlowPercent), 0.5, 50, L("%"),
+        L("Where a path ends on the face of a hole, its last bead never gets thinner than this share of the "
+          "line."));
+    add_tuning("continuous_route_face_end_outside", L("Continuous route: end on a face, off the middle"),
+        new ConfigOptionFloat(GCode::Routes::FaceEndOutside), 0, 0.3, L("mm"),
+        L("There the nozzle leaves the middle of the line by at most this much, towards the face."));
+    add_tuning("continuous_route_face_end_retreat", L("Continuous route: end on a face, retreat"),
+        new ConfigOptionFloat(GCode::Routes::FaceEndRetreat), 0.5, 10, L("mm"),
+        L("Then the nozzle goes this far along the wall and inwards, without plastic and without a stop, and "
+          "retracts there."));
+    add_tuning("continuous_route_thread_flow", L("Continuous route: thread flow"),
+        new ConfigOptionPercent(GCode::Routes::DefaultThreadFlowPercent), 0.5, 10, L("%"),
+        L("The plastic of a move inside a route which lays nothing, as a share of a full line. It keeps the "
+          "move an extrusion. Below 0.5 % it would round to nothing in the G-code."));
+    add_tuning("continuous_route_ramp_step", L("Continuous route: ramp piece length"),
+        new ConfigOptionFloat(GCode::Routes::RampStep), 0.1, 1, L("mm"),
+        L("Both Half heights: the longest move on the ramp and on its fade. Longer pieces fill the line "
+          "beside the ramp less: 88 % at 1 mm against 99 % at 0.2 mm in a model."));
+    add_tuning("continuous_route_link_step", L("Continuous route: link piece length"),
+        new ConfigOptionFloat(GCode::Routes::LinkStep), 0.15, 1, L("mm"),
+        L("The length of the moves in a link. Shorter follows the curve and its flow more closely; some "
+          "firmware slows down on short moves. Moves under 0.15 mm are joined, so on a finely faceted curve a "
+          "value below 0.2 mm changes little."));
+    add_tuning("continuous_route_flat_after_ramp", L("Continuous route: flat move after the ramp"),
+        new ConfigOptionFloat(GCode::Routes::MinRampBlock), 0.15, 5, L("mm"),
+        L("Both Half heights: the first move behind the ramp is at least this long. 1.05 mm is just above the "
+          "1 mm under which Prusa firmware treats a move as short. It takes no more than what is left before "
+          "the path comes round."));
+    add_tuning("continuous_route_late_step", L("Continuous route: late step off"),
+        new ConfigOptionFloat(GCode::Routes::LateStepLinks), 0, 5, "",
+        L("Half height: where the step off the outer perimeter does not fit, the path stays on it for up to "
+          "this many link lengths before the seam is moved. 0: the seam moves at once. 'Hidden step limit' "
+          "holds too."));
+    add_tuning("continuous_route_max_overhang_length", L("Continuous route: longest overhang"),
+        new ConfigOptionFloat(GCode::Routes::MaxOverhangLength), 0, 20, L("mm"),
+        L("A wall whose outer perimeter hangs out further than 'Continuous route: largest overhang' for more "
+          "than this length in one stretch is printed normally."));
+    add_tuning("continuous_route_join_reach", L("Continuous route: join, reach of the infill start"),
+        new ConfigOptionFloat(GCode::Routes::JoinReach), 0.5, 5, "",
+        L("'Join where the infill starts': a start of the infill is beside a wall if it is no further than "
+          "this many line spacings from its innermost perimeter. Further off the nozzle travels."));
+    add_tuning("continuous_route_join_min_gain", L("Continuous route: join, least travel saved"),
+        new ConfigOptionFloat(GCode::Routes::JoinGain), 0, 50, L("mm"),
+        L("'Seam on layers without infill', 'Where the nozzle arrives': the seam is moved only if that "
+          "shortens the travel by at least this much."));
+    add_tuning("continuous_route_crossing_extra_flow", L("Continuous route: crossing order, extra flow"),
+        new ConfigOptionPercent(GCode::Routes::DefaultCrossingExtraFlowPercent), 0, 20, L("%"),
+        L("Thin wall order 'Hole part way (crossing)': extra plastic along its joint."));
+    add_tuning("continuous_route_crossing_fade_lag", L("Continuous route: crossing order, fade lag"),
+        new ConfigOptionFloat(GCode::Routes::CrossingFadeLag), 0, 2, "",
+        L("The same order: the fade of the outer perimeter starts this many line spacings late. It makes the "
+          "joint longer."));
+    add_tuning("continuous_route_crossing_back_lag", L("Continuous route: crossing order, lag of the step back"),
+        new ConfigOptionFloat(GCode::Routes::CrossingBackLag), 0, 2, "",
+        L("The same order: the lag of the step from the perimeter of the hole back onto the inner one, in "
+          "line spacings."));
+    add_tuning("continuous_route_crossing_descent", L("Continuous route: crossing order, descent"),
+        new ConfigOptionFloat(GCode::Routes::CrossingDescent), 10.7, 50, L("mm"),
+        L("The same order: the length on which the nozzle goes down beside the perimeter of the hole. Longer "
+          "is gentler and needs a longer wall. Not below 10.7 mm: shorter, the rear edge of the nozzle would "
+          "press into the line just laid."));
+
     def = this->add("seam_rotation_define_by", coEnum);
     def->label = L("Seam rotation defined by");
     def->category = L("Layers and Perimeters");
@@ -6823,6 +6930,34 @@ std::string DynamicPrintConfig::validate()
     }
 }
 
+const std::vector<std::string>& route_tuning_keys()
+{
+    static const std::vector<std::string> keys{
+        "continuous_route_joint_lag", "continuous_route_joint_lag_inner", "continuous_route_joint_lag_hole",
+        "continuous_route_fade_lag", "continuous_route_joint_extra_flow", "continuous_route_last_step_lag",
+        "continuous_route_last_step_bead_lag", "continuous_route_last_step_extra_flow",
+        "continuous_route_last_step_behind_extra_flow", "continuous_route_face_end_flow",
+        "continuous_route_face_end_outside", "continuous_route_face_end_retreat", "continuous_route_thread_flow",
+        "continuous_route_ramp_step", "continuous_route_link_step", "continuous_route_flat_after_ramp",
+        "continuous_route_late_step", "continuous_route_max_overhang_length", "continuous_route_join_reach",
+        "continuous_route_join_min_gain", "continuous_route_crossing_extra_flow", "continuous_route_crossing_fade_lag",
+        "continuous_route_crossing_back_lag", "continuous_route_crossing_descent",
+    };
+    return keys;
+}
+
+const std::string* route_tuning_outside_limits(const ConfigBase &config)
+{
+    for (const std::string &key : route_tuning_keys()) {
+        const ConfigOptionDef &def = *print_config_def.get(key);
+        // A percentage is a ConfigOptionFloat too.
+        const float value = float(static_cast<const ConfigOptionFloat*>(config.option(key))->value);
+        if (!(value >= def.min && value <= def.max))
+            return &key;
+    }
+    return nullptr;
+}
+
 //FIXME localize this function.
 std::string validate(const FullPrintConfig &cfg)
 {
@@ -6933,6 +7068,13 @@ std::string validate(const FullPrintConfig &cfg)
     if (!(cfg.continuous_route_max_overhang.value >= GCode::Routes::MinMaxOverhangPercent &&
             cfg.continuous_route_max_overhang.value <= 100))
         return "Invalid value for --continuous-route-max-overhang: 50% to 100%";
+    if (const std::string *key = route_tuning_outside_limits(cfg)) {
+        const ConfigOptionDef &def = *print_config_def.get(*key);
+        std::string option = *key;
+        std::replace(option.begin(), option.end(), '_', '-');
+        const char *unit = def.type == coPercent ? "%" : "";
+        return Slic3r::format("Invalid value for --%1%: %2%%4% to %3%%4%", option, def.min, def.max, unit);
+    }
 
     // --skirt-height
     if (cfg.skirt_height < 0)
@@ -7008,6 +7150,9 @@ std::string validate(const FullPrintConfig &cfg)
         // The minimum of these two fields holds for the Half heights only: the ramp length is checked above, and
         // the nozzle flat, which must be above 0 for all, against the nozzle by Print::validate().
         if (opt_key == "continuous_route_ramp_length" || opt_key == "nozzle_flat_diameter")
+            continue;
+        // Checked above, with their limits taken as float.
+        if (std::find(route_tuning_keys().begin(), route_tuning_keys().end(), opt_key) != route_tuning_keys().end())
             continue;
 
         bool out_of_range = false;

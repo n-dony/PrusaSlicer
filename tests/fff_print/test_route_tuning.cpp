@@ -3,8 +3,10 @@
 #include <catch2/catch_approx.hpp>
 #include <catch2/catch_test_macros.hpp>
 
+#include <cmath>
 #include <cstddef>
 #include <optional>
+#include <string>
 #include <utility>
 #include <vector>
 
@@ -13,7 +15,12 @@
 #include "libslic3r/GCode/RouteGeometry.hpp"
 #include "libslic3r/GCode/RouteHalfHeight.hpp"
 #include "libslic3r/GCode/RouteTopology.hpp"
+#include "libslic3r/Model.hpp"
+#include "libslic3r/Print.hpp"
+#include "libslic3r/TriangleMesh.hpp"
 #include "libslic3r/libslic3r.h"
+
+#include "route_fixtures.hpp"
 
 using namespace Slic3r;
 using namespace Slic3r::GCode::Routes;
@@ -371,4 +378,125 @@ TEST_CASE("A long flat move behind the ramp does not pass the place where the pa
             CHECK(cross2(from, to) > -1e-6);
         }
     }
+}
+
+// ---- From the setting to the G-code ----
+
+namespace {
+
+using RouteTest::config_with;
+using RouteTest::Items;
+
+// A round wall round a hole.
+TriangleMesh round_wall(const double outer, const double inner, const double height)
+{
+    ExPolygon shape;
+    Polygon hole;
+    for (int i = 0; i < 180; ++i) {
+        const double angle{2. * M_PI * i / 180};
+        shape.contour.points.emplace_back(Point::new_scale(outer * std::cos(angle), outer * std::sin(angle)));
+        hole.points.emplace_back(Point::new_scale(inner * std::cos(-angle), inner * std::sin(-angle)));
+    }
+    shape.holes = {hole};
+    indexed_triangle_set its;
+    const int points{360};
+    for (const double z : {0., height})
+        for (const Polygon &ring : {shape.contour, shape.holes.front()})
+            for (const Point &point : ring.points)
+                its.vertices.emplace_back(float(unscaled<double>(point.x())), float(unscaled<double>(point.y())), float(z));
+    const auto quad = [&its](const int a, const int b, const int c, const int d) {
+        its.indices.emplace_back(a, b, c);
+        its.indices.emplace_back(a, c, d);
+    };
+    for (int i = 0; i < 180; ++i) {
+        const int j{(i + 1) % 180};
+        // The hole runs clockwise: its point k is at the angle of the outer point k, mirrored.
+        const int in_i{180 + (180 - i) % 180}, in_j{180 + (180 - j) % 180};
+        quad(i, j, points + j, points + i);                    // outer side
+        quad(in_j, in_i, points + in_i, points + in_j);        // side of the hole
+        quad(points + i, points + j, points + in_j, points + in_i); // top
+        quad(j, i, in_i, in_j);                                // bottom
+    }
+    return TriangleMesh{std::move(its)};
+}
+
+// Without the config block, which names the value of every key.
+std::string sliced_body(const Items &items, const TriangleMesh &mesh)
+{
+    return RouteTest::body_of(RouteTest::slice_mesh(config_with(items), mesh)->gcode);
+}
+
+// The wall moves of the G-code of a cylinder with a modifier over everything beyond x = `from`.
+std::vector<std::string> modified_walls(const Items &items, const double from, const Items &of_modifier)
+{
+    RouteTest::Sliced sliced;
+    sliced.config = config_with(items);
+    Test::init_print({make_cylinder(10., 2.)}, sliced.print, sliced.model, sliced.config);
+    ModelObject &object{*sliced.model.objects.front()};
+    const BoundingBoxf3 box{object.raw_mesh_bounding_box()};
+    const double start{box.center().x() + from};
+    TriangleMesh half{make_cube(box.max.x() - start + 1., box.size().y() + 2., box.size().z() + 2.)};
+    half.translate(float(start), float(box.min.y() - 1.), float(box.min.z() - 1.));
+    ModelVolume *volume{object.add_volume(std::move(half), ModelVolumeType::PARAMETER_MODIFIER)};
+    for (const auto &[key, value] : of_modifier)
+        volume->config.set_deserialize_strict(key, value);
+    sliced.print.apply(sliced.model, sliced.config);
+    std::vector<std::string> moves;
+    for (const RouteTest::GcodeLine &line : RouteTest::parse(Test::gcode(sliced.print)))
+        if (RouteTest::is_wall(line))
+            moves.push_back(std::to_string(line.x) + " " + std::to_string(line.y) + " " + std::to_string(line.z) + " " +
+                std::to_string(line.e));
+    return moves;
+}
+
+} // namespace
+
+TEST_CASE("A fine tuning setting reaches the G-code", "[Routes][Tuning][Gcode]")
+{
+    const Items half_height{{"continuous_route", "half_height"}};
+    const Items thin{{"continuous_route", "half_height"}, {"layer_height", "0.15"}, {"first_layer_height", "0.2"},
+        {"perimeter_generator", "arachne"}, {"seam_position", "rear"}, {"internal_seam_offset", "0"}};
+    Items crossing{thin};
+    crossing.emplace_back("continuous_route_thin_wall_order", "crossing");
+    const Items bare{{"continuous_route", "half_height"}, {"perimeter_generator", "classic"}, {"seam_position", "rear"},
+        {"continuous_route_join_at_infill", "1"}, {"continuous_route_seam_without_infill", "nozzle_arrival"}};
+
+    struct Case
+    {
+        std::string group;
+        Items items;
+        TriangleMesh mesh;
+        std::string key, changed, as_default;
+    };
+    const std::vector<Case> cases{
+        {"joint", half_height, make_cylinder(10., 2.), "continuous_route_joint_lag", "1", "0.5"},
+        {"face end", thin, round_wall(11.29, 10., 2.), "continuous_route_face_end_retreat", "5", "2.5"},
+        {"pieces", half_height, make_cylinder(10., 2.), "continuous_route_ramp_step", "0.6", "0.2"},
+        {"steps and join", bare, round_wall(15., 13.3, 2.), "continuous_route_join_min_gain", "50", "1"},
+        {"crossing", crossing, round_wall(11.29, 10., 2.), "continuous_route_crossing_extra_flow", "10%", "3.5%"},
+    };
+    for (const Case &c : cases) {
+        INFO(c.group << ": " << c.key);
+        Items changed{c.items}, as_default{c.items};
+        changed.emplace_back(c.key, c.changed);
+        as_default.emplace_back(c.key, c.as_default);
+        const std::string plain{sliced_body(c.items, c.mesh)};
+        CHECK(sliced_body(as_default, c.mesh) == plain);
+        CHECK(sliced_body(changed, c.mesh) != plain);
+    }
+}
+
+TEST_CASE("A fine tuning setting of a modifier holds where the modifier decides for the wall",
+          "[Routes][Tuning][Gcode]")
+{
+    const Items items{{"continuous_route", "half_height"}};
+    const Items more{{"continuous_route_joint_extra_flow", "20%"}};
+    // A modifier may cut the lines at its border, whatever it sets: the reference is one which changes nothing
+    // to speak of, but has a region of its own.
+    const Items same{{"continuous_route_joint_extra_flow", "2.0001%"}};
+    // Beyond x = 10 cos(0.7 pi) lie seven tenths of the wall, beyond x = 10 cos(0.3 pi) three tenths.
+    const double larger{10. * std::cos(0.7 * M_PI)}, smaller{10. * std::cos(0.3 * M_PI)};
+    REQUIRE_FALSE(modified_walls(items, larger, same).empty());
+    CHECK(modified_walls(items, larger, more) != modified_walls(items, larger, same));
+    CHECK(modified_walls(items, smaller, more) == modified_walls(items, smaller, same));
 }

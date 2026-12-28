@@ -1522,6 +1522,10 @@ void TabPrint::build()
         optgroup->append_single_option_line("continuous_route_join_at_infill");
         optgroup->append_single_option_line("continuous_route_seam_without_infill");
 
+        optgroup = page->new_optgroup(L("Continuous route: fine tuning"));
+        for (const std::string &key : route_tuning_keys())
+            optgroup->append_single_option_line(key);
+
         optgroup = page->new_optgroup(L("Scarf seam"));
         const std::string scarf_seam_path{"seam-position_151069#"};
         optgroup->append_single_option_line("scarf_seam_placement", scarf_seam_path + "scarf-joint-placement");

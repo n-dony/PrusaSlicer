@@ -969,6 +969,7 @@ bool PrintObject::invalidate_state_by_config_options(
             || opt_key == "continuous_route_seam_without_infill"
             || opt_key == "continuous_route_thin_wall_order"
             || opt_key == "continuous_route_min_joint_flow"
+            || std::find(route_tuning_keys().begin(), route_tuning_keys().end(), opt_key) != route_tuning_keys().end()
             || opt_key == "scarf_seam_placement"
             || opt_key == "scarf_seam_only_on_smooth"
             || opt_key == "scarf_seam_start_height"

@@ -933,6 +933,31 @@ PRINT_CONFIG_CLASS_DEFINE(
     ((ConfigOptionPercent,              continuous_route_max_overhang))
     ((ConfigOptionBool,                 continuous_route_join_at_infill))
     ((ConfigOptionEnum<RouteSeamWithoutInfill>, continuous_route_seam_without_infill))
+    // 'Continuous route: fine tuning'; route_tuning_keys().
+    ((ConfigOptionFloat,                  continuous_route_joint_lag))
+    ((ConfigOptionFloat,                  continuous_route_joint_lag_inner))
+    ((ConfigOptionFloat,                  continuous_route_joint_lag_hole))
+    ((ConfigOptionFloat,                  continuous_route_fade_lag))
+    ((ConfigOptionPercent,                continuous_route_joint_extra_flow))
+    ((ConfigOptionFloat,                  continuous_route_last_step_lag))
+    ((ConfigOptionFloat,                  continuous_route_last_step_bead_lag))
+    ((ConfigOptionPercent,                continuous_route_last_step_extra_flow))
+    ((ConfigOptionPercent,                continuous_route_last_step_behind_extra_flow))
+    ((ConfigOptionPercent,                continuous_route_face_end_flow))
+    ((ConfigOptionFloat,                  continuous_route_face_end_outside))
+    ((ConfigOptionFloat,                  continuous_route_face_end_retreat))
+    ((ConfigOptionPercent,                continuous_route_thread_flow))
+    ((ConfigOptionFloat,                  continuous_route_ramp_step))
+    ((ConfigOptionFloat,                  continuous_route_link_step))
+    ((ConfigOptionFloat,                  continuous_route_flat_after_ramp))
+    ((ConfigOptionFloat,                  continuous_route_late_step))
+    ((ConfigOptionFloat,                  continuous_route_max_overhang_length))
+    ((ConfigOptionFloat,                  continuous_route_join_reach))
+    ((ConfigOptionFloat,                  continuous_route_join_min_gain))
+    ((ConfigOptionPercent,                continuous_route_crossing_extra_flow))
+    ((ConfigOptionFloat,                  continuous_route_crossing_fade_lag))
+    ((ConfigOptionFloat,                  continuous_route_crossing_back_lag))
+    ((ConfigOptionFloat,                  continuous_route_crossing_descent))
     ((ConfigOptionBool,                 extra_perimeters))
     ((ConfigOptionBool,                 extra_perimeters_on_overhangs))
     ((ConfigOptionFloat,                fill_angle))
@@ -1279,6 +1304,12 @@ PRINT_CONFIG_CLASS_DERIVED_DEFINE0(
     FullPrintConfig,
     (PrintObjectConfig, PrintRegionConfig, PrintConfig)
 )
+
+// The keys of 'Continuous route: fine tuning', in the order of their page.
+const std::vector<std::string>& route_tuning_keys();
+// The first of them with a value outside the limits of its definition, or nullptr. A definition holds its limits
+// as float: a value of 0.1 is within a lower limit of 0.1.
+const std::string* route_tuning_outside_limits(const ConfigBase &config);
 
 // Validate the FullPrintConfig. Returns an empty string on success, otherwise an error message is returned.
 std::string validate(const FullPrintConfig &config);
