@@ -1180,7 +1180,8 @@ TooNear too_near(const std::vector<GcodeLine> &lines, const double clearance)
 
 double clearance_of(const Sliced &sliced)
 {
-    return sliced.config.opt<ConfigOptionFloats>("nozzle_flat_diameter")->values.front() / 2. + 0.45 / 2. + 0.1;
+    return sliced.config.opt<ConfigOptionFloats>("nozzle_flat_diameter")->values.front() / 2. + 0.45 / 2. +
+        sliced.config.opt<ConfigOptionFloats>("nozzle_flat_margin")->values.front();
 }
 
 // The test layers are 0.2 mm high.
@@ -1201,7 +1202,7 @@ std::vector<GcodeLine> moves_in(const std::vector<GcodeLine> &lines)
 
 // Lowered moves which come closer than `clearance` to an earlier extrusion of their layer which stands higher than
 // the nozzle. Of an infill line its own last stretch does not count: up to 1 mm before the ramp, and for the step to the
-// walls the last 1 mm of the ramp.
+// walls the last 1 mm of the ramp; more where the clearance reaches further back than that.
 struct Above
 {
     std::size_t infill{0}, walls{0};
@@ -1248,7 +1249,7 @@ Above above_nozzle(const std::vector<GcodeLine> &gcode, const double clearance)
                         way += length_of(lines, k);
                     }
                     first_own = k;
-                    if (way > 1.15)
+                    if (way > std::max(1.15, clearance + 0.15))
                         break;
                     --k;
                 }
@@ -2266,8 +2267,9 @@ std::vector<PlannedSets> planned_sets(const Sliced &sliced, const Planned &plann
     return result;
 }
 
-// The waiting sets keep the rules of their ramps. Returns the number of ramps.
-std::size_t check_ramps(const Sliced &sliced)
+// The waiting sets keep the rules of their ramps. Returns the number of ramps. `ends_within`: mm, how far from its
+// stop a path may end; with the default margin of the nozzle.
+std::size_t check_ramps(const Sliced &sliced, const double ends_within = 0.6)
 {
     const Planned planned{sliced.print};
     std::size_t ramps{0};
@@ -2295,7 +2297,7 @@ std::size_t check_ramps(const Sliced &sliced)
                             unscaled(path->polyline.points[n])));
             CAPTURE(nearest);
             CHECK((*visit.starts - stop).norm() < nearest + 0.11);
-            CHECK((*visit.ends - stop).norm() < 0.6);
+            CHECK((*visit.ends - stop).norm() < ends_within);
             if (visit.stop.at == 0.) {
                 CHECK_FALSE(visit.ramp);
                 continue;
@@ -2561,6 +2563,32 @@ TEST_CASE("Hole walls: in Half height the infill ramps down to the hole and is r
                 const Above seen{above_nozzle(parse(wrong->gcode), clearance)};
                 CHECK(seen.infill + seen.walls > now.infill + now.walls);
             }
+}
+
+// The space kept beside the lowered nozzle is the printer's 'Nozzle flat margin'.
+TEST_CASE("Hole walls: in Half height the ramp and the steps keep the nozzle flat margin", "[HoleWalls]")
+{
+    for (const std::string &generator : generators)
+        for (const std::string margin : {"0.5", "1"}) {
+            std::size_t ramps{0};
+            for (const bool join : {false, true})
+                for (const std::string pattern : {"grid", "gyroid"}) {
+                    CAPTURE(generator, margin, join, pattern);
+                    const Items wider{{"nozzle_flat_margin", margin}};
+                    const auto before{plain_slice(half_height(generator, "before_infill", join, wider, pattern), holed())};
+                    const auto after{plain_slice(half_height(generator, waiting, join, wider, pattern), holed())};
+                    const std::vector<GcodeLine> was{parse(before->gcode)}, is{parse(after->gcode)};
+                    CAPTURE(hole_warnings(after->print));
+                    const double clearance{clearance_of(*after)};
+                    // A step between the line and the walls is at most the clearance and 0.5 mm long.
+                    ramps += check_ramps(*after, clearance + 0.5);
+                    CHECK(above_nozzle(is, clearance).infill == 0);
+                    CHECK(above_nozzle(is, clearance).walls <= above_nozzle(was, clearance).walls);
+                }
+            // Holes still wait: the line's own stretch behind a ramp is no reason to refuse it.
+            CAPTURE(generator, margin);
+            CHECK(ramps > 0);
+        }
 }
 
 TEST_CASE("Hole walls: the ramp of the infill keeps the Z jerk and the speeds of its line", "[HoleWalls]")

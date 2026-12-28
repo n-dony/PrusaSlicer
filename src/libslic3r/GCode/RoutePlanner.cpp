@@ -3430,7 +3430,9 @@ std::optional<LayerResult> try_visits(
             if (later.count(line) == 0 && std::find(set.lines.begin(), set.lines.end(), line) == set.lines.end())
                 add_finished(finished, *line, false, layer.print_z, Material::Wall);
         const ExtrusionOrder::FillLine &arriving{of[i].fills[stop.line]};
+        // Of the nozzle where something is lowered; nothing below asks for them elsewhere.
         const double flat{segments.empty() ? 0. : flat_of(island.holder->region(), *lowered)};
+        const double margin{segments.empty() ? 0. : margin_of(island.holder->region(), *lowered)};
         // The arriving line up to `length` mm, at the height of the layer.
         const auto arrived = [&](const double length) {
             std::vector<FinishedLine> result{finished};
@@ -3449,7 +3451,8 @@ std::optional<LayerResult> try_visits(
         const PrintRegion &deciding{deciding_region(layer, *island.holder, set.lines)};
         // The steps between the line and the walls stay short.
         const double width{paths_of(*arriving.entity).front()->width()};
-        const double step{clearance(flat, width) + JoinAim};
+        const double reach{clearance(flat, width, margin)};
+        const double step{reach + JoinAim};
         if ((starts - at).norm() > step || (ends - at).norm() > step)
             return HoleWalls::Outcome::NoPath;
         const GCode::SmoothPathElement &element{front->path.front()};
@@ -3468,9 +3471,11 @@ std::optional<LayerResult> try_visits(
             const std::optional<HoleWalls::Ramp> ramp{HoleWalls::ramp_at(printed, of[i].entries[k], stop.at,
                 layer.print_z, drop, deciding.config().continuous_route_ramp_length.value, earliest,
                 [&](const std::vector<LoweredSegment> &pieces, const double from) {
-                    // The line's own last 1 mm before the ramp: the nozzle leaves it behind.
-                    return stays_clear(pieces, arrived(std::max(from - 1., earliest)), flat) &&
-                        lowered->material.too_close(pieces, own, flat).materials == 0;
+                    // The line's own last 1 mm before the ramp: the nozzle leaves it behind. More of it where the
+                    // clearance reaches further back, or the straight line itself would refuse every ramp.
+                    const double behind_it{std::max(1., reach - shape.lead)};
+                    return stays_clear(pieces, arrived(std::max(from - behind_it, earliest)), flat, margin) &&
+                        lowered->material.too_close(pieces, own, flat, margin).materials == 0;
                 },
                 shape)};
             if (!ramp)
@@ -3483,7 +3488,8 @@ std::optional<LayerResult> try_visits(
                 HoleWalls::ramp_moves(printed, *ramp, stop.at, element.path_attributes.mm3_per_mm,
                     element.path_attributes.height, shape).down};
             double along{ramp->from};
-            const double last_mm{ramp->from + shape.lead + ramp->length - 1.};
+            // For the step: the last 1 mm of the ramp is the line's own, more of it as before the ramp.
+            const double last_mm{ramp->from + shape.lead + ramp->length - std::max(1., reach - shape.level)};
             for (std::size_t n = 1; n < down.size(); ++n) {
                 const FinishedLine piece{down[n - 1].to, down[n].to, width,
                     layer.print_z - std::min(down[n - 1].below, down[n].below), Material::Infill};
@@ -3494,10 +3500,11 @@ std::optional<LayerResult> try_visits(
             }
             // The step from the stop to the path, one drop low.
             const std::vector<LoweredSegment> to_path{{at, starts, layer.print_z - drop}};
-            if (!stays_clear(to_path, before_step, flat) || lowered->material.too_close(to_path, own, flat).materials != 0)
+            if (!stays_clear(to_path, before_step, flat, margin) ||
+                lowered->material.too_close(to_path, own, flat, margin).materials != 0)
                 return HoleWalls::Outcome::TooClose;
         }
-        if (!stays_clear(segments, behind, flat, margin_of(island.holder->region(), *lowered)))
+        if (!stays_clear(segments, behind, flat, margin))
             return HoleWalls::Outcome::TooClose;
         of[i].starts[k] = starts;
         of[i].ends[k] = ends;
