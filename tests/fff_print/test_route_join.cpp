@@ -2238,3 +2238,24 @@ TEST_CASE("Routes crossing: painted seams stay, and a hole seam elsewhere is cou
         CHECK(report.hole_join_layers == 0);
     }
 }
+
+TEST_CASE("Routes join: how far off a start of the infill is beside the wall is a value", "[Routes][Join][Tuning]")
+{
+    // The seam of the setting is at 5 mm. A start 0.1 mm inside the innermost line asks for 6 mm of move, one 1.5 mm
+    // inside for 1 mm.
+    const Point near{scaled_at(10. - 2. * Spacing - 0.1, (5. + 6. + Behind) / 10.)};
+    const Point far{scaled_at(10. - 2. * Spacing - 1.5, (5. + 1. + Behind) / 10.)};
+    const auto chosen = [&](const double reach) {
+        JoinWall wall{contour_wall(5.)};
+        wall.reach = reach;
+        const JoinChoice choice{choose_join({wall}, {near, far}, AnyMove)};
+        REQUIRE(choice.joins.size() == 2);
+        return choice.joins.front();
+    };
+    CHECK(chosen(JoinReach).start == std::optional<std::size_t>{0});
+    CHECK(chosen(0.5).start == std::optional<std::size_t>{0});
+    CHECK(chosen(0.5).beside);
+    // Both are beside the wall now: the smaller move.
+    CHECK(chosen(5.).start == std::optional<std::size_t>{1});
+    CHECK(chosen(5.).beside);
+}

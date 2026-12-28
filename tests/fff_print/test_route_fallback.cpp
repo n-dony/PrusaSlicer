@@ -855,3 +855,44 @@ TEST_CASE("Crossing order: a wall which hangs out on the hole side does not take
         CHECK(unfit == (lean != 0. ? std::optional{CrossingUnfit::HangsOut} : std::nullopt));
     }
 }
+
+TEST_CASE("Routes fallback: how long an outer line may hang out in one stretch is a value",
+    "[Routes][Fallback][Tuning]")
+{
+    Items items{{"perimeter_generator", "classic"}, {"continuous_route", "half_height"}};
+    const auto sliced{process(with(items, speed_on), cone(60.))};
+    const Layer &layer{*object_of(*sliced).layers()[5]};
+    const PrintRegion &region{layer.regions().front()->region()};
+
+    // The wall of the layer: its loops, the innermost one first.
+    Wall wall;
+    for (const ExtrusionEntity *island : layer.regions().front()->perimeters().entities)
+        for (const ExtrusionEntity *entity : dynamic_cast<const ExtrusionEntityCollection &>(*island).entities)
+            wall.loops.push_back(dynamic_cast<const ExtrusionLoop *>(entity));
+    std::sort(wall.loops.begin(), wall.loops.end(),
+        [](const ExtrusionLoop *a, const ExtrusionLoop *b) { return a->length() < b->length(); });
+    wall.all_round = wall.loops.size();
+
+    // The outer line of this cone hangs out all round, about 69 mm in one stretch.
+    WallChoice choice{choice_from(region.config())};
+    CHECK(wall_refusal(wall, layer, choice) == std::optional{Reason::Overhang});
+    CHECK(hangs_past_half(*wall.loops.back(), layer));
+    CHECK(outer_line_hangs_over(wall, layer, region));
+    choice.tuning.max_overhang_length = 1000.;
+    CHECK_FALSE(wall_refusal(wall, layer, choice));
+    CHECK_FALSE(hangs_past_half(*wall.loops.back(), layer, 1000.));
+    CHECK_FALSE(outer_line_hangs_over(wall, layer, region, 1000.));
+
+    // A line which leaves the layer below for 0.6 mm in all.
+    const BoundingBox below{get_extents(layer.lower_layer->lslices)};
+    const double radius{unscaled(below.size().x()) / 2.};
+    const auto at = [&below](const double x, const double y) {
+        return Point{below.center().x() + scaled<coord_t>(x), below.center().y() + scaled<coord_t>(y)};
+    };
+    const ExtrusionPath path{
+        Polyline{at(radius - 0.3, 0.), at(radius + 0.1, 0.), at(radius + 0.1, 0.4), at(radius - 0.3, 0.4)},
+        ExtrusionAttributes{ExtrusionRole::ExternalPerimeter, ExtrusionFlow{0.08, 0.45f, 0.2f}}};
+    CHECK_FALSE(hangs_past_half(path, layer));
+    CHECK(hangs_past_half(path, layer, 0.3));
+    CHECK(hangs_past_half(path, layer, 0.));
+}

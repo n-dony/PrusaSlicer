@@ -37,6 +37,13 @@ std::string route_name(const ContinuousRoute route)
     return {};
 }
 
+// As reason_text() of Reason::Overhang in Half loops and One crossing, once 'longest overhang' is another.
+std::string own_overhang_text()
+{
+    return _u8L("The wall is on a bridge, or its outer perimeter is outside the layer below for more than "
+                "'Continuous route: longest overhang' allows, on %1% layer(s), first at height %2% mm.");
+}
+
 // Why walls are printed normally, with the number of layers (%1%) and the first height (%2%).
 std::string reason_text(const Reason reason, const ContinuousRoute route)
 {
@@ -319,9 +326,11 @@ std::string warning_text(const std::string &object_name, const Report &report, c
 
     std::string lines;
     for (const auto &[reason, counted] : report.normal) {
+        const bool own_overhang{
+            reason == Reason::Overhang && settings.own_overhang_length && !prints_half_heights(settings.route)};
         lines += "\n" + Slic3r::format(keeps_the_order(reason, settings.route) ?
                                             without_path_text(reason, settings.unjoined) :
-                                            reason_text(reason, settings.route),
+                                            own_overhang ? own_overhang_text() : reason_text(reason, settings.route),
                             counted.first, counted.second);
         if (reason == Reason::NoRoom && report.no_room && report.no_room->needed > 0.)
             // What is needed is rounded up.
@@ -553,9 +562,14 @@ std::vector<std::string> route_warnings(const Print &print, const Planner &plann
         if (!any_route(*object))
             continue;
         const auto add = [&](const ContinuousRoute route, const Report &report, const bool name_route) {
+            const auto &regions{object->all_regions()};
+            const bool own_overhang{std::any_of(regions.begin(), regions.end(), [route](const auto &region) {
+                const WallChoice choice{choice_from(region.get().config())};
+                return choice.route == route && choice.tuning.max_overhang_length != MaxOverhangLength;
+            })};
             std::string text{warning_text(object->model_object()->name, report,
                 {route, object->config().internal_seam_offset_holes.value, pressure_equalizer,
-                    config.spiral_vase.value, Planner::unjoined_lines, name_route})};
+                    config.spiral_vase.value, Planner::unjoined_lines, name_route, own_overhang})};
             if (!text.empty())
                 result.push_back(std::move(text));
         };

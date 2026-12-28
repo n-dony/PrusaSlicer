@@ -103,7 +103,7 @@ JoinChoice choose_join(const std::vector<JoinWall> &walls, const Points &starts,
     bool refused{false};
     for (const JoinWall &wall : walls) {
         const double length{wall.external.arc.back()};
-        const double reach{JoinReach * spacing_of(wall.innermost)};
+        const double reach{wall.reach * spacing_of(wall.innermost)};
         // The seam `seam` on the external, for the path which is to end at start `i`, or to start where the nozzle
         // arrives.
         const auto take = [&](double seam, const std::optional<std::size_t> i, const bool beside) {

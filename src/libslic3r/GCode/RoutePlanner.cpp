@@ -85,6 +85,7 @@ struct WallJoin
     // Of a hole set which waits for the infill: the path is to end at the stop, which is also where the nozzle
     // arrives. It is no join of the island's order and is told apart from it.
     bool visit{false};
+    double min_gain{JoinGain}; // as JoinWall::min_gain
 };
 
 // Why an island has no join.
@@ -597,6 +598,7 @@ struct OrderedIsland
     std::vector<LoweredSegment> lowered{}; // what may be printed below the layer
     std::vector<FinishedLine> finished{};  // all its lines and fills, as they stand in the end
     Eigen::AlignedBox2d lowered_box{}, finished_box{};
+    double longest_overhang{MaxOverhangLength}; // Tuning::max_overhang_length of its walls
 
     bool is_lowered() const { return walls != nullptr; }
 };
@@ -790,6 +792,7 @@ struct SmallLoop
     const ExtrusionLoop *loop;
     PickupShape shape;
     ContinuousRoute route; // of its island
+    double longest_overhang; // Tuning::max_overhang_length of its island
 };
 
 // The small loops of an island which are to be joined. Those which cannot be, whatever the path is, are counted.
@@ -799,6 +802,7 @@ std::vector<SmallLoop> small_loops_to_join(
     const ExtrusionEntityCollection &island,
     const LayerRegion &holder,
     const ContinuousRoute route,
+    const double longest_overhang,
     const std::vector<const ExtrusionEntity *> &kept,
     LayerResult &result
 )
@@ -843,7 +847,7 @@ std::vector<SmallLoop> small_loops_to_join(
         else if (!holds(free, line))
             ++unjoined[LoopIssue::NotBeside]; // only beside a wall which is printed as it is
         else
-            loops.push_back({loop, shape, route});
+            loops.push_back({loop, shape, route, longest_overhang});
     }
     return loops;
 }
@@ -932,8 +936,10 @@ void join_small_loops(
         Wall alone;
         alone.loops = {small.loop};
         alone.all_round = 1;
-        // A line alone takes no setting: its centre line stays on the layer below.
-        if (wall_refusal(alone, layer, {})) {
+        // A line alone takes no setting but the length of its overhang: its centre line stays on the layer below.
+        WallChoice of_line;
+        of_line.tuning.max_overhang_length = small.longest_overhang;
+        if (wall_refusal(alone, layer, of_line)) {
             ++result.findings[small.route].unjoined[LoopIssue::Overhang];
             continue;
         }
@@ -1010,6 +1016,7 @@ void order_group(
     std::vector<const ExtrusionEntityCollection *> collections;
     std::vector<const ExtrusionEntity *> fills, kept, hole_last, halved;
     std::unordered_map<const ExtrusionEntity *, const PrintRegion *> region_of_line;
+    std::unordered_map<const ExtrusionEntity *, double> longest_of_line; // OrderedIsland::longest_overhang
     const auto append = [](auto &to, const auto &from) { to.insert(to.end(), from.begin(), from.end()); };
     for (const OrderedIsland *island : islands) {
         append(fills, island->fills.entities);
@@ -1021,8 +1028,10 @@ void order_group(
         }
         append(lines, island->lines->entities);
         collections.push_back(island->lines);
-        for (const ExtrusionEntity *line : island->lines->entities)
+        for (const ExtrusionEntity *line : island->lines->entities) {
             region_of_line.emplace(line, &island->holder->region());
+            longest_of_line.emplace(line, island->longest_overhang);
+        }
         if (island->is_lowered()) {
             append(of_group, *island->routes);
             append(kept, island->walls->kept);
@@ -1081,7 +1090,7 @@ void order_group(
     for (const OrderedIsland *island : islands)
         if (island->is_lowered())
             join_small_loops(small_loops_to_join(layer, *island->lines, *island->holder, island->route,
-                island->walls->kept, result), *island->routes, given_up, layer, flat, result);
+                island->longest_overhang, island->walls->kept, result), *island->routes, given_up, layer, flat, result);
 
     std::vector<const ExtrusionEntity *> carriers, routed;
     for (const std::size_t i : choice.order) {
@@ -1121,8 +1130,8 @@ void order_group(
     // layer below. One which does not and is beside that wall would lie over air with its lower half. These are the
     // lines of such walls, with or without their path; of a wall taken from one side the other outer line is in
     // `hole_last`.
-    const auto hangs = [&layer](const ExtrusionEntity *line) {
-        return is_outer_line(*line) && hangs_past_half(*line, layer);
+    const auto hangs = [&](const ExtrusionEntity *line) {
+        return is_outer_line(*line) && hangs_past_half(*line, layer, longest_of_line.at(line));
     };
     std::vector<const ExtrusionEntity *> hanging;
     for (const std::size_t i : of_group)
@@ -1132,7 +1141,7 @@ void order_group(
         }
     std::copy_if(hole_last.begin(), hole_last.end(), std::back_inserter(hanging), hangs);
     const auto low_over_air = [&](const ExtrusionEntity *line) {
-        return !hanging.empty() && !rests_fully(*line, layer) &&
+        return !hanging.empty() && !rests_fully(*line, layer, longest_of_line.at(line)) &&
             !lines_beside({line}, hanging, layer.height).empty();
     };
 
@@ -1718,7 +1727,9 @@ Outcome plan_wall(
         choice.thin_wall_order == RouteThinWallOrder::Crossing) {
         const bool three{wall.loops.size() == 3};
         crossing = CrossingAsk{choice.min_joint_flow_percent / 100., flat_of(region, *lowered), layer.height,
-            three && (hangs_past_half(*wall.loops[0], layer) || hangs_past_half(*wall.loops[1], layer)), paint};
+            three && (hangs_past_half(*wall.loops[0], layer, choice.tuning.max_overhang_length) ||
+                         hangs_past_half(*wall.loops[1], layer, choice.tuning.max_overhang_length)),
+            paint};
     }
 
     // The search of a path with the seam at `point`, `gone` mm from where the seam setting puts it.
@@ -1960,6 +1971,8 @@ Outcome plan_wall(
         // As far behind the seam as paint would stop the path; the joint of the crossing order reaches further.
         const double closed{found->path.built && found->path.planned.plan && found->path.planned.plan->crossing ?
             std::max(behind, crossing_reach(found->request, *found->path.planned.plan->crossing)) : behind};
+        record.wall.reach = choice.tuning.join_reach;
+        record.wall.min_gain = choice.tuning.join_min_gain;
         if (paint)
             record.wall.forbidden = [line = external, paint, ahead, closed](const double at) {
                 return stretch_blocked(line, at - ahead, at + closed, paint);
@@ -2049,7 +2062,7 @@ Outcome plan_wall(
             (hole_join_asked_elsewhere(request, reach) || rotating_asks_elsewhere(request, config, reach)),
         wall.inner_left_out,
         // In both Half heights the lower halves of the inner lines are there before the outer line.
-        !halves && outer_line_hangs_over(wall, layer, region),
+        !halves && outer_line_hangs_over(wall, layer, region, choice.tuning.max_overhang_length),
         moves.beyond,
         offset.holes,
     };
@@ -2297,6 +2310,7 @@ std::optional<Vec2d> join_island(
         join.first = true;
         join.bare = !infill;
         join.from = arrival;
+        join.min_gain = record.wall.min_gain;
         return join;
     };
 
@@ -2311,8 +2325,8 @@ std::optional<Vec2d> join_island(
         return tip_of(record, seam + behind);
     };
     // Without infill the seam goes where the nozzle arrives, for the travel alone: whether that of `wall`, whose
-    // arrival is known, saves JoinGain there, on the way to its path and, where something is printed after that, on
-    // from its end.
+    // arrival is known, saves its least travel there, on the way to its path and, where something is printed after
+    // that, on from its end.
     const auto saves_travel = [&](const JoinWall &wall) {
         JoinWall anywhere{wall};
         anywhere.forbidden = {};
@@ -2329,7 +2343,7 @@ std::optional<Vec2d> join_island(
             as_set += (paths[k].last - *next).norm();
             moved += (end_at(paths[k], join.seam) - *next).norm();
         }
-        return moved <= as_set - JoinGain;
+        return moved <= as_set - wall.min_gain;
     };
     for (std::size_t k = 0; k < paths.size(); ++k) {
         const WallRecord *record{paths[k].record};
@@ -2423,6 +2437,7 @@ std::optional<Vec2d> join_island(
     join.last = infill;
     join.bare = !infill;
     join.from = arrival;
+    join.min_gain = record.wall.min_gain;
     const JoinWall &chosen{*std::find_if(walls.begin(), walls.end(),
         [k](const JoinWall &wall) { return wall.index == k; })};
     for (const Join &other : choice.joins) {
@@ -2761,13 +2776,16 @@ LayerResult plan_layer_with(
     for (std::size_t i = 0; i < islands.size(); ++i)
         if (!prints_half_heights(islands[i].choice.route))
             join_small_loops(small_loops_to_join(layer, *islands[i].lines, *islands[i].holder, islands[i].choice.route,
+                islands[i].choice.tuning.max_overhang_length,
                 walls_of[i].kept, result), routes_of[i], given_up, layer, std::nullopt, result);
     if (lowered != nullptr) {
         std::vector<OrderedIsland> ordered;
         for (std::size_t i = 0; i < islands.size(); ++i)
-            if (prints_half_heights(islands[i].choice.route))
+            if (prints_half_heights(islands[i].choice.route)) {
                 ordered.push_back({islands[i].lines, islands[i].holder, islands[i].choice.route,
                     fills_of(layer, *islands[i].lines), &walls_of[i], &routes_of[i]});
+                ordered.back().longest_overhang = islands[i].choice.tuning.max_overhang_length;
+            }
         order_layer(std::move(ordered), layer, *lowered, given_up, result);
     }
     // Hole sets which wait are taken out of the order of their island; the order of the other lines stays.
@@ -2955,7 +2973,7 @@ LayerResult plan_layer(
             const std::optional<double> joined{way_through(
                 result, join.lines, join.from, layer, seam_placer, prefer_clockwise_movements)};
             // A short start alone moves no seam.
-            return as_set && joined && *joined > *as_set - (join.tries.empty() ? 0. : JoinGain);
+            return as_set && joined && *joined > *as_set - (join.tries.empty() ? 0. : join.min_gain);
         };
         for (const WallJoin &join : walls)
             if (routed_lines(result, join.lines) < routed_lines(plain, join.lines)) {

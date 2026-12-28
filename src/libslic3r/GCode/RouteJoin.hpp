@@ -30,6 +30,10 @@ struct JoinWall
     std::optional<std::pair<double, double>> short_start{};
     // Whether the seam may not be at this arc of the external, mm; empty: it may be anywhere.
     std::function<bool(double)> forbidden{};
+    // Tuning of the wall: how far off a start of the infill is beside it, in spacings of its innermost line, and
+    // the least travel for which its seam goes where the nozzle arrives, mm.
+    double reach{JoinReach};
+    double min_gain{JoinGain};
 };
 
 struct Join

@@ -137,7 +137,7 @@ std::optional<HalfHeightSteps> half_height_steps(
     double move{0.}, late{0.};
     if (!both(0., 0.)) {
         const auto later = [&](const double way) { return both(0., way); };
-        const double latest{LateStepLinks * shape.link};
+        const double latest{shape.tuning.late_step * shape.link};
         std::optional<double> waits;
         if (at_external(0., 0.).onto)
             waits = nearest_way(later, 1, latest + StepSearch);

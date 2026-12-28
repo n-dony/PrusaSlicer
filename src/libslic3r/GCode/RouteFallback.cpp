@@ -67,9 +67,9 @@ bool has_fuzzy_skin(const std::vector<const ExtrusionLoop *> &externals, const L
     return false;
 }
 
-// D13: for more than MaxOverhangLength in one stretch the centre line of a line, closed or open, is farther outside
+// D13: for more than `longest` mm in one stretch the centre line of a line, closed or open, is farther outside
 // the layer below than `allowed` times the width of its path there; below 0: it is less far inside than that.
-bool leaves_layer_below(const ExtrusionEntity &line, const Layer &layer, const double allowed)
+bool leaves_layer_below(const ExtrusionEntity &line, const Layer &layer, const double allowed, const double longest)
 {
     const std::vector<const ExtrusionPath *> paths{paths_of(line)};
     if (layer.lower_layer == nullptr || paths.empty())
@@ -90,7 +90,7 @@ bool leaves_layer_below(const ExtrusionEntity &line, const Layer &layer, const d
         if (layer.lower_layer->lslices_ex[i].bbox.overlap(box))
             near.push_back(layer.lower_layer->lslices[i]);
     if (near.empty())
-        return length > MaxOverhangLength;
+        return length > longest;
     const AABBTreeLines::LinesDistancer<Linef> below{to_unscaled_linesf(near)};
     std::vector<std::pair<double, bool>> pieces;
     for (const ExtrusionPath *path : paths) {
@@ -108,7 +108,7 @@ bool leaves_layer_below(const ExtrusionEntity &line, const Layer &layer, const d
     // The end of an open line does not go on at its start.
     if (paths.front()->first_point() != paths.back()->last_point())
         pieces.emplace_back(0., false);
-    return longest_marked_stretch(pieces) > MaxOverhangLength;
+    return longest_marked_stretch(pieces) > longest;
 }
 
 // The lines of a wall with a visible face: the reference external and, in a thin wall, the hole's.
@@ -271,33 +271,36 @@ std::optional<Reason> wall_refusal(const Wall &wall, const Layer &layer, const W
     // STEP-13: the share of its width which an outer line may have past the layer below. 1/2, the centre line on its
     // edge, where the setting does not act: in Half loops and One crossing, and in a wall without an inner line.
     const std::vector<const ExtrusionLoop *> internals{internals_of(wall)};
+    const double longest{choice.tuning.max_overhang_length};
     const double share{prints_half_heights(choice.route) && !internals.empty() ?
             choice.max_overhang_percent / 100. : .5};
     if (std::any_of(externals.begin(), externals.end(), [&](const ExtrusionLoop *loop) {
-            return leaves_layer_below(*loop, layer, share - .5);
+            return leaves_layer_below(*loop, layer, share - .5, longest);
         }))
         return Reason::Overhang;
     // Where an outer line hangs out by more than half, the inner lines rest fully on the layer below.
     if (share > .5 &&
         std::any_of(externals.begin(), externals.end(),
-            [&layer](const ExtrusionLoop *loop) { return hangs_past_half(*loop, layer); }) &&
+            [&](const ExtrusionLoop *loop) { return hangs_past_half(*loop, layer, longest); }) &&
         !std::all_of(internals.begin(), internals.end(),
-            [&layer](const ExtrusionLoop *loop) { return rests_fully(*loop, layer); }))
+            [&](const ExtrusionLoop *loop) { return rests_fully(*loop, layer, longest); }))
         return Reason::Overhang;
     return std::nullopt;
 }
 
-bool hangs_past_half(const ExtrusionEntity &line, const Layer &layer)
+bool hangs_past_half(const ExtrusionEntity &line, const Layer &layer, const double longest)
 {
-    return leaves_layer_below(line, layer, 0.);
+    return leaves_layer_below(line, layer, 0., longest);
 }
 
-bool rests_fully(const ExtrusionEntity &line, const Layer &layer)
+bool rests_fully(const ExtrusionEntity &line, const Layer &layer, const double longest)
 {
-    return !leaves_layer_below(line, layer, -.5);
+    return !leaves_layer_below(line, layer, -.5, longest);
 }
 
-bool outer_line_hangs_over(const Wall &wall, const Layer &layer, const PrintRegion &region)
+bool outer_line_hangs_over(
+    const Wall &wall, const Layer &layer, const PrintRegion &region, const double longest
+)
 {
     const PrintConfig &print_config{layer.object()->print()->config()};
     const int extruder{region.config().perimeter_extruder.value - 1};
@@ -342,7 +345,7 @@ bool outer_line_hangs_over(const Wall &wall, const Layer &layer, const PrintRegi
             }
             pieces.emplace_back(unscaled(path.length()), acts);
         }
-        if (longest_marked_stretch(pieces) > MaxOverhangLength)
+        if (longest_marked_stretch(pieces) > longest)
             return true;
     }
     return false;
