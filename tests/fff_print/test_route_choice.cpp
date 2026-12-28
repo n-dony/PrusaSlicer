@@ -605,6 +605,47 @@ TEST_CASE("Routes choice: a height range and a modifier choose the hole walls", 
     }
 }
 
+TEST_CASE("Routes choice: an object, a part and a height range choose the seam on layers without infill",
+    "[Routes][Choice][SeamBelow]")
+{
+    const Items below{{"continuous_route_seam_without_infill", "layer_below"}};
+    // The choice the walls of each layer take.
+    const auto choices_of = [](const Sliced &sliced) {
+        std::vector<RouteSeamWithoutInfill> result;
+        for (const Layer *layer : object_of(sliced).layers())
+            for (const LayerRegion *region : layer->regions())
+                for (const ExtrusionEntity *entity : region->perimeters().entities)
+                    if (const auto *island{dynamic_cast<const ExtrusionEntityCollection *>(entity)})
+                        result.push_back(choice_of(*layer, *region, *island).seam_without_infill);
+        return result;
+    };
+    for (const auto &[name, change] : std::vector<std::pair<std::string, Change>>{
+             {"object", [&](ModelObject &object) { set_all(object.config, below); }},
+             {"part", [&](ModelObject &object) { set_all(object.volumes.front()->config, below); }}}) {
+        INFO(name);
+        const auto sliced{sliced_with(base("classic", "half_height"), cylinder(2.), change)};
+        const std::vector<RouteSeamWithoutInfill> choices{choices_of(*sliced)};
+        REQUIRE(!choices.empty());
+        CHECK(std::all_of(choices.begin(), choices.end(),
+            [](const RouteSeamWithoutInfill of) { return of == RouteSeamWithoutInfill::LayerBelow; }));
+    }
+
+    const auto ranged{sliced_with(base("classic", "half_height"), cylinder(), [&](ModelObject &object) {
+        add_range(object, 1., 3., below);
+    })};
+    const std::vector<RouteSeamWithoutInfill> choices{choices_of(*ranged)};
+    const PrintObject &object{object_of(*ranged)};
+    REQUIRE(choices.size() == object.layers().size());
+    std::size_t inside{0};
+    for (std::size_t i = 0; i < choices.size(); ++i) {
+        INFO("layer " << i);
+        const bool in{is_in(*object.layers()[i], 1., 3.)};
+        inside += in;
+        CHECK(choices[i] == (in ? RouteSeamWithoutInfill::LayerBelow : RouteSeamWithoutInfill::SeamSettings));
+    }
+    CHECK(inside == 10);
+}
+
 // ---- STEP-49: every line is printed once ----
 
 TEST_CASE("Routes choice: a thin wall in a range with a route is printed once", "[Routes][Choice]")

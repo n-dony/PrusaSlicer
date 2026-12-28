@@ -65,6 +65,11 @@ bool any_half_height(const PrintObject &object);
 // Whether a region of the object asks for the join at the infill start.
 bool any_join(const PrintObject &object);
 
+// Whether walls with these settings hold the seam of the layer below on layers without infill: a Half height, the
+// join at the infill start, and 'Same as the layer below'. And whether a region of the object has such settings.
+bool holds_seam(const WallChoice &choice);
+bool any_held_seam(const PrintObject &object);
+
 // Perimeters of several regions can be made together and are then stored in one of them, the holder. This is
 // the region whose slices hold the greatest length of `lines`; under RegionLengthTie of difference the later
 // region, which is the modifier. `holder` if the layer has one region with slices, if all have equal values,

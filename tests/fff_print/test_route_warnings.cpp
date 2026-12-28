@@ -848,6 +848,53 @@ TEST_CASE("Routes warnings: what kept walls from joining the infill is told", "[
         "their paths. The seam stays where the seam setting puts it.");
 }
 
+TEST_CASE("Routes warnings: the seam held from the layer below, and what keeps it from being held, is told",
+    "[Routes][Warnings][SeamBelow]")
+{
+    const WarningSettings settings{settings_of(ContinuousRoute::HalfHeight)};
+    Report report;
+    report.routed_layers = 9;
+    CHECK(warning_text("part", report, settings).empty());
+    // Held where the seam setting puts it: it is followed.
+    report.held = {4, 0.4, 0.};
+    CHECK(warning_text("part", report, settings).empty());
+    report.held = {};
+
+    const auto check = [&](const Report &of, const std::string &line) {
+        const std::string text{warning_text("part", of, settings)};
+        INFO(text);
+        CHECK(has(text, "Continuous route: please note."));
+        CHECK(has(text, "\n" + line));
+        CHECK(lines_of(text) == 4);
+    };
+    Report held{report};
+    held.held = {3, 0.4, 10.21};
+    check(held,
+        "On 3 layer(s) without infill, first at height 0.4 mm, the seam settings are not followed: 'Continuous "
+        "route: seam on layers without infill' is 'Same as the layer below', and the seam is up to 10.3 mm from "
+        "where they put it.");
+
+    const std::string start{"On 2 layer(s) without infill, first at height 1.2 mm, a seam is not the same as on the "
+                            "layer below, because "};
+    const std::vector<std::pair<HoldFailure, std::string>> causes{
+        {HoldFailure::Painted, "it was painted elsewhere."},
+        {HoldFailure::Blocked, "the whole perimeter is painted as no place for a seam."},
+        {HoldFailure::BlockedThere, "that place is painted as no place for a seam."},
+        {HoldFailure::Limit,
+            "it would be 10.3 mm from where the seam settings put it, more than 'Continuous route: seam move limit' "
+            "allows."},
+        {HoldFailure::Unfit, "no unbroken path fits there."},
+        {HoldFailure::Unknown, "the place on the layer below is not known."},
+    };
+    // A new cause needs a line here and a sentence in RouteWarnings.
+    REQUIRE(causes.size() == std::size_t(HoldFailure::Unknown) + 1);
+    for (const auto &[cause, because] : causes) {
+        Report failed{report};
+        failed.hold_failed[cause] = {2, 1.2, cause == HoldFailure::Limit ? 10.21 : 0.};
+        check(failed, start + because);
+    }
+}
+
 TEST_CASE("Routes warnings: each cause which keeps the arrival unknown has its sentence",
     "[Routes][Warnings][Join]")
 {

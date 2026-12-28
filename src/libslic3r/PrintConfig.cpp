@@ -280,7 +280,8 @@ CONFIG_OPTION_ENUM_DEFINE_STATIC_MAPS(RouteThinWallOrder)
 
 static const t_config_enum_values s_keys_map_RouteSeamWithoutInfill {
     { "seam_settings",  int(RouteSeamWithoutInfill::SeamSettings) },
-    { "nozzle_arrival", int(RouteSeamWithoutInfill::NozzleArrival) }
+    { "nozzle_arrival", int(RouteSeamWithoutInfill::NozzleArrival) },
+    { "layer_below",    int(RouteSeamWithoutInfill::LayerBelow) }
 };
 CONFIG_OPTION_ENUM_DEFINE_STATIC_MAPS(RouteSeamWithoutInfill)
 
@@ -3771,10 +3772,20 @@ void PrintConfigDef::init_fff_params()
                      "Only where the place the nozzle comes from is known, and only if it shortens the travel. The seam "
                      "moves by no more than 'Continuous route: seam move limit' allows, a painted seam never moves, and "
                      "a warning says on how many layers the seam was moved, and on how many, and why, that place is not "
-                     "known.");
+                     "known.\n"
+                     "Same as the layer below: the seam stays where the wall had it on the layer below, so where the "
+                     "infill last put it. This holds for every outer perimeter on such a layer, also for thin walls "
+                     "and holes the infill never moved. The seam settings (rotating, rear, aligned, ...) are not "
+                     "followed there, and over many layers without infill the seam is one line up the part. It also "
+                     "works with several objects, supports and a skirt. A wall which begins on such a layer starts "
+                     "where the seam settings put it. An outer perimeter without an unbroken path is held too, without "
+                     "a scarf seam. The seam move limit and painted seams hold here too, and a warning says on how "
+                     "many layers the seam settings are not followed, and on how many, and why, a seam is not that of "
+                     "the layer below.");
     def->set_enum<RouteSeamWithoutInfill>({
         { "seam_settings",  L("As the seam settings say") },
-        { "nozzle_arrival", L("Where the nozzle arrives") }
+        { "nozzle_arrival", L("Where the nozzle arrives") },
+        { "layer_below", L("Same as the layer below") }
     });
     def->mode = comAdvanced;
     def->set_default_value(new ConfigOptionEnum<RouteSeamWithoutInfill>(RouteSeamWithoutInfill::SeamSettings));
