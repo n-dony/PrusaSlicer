@@ -122,6 +122,10 @@ constexpr double CrossingFineStep = 0.1;
 constexpr double CrossingShareSlope = 0.5;
 // mm: how much nearer than the clearance a lowered move of the crossing order may come to the outer line (rounding).
 constexpr double CrossingClearanceTolerance = 0.005;
+// mm: how far such a move is taken away from the outer line to keep that clearance, the most: as much as the plan lets a
+// face bump. The lines of a slice are polylines, Arachne's simplified by up to 0.025 mm each, so two of them lie some
+// hundredths of a mm nearer than the perimeters do; 0.021 mm were needed on a test tube, 0.005 mm on a pot.
+constexpr double CrossingNudge = 0.04;
 // The step in which the start of the step off the hole's line is searched.
 constexpr double CrossingSearchStep = 0.05;
 // The shortest of the three lines is at least this long, more than a link and the joint.

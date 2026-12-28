@@ -14,6 +14,7 @@
 #include <vector>
 
 #include "libslic3r/Flow.hpp"
+#include "libslic3r/GCode/RouteClearance.hpp"
 #include "libslic3r/GCode/RouteDefaults.hpp"
 #include "libslic3r/GCode/RouteGeometry.hpp"
 #include "libslic3r/GCode/RouteHalfHeight.hpp"
@@ -2413,6 +2414,61 @@ Judged judged(const std::vector<LoopLine> &loops, const double x, const bool han
 }
 
 } // namespace
+
+// A round thin wall of 10 mm radius whose outer line is a polygon of this many sides, its corners on the circle where
+// that line belongs: in their middles the sides come nearer the hole's line, as a slicer's polylines do.
+std::vector<LoopLine> ring_with_sides_outside(const int sides)
+{
+    std::vector<LoopLine> loops{thin_ring(2. * PI * 10.)};
+    const double radius{10. + 2. * spacing()};
+    std::vector<Vec2d> points;
+    for (int i = 0; i <= sides; ++i) {
+        const double angle{2. * PI * (i % sides) / sides};
+        points.emplace_back(radius * std::cos(angle), radius * std::sin(angle));
+    }
+    loops.back() = make_loop_line(points, std::vector<ExtrusionAttributes>(std::size_t(sides),
+        attributes(ExtrusionRole::ExternalPerimeter)));
+    return loops;
+}
+
+// How near the outer line a lowered move of the path comes after its full part, and how far inside the hole's circle.
+std::pair<double, double> lowered_behind(const std::vector<LoopLine> &loops, const Built &built)
+{
+    const std::vector<Vec2d> &outer{loops.back().points};
+    double nearest{1e9}, inside{0.};
+    bool full{false};
+    for (const Sample &sample : built.samples) {
+        if (sample.z > 1. - 1e-9) {
+            full = true;
+        } else if (full) {
+            for (std::size_t i = 1; i < outer.size(); ++i) {
+                const Vec2d along{outer[i] - outer[i - 1]};
+                const double u{std::clamp((sample.point - outer[i - 1]).dot(along) / along.squaredNorm(), 0., 1.)};
+                nearest = std::min(nearest, (sample.point - outer[i - 1] - u * along).norm());
+            }
+            inside = std::max(inside, 10. - sample.point.norm());
+        }
+    }
+    return {nearest, inside};
+}
+
+TEST_CASE("Crossing order: lowered moves keep their clearance to an outer line of long sides",
+    "[Routes][HalfHeight][CrossingOrder]")
+{
+    const double wanted{clearance(NozzleFlatDiameter, Width) - CrossingClearanceTolerance};
+    // 50 sides: their middles lie 0.021 mm inside the circle, 0.006 mm nearer than the clearance allows. The path
+    // goes that much further into the wall there.
+    const std::vector<LoopLine> loops{ring_with_sides_outside(50)};
+    const Judged fits{judged(loops, 0.)};
+    CHECK_FALSE(fits.unfit.has_value());
+    REQUIRE(fits.built.has_value());
+    const auto [nearest, inside]{lowered_behind(loops, *fits.built)};
+    CHECK(nearest >= wanted);
+    CHECK(inside > 0.001);
+    CHECK(inside <= CrossingNudge + 1e-6);
+    // 28 sides: 0.068 mm, which is more than a path goes out of its way.
+    CHECK(judged(ring_with_sides_outside(28), 0.).unfit == CrossingUnfit::TooLow);
+}
 
 TEST_CASE("Crossing order: corners, short holes and lines apart keep the hole last", "[Routes][HalfHeight][CrossingOrder]")
 {

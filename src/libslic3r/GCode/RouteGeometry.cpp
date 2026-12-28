@@ -1374,6 +1374,38 @@ bool is_buildable(const Plan &plan, const std::size_t loops)
     return plan.end >= at && (!halves || level == Level::Upper || on_hole);
 }
 
+// The lowered moves of the crossing order behind the outer line's ramp keep the clearance to that line, as
+// crossing_unfit() checks. The first of them is just that far by design, and the lines of a slice are polylines, which
+// may lie nearer than the perimeters do: a move which is short is taken further from the outer line, CrossingNudge at
+// the most. Where that does not do, it stays and the check refuses the wall.
+void keep_clear(std::vector<Sample> &samples, const Ring &outer, const double flat)
+{
+    // mm: beyond the check's limit, for the rounding.
+    constexpr double Beyond{1e-6};
+    bool full{false};
+    for (Sample &sample : samples) {
+        if (sample.z > 1. - ClimbTolerance) {
+            full = true;
+            continue;
+        }
+        if (!full)
+            continue;
+        const Vec2d planned{sample.point};
+        // At a corner of the line another of its sides may be the nearest one after a step.
+        for (int step = 0; step < 4; ++step) {
+            const double arc{outer.nearest(sample.point)};
+            const Vec2d away{sample.point - outer.point(arc)};
+            const double short_of{
+                clearance(flat, outer.attributes(arc).width) - CrossingClearanceTolerance - away.norm()};
+            if (short_of <= 0. || !(away.norm() > 0.))
+                break;
+            sample.point += away.normalized() * (short_of + Beyond);
+        }
+        if ((sample.point - planned).norm() > CrossingNudge)
+            sample.point = planned;
+    }
+}
+
 // The crossing order of a thin wall (CrossingSpan): the places of its three lines beside each other (DESIGN-04).
 // s: mm along the internal from where the outer line's second passage begins. Lines: 0 the hole's, 1 the internal,
 // 2 the outer one. Beside stations every LinkStep along the internal are the nearest places of the other two,
@@ -2656,6 +2688,8 @@ std::optional<Built> build(
         return std::nullopt;
     points.marks.front().keep = points.marks.back().keep = Keep::Corner;
     built.samples = merge_short(points, loops);
+    if (plan.crossing)
+        keep_clear(built.samples, rings.back(), plan.crossing->flat);
     // After the merging, which gives a segment the mean section of its pieces.
     for (Sample &sample : built.samples)
         if (sample.across)
