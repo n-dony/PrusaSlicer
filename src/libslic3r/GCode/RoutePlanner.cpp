@@ -2723,7 +2723,8 @@ std::vector<std::optional<Vec2d>> seams_of(
 }
 
 // The seams of a layer before it is finished, from those of its plan `plain` without joins: a held or joined seam is
-// at the first place at which it is tried, and the hole's line of a thin wall follows it.
+// at the first place at which it is tried, and the hole's line of a thin wall follows it. A wall which has no path
+// without joins rarely gets one with its seam moved: its join is not counted on.
 void estimate_seams(std::vector<std::optional<Vec2d>> &seams, const LayerOuter &outer, const LayerJoins &joins,
     const LayerResult &plain)
 {
@@ -2731,8 +2732,11 @@ void estimate_seams(std::vector<std::optional<Vec2d>> &seams, const LayerOuter &
         const ExtrusionLoop *loop{outer.lines[k].loop};
         if (const auto held{joins.held.find(loop)}; held != joins.held.end())
             seams[k] = held->second.tries.front();
+        const bool routed{std::any_of(plain.routes.begin(), plain.routes.end(), [loop](const Route &route) {
+            return std::find(route.members.begin(), route.members.end(), loop) != route.members.end();
+        })};
         for (const WallJoin &join : joins.walls)
-            if (join.external == loop && !join.tries.empty())
+            if (join.external == loop && !join.tries.empty() && routed)
                 seams[k] = join.tries.front().seam;
     }
     const auto at = [&outer](const ExtrusionLoop *loop) {
