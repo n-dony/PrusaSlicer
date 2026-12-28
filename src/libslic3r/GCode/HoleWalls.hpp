@@ -195,6 +195,9 @@ struct RampMoves
 RampMoves ramp_moves(const Points &line, const Ramp &ramp, double at, double section, double height,
     const RampShape &shape);
 
+// The numbers as the settings 'Hole walls: ...' of a region have them.
+RampShape ramp_shape(const PrintRegionConfig &config);
+
 // The stop beside the hole: from where the line first comes within reach of the set (`entry`), on along the line
 // until it comes no closer. A stop before its line stays there.
 std::optional<Stop> nearest_after(const std::vector<ExtrusionOrder::FillLine> &fills, const WallSet &set,

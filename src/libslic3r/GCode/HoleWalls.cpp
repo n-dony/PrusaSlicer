@@ -461,6 +461,19 @@ std::pair<ExtrusionPaths, ExtrusionPaths> cut(const ExtrusionPaths &paths, const
     return result;
 }
 
+RampShape ramp_shape(const PrintRegionConfig &config)
+{
+    RampShape shape;
+    shape.lead = config.hole_walls_ramp_lead.value;
+    shape.margin = config.hole_walls_ramp_margin.value;
+    shape.level = config.hole_walls_shortest_level.value;
+    shape.shortest = config.hole_walls_shortest_ramp.value;
+    shape.piece = config.hole_walls_ramp_piece.value;
+    shape.refill_extra = config.hole_walls_refill_extra.value / 100.;
+    shape.thread = config.hole_walls_thread_flow.value / 100.;
+    return shape;
+}
+
 std::optional<Stop> nearest_after(const std::vector<ExtrusionOrder::FillLine> &fills, const WallSet &set,
     const Stop &entry)
 {

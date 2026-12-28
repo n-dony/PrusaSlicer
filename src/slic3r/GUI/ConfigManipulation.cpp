@@ -346,7 +346,10 @@ void ConfigManipulation::toggle_print_fff_options(DynamicPrintConfig* config)
                          "continuous_route_max_seam_move", "continuous_route_max_step_move",
                          "continuous_route_max_overhang", "continuous_route_join_at_infill",
                          "continuous_route_seam_without_infill",
-                         "continuous_route_thin_wall_order", "continuous_route_min_joint_flow" })
+                         "continuous_route_thin_wall_order", "continuous_route_min_joint_flow",
+                         "hole_walls_shortest_ramp", "hole_walls_ramp_lead", "hole_walls_refill_extra",
+                         "hole_walls_ramp_margin", "hole_walls_shortest_level", "hole_walls_ramp_piece",
+                         "hole_walls_thread_flow" })
             toggle_field(el, can_route);
     }
     toggle_field("reverse_internal_perimeters_at", have_perimeters && config->opt_bool("reverse_internal_perimeters"));

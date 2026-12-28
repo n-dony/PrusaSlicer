@@ -479,6 +479,8 @@ static std::vector<std::string> s_Preset_print_options {
     "seam_rotation_sublayers", "internal_seam_offset", "internal_seam_offset_holes",
     "continuous_route", "continuous_route_protection", "continuous_route_link_length", "continuous_route_overlap",
     "continuous_route_ramp_length", "continuous_route_crossing_taper", "continuous_route_steepness",
+    "hole_walls_shortest_ramp", "hole_walls_ramp_lead", "hole_walls_refill_extra", "hole_walls_ramp_margin",
+    "hole_walls_shortest_level", "hole_walls_ramp_piece", "hole_walls_thread_flow",
     "continuous_route_small_loops", "continuous_route_max_seam_move", "continuous_route_max_step_move",
     "continuous_route_max_overhang",
     "continuous_route_join_at_infill", "continuous_route_seam_without_infill", "continuous_route_thin_wall_order", "continuous_route_min_joint_flow",

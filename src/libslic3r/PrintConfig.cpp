@@ -3822,6 +3822,91 @@ void PrintConfigDef::init_fff_params()
     def->mode = comAdvanced;
     def->set_default_value(new ConfigOptionFloat(GCode::Routes::DefaultRampLength));
 
+    def = this->add("hole_walls_shortest_ramp", coFloat);
+    def->label = L("Hole walls: shortest ramp");
+    def->category = L("Layers and Perimeters");
+    def->tooltip = L("Half height with 'Hole walls': the ramp on which the infill line goes down to the walls of a hole is "
+                     "'Continuous route: ramp length' long, or shorter where there is no room, but not shorter than this. "
+                     "A hole without room for it is printed before the infill. Lower it so that more holes wait, at the "
+                     "price of steeper ramps which are printed slower.");
+    def->sidetext = L("mm");
+    def->min = GCode::Routes::MinRampLength;
+    def->max = 10;
+    def->mode = comExpert;
+    def->set_default_value(new ConfigOptionFloat(1.5));
+
+    def = this->add("hole_walls_ramp_lead", coFloat);
+    def->label = L("Hole walls: ramp flow lead");
+    def->category = L("Layers and Perimeters");
+    def->tooltip = L("Half height with 'Hole walls': on the ramp down to the walls of a hole the flow falls this far ahead "
+                     "of the height. Raise it if the line is too full along the ramp or where it ends, lower it if it is "
+                     "thin where the ramp starts.");
+    def->sidetext = L("mm");
+    def->min = 0;
+    def->max = 1;
+    def->mode = comExpert;
+    def->set_default_value(new ConfigOptionFloat(0.15));
+
+    def = this->add("hole_walls_refill_extra", coPercent);
+    def->label = L("Hole walls: refill extra flow");
+    def->category = L("Layers and Perimeters");
+    def->tooltip = L("Half height with 'Hole walls': after the walls the nozzle goes back over the ramp and fills it up "
+                     "with this much more than the ramp left out. Raise it if that spot is thin or loose, lower it if "
+                     "there is a blob where the ramp starts or a bump beside the hole.");
+    def->sidetext = L("%");
+    def->min = 0;
+    def->max = 10;
+    def->mode = comExpert;
+    def->set_default_value(new ConfigOptionPercent(4));
+
+    def = this->add("hole_walls_ramp_margin", coFloat);
+    def->label = L("Hole walls: ramp margin");
+    def->category = L("Layers and Perimeters");
+    def->tooltip = L("Half height with 'Hole walls': the ramp ends this far before the lowered nozzle would come within "
+                     "clearance of the hole. Raise it if the nozzle touches the walls of a hole; fewer holes then have "
+                     "room for a ramp.");
+    def->sidetext = L("mm");
+    def->min = 0;
+    def->max = 1;
+    def->mode = comExpert;
+    def->set_default_value(new ConfigOptionFloat(0.05));
+
+    def = this->add("hole_walls_shortest_level", coFloat);
+    def->label = L("Hole walls: shortest level stretch");
+    def->category = L("Layers and Perimeters");
+    def->tooltip = L("Half height with 'Hole walls': the infill line runs at least this long at the lower height before it "
+                     "reaches the hole. Raise it if the walls of a hole start badly, so that the nozzle settles longer "
+                     "before them; holes then need more room.");
+    def->sidetext = L("mm");
+    def->min = 0;
+    def->max = 5;
+    def->mode = comExpert;
+    def->set_default_value(new ConfigOptionFloat(0.4));
+
+    def = this->add("hole_walls_ramp_piece", coFloat);
+    def->label = L("Hole walls: ramp piece length");
+    def->category = L("Layers and Perimeters");
+    def->tooltip = L("Half height with 'Hole walls': the ramp and its refill are written as moves of at most this length, "
+                     "each with its own height and flow. Lower it for smoother ramps, raise it if the printer stutters "
+                     "there.");
+    def->sidetext = L("mm");
+    def->min = 0.05;
+    def->max = 1;
+    def->mode = comExpert;
+    def->set_default_value(new ConfigOptionFloat(0.2));
+
+    def = this->add("hole_walls_thread_flow", coPercent);
+    def->label = L("Hole walls: thread flow");
+    def->category = L("Layers and Perimeters");
+    def->tooltip = L("Half height with 'Hole walls': the way back over the ramp and the two short steps between the infill "
+                     "line and the walls are printed with this share of the line's flow. Raise it if the nozzle strings or "
+                     "drags there, lower it if the thread shows.");
+    def->sidetext = L("%");
+    def->min = 0.5;
+    def->max = 5;
+    def->mode = comExpert;
+    def->set_default_value(new ConfigOptionPercent(1));
+
     def = this->add("continuous_route_min_joint_flow", coPercent);
     def->label = L("Continuous route: minimum joint flow");
     def->category = L("Layers and Perimeters");

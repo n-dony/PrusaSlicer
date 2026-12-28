@@ -2084,3 +2084,49 @@ TEST_CASE("Hole walls: on a straight arrival the ramp ends more than the clearan
     REQUIRE(ramp);
     CHECK(10. - (ramp->from + 0.15 + ramp->length) >= 0.825 + 0.04);
 }
+
+// The numbers of the ramp are settings.
+TEST_CASE("Hole walls: the numbers of the ramp are Expert settings with the model's defaults", "[HoleWalls]")
+{
+    const HoleWalls::RampShape shape{HoleWalls::ramp_shape(FullPrintConfig::defaults())};
+    const HoleWalls::RampShape model;
+    CHECK(shape.shortest == Approx(model.shortest));
+    CHECK(shape.lead == Approx(model.lead));
+    CHECK(shape.refill_extra == Approx(model.refill_extra));
+    CHECK(shape.margin == Approx(model.margin));
+    CHECK(shape.level == Approx(model.level));
+    CHECK(shape.piece == Approx(model.piece));
+    CHECK(shape.thread == Approx(model.thread));
+    // Each with a value which cannot be used.
+    const Items refused{{"hole_walls_shortest_ramp", "0.5"}, {"hole_walls_ramp_lead", "-0.1"},
+        {"hole_walls_refill_extra", "11"}, {"hole_walls_ramp_margin", "2"}, {"hole_walls_shortest_level", "-1"},
+        {"hole_walls_ramp_piece", "0.01"}, {"hole_walls_thread_flow", "0"}};
+    for (const auto &[key, value] : refused) {
+        CAPTURE(key);
+        const ConfigOptionDef *def{print_config_def.get(key)};
+        REQUIRE(def != nullptr);
+        CHECK(def->mode == comExpert);
+        CHECK(def->label.rfind("Hole walls: ", 0) == 0);
+        CHECK_FALSE(def->tooltip.empty());
+        DynamicPrintConfig config{DynamicPrintConfig::full_print_config()};
+        REQUIRE(config.validate() == "");
+        config.set_deserialize_strict(key, value);
+        CHECK(config.validate() == "Value out of range: " + key);
+    }
+}
+
+TEST_CASE("Hole walls: a ramp length below the shortest ramp is told", "[HoleWalls]")
+{
+    const std::string told{"'Continuous route: ramp length' is below 'Hole walls: shortest ramp'"};
+    const Items shorter{{"continuous_route_ramp_length", "1.2"}};
+    for (const std::string &generator : generators) {
+        CAPTURE(generator);
+        const auto below{plain_slice(half_height(generator, waiting, true, shorter), holed())};
+        CHECK(says(hole_warnings(below->print), told));
+        const auto enough{plain_slice(
+            half_height(generator, waiting, true, {{"continuous_route_ramp_length", "1.5"}}), holed())};
+        CHECK_FALSE(says(hole_warnings(enough->print), told));
+        const auto off{plain_slice(half_height(generator, "before_infill", true, shorter), holed())};
+        CHECK_FALSE(says(hole_warnings(off->print), told));
+    }
+}

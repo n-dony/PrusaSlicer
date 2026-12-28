@@ -111,6 +111,17 @@ template<class Misses> std::pair<size_t, double> count_layers(const PrintObject 
     return result;
 }
 
+// Whether a region of the layer has walls of holes wait in Half height with a ramp shorter than the shortest allowed.
+bool ramp_below_shortest(const Layer &layer)
+{
+    return std::any_of(layer.regions().begin(), layer.regions().end(), [](const LayerRegion *layerm) {
+        const PrintRegionConfig &config{layerm->region().config()};
+        return !layerm->perimeters().empty() && config.hole_walls_order.value != HoleWallsOrder::BeforeInfill &&
+            config.continuous_route.value == ContinuousRoute::HalfHeight &&
+            config.continuous_route_ramp_length.value < config.hole_walls_shortest_ramp.value;
+    });
+}
+
 // Copies of an object with other rotations have the same text.
 void add(std::vector<std::string> &result, const PrintObject &object, const std::string &text)
 {
@@ -354,6 +365,12 @@ std::vector<std::string> settings_warnings(const Print &print,
             add(result, *object, Slic3r::format(_u8L("Two-pass bridges: a bridge is printed in one pass on %1% layer(s), "
                                                      "first at height %2% mm. Half the layer height is below the minimum "
                                                      "layer height there, or the bridge of this layer cannot be split."),
+                                                layers, Slic3r::format("%1$.2f", first)));
+    for (const PrintObject *object : print.objects())
+        if (const auto [layers, first]{count_layers(*object, 0, ramp_below_shortest)}; layers > 0)
+            add(result, *object, Slic3r::format(_u8L("Hole walls: 'Continuous route: ramp length' is below 'Hole walls: "
+                                                     "shortest ramp' on %1% layer(s), first at height %2% mm. The ramps "
+                                                     "down to the walls of holes are as long as the shortest ramp there."),
                                                 layers, Slic3r::format("%1$.2f", first)));
     // The first layer of an object is never split: from the second on.
     for (const PrintObject *object : print.objects())

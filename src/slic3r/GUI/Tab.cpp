@@ -1513,6 +1513,13 @@ void TabPrint::build()
         optgroup->append_single_option_line("continuous_route_link_length");
         optgroup->append_single_option_line("continuous_route_overlap");
         optgroup->append_single_option_line("continuous_route_ramp_length");
+        optgroup->append_single_option_line("hole_walls_shortest_ramp");
+        optgroup->append_single_option_line("hole_walls_ramp_lead");
+        optgroup->append_single_option_line("hole_walls_refill_extra");
+        optgroup->append_single_option_line("hole_walls_ramp_margin");
+        optgroup->append_single_option_line("hole_walls_shortest_level");
+        optgroup->append_single_option_line("hole_walls_ramp_piece");
+        optgroup->append_single_option_line("hole_walls_thread_flow");
         optgroup->append_single_option_line("continuous_route_min_joint_flow");
         optgroup->append_single_option_line("continuous_route_crossing_taper");
         optgroup->append_single_option_line("continuous_route_steepness");
