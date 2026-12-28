@@ -338,9 +338,9 @@ std::string warning_text(const std::string &object_name, const Report &report, c
                             report.painted_layers, report.painted_z);
     // The join at the infill start (RouteJoin): where the walls join it, that is what was asked for.
     beyond(report.join_beyond,
-        _u8L("On %1% layer(s), first at height %2% mm, the walls do not join where the infill starts, or where the "
-             "nozzle arrives on a layer without infill: the seam would have to move by up to %3% mm, more than "
-             "'Continuous route: seam move limit' allows. It stays where the seam setting puts it."));
+        _u8L("On %1% layer(s), first at height %2% mm, the walls do not join where the infill starts: the seam "
+             "would have to move by up to %3% mm, more than 'Continuous route: seam move limit' allows. It stays "
+             "where the seam setting puts it."));
     const auto counted = [&lines](const Report::LayersOf &of, const std::string &text) {
         if (of.layers > 0)
             lines += "\n" + Slic3r::format(text, of.layers, of.z);
@@ -349,12 +349,12 @@ std::string warning_text(const std::string &object_name, const Report &report, c
         _u8L("On %1% layer(s), first at height %2% mm, the path does not fit where the walls are to join the infill. "
              "The seam stays where the seam setting puts it."));
     counted(report.join_painted,
-        _u8L("On %1% layer(s), first at height %2% mm, the walls do not join where the infill starts, or where the "
-             "nozzle arrives on a layer without infill: the seam stays where it was painted."));
+        _u8L("On %1% layer(s), first at height %2% mm, the walls do not join where the infill starts: the seam "
+             "stays where it was painted."));
     counted(report.join_blocked,
-        _u8L("On %1% layer(s), first at height %2% mm, the walls do not join where the infill starts, or where the "
-             "nozzle arrives on a layer without infill: every place which would is painted as no place for a seam. "
-             "The seam stays where the seam setting puts it."));
+        _u8L("On %1% layer(s), first at height %2% mm, the walls do not join where the infill starts: every "
+             "place which would is painted as no place for a seam. The seam stays where the seam setting puts "
+             "it."));
     counted(report.join_far,
         _u8L("On %1% layer(s), first at height %2% mm, no infill starts beside a wall: the nozzle travels to it."));
     counted(report.join_apart,

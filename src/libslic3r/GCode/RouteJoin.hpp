@@ -10,8 +10,8 @@
 #include "libslic3r/GCode/RouteGeometry.hpp"
 #include "libslic3r/Point.hpp"
 
-// Continuous routes, both Half heights: which wall of an island ends at the start of its infill, or starts where the
-// nozzle arrives, and where its seam goes for that. No Print and no settings here.
+// Continuous routes, both Half heights: which wall of an island ends at the start of its infill, and where its seam
+// goes for that. No Print and no settings here.
 namespace Slic3r::GCode::Routes {
 
 // A wall which may take the join of its island.
@@ -35,7 +35,7 @@ struct JoinWall
 struct Join
 {
     std::size_t wall;                 // JoinWall::index
-    std::optional<std::size_t> start; // in the starts; none on a layer without infill
+    std::size_t start;                // in the starts
     double seam;                      // the new seam, arc on the external, mm
     double moved;                     // signed way from the seam of the setting, the shorter way round, mm
     bool beside;                      // the start is beside the innermost line
@@ -54,8 +54,7 @@ struct JoinChoice
 // smoothest first: a start beside the wall before one further off, then the least travel to the path's first tip,
 // then the start nearest to where the nozzle arrives, and where that is not known the least move of the seam. A seam
 // moves by `max_seam_move` mm at most, infinity: any way.
-// Without a start, on a layer without infill, the path of a wall starts where the nozzle arrives; without that too
-// there is nothing to join.
+// Without a start, on a layer without infill, there is nothing to join.
 JoinChoice choose_join(const std::vector<JoinWall> &walls, const Points &starts, double max_seam_move);
 
 // The way from where the nozzle arrives to where the wall's path starts with its seam at `seam`, without

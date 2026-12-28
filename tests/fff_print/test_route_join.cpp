@@ -408,7 +408,7 @@ TEST_CASE("Routes join: the seam goes before the infill start by ramp and link",
         REQUIRE(choice.joins.size() == 1);
         const Join &join{choice.joins.front()};
         CHECK(join.beside);
-        CHECK(join.start == 0);
+        CHECK(join.start == 0u);
         CHECK(join.travel == 0.);
         const double on_external{wrapped((clockwise ? -angle : angle) * 10., length)};
         CHECK(join.seam == Approx(wrapped(on_external - Behind, length)).margin(0.05));
@@ -462,14 +462,14 @@ TEST_CASE("Routes join: a start beside a wall goes first, then the least move wh
     const JoinChoice both{choose_join({contour, hole}, {beside_hole, beside_contour}, AnyMove)};
     REQUIRE_FALSE(both.joins.empty());
     CHECK(both.joins.front().wall == 1);
-    CHECK(both.joins.front().start == 0);
+    CHECK(both.joins.front().start == 0u);
     CHECK(both.joins.front().beside);
     CHECK(std::abs(both.joins.front().moved) == Approx(1.).margin(0.05));
 
     const JoinChoice only_hole{choose_join({contour, hole}, {far_off, beside_hole}, AnyMove)};
     REQUIRE_FALSE(only_hole.joins.empty());
     CHECK(only_hole.joins.front().wall == 1);
-    CHECK(only_hole.joins.front().start == 1);
+    CHECK(only_hole.joins.front().start == 1u);
     CHECK(only_hole.joins.front().beside);
 
     const JoinChoice none{choose_join({contour, hole}, {far_off}, AnyMove)};
@@ -507,41 +507,9 @@ TEST_CASE("Routes join: the start which gives the least travel to the walls is t
     wall.arrival = tip_for(45.);
     const JoinChoice limited{choose_join({wall}, starts, 20.)};
     REQUIRE_FALSE(limited.joins.empty());
-    CHECK(limited.joins.front().start != 2);
+    CHECK(limited.joins.front().start != 2u);
     CHECK(std::abs(limited.joins.front().moved) <= 20.);
     REQUIRE(length > 60.);
-}
-
-TEST_CASE("Routes join: without infill the path starts where the nozzle arrives", "[Routes][Join]")
-{
-    const double length{round_of(10.)};
-    for (const bool clockwise : {false, true}) {
-        INFO("clockwise " << clockwise);
-        JoinWall wall{contour_wall(0., clockwise)};
-        const double angle{2.};
-        wall.arrival = Vec2d{(10. - 2. * Spacing - 0.3) * Vec2d{std::cos(angle), std::sin(angle)}};
-        const JoinChoice choice{choose_join({wall}, {}, AnyMove)};
-        REQUIRE(choice.joins.size() == 1);
-        const Join &join{choice.joins.front()};
-        CHECK_FALSE(join.start);
-        CHECK(join.beside);
-        CHECK(join.travel == Approx(0.3).margin(0.05));
-        const double on_external{wrapped((clockwise ? -angle : angle) * 10., length)};
-        CHECK(join.seam == Approx(wrapped(on_external + Ahead, length)).margin(0.05));
-    }
-    // The nearer of two walls.
-    const Vec2d elsewhere{30., 0.};
-    JoinWall near{contour_wall(0.)};
-    JoinWall far{1, ring(4., true, elsewhere), ring(4. + 2. * Spacing, true, elsewhere), 0., Behind, Ahead};
-    near.arrival = far.arrival = Vec2d{8., 0.};
-    const JoinChoice choice{choose_join({far, near}, {}, AnyMove)};
-    REQUIRE_FALSE(choice.joins.empty());
-    CHECK(choice.joins.front().wall == 0);
-    // Beyond the limit: nothing, and the least move.
-    near.arrival = Vec2d{-9., 0.};
-    const JoinChoice beyond{choose_join({near}, {}, 4.)};
-    CHECK(beyond.joins.empty());
-    CHECK(beyond.needed > 4.);
 }
 
 TEST_CASE("Routes join: with a short start the travel is that from the arrival to where the path may start",
@@ -590,7 +558,7 @@ TEST_CASE("Routes join: equally good starts give the same one in any order", "[R
     CHECK(std::abs(one.joins.front().moved) == Approx(2.).margin(0.05));
     CHECK(one.joins.front().wall == 0);
     CHECK(other.joins.front().wall == 0);
-    CHECK(first[*one.joins.front().start] == second[*other.joins.front().start]);
+    CHECK(first[one.joins.front().start] == second[other.joins.front().start]);
     CHECK(one.joins.front().seam == Approx(other.joins.front().seam).margin(1e-6));
 }
 
@@ -911,6 +879,28 @@ std::map<int, std::vector<Vec2d>> external_joints(const std::string &gcode)
     return result;
 }
 
+// The same, the places of each layer in an order of their own: which path is printed first is not looked at.
+std::map<int, std::vector<std::pair<double, double>>> external_places(const std::string &gcode)
+{
+    std::map<int, std::vector<std::pair<double, double>>> result;
+    for (const auto &[layer, places] : external_joints(gcode)) {
+        for (const Vec2d &place : places)
+            result[layer].emplace_back(place.x(), place.y());
+        std::sort(result[layer].begin(), result[layer].end());
+    }
+    return result;
+}
+
+bool prints_infill(const Sliced &sliced, const std::size_t layer)
+{
+    const Layer &of{*sliced.print.objects().front()->layers()[layer]};
+    return std::any_of(of.lslices_ex.begin(), of.lslices_ex.end(), [&of](const LayerSlice &slice) {
+        return std::any_of(slice.islands.begin(), slice.islands.end(), [&of](const LayerIsland &island) {
+            return !Order::infill_starts(of, island, Point{0, 0}).empty();
+        });
+    });
+}
+
 // The routes of every layer above the first are there, each of them.
 std::size_t layers_of(const Sliced &sliced) { return sliced.print.objects().front()->layers().size(); }
 
@@ -1114,34 +1104,17 @@ TEST_CASE("Routes join: the seam is not moved for the infill where other lines a
                 const auto off{slice_mesh(config_with(joined(route, generator, false, items)), mesh())};
                 const auto on{slice_mesh(config_with(joined(route, generator, true, items)), mesh())};
                 const auto without{external_joints(off->gcode)}, with{external_joints(on->gcode)};
-                const auto way_off{travels(off->gcode)}, way_on{travels(on->gcode)};
                 // The sparse infill is combined over two layers, so some layers have none.
-                double sum_off{0.}, sum_on{0.};
-                std::size_t with_infill{0}, moved{0};
+                std::size_t with_infill{0};
                 for (std::size_t layer = 1; layer < layers_of(*on); ++layer) {
                     INFO("layer " << layer);
-                    const Layer &of{*on->print.objects().front()->layers()[layer]};
-                    const bool infill{std::any_of(of.lslices_ex.begin(), of.lslices_ex.end(), [&of](const LayerSlice &slice) {
-                        return std::any_of(slice.islands.begin(), slice.islands.end(), [&of](const LayerIsland &island) {
-                            return !Order::infill_starts(of, island, Point{0, 0}).empty();
-                        });
-                    })};
-                    with_infill += infill;
-                    sum_off += way_off.at(int(layer));
-                    sum_on += way_on.at(int(layer));
-                    // Without infill a seam moves for the travel alone, and only where that gets shorter.
-                    if (infill) {
-                        CHECK(with.at(int(layer)) == without.at(int(layer)));
-                    } else if (with.at(int(layer)) != without.at(int(layer))) {
-                        ++moved;
-                        CHECK(way_on.at(int(layer)) < way_off.at(int(layer)) - 0.5);
-                    }
+                    with_infill += prints_infill(*on, layer);
+                    CHECK(with.at(int(layer)) == without.at(int(layer)));
                 }
-                CHECK(sum_on <= sum_off + 1.);
                 const Planned planned{on->print};
                 const Report &report{only_report(planned.planner, on->print.objects().front())};
                 // The warning is for the layers with infill.
-                CHECK(report.join_moved.layers == moved);
+                CHECK(report.join_moved.layers == 0);
                 CHECK(with_infill >= 3);
                 CHECK(with_infill < layers_of(*on) - 1);
                 CHECK(report.join_apart.layers == with_infill);
@@ -1338,7 +1311,7 @@ TEST_CASE("Routes join: the join follows a fill with a fixed order", "[Routes][J
     CHECK(fills_of(on->gcode, top)->moves == fills_of(off->gcode, top)->moves);
 }
 
-TEST_CASE("Routes join: a layer without infill starts where the last layer ended", "[Routes][Join]")
+TEST_CASE("Routes join: a layer without infill starts near where the last layer ended", "[Routes][Join]")
 {
     const Items items{{"infill_every_layers", "2"}};
     const auto off{slice_mesh(config_with(joined("half_height", "classic", false, items)), cylinder_of())};
@@ -1352,7 +1325,8 @@ TEST_CASE("Routes join: a layer without infill starts where the last layer ended
         INFO("layer " << layer);
         if (arrived.count(int(layer)) == 0) {
             REQUIRE(ways.count(int(layer)) == 1);
-            CHECK(ways.at(int(layer)) < 0.9);
+            // Its seam stays, so it starts as near as the short start of its path reaches.
+            CHECK(ways.at(int(layer)) < 3.);
             saved += unjoined.at(int(layer)) - ways.at(int(layer));
             ++without_infill;
         } else {
@@ -1393,77 +1367,91 @@ TEST_CASE("Routes join: the setting of a height range holds in its layers only",
     CHECK(inside == 10);
 }
 
-TEST_CASE("Routes join: a thin wall starts where the nozzle arrives", "[Routes][Join]")
+TEST_CASE("Routes join: on a layer without infill no seam moves", "[Routes][Join]")
 {
-    const auto mesh = []() { return tube(15., 13.3, 4.); };
+    struct Part
+    {
+        const char *name;
+        TriangleMesh mesh;
+        Items items;
+    };
+    const Items empty{{"fill_density", "0%"}, {"top_solid_layers", "0"}, {"bottom_solid_layers", "0"}};
+    Items two_walls{empty};
+    two_walls.emplace_back("perimeters", "3");
+    const std::vector<Part> parts{
+        {"infill every second layer", cylinder_of(10., 4.),
+            {{"infill_every_layers", "2"}, {"fill_pattern", "rectilinear"}}},
+        {"a thin wall", tube(15., 13.3, 4.), {}},
+        {"two walls", tube(15., 9., 4.), two_walls},
+        {"lines on their own", necked(), empty}};
     for (const std::string &route : half_heights)
         for (const std::string &generator : generators)
-            for (const std::string seam : {"rear", "rotating"}) {
-                INFO(route << ", " << generator << ", " << seam);
-                const Items items{{"seam_position", seam}};
-                const auto off{slice_mesh(config_with(joined(route, generator, false, items)), mesh())};
-                const auto on{slice_mesh(config_with(joined(route, generator, true, items)), mesh())};
-                const Planned without{off->print}, with{on->print};
-                const auto way_off{ways_in(off->gcode)}, way_on{ways_in(on->gcode)};
-                double saved{0.};
-                for (std::size_t layer = 2; layer < layers_of(*on); ++layer) {
-                    INFO("layer " << layer);
-                    REQUIRE(paths_of_layer(*on, with.planner, layer).size() == 1);
-                    CHECK(paths_of_layer(*on, with.planner, layer).front()->members.size() ==
-                        paths_of_layer(*off, without.planner, layer).front()->members.size());
-                    // From the last plastic of the layer below: its path ends off the face by 2.5 mm without any,
-                    // and the next one starts where the nozzle is then.
-                    CHECK(way_on.at(int(layer)) < FaceEndRetreat + 0.4);
-                    saved += way_off.at(int(layer)) - way_on.at(int(layer));
+            for (const Part &part : parts)
+                for (const std::string seam : {"rear", "rotating"}) {
+                    INFO(route << ", " << generator << ", " << part.name << ", " << seam);
+                    Items items{part.items};
+                    items.insert(items.end(), {{"seam_position", seam}, {"seam_rotation_count", "8"},
+                                                  {"seam_rotation_hole_offset", "opposite"}});
+                    const auto off{slice_mesh(config_with(joined(route, generator, false, items)), part.mesh)};
+                    const auto on{slice_mesh(config_with(joined(route, generator, true, items)), part.mesh)};
+                    const auto without{external_places(off->gcode)}, with{external_places(on->gcode)};
+                    const auto way_off{travels(off->gcode)}, way_on{travels(on->gcode)};
+                    std::size_t bare{0};
+                    double sum_off{0.}, sum_on{0.};
+                    for (std::size_t layer = 1; layer < layers_of(*on); ++layer) {
+                        INFO("layer " << layer);
+                        sum_off += way_off.at(int(layer));
+                        sum_on += way_on.at(int(layer));
+                        if (prints_infill(*on, layer))
+                            continue;
+                        CHECK(with.at(int(layer)) == without.at(int(layer)));
+                        ++bare;
+                    }
+                    CHECK(bare >= 3);
+                    // The travel of the whole part: a layer without infill alone may be reached from further off, as
+                    // the infill below it ends elsewhere.
+                    CHECK(sum_on <= sum_off + 1.);
+                    const Planned planned{on->print};
+                    const Report &report{only_report(planned.planner, on->print.objects().front())};
+                    CHECK(report.join_moved.layers <= layers_of(*on) - 1 - bare);
+                    CHECK(report.join_unfit.layers == 0);
+                    CHECK(report.join_apart.layers <= layers_of(*on) - 1 - bare);
                 }
-                // There was a way to shorten.
-                CHECK(saved > 3. * (layers_of(*on) - 2));
-                const Report &report{only_report(with.planner, on->print.objects().front())};
-                CHECK(report.join_moved.layers > 0);
-                CHECK(report.join_apart.layers == 0);
-            }
 }
 
-TEST_CASE("Routes join: a thin wall keeps a painted seam, blockers and the move limit", "[Routes][Join]")
+TEST_CASE("Routes join: a thin wall without infill has nothing to warn of the join", "[Routes][Join]")
 {
-    const Vec2d centre{100., 100.};
     const auto mesh = []() { return tube(15., 13.3, 4.); };
-    // The angle of a place round the tube.
-    const auto angle = [&centre](const Vec2d &of) { return std::atan2(of.y() - centre.y(), of.x() - centre.x()); };
+    const auto nothing_changes = [](const Sliced &off, const Sliced &on) {
+        CHECK(body_of(on.gcode) == body_of(off.gcode));
+        const Planned planned{on.print};
+        const Report &report{only_report(planned.planner, on.print.objects().front())};
+        CHECK(report.join_moved.layers == 0);
+        CHECK(report.join_painted.layers == 0);
+        CHECK(report.join_blocked.layers == 0);
+        CHECK(report.join_beyond.layers == 0);
+    };
     SECTION("painted on the hole's side") {
         const auto in_front{[](const Vec2d &middle) {
             return middle.norm() < 14. && std::abs(std::remainder(std::atan2(middle.y(), middle.x()) + M_PI / 2., 2. * M_PI)) < 0.2;
         }};
         const auto off{painted_where(joined("half_height", "classic", false), mesh(), TriangleStateType::ENFORCER, in_front)};
         const auto on{painted_where(joined("half_height", "classic", true), mesh(), TriangleStateType::ENFORCER, in_front)};
-        CHECK(external_joints(on->gcode) == external_joints(off->gcode));
-        const Planned planned{on->print};
-        CHECK(only_report(planned.planner, on->print.objects().front()).join_painted.layers > 0);
+        nothing_changes(*off, *on);
     }
     SECTION("blocked on the hole's side but at the rear") {
         const auto blocked{[](const Vec2d &middle) {
             return middle.norm() < 14. && std::abs(std::remainder(std::atan2(middle.y(), middle.x()) - M_PI / 2., 2. * M_PI)) > 1.2;
         }};
-        const auto on{painted_where(joined("half_height", "classic", true), mesh(), TriangleStateType::BLOCKER, blocked)};
         const auto off{painted_where(joined("half_height", "classic", false), mesh(), TriangleStateType::BLOCKER, blocked)};
-        const auto with{external_joints(on->gcode)}, without{external_joints(off->gcode)};
-        for (std::size_t layer = 2; layer < layers_of(*on); ++layer) {
-            INFO("layer " << layer);
-            if (with.at(int(layer)) != without.at(int(layer)))
-                for (const Vec2d &place : with.at(int(layer)))
-                    CHECK(std::abs(std::remainder(angle(place) - M_PI / 2., 2. * M_PI)) < 1.2 + 0.6 / 15.);
-        }
-        const Planned planned{on->print};
-        CHECK(only_report(planned.planner, on->print.objects().front()).join_blocked.layers > 0);
+        const auto on{painted_where(joined("half_height", "classic", true), mesh(), TriangleStateType::BLOCKER, blocked)};
+        nothing_changes(*off, *on);
     }
     SECTION("the move limit") {
         const Items limited{{"continuous_route_max_seam_move", "4"}};
+        const auto off{slice_mesh(config_with(joined("half_height", "classic", false, limited)), mesh())};
         const auto on{slice_mesh(config_with(joined("half_height", "classic", true, limited)), mesh())};
-        const Planned planned{on->print};
-        const Report &report{only_report(planned.planner, on->print.objects().front())};
-        CHECK(report.join_moved.mm <= 4.01);
-        CHECK(report.join_beyond.layers > 0);
-        CHECK(report.join_beyond.mm > 4.);
+        nothing_changes(*off, *on);
     }
 }
 
@@ -1526,27 +1514,6 @@ TEST_CASE("Routes join: a path after lines on their own starts where they end", 
     }
 }
 
-TEST_CASE("Routes join: without infill a seam is moved only where the way through the island gets shorter",
-    "[Routes][Join]")
-{
-    // No infill, lines on their own before and after the path.
-    for (const std::string &generator : generators)
-        for (const std::string seam : {"rotating", "aligned", "nearest"}) {
-            INFO(generator << " " << seam);
-            const Items items{{"fill_density", "0%"}, {"top_solid_layers", "0"}, {"bottom_solid_layers", "0"},
-                {"seam_position", seam}, {"seam_rotation_count", "8"}, {"seam_rotation_hole_offset", "opposite"}};
-            const auto off{slice_mesh(config_with(joined("half_height", generator, false, items)), necked())};
-            const auto on{slice_mesh(config_with(joined("half_height", generator, true, items)), necked())};
-            const auto without{travels(off->gcode)}, with{travels(on->gcode)};
-            double saved{0.};
-            for (std::size_t layer = 2; layer < layers_of(*on); ++layer)
-                saved += without.at(int(layer)) - with.at(int(layer));
-            CHECK(saved > -1.);
-            if (seam == "rotating")
-                CHECK(saved > 0.);
-        }
-}
-
 TEST_CASE("Routes join: the next part of a layer is started where the one before ended", "[Routes][Join]")
 {
     const auto mesh = []() {
@@ -1581,15 +1548,17 @@ TEST_CASE("Routes join: the walls start where the last layer ended", "[Routes][J
                         round ? cylinder_of() : box(20., 20.))};
                     const auto ways{ways_in(on->gcode)};
                     const auto arrived{arrivals(on->gcode)};
-                    double longest{0.};
                     for (std::size_t layer = 2; layer < layers_of(*on); ++layer) {
                         INFO("layer " << layer);
                         REQUIRE(ways.count(int(layer)) == 1);
-                        CHECK(ways.at(int(layer)) < 0.9);
-                        longest = std::max(longest, ways.at(int(layer)));
                         // The infill still starts where the walls end.
-                        if (arrived.count(int(layer)) != 0)
+                        if (arrived.count(int(layer)) != 0) {
+                            CHECK(ways.at(int(layer)) < 0.9);
                             CHECK(arrived.at(int(layer)).front().gap() < 0.9);
+                        } else {
+                            // The seam stays: as near as the short start of the path reaches.
+                            CHECK(ways.at(int(layer)) < 5.);
+                        }
                     }
                     const Planned planned{on->print};
                     const Report &report{only_report(planned.planner, on->print.objects().front())};

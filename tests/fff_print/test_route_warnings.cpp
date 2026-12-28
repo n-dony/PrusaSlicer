@@ -786,8 +786,8 @@ TEST_CASE("Routes warnings: what kept walls from joining the infill is told", "[
     Report limit{report};
     limit.join_beyond = {3, 0.4, 10.21};
     check(limit,
-        "On 3 layer(s), first at height 0.4 mm, the walls do not join where the infill starts, or where the nozzle "
-        "arrives on a layer without infill: the seam would have to move by up to 10.3 mm, more than 'Continuous "
+        "On 3 layer(s), first at height 0.4 mm, the walls do not join where the infill starts: the seam "
+        "would have to move by up to 10.3 mm, more than 'Continuous "
         "route: seam move limit' allows. It stays where the seam setting puts it.");
     Report unfit{report};
     unfit.join_unfit = {2, 1.2};
@@ -797,13 +797,13 @@ TEST_CASE("Routes warnings: what kept walls from joining the infill is told", "[
     Report painted{report};
     painted.join_painted = {2, 1.2};
     check(painted,
-        "On 2 layer(s), first at height 1.2 mm, the walls do not join where the infill starts, or where the nozzle "
-        "arrives on a layer without infill: the seam stays where it was painted.");
+        "On 2 layer(s), first at height 1.2 mm, the walls do not join where the infill starts: the seam "
+        "stays where it was painted.");
     Report blocked{report};
     blocked.join_blocked = {2, 1.2};
     check(blocked,
-        "On 2 layer(s), first at height 1.2 mm, the walls do not join where the infill starts, or where the nozzle "
-        "arrives on a layer without infill: every place which would is painted as no place for a seam. The seam "
+        "On 2 layer(s), first at height 1.2 mm, the walls do not join where the infill starts: every "
+        "place which would is painted as no place for a seam. The seam "
         "stays where the seam setting puts it.");
     Report far{report};
     far.join_far = {4, 0.6};
