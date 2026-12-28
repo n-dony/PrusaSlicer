@@ -115,6 +115,11 @@ struct Report
         double z{};
     };
     LayersOf join_painted, join_blocked, join_unfit, join_far, join_apart;
+    // 'Continuous route: seam on layers without infill' is 'Where the nozzle arrives': whether walls ask for it, and
+    // the layers without infill on which a seam was moved for it, with the farthest way from where the seam setting
+    // puts it, mm.
+    bool join_arrival{};
+    MovedSteps join_arrived;
     // STEP-07: walls which start where the nozzle arrives, and of them those for which that place is outside where a
     // short start may be, so that they start at the nearest place which may.
     std::size_t join_short{}, join_clamped{};

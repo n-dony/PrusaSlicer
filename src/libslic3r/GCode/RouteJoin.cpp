@@ -104,8 +104,9 @@ JoinChoice choose_join(const std::vector<JoinWall> &walls, const Points &starts,
     for (const JoinWall &wall : walls) {
         const double length{wall.external.arc.back()};
         const double reach{JoinReach * spacing_of(wall.innermost)};
-        // The seam `seam` on the external, for the path which is to end at start `i`.
-        const auto take = [&](double seam, const std::size_t i, const bool beside) {
+        // The seam `seam` on the external, for the path which is to end at start `i`, or to start where the nozzle
+        // arrives.
+        const auto take = [&](double seam, const std::optional<std::size_t> i, const bool beside) {
             seam = std::fmod(seam, length);
             seam += seam < 0. ? length : 0.;
             if (wall.forbidden && wall.forbidden(seam)) {
@@ -123,13 +124,21 @@ JoinChoice choose_join(const std::vector<JoinWall> &walls, const Points &starts,
                 const Way way{way_to(wall, seam, *wall.arrival)};
                 travel = wall.before + way.length;
                 lands = way.lands;
-                second = (unscaled(starts[i]) - *wall.arrival).norm();
+                if (i)
+                    second = (unscaled(starts[*i]) - *wall.arrival).norm();
             }
-            const Point &start{starts[i]};
+            const Point start{i ? starts[*i] : Point{0, 0}};
             ranked.push_back({{!beside, std::llround(travel * 1e3), std::llround(second * 1e3), wall.index, start.x(),
                                   start.y()},
                 {wall.index, i, seam, moved, beside, travel, lands}});
         };
+        if (starts.empty()) {
+            if (wall.arrival) {
+                const Vec2d tip{nearest(wall.innermost, *wall.arrival).point};
+                take(nearest(wall.external, tip).arc + wall.ahead, std::nullopt, true);
+            }
+            continue;
+        }
         for (std::size_t i = 0; i < starts.size(); ++i) {
             const Nearest beside_it{nearest(wall.innermost, unscaled(starts[i]))};
             take(nearest(wall.external, beside_it.point).arc - wall.behind, i, beside_it.distance <= reach);

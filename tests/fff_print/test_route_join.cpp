@@ -515,6 +515,38 @@ TEST_CASE("Routes join: the start which gives the least travel to the walls is t
     REQUIRE(length > 60.);
 }
 
+TEST_CASE("Routes join: without infill the path starts where the nozzle arrives", "[Routes][Join]")
+{
+    const double length{round_of(10.)};
+    for (const bool clockwise : {false, true}) {
+        INFO("clockwise " << clockwise);
+        JoinWall wall{contour_wall(0., clockwise)};
+        const double angle{2.};
+        wall.arrival = Vec2d{(10. - 2. * Spacing - 0.3) * Vec2d{std::cos(angle), std::sin(angle)}};
+        const JoinChoice choice{choose_join({wall}, {}, AnyMove)};
+        REQUIRE(choice.joins.size() == 1);
+        const Join &join{choice.joins.front()};
+        CHECK_FALSE(join.start);
+        CHECK(join.beside);
+        CHECK(join.travel == Approx(0.3).margin(0.05));
+        const double on_external{wrapped((clockwise ? -angle : angle) * 10., length)};
+        CHECK(join.seam == Approx(wrapped(on_external + Ahead, length)).margin(0.05));
+    }
+    // The nearer of two walls.
+    const Vec2d elsewhere{30., 0.};
+    JoinWall near{contour_wall(0.)};
+    JoinWall far{1, ring(4., true, elsewhere), ring(4. + 2. * Spacing, true, elsewhere), 0., Behind, Ahead};
+    near.arrival = far.arrival = Vec2d{8., 0.};
+    const JoinChoice choice{choose_join({far, near}, {}, AnyMove)};
+    REQUIRE_FALSE(choice.joins.empty());
+    CHECK(choice.joins.front().wall == 0);
+    // Beyond the limit: nothing, and the least move.
+    near.arrival = Vec2d{-9., 0.};
+    const JoinChoice beyond{choose_join({near}, {}, 4.)};
+    CHECK(beyond.joins.empty());
+    CHECK(beyond.needed > 4.);
+}
+
 TEST_CASE("Routes join: with a short start the travel is that from the arrival to where the path may start",
     "[Routes][Join]")
 {
@@ -561,7 +593,7 @@ TEST_CASE("Routes join: equally good starts give the same one in any order", "[R
     CHECK(std::abs(one.joins.front().moved) == Approx(2.).margin(0.05));
     CHECK(one.joins.front().wall == 0);
     CHECK(other.joins.front().wall == 0);
-    CHECK(first[one.joins.front().start] == second[other.joins.front().start]);
+    CHECK(first[*one.joins.front().start] == second[*other.joins.front().start]);
     CHECK(one.joins.front().seam == Approx(other.joins.front().seam).margin(1e-6));
 }
 
@@ -579,6 +611,14 @@ Items joined(const std::string &route, const std::string &generator, const bool 
         {"retract_length", "0.8"}, {"use_relative_e_distances", "1"}, {"layer_gcode", "G92 E0"},
         {"continuous_route_join_at_infill", join ? "1" : "0"}};
     items.insert(items.end(), more.begin(), more.end());
+    return items;
+}
+
+// `items`, and the seam of walls on layers without infill where the nozzle arrives, where that is asked for.
+Items with_arrival(Items items, const bool arrival = true)
+{
+    if (arrival)
+        items.emplace_back("continuous_route_seam_without_infill", "nozzle_arrival");
     return items;
 }
 
@@ -1098,6 +1138,8 @@ TEST_CASE("Routes join: the seam is not moved for the infill where other lines a
     "[Routes][Join]")
 {
     // Of a finned block and of two blocks on a neck some lines are in no path and are printed after it.
+    const bool arrival{GENERATE(false, true)};
+    INFO((arrival ? "where the nozzle arrives" : "as the seam settings say"));
     for (const std::string &route : half_heights)
         for (const std::string &generator : generators)
             for (const bool neck : {false, true}) {
@@ -1105,19 +1147,32 @@ TEST_CASE("Routes join: the seam is not moved for the infill where other lines a
                 const Items items{{"fill_pattern", "rectilinear"}, {"infill_every_layers", "2"}};
                 const auto mesh = [neck]() { return neck ? necked() : finned(); };
                 const auto off{slice_mesh(config_with(joined(route, generator, false, items)), mesh())};
-                const auto on{slice_mesh(config_with(joined(route, generator, true, items)), mesh())};
+                const auto on{slice_mesh(config_with(joined(route, generator, true, with_arrival(items, arrival))), mesh())};
                 const auto without{external_joints(off->gcode)}, with{external_joints(on->gcode)};
+                const auto way_off{travels(off->gcode)}, way_on{travels(on->gcode)};
                 // The sparse infill is combined over two layers, so some layers have none.
-                std::size_t with_infill{0};
+                double sum_off{0.}, sum_on{0.};
+                std::size_t with_infill{0}, moved{0};
                 for (std::size_t layer = 1; layer < layers_of(*on); ++layer) {
                     INFO("layer " << layer);
-                    with_infill += prints_infill(*on, layer);
-                    CHECK(with.at(int(layer)) == without.at(int(layer)));
+                    const bool infill{prints_infill(*on, layer)};
+                    with_infill += infill;
+                    sum_off += way_off.at(int(layer));
+                    sum_on += way_on.at(int(layer));
+                    // A seam moves only without infill and where that is asked for: for the travel alone, and only
+                    // where that gets shorter.
+                    if (with.at(int(layer)) != without.at(int(layer))) {
+                        ++moved;
+                        CHECK(arrival);
+                        CHECK_FALSE(infill);
+                        CHECK(way_on.at(int(layer)) < way_off.at(int(layer)) - 0.5);
+                    }
                 }
+                CHECK(sum_on <= sum_off + 1.);
                 const Planned planned{on->print};
                 const Report &report{only_report(planned.planner, on->print.objects().front())};
-                // The warning is for the layers with infill.
-                CHECK(report.join_moved.layers == 0);
+                CHECK(report.join_moved.layers == moved);
+                CHECK(report.join_arrived.layers == moved);
                 CHECK(with_infill >= 3);
                 CHECK(with_infill < layers_of(*on) - 1);
                 CHECK(report.join_apart.layers == with_infill);
@@ -1316,7 +1371,9 @@ TEST_CASE("Routes join: the join follows a fill with a fixed order", "[Routes][J
 
 TEST_CASE("Routes join: a layer without infill starts near where the last layer ended", "[Routes][Join]")
 {
-    const Items items{{"infill_every_layers", "2"}};
+    const bool arrival{GENERATE(false, true)};
+    INFO((arrival ? "where the nozzle arrives" : "as the seam settings say"));
+    const Items items{with_arrival({{"infill_every_layers", "2"}}, arrival)};
     const auto off{slice_mesh(config_with(joined("half_height", "classic", false, items)), cylinder_of())};
     const auto on{slice_mesh(config_with(joined("half_height", "classic", true, items)), cylinder_of())};
     const auto arrived{arrivals(on->gcode)};
@@ -1328,8 +1385,8 @@ TEST_CASE("Routes join: a layer without infill starts near where the last layer 
         INFO("layer " << layer);
         if (arrived.count(int(layer)) == 0) {
             REQUIRE(ways.count(int(layer)) == 1);
-            // Its seam stays, so it starts as near as the short start of its path reaches.
-            CHECK(ways.at(int(layer)) < 3.);
+            // Where its seam stays it starts as near as the short start of its path reaches.
+            CHECK(ways.at(int(layer)) < (arrival ? 0.9 : 3.));
             saved += unjoined.at(int(layer)) - ways.at(int(layer));
             ++without_infill;
         } else {
@@ -1485,6 +1542,203 @@ TEST_CASE("Routes join: a thin wall without infill has nothing to warn of the jo
     }
 }
 
+TEST_CASE("Routes join: where the nozzle arrives, a thin wall starts there", "[Routes][Join][CrossingOrder]")
+{
+    // In the crossing order, which is of Half height and of three lines, as Arachne lays them here, too.
+    const bool crossing{GENERATE(false, true)};
+    const auto mesh = [crossing]() { return tube(15., crossing ? 13.71 : 13.3, 4.); };
+    for (const std::string &route : half_heights)
+        for (const std::string &generator : generators)
+            for (const std::string seam : {"rear", "rotating"}) {
+                if (crossing && (route != "half_height" || generator != "arachne"))
+                    continue;
+                INFO((crossing ? "crossing, " : "hole last, ") << route << ", " << generator << ", " << seam);
+                const Items items{in_order({{"seam_position", seam}}, crossing)};
+                const auto off{slice_mesh(config_with(joined(route, generator, false, items)), mesh())};
+                const auto on{slice_mesh(config_with(joined(route, generator, true, with_arrival(items))), mesh())};
+                const Planned without{off->print}, with{on->print};
+                const auto way_off{ways_in(off->gcode)}, way_on{ways_in(on->gcode)};
+                double saved{0.};
+                for (std::size_t layer = 2; layer < layers_of(*on); ++layer) {
+                    INFO("layer " << layer);
+                    REQUIRE(paths_of_layer(*on, with.planner, layer).size() == 1);
+                    CHECK(paths_of_layer(*on, with.planner, layer).front()->members.size() ==
+                        paths_of_layer(*off, without.planner, layer).front()->members.size());
+                    // From the last plastic of the layer below: its path ends off the face by 2.5 mm without any,
+                    // and the next one starts where the nozzle is then.
+                    CHECK(way_on.at(int(layer)) < FaceEndRetreat + 0.4);
+                    saved += way_off.at(int(layer)) - way_on.at(int(layer));
+                }
+                // There was a way to shorten.
+                CHECK(saved > 3. * (layers_of(*on) - 2));
+                const Report &report{only_report(with.planner, on->print.objects().front())};
+                CHECK(report.join_moved.layers > 0);
+                CHECK(report.join_arrived.layers == report.join_moved.layers);
+                CHECK(report.join_arrived.mm > 0.);
+                CHECK(report.join_apart.layers == 0);
+                // The order of the wall stays the one asked for.
+                CHECK(report.crossing_layers == (crossing ? report.routed_layers : 0));
+            }
+}
+
+TEST_CASE("Routes join: where the nozzle arrives, a thin wall keeps a painted seam, blockers and the move limit",
+    "[Routes][Join][CrossingOrder]")
+{
+    const bool crossing{GENERATE(false, true)};
+    INFO((crossing ? "crossing" : "hole last"));
+    const Vec2d centre{100., 100.};
+    const auto mesh = [crossing]() { return tube(15., crossing ? 13.71 : 13.3, 4.); };
+    const auto items = [crossing](const bool join, Items more = {}) {
+        return joined("half_height", crossing ? "arachne" : "classic", join,
+            with_arrival(in_order(std::move(more), crossing), join));
+    };
+    // The angle of a place round the tube.
+    const auto angle = [&centre](const Vec2d &of) { return std::atan2(of.y() - centre.y(), of.x() - centre.x()); };
+    SECTION("painted on the hole's side") {
+        const auto in_front{[](const Vec2d &middle) {
+            return middle.norm() < 14.4 && std::abs(std::remainder(std::atan2(middle.y(), middle.x()) + M_PI / 2., 2. * M_PI)) < 0.2;
+        }};
+        const auto off{painted_where(items(false), mesh(), TriangleStateType::ENFORCER, in_front)};
+        const auto on{painted_where(items(true), mesh(), TriangleStateType::ENFORCER, in_front)};
+        CHECK(external_joints(on->gcode) == external_joints(off->gcode));
+        const Planned planned{on->print};
+        const Report &report{only_report(planned.planner, on->print.objects().front())};
+        CHECK(report.join_painted.layers > 0);
+        CHECK(report.join_arrived.layers == 0);
+    }
+    SECTION("blocked on the hole's side but at the rear") {
+        const auto blocked{[](const Vec2d &middle) {
+            return middle.norm() < 14.4 && std::abs(std::remainder(std::atan2(middle.y(), middle.x()) - M_PI / 2., 2. * M_PI)) > 1.2;
+        }};
+        const auto on{painted_where(items(true), mesh(), TriangleStateType::BLOCKER, blocked)};
+        const auto off{painted_where(items(false), mesh(), TriangleStateType::BLOCKER, blocked)};
+        const auto with{external_joints(on->gcode)}, without{external_joints(off->gcode)};
+        for (std::size_t layer = 2; layer < layers_of(*on); ++layer) {
+            INFO("layer " << layer);
+            if (with.at(int(layer)) != without.at(int(layer)))
+                for (const Vec2d &place : with.at(int(layer)))
+                    CHECK(std::abs(std::remainder(angle(place) - M_PI / 2., 2. * M_PI)) < 1.2 + 0.6 / 15.);
+        }
+        const Planned planned{on->print};
+        CHECK(only_report(planned.planner, on->print.objects().front()).join_blocked.layers > 0);
+    }
+    SECTION("the move limit") {
+        const Items limited{{"continuous_route_max_seam_move", "4"}};
+        const auto on{slice_mesh(config_with(items(true, limited)), mesh())};
+        const Planned planned{on->print};
+        const Report &report{only_report(planned.planner, on->print.objects().front())};
+        CHECK(report.join_moved.mm <= 4.01);
+        CHECK(report.join_beyond.layers > 0);
+        CHECK(report.join_beyond.mm > 4.);
+    }
+}
+
+TEST_CASE("Routes join: where the nozzle arrives, the crossing order keeps its joint off the paint",
+    "[Routes][Join][CrossingOrder]")
+{
+    // A blocker on the hole's face, 40 degrees above the positive x axis: clear of the joint with the seam at the
+    // rear, not of all others. The arrival goes round the tube from layer to layer, and some joints would cross it
+    // with their far end only, past where the path of the order with the hole last ends.
+    const auto spot{[](const Vec2d &middle) {
+        return middle.norm() < 14.4 && std::abs(std::remainder(std::atan2(middle.y(), middle.x()) - 2. * M_PI / 9., 2. * M_PI)) < 0.2;
+    }};
+    const Items items{with_arrival(in_order({{"seam_position", "rear"}}, true))};
+    const auto on{painted_where(joined("half_height", "arachne", true, items), tube(15., 13.71, 4.),
+        TriangleStateType::BLOCKER, spot)};
+    const Planned planned{on->print};
+    const Report &report{only_report(planned.planner, on->print.objects().front())};
+    // No layer gives up the order for the join.
+    CHECK(report.hole_last.empty());
+    CHECK(report.crossing_layers == report.routed_layers);
+    CHECK(report.join_blocked.layers > 0);
+    CHECK(report.join_arrived.layers > 0);
+    for (const auto &[layer, places] : external_joints(on->gcode)) {
+        INFO("layer " << layer);
+        for (const Vec2d &place : places)
+            CHECK(std::abs(std::remainder(std::atan2(place.y() - 100., place.x() - 100.) - 2. * M_PI / 9., 2. * M_PI)) >
+                0.2 - 0.6 / 15.);
+    }
+}
+
+TEST_CASE("Routes join: where the nozzle arrives, a seam is moved only where the way through the island gets shorter",
+    "[Routes][Join]")
+{
+    // No infill, lines on their own before and after the path.
+    for (const std::string &generator : generators)
+        for (const std::string seam : {"rotating", "aligned", "nearest"}) {
+            INFO(generator << " " << seam);
+            const Items items{{"fill_density", "0%"}, {"top_solid_layers", "0"}, {"bottom_solid_layers", "0"},
+                {"seam_position", seam}, {"seam_rotation_count", "8"}, {"seam_rotation_hole_offset", "opposite"}};
+            const auto off{slice_mesh(config_with(joined("half_height", generator, false, items)), necked())};
+            const auto on{slice_mesh(config_with(joined("half_height", generator, true, with_arrival(items))), necked())};
+            const auto without{travels(off->gcode)}, with{travels(on->gcode)};
+            double saved{0.};
+            for (std::size_t layer = 2; layer < layers_of(*on); ++layer)
+                saved += without.at(int(layer)) - with.at(int(layer));
+            CHECK(saved > -1.);
+            if (seam == "rotating")
+                CHECK(saved > 0.);
+        }
+}
+
+TEST_CASE("Routes join: where the nozzle arrives holds in the layers and objects which ask for it", "[Routes][Join]")
+{
+    const Items items{{"fill_density", "0%"}, {"top_solid_layers", "0"}, {"bottom_solid_layers", "0"}};
+    const auto mesh = []() { return tube(15., 13.3, 4.); };
+    const auto plain{slice_mesh(config_with(joined("half_height", "classic", true, items)), mesh())};
+    const auto unmoved{walls_of_layers(plain->gcode)};
+    const auto places{external_places(plain->gcode)};
+    const auto asked = [&](const auto &change) {
+        auto result{processed(joined("half_height", "classic", true, items), mesh(), change)};
+        result->gcode = Test::gcode(result->print);
+        return result;
+    };
+    SECTION("a height range") {
+        const auto ranged{asked([](ModelObject &object) {
+            ModelConfig &range{object.layer_config_ranges[{1., 3.}]};
+            range.set_deserialize_strict("layer_height", "0.2");
+            range.set_deserialize_strict("continuous_route_seam_without_infill", "nozzle_arrival");
+        })};
+        const auto walls{walls_of_layers(ranged->gcode)};
+        const auto with{external_places(ranged->gcode)};
+        const PrintObject &object{*ranged->print.objects().front()};
+        std::size_t inside{0}, moved{0};
+        for (std::size_t layer = 1; layer < object.layers().size(); ++layer) {
+            INFO("layer " << layer);
+            const double z{object.layers()[layer]->slice_z};
+            if (z >= 1. && z < 3.) {
+                ++inside;
+                moved += with.at(int(layer)) != places.at(int(layer));
+            } else {
+                CHECK(walls.at(int(layer)) == unmoved.at(int(layer)));
+            }
+        }
+        CHECK(inside == 10);
+        CHECK(moved >= 8);
+    }
+    SECTION("an object") {
+        const auto one{asked([](ModelObject &object) {
+            object.config.set_deserialize_strict("continuous_route_seam_without_infill", "nozzle_arrival");
+        })};
+        const auto with{external_places(one->gcode)};
+        std::size_t moved{0};
+        for (std::size_t layer = 1; layer < layers_of(*one); ++layer)
+            moved += with.at(int(layer)) != places.at(int(layer));
+        CHECK(moved >= layers_of(*one) - 3);
+    }
+}
+
+TEST_CASE("Routes join: without the join, where the nozzle arrives does nothing", "[Routes][Join]")
+{
+    const Items items{{"fill_density", "0%"}, {"top_solid_layers", "0"}, {"bottom_solid_layers", "0"}};
+    for (const std::string &route : half_heights) {
+        INFO(route);
+        const auto off{slice_mesh(config_with(joined(route, "classic", false, items)), tube(15., 13.3, 4.))};
+        const auto asked{slice_mesh(config_with(joined(route, "classic", false, with_arrival(items))), tube(15., 13.3, 4.))};
+        CHECK(body_of(asked->gcode) == body_of(off->gcode));
+    }
+}
+
 TEST_CASE("Routes join: of several walls the first starts at the nozzle and the last ends at the infill",
     "[Routes][Join]")
 {
@@ -1567,13 +1821,16 @@ TEST_CASE("Routes join: the next part of a layer is started where the one before
 TEST_CASE("Routes join: the walls start where the last layer ended", "[Routes][Join]")
 {
     // Infill which turns from layer to layer ends at many places round the wall.
+    const bool arrival{GENERATE(false, true)};
+    INFO((arrival ? "where the nozzle arrives" : "as the seam settings say"));
     for (const std::string &generator : generators)
         for (const std::string pattern : {"rectilinear", "grid"})
             for (const bool round : {false, true})
                 for (const std::string every : {"1", "2"}) {
                     INFO(generator << ", " << pattern << ", " << (round ? "cylinder" : "box") << ", infill every "
                                    << every);
-                    const Items items{{"fill_pattern", pattern}, {"infill_every_layers", every}};
+                    const Items items{
+                        with_arrival({{"fill_pattern", pattern}, {"infill_every_layers", every}}, arrival)};
                     const auto on{slice_mesh(config_with(joined("half_height", generator, true, items)),
                         round ? cylinder_of() : box(20., 20.))};
                     const auto ways{ways_in(on->gcode)};
@@ -1586,8 +1843,8 @@ TEST_CASE("Routes join: the walls start where the last layer ended", "[Routes][J
                             CHECK(ways.at(int(layer)) < 0.9);
                             CHECK(arrived.at(int(layer)).front().gap() < 0.9);
                         } else {
-                            // The seam stays: as near as the short start of the path reaches.
-                            CHECK(ways.at(int(layer)) < 5.);
+                            // Where the seam stays: as near as the short start of the path reaches.
+                            CHECK(ways.at(int(layer)) < (arrival ? 0.9 : 5.));
                         }
                     }
                     const Planned planned{on->print};

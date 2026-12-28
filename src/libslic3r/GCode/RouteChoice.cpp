@@ -68,6 +68,7 @@ WallChoice choice_from(const PrintRegionConfig &config)
         {limit(config.continuous_route_max_seam_move.value), limit(config.continuous_route_max_step_move.value)},
         config.continuous_route_max_overhang.value,
         config.continuous_route_join_at_infill.value,
+        config.continuous_route_seam_without_infill.value,
         config.continuous_route_thin_wall_order.value,
         config.continuous_route_min_joint_flow.value,
     };

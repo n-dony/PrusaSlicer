@@ -32,6 +32,8 @@ struct WallChoice
     double max_overhang_percent{DefaultMaxOverhangPercent};
     // Both Half heights: the join of one wall of an island goes where its infill starts (RouteJoin).
     bool join_at_infill{false};
+    // With it: what places the seam of a wall on a layer without infill.
+    RouteSeamWithoutInfill seam_without_infill{RouteSeamWithoutInfill::SeamSettings};
     // Half height, a thin wall of three lines: the order of its path, and the least flow of the crossing order's joint.
     RouteThinWallOrder thin_wall_order{RouteThinWallOrder::HoleLast};
     double min_joint_flow_percent{DefaultJointFlowPercent};
@@ -42,7 +44,7 @@ struct WallChoice
             overlap_percent == other.overlap_percent && ramp == other.ramp && taper_percent == other.taper_percent &&
             steepness == other.steepness && limits == other.limits &&
             max_overhang_percent == other.max_overhang_percent && join_at_infill == other.join_at_infill &&
-            thin_wall_order == other.thin_wall_order && min_joint_flow_percent == other.min_joint_flow_percent;
+            seam_without_infill == other.seam_without_infill && thin_wall_order == other.thin_wall_order && min_joint_flow_percent == other.min_joint_flow_percent;
     }
     bool operator!=(const WallChoice &other) const { return !(*this == other); }
 };

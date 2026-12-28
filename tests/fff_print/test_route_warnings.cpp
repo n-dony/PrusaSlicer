@@ -795,6 +795,33 @@ TEST_CASE("Routes warnings: what kept walls from joining the infill is told", "[
         "On 3 layer(s), first at height 0.4 mm, the walls do not join where the infill starts: the seam "
         "would have to move by up to 10.3 mm, more than 'Continuous "
         "route: seam move limit' allows. It stays where the seam setting puts it.");
+    // Where a wall asks for its seam where the nozzle arrives, what kept walls from joining holds there too.
+    Report asked{report};
+    asked.join_arrival = true;
+    Report asked_limit{asked};
+    asked_limit.join_beyond = {3, 0.4, 10.21};
+    check(asked_limit,
+        "On 3 layer(s), first at height 0.4 mm, the walls do not join where the infill starts, or where the nozzle "
+        "arrives on a layer without infill: the seam would have to move by up to 10.3 mm, more than 'Continuous "
+        "route: seam move limit' allows. It stays where the seam setting puts it.");
+    Report asked_painted{asked};
+    asked_painted.join_painted = {2, 1.2};
+    check(asked_painted,
+        "On 2 layer(s), first at height 1.2 mm, the walls do not join where the infill starts, or where the nozzle "
+        "arrives on a layer without infill: the seam stays where it was painted.");
+    Report asked_blocked{asked};
+    asked_blocked.join_blocked = {2, 1.2};
+    check(asked_blocked,
+        "On 2 layer(s), first at height 1.2 mm, the walls do not join where the infill starts, or where the nozzle "
+        "arrives on a layer without infill: every place which would is painted as no place for a seam. The seam "
+        "stays where the seam setting puts it.");
+    // And where seams were moved on such layers, that is told: the seam settings are not followed there.
+    Report arrived{asked};
+    arrived.join_arrived = {3, 0.4, 10.21};
+    check(arrived,
+        "On 3 layer(s) without infill, first at height 0.4 mm, the seam settings are not followed: 'Continuous "
+        "route: seam on layers without infill' is 'Where the nozzle arrives', and the seam is up to 10.3 mm from where "
+        "they put it.");
     Report unfit{report};
     unfit.join_unfit = {2, 1.2};
     check(unfit,
