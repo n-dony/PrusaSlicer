@@ -1341,8 +1341,9 @@ std::string CoolingBuffer::apply_layer_cooldown(
             fan_layer_ids.assign(m_layer_starts.size(), layer_id);
     }
     // Fan groups (levels of one print_z): every chunk of a group takes the group's total post-slowdown time,
-    // so the whole print_z gets one fan value. Chunks without a group keep their own time.
-    if (m_layer_fan_groups.size() == m_layer_starts.size()) {
+    // so the whole print_z gets one fan value. Chunks without a group keep their own time. With neither a combine nor
+    // a fan group both lists are empty.
+    if (!m_layer_starts.empty() && m_layer_fan_groups.size() == m_layer_starts.size()) {
         std::unordered_map<size_t, float> group_times;
         for (size_t i = 0; i < layer_times.size(); ++ i)
             if (m_layer_fan_groups[i] != 0)
