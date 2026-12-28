@@ -155,6 +155,9 @@ enum class RouteProtection { NoOpening, Strict };
 // Half height, a thin wall of three lines: the order of its path. HoleLast: the line of the hole last. Crossing: the
 // hole's line part way, from low to full height, and the path ends inside the wall.
 enum class RouteThinWallOrder { HoleLast, Crossing };
+// With the join at the infill: what places the seam of a wall on a layer without infill. SeamSettings: the seam
+// position setting. NozzleArrival: it goes where the nozzle comes from.
+enum class RouteSeamWithoutInfill { SeamSettings, NozzleArrival };
 // STEP-51: how a small loop beside a route is printed: a closed inner line with no room inside it.
 enum class RouteSmallLoops { After, UTurn, Crossing, CrossingHalf, Halves };
 // Whether the loop is to be joined to the path beside it.
@@ -381,6 +384,7 @@ CONFIG_OPTION_ENUM_DECLARE_STATIC_MAPS(ContinuousRoute)
 CONFIG_OPTION_ENUM_DECLARE_STATIC_MAPS(RouteProtection)
 CONFIG_OPTION_ENUM_DECLARE_STATIC_MAPS(RouteSmallLoops)
 CONFIG_OPTION_ENUM_DECLARE_STATIC_MAPS(RouteThinWallOrder)
+CONFIG_OPTION_ENUM_DECLARE_STATIC_MAPS(RouteSeamWithoutInfill)
 CONFIG_OPTION_ENUM_DECLARE_STATIC_MAPS(ScarfSeamPlacement)
 CONFIG_OPTION_ENUM_DECLARE_STATIC_MAPS(SLADisplayOrientation)
 CONFIG_OPTION_ENUM_DECLARE_STATIC_MAPS(SLAPillarConnectionMode)
@@ -924,6 +928,7 @@ PRINT_CONFIG_CLASS_DEFINE(
     ((ConfigOptionFloat,                continuous_route_max_step_move))
     ((ConfigOptionPercent,              continuous_route_max_overhang))
     ((ConfigOptionBool,                 continuous_route_join_at_infill))
+    ((ConfigOptionEnum<RouteSeamWithoutInfill>, continuous_route_seam_without_infill))
     ((ConfigOptionBool,                 extra_perimeters))
     ((ConfigOptionBool,                 extra_perimeters_on_overhangs))
     ((ConfigOptionFloat,                fill_angle))

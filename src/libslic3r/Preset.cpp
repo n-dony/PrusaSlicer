@@ -481,7 +481,7 @@ static std::vector<std::string> s_Preset_print_options {
     "continuous_route_ramp_length", "continuous_route_crossing_taper", "continuous_route_steepness",
     "continuous_route_small_loops", "continuous_route_max_seam_move", "continuous_route_max_step_move",
     "continuous_route_max_overhang",
-    "continuous_route_join_at_infill", "continuous_route_thin_wall_order", "continuous_route_min_joint_flow",
+    "continuous_route_join_at_infill", "continuous_route_seam_without_infill", "continuous_route_thin_wall_order", "continuous_route_min_joint_flow",
     "high_def_print", "first_internal_perimeter_last", "reverse_internal_perimeters", "reverse_internal_perimeters_at",
     "external_perimeters_first", "fill_density", "fill_pattern", "top_fill_pattern", "bottom_fill_pattern",
     "scarf_seam_placement", "scarf_seam_only_on_smooth", "scarf_seam_start_height", "scarf_seam_entire_loop", "scarf_seam_length", "scarf_seam_max_segment_length", "scarf_seam_on_inner_perimeters",

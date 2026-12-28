@@ -271,6 +271,12 @@ static const t_config_enum_values s_keys_map_RouteThinWallOrder {
 };
 CONFIG_OPTION_ENUM_DEFINE_STATIC_MAPS(RouteThinWallOrder)
 
+static const t_config_enum_values s_keys_map_RouteSeamWithoutInfill {
+    { "seam_settings",  int(RouteSeamWithoutInfill::SeamSettings) },
+    { "nozzle_arrival", int(RouteSeamWithoutInfill::NozzleArrival) }
+};
+CONFIG_OPTION_ENUM_DEFINE_STATIC_MAPS(RouteSeamWithoutInfill)
+
 static const t_config_enum_values s_keys_map_ScarfSeamPlacement {
     { "nowhere",        static_cast<int>(ScarfSeamPlacement::nowhere) },
     { "contours",       static_cast<int>(ScarfSeamPlacement::countours) },
@@ -3555,8 +3561,9 @@ void PrintConfigDef::init_fff_params()
                      "Where a change of perimeter does not fit at its place, at a corner or a tight place or, in Half "
                      "height, because the two perimeters are not side by side there, it is made at the nearest place "
                      "where it does, for that layer only. The seam of the outer perimeter moves only if there is no "
-                     "other way or, on a layer with infill, if 'Continuous route: join where the infill starts' is "
-                     "on, and a painted seam never. A warning reports every move made for a path. No setting is "
+                     "other way or if 'Continuous route: join where the infill starts' is on, on a layer with infill, "
+                     "or on one without it if 'Continuous route: seam on layers without infill' is 'Where the nozzle "
+                     "arrives', and a painted seam never. A warning reports every move made for a path. No setting is "
                      "changed.\n"
                      "Both print the internal perimeters twice, so it takes much longer to print. "
                      "The nozzle goes below the layer height, so check your 'Nozzle flat diameter' first. On a printer "
@@ -3692,8 +3699,9 @@ void PrintConfigDef::init_fff_params()
     def->category = L("Layers and Perimeters");
     def->tooltip = L("Both Half heights only. On a layer with infill the place where the walls start, step and end, "
                      "the seam of the outer perimeter included, follows the infill: the path ends where this layer's "
-                     "infill starts, at the start nearest to where the walls arrive. A layer without infill keeps your "
-                     "seam, and so does a thin wall with two visible sides. In Half height with three or more "
+                     "infill starts, at the start nearest to where the walls arrive. A thin wall with two visible sides "
+                     "keeps your seam there. On a layer without infill 'Continuous route: seam on layers without "
+                     "infill' says where the seam goes; by default yours is kept. In Half height with three or more "
                      "perimeters the walls also start near where the last layer ended, with or without infill, if "
                      "nothing else is printed in between; this moves no seam. Of a part with holes one wall ends at "
                      "the infill; another of its paths may be printed first and start where the nozzle arrives, its "
@@ -3703,6 +3711,26 @@ void PrintConfigDef::init_fff_params()
                      "seam never moves.");
     def->mode = comAdvanced;
     def->set_default_value(new ConfigOptionBool(false));
+
+    def = this->add("continuous_route_seam_without_infill", coEnum);
+    def->label = L("Continuous route: seam on layers without infill");
+    def->category = L("Layers and Perimeters");
+    def->tooltip = L("Both Half heights with 'Continuous route: join where the infill starts' on; otherwise this "
+                     "does nothing. It says where the seam of a wall goes on a layer without infill.\n"
+                     "As the seam settings say: the seam stays where 'Seam position' and the other seam settings put "
+                     "it.\n"
+                     "Where the nozzle arrives: the seam goes to where the nozzle comes from, on thin walls with two "
+                     "visible sides and on the walls of a part with holes too, so the seam settings (rotating, rear, "
+                     "aligned, ...) are not followed on those layers, and the seams may line up or wind round the part. "
+                     "Only where the place the nozzle comes from is known, and only if it shortens the travel. The seam "
+                     "moves by no more than 'Continuous route: seam move limit' allows, a painted seam never moves, and "
+                     "a warning says on how many layers the seam was moved.");
+    def->set_enum<RouteSeamWithoutInfill>({
+        { "seam_settings",  L("As the seam settings say") },
+        { "nozzle_arrival", L("Where the nozzle arrives") }
+    });
+    def->mode = comAdvanced;
+    def->set_default_value(new ConfigOptionEnum<RouteSeamWithoutInfill>(RouteSeamWithoutInfill::SeamSettings));
 
     def = this->add("continuous_route_protection", coEnum);
     def->label = L("Continuous route: joint protection");

@@ -37,6 +37,7 @@ const std::vector<std::pair<std::string, std::string>> route_defaults = {
     {"continuous_route_max_step_move", "0"},
     {"continuous_route_max_overhang", "75%"},
     {"continuous_route_join_at_infill", "0"},
+    {"continuous_route_seam_without_infill", "seam_settings"},
     {"continuous_route_thin_wall_order", "hole_last"},
     {"continuous_route_min_joint_flow", "15%"},
 };
@@ -55,6 +56,7 @@ const std::vector<std::pair<std::string, std::string>> route_changes = {
     {"continuous_route_max_step_move", "30"},
     {"continuous_route_max_overhang", "90%"},
     {"continuous_route_join_at_infill", "1"},
+    {"continuous_route_seam_without_infill", "nozzle_arrival"},
     {"continuous_route_thin_wall_order", "crossing"},
     {"continuous_route_min_joint_flow", "20%"},
 };
@@ -158,6 +160,22 @@ TEST_CASE("Route small loop values", "[Routes][Config]")
         DynamicPrintConfig back = DynamicPrintConfig::full_print_config();
         REQUIRE_NOTHROW(back.load_from_ini_string(to_ini(cfg), ForwardCompatibilitySubstitutionRule::Disable));
         CHECK(back.opt_serialize("continuous_route_small_loops") == values[i]);
+    }
+}
+
+TEST_CASE("Route seam without infill values", "[Routes][Config]")
+{
+    require_route_keys();
+    // In the order of the enum values.
+    const std::vector<std::string> values{"seam_settings", "nozzle_arrival"};
+    for (std::size_t i = 0; i < values.size(); ++i) {
+        INFO(values[i]);
+        DynamicPrintConfig cfg = DynamicPrintConfig::full_print_config();
+        cfg.set_deserialize_strict("continuous_route_seam_without_infill", values[i]);
+        CHECK(cfg.option("continuous_route_seam_without_infill")->getInt() == int(i));
+        DynamicPrintConfig back = DynamicPrintConfig::full_print_config();
+        REQUIRE_NOTHROW(back.load_from_ini_string(to_ini(cfg), ForwardCompatibilitySubstitutionRule::Disable));
+        CHECK(back.opt_serialize("continuous_route_seam_without_infill") == values[i]);
     }
 }
 
