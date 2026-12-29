@@ -66,6 +66,8 @@ add_executable(${_TEST_NAME}_tests
     test_settings_per_range.cpp
     bead_model_3d.hpp
     route_bead_half.hpp
+    arachne3d_joins.hpp
+    test_arachne3d_joins.cpp
     test_bead_model_3d.cpp
 	test_gcodefindreplace.cpp
 	test_gcodewriter.cpp

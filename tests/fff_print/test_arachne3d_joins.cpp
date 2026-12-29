@@ -1,0 +1,508 @@
+// Arachne 3D, stage 0, STEP-03 and STEP-04: the joins of arachne3d_joins.hpp in the bead model.
+
+#include <catch2/catch_approx.hpp>
+#include <catch2/catch_test_macros.hpp>
+
+#include <algorithm>
+#include <cstdio>
+#include <cstdlib>
+#include <map>
+#include <stdexcept>
+#include <string>
+#include <vector>
+
+#include <oneapi/tbb/parallel_for.h>
+#include <oneapi/tbb/task_arena.h>
+
+#include "arachne3d_joins.hpp"
+
+using namespace RouteTest::A3d;
+using Catch::Approx;
+
+namespace {
+
+const Wall OneWall{"1x.42", {0.42}, false};
+const Wall Two{"2x.42", {0.42, 0.42}, false};
+const Wall Three{"3x.42", {0.42, 0.42, 0.42}, false};
+const Wall Pot{"pot", {0.42, 0.64, 0.42}, true};
+
+// The lines from the innermost to E, the order in which the climb of W1 finds E; and the other way round.
+std::vector<std::size_t> inwards(const Wall &wall)
+{
+    std::vector<std::size_t> order;
+    for (std::size_t i = 0; i < wall.widths.size(); ++i)
+        order.push_back(i);
+    return order;
+}
+std::vector<std::size_t> outwards(const Wall &wall)
+{
+    std::vector<std::size_t> order{inwards(wall)};
+    std::reverse(order.begin(), order.end());
+    return order;
+}
+
+void side_by_side(const std::size_t count, const std::function<void(std::size_t)> &run)
+{
+    // A case holds up to 2 GB of columns.
+    tbb::task_arena arena{8};
+    arena.execute([&] { tbb::parallel_for(std::size_t(0), count, run); });
+}
+
+// Every way STEP-03 lists for a join of W1, W2 or W3: the layouts, straight slopes and lags, the join lengths, the
+// second part of the half-line slope, the steps in two half layers.
+std::vector<Join> all_ways()
+{
+    std::vector<Join> result;
+    for (const Wall *wall : {&Two, &Three, &Pot})
+        for (const std::string id : {"W1", "W2", "W3"}) {
+            const std::vector<std::size_t> order{id == "W2" ? inwards(*wall) : outwards(*wall)};
+            const Kind kind{id == "W3" ? Kind::Steps : Kind::Climb};
+            for (const Form form : {Straight, Lagged, Today}) {
+                const auto add = [&](const Layout layout, const double link, const bool halves, const bool sloped,
+                                     const double part, const double tail) {
+                    Join join{id, kind, *wall, order};
+                    join.layout = layout, join.form = form, join.link = link, join.halves = halves;
+                    join.sloped = sloped, join.part = part, join.tail = tail;
+                    result.push_back(join);
+                };
+                for (const double link : {5., 7.5, 10.}) {
+                    add(Layout::Same, link, false, false, 0.5, 2.);
+                    add(Layout::StepsApart, link, false, false, 0.5, 2.);
+                }
+                if (id == "W1") {
+                    add(Layout::Held, 5., false, false, 0.5, 2.);
+                    add(Layout::Apart, 5., false, false, 0.5, 2.);
+                }
+                for (const double part : {0.4, 0.5, 0.6})
+                    for (const double tail : {0.25, 0.5, 1., 2., 3.}) {
+                        add(Layout::HalfLine, 5., false, false, part, tail);
+                        add(Layout::HalfLine, 7.5, false, false, part, tail);
+                        add(Layout::StepsApart, 5., false, true, part, tail);
+                    }
+                if (wall->name == "pot") {
+                    add(Layout::Same, 5., true, false, 0.5, 2.);
+                    add(Layout::StepsApart, 5., true, false, 0.5, 2.);
+                    for (const double tail : {1., 2., 3.})
+                        add(Layout::HalfLine, 5., true, false, 0.5, tail);
+                }
+            }
+        }
+    return result;
+}
+
+Join join_of(const std::string &id, const Kind kind, const Wall &wall, const std::vector<std::size_t> &order,
+    const Layout layout, const Form form, const double part = 0.5, const double tail = 2.)
+{
+    Join join{id, kind, wall, order};
+    join.layout = layout, join.form = form, join.part = part, join.tail = tail;
+    return join;
+}
+
+// The second part of the half-line slope which the exploration found: {part, tail, form}. The first of a wall reads
+// highest, the second is the fastest which still reads near the bar.
+struct Half
+{
+    double part, tail;
+    Form form;
+};
+std::vector<Half> halves_of(const std::string &id, const std::string &wall)
+{
+    if (wall == "pot")
+        return id == "W3" ? std::vector<Half>{{0.5, 0.25, Today}, {0.5, 0.5, Lagged}} :
+                            std::vector<Half>{{0.5, 0.25, Lagged}, {0.6, 1., Lagged}};
+    if (wall == "3x.42")
+        return id == "W3" ? std::vector<Half>{{0.4, 0.5, Today}, {0.5, 3., Today}} :
+                            std::vector<Half>{{0.4, 0.25, Today}, {0.5, 1., Lagged}};
+    return id == "W3" ? std::vector<Half>{{0.5, 0.25, Lagged}, {0.5, 3., Today}} :
+                        std::vector<Half>{{0.5, 0.25, Lagged}, {0.5, 1., Lagged}};
+}
+
+// The core set of STEP-03: layer 0.15, straight walls, link 5 mm, and for the own-stretch layout the longer links of
+// layout 4 as well.
+std::vector<Join> core_joins()
+{
+    std::vector<Join> result;
+    const auto own_stretches = [&result](const std::string &id, const Kind kind, const Wall &wall,
+                                   const std::vector<std::size_t> &order) {
+        for (const Form form : {Lagged, Today})
+            result.push_back(join_of(id, kind, wall, order, Layout::StepsApart, form));
+        for (const double link : {7.5, 10.}) {
+            Join join{join_of(id, kind, wall, order, Layout::StepsApart, Lagged)};
+            join.link = link;
+            result.push_back(join);
+        }
+    };
+    for (const Form form : {Straight, Lagged, Today})
+        result.push_back(join_of("W4", Kind::OneLine, OneWall, {0}, Layout::Same, form));
+    for (const Wall *wall : {&Three, &Pot, &Two}) {
+        for (const auto &[id, order] :
+            {std::pair{std::string{"W1"}, outwards(*wall)}, std::pair{std::string{"W2"}, inwards(*wall)}}) {
+            std::vector<Layout> layouts{Layout::Same};
+            if (id == "W1")
+                layouts = {Layout::Same, Layout::Held, Layout::Apart};
+            for (const Layout layout : layouts)
+                for (const Form form : {Straight, Lagged})
+                    result.push_back(join_of(id, Kind::Climb, *wall, order, layout, form));
+            for (const Half &half : halves_of(id, wall->name))
+                result.push_back(join_of(id, Kind::Climb, *wall, order, Layout::HalfLine, half.form, half.part,
+                    half.tail));
+            own_stretches(id, Kind::Climb, *wall, order);
+        }
+        for (const auto &order : {outwards(*wall), inwards(*wall)}) {
+            for (const Form form : {Straight, Lagged})
+                result.push_back(join_of("W3", Kind::Steps, *wall, order, Layout::Same, form));
+            for (const Half &half : halves_of("W3", wall->name))
+                result.push_back(
+                    join_of("W3", Kind::Steps, *wall, order, Layout::HalfLine, half.form, half.part, half.tail));
+            own_stretches("W3", Kind::Steps, *wall, order);
+        }
+    }
+    // Layout 6 on the pot's wide line: the steps in two half layers.
+    for (const Layout layout : {Layout::HalfLine, Layout::StepsApart}) {
+        Join join{join_of("W1", Kind::Climb, Pot, outwards(Pot), layout, Today, 0.5, 1.)};
+        join.halves = true;
+        result.push_back(join);
+    }
+    // The first start of the second layer and the last end, on E and on I2.
+    const auto ends = [&](const std::string &id, const Kind kind, const std::vector<std::size_t> &order) {
+        for (const Form form : {Straight, Lagged})
+            result.push_back(join_of(id, kind, Three, order, Layout::Same, form));
+        for (const double tail : {0.25, 1.})
+            result.push_back(join_of(id, kind, Three, order, Layout::HalfLine, Lagged, 0.5, tail));
+        for (const Form form : {Lagged, Today})
+            result.push_back(join_of(id, kind, Three, order, Layout::StepsApart, form));
+    };
+    ends("W5 first start", Kind::FirstStart, {0, 1});
+    ends("W5 first start", Kind::FirstStart, {2, 1});
+    ends("W5 last end", Kind::LastEnd, {1, 0});
+    ends("W5 last end", Kind::LastEnd, {1, 2});
+    // A stretch passed twice.
+    for (const Form form : {Straight, Lagged, Today}) {
+        result.push_back(join_of("W6 handover", Kind::Handover, Two, {0, 1}, Layout::Same, form));
+        result.push_back(join_of("W6 half and half", Kind::HalfAndHalf, Two, {0, 1}, Layout::Same, form));
+    }
+    return result;
+}
+
+// Whether a join and what is read around it fit on a circle of this radius without the passes meeting themselves.
+bool fits(const Join &join, const double radius)
+{
+    Join straight{join};
+    straight.radius = 0.;
+    const Built built{build(straight)};
+    return built.stretch + built.tail + 9. < 2. * 3.14159265358979323846 * radius;
+}
+
+// The wide set: links of 3, 7.5 and 10 mm, layers of 0.20 and 0.24 mm, a circle of 10 mm radius. Of the core cases
+// those are taken which read best or are the plan's plain layout.
+std::vector<Join> wide_joins()
+{
+    std::vector<Join> result;
+    for (const Join &join : core_joins()) {
+        const bool own{join.layout == Layout::StepsApart && !join.halves};
+        const bool ten{own && join.link == 10.};
+        if (!ten && join.link != 5.)
+            continue;
+        if (!(own || (join.layout == Layout::HalfLine && !join.halves) ||
+                (join.layout == Layout::Same && join.form.letter() == 'a') || join.kind == Kind::Handover ||
+                join.kind == Kind::HalfAndHalf))
+            continue;
+        std::vector<Join> variants;
+        const auto variant = [&](const double link, const double layer, const double radius) {
+            Join wide{join};
+            wide.link = link, wide.layer = layer, wide.radius = radius;
+            variants.push_back(wide);
+        };
+        if (!ten) {
+            variant(3., 0.15, 0.);
+            // The own-stretch layout has its links of 7.5 and 10 mm in the core set.
+            if (!own)
+                variant(7.5, 0.15, 0.);
+            if (join.layout == Layout::Same && join.kind != Kind::Handover && join.kind != Kind::HalfAndHalf)
+                variant(10., 0.15, 0.);
+        }
+        variant(join.link, 0.20, 0.);
+        variant(join.link, 0.24, 0.);
+        if (fits(join, 10.))
+            variant(join.link, 0.15, 10.);
+        result.insert(result.end(), variants.begin(), variants.end());
+    }
+    return result;
+}
+
+std::vector<Verdict> judged(const std::vector<Join> &joins, const std::string &pictures = {})
+{
+    std::vector<Verdict> result(joins.size());
+    side_by_side(joins.size(), [&](const std::size_t i) {
+        const Built built{build(joins[i])};
+        for (const Built::Read &read : built.reads)
+            if (std::abs(sum_of(joins[i], built, read) - 1.) > 0.002)
+                throw std::logic_error("the passes of " + joins[i].key() + " do not bring what its lines need");
+        result[i] = judge(joins[i], built);
+        if (!pictures.empty()) {
+            std::string name{joins[i].key()};
+            for (char &c : name)
+                if (c == ' ' || c == ',' || c == '/')
+                    c = '_';
+            draw(joins[i], built, pictures + "/" + name + ".svg");
+        }
+    });
+    return result;
+}
+
+// What a case gave when it was recorded: its result and its fill in kind plan. A change of the model or of a case
+// shows here.
+struct Recorded
+{
+    const char *key;
+    Result result;
+    double p;
+};
+
+void check_recorded(const std::vector<std::string> &keys, const std::vector<Verdict> &verdicts,
+    const std::vector<Recorded> &recorded)
+{
+    std::map<std::string, Recorded> known;
+    for (const Recorded &record : recorded)
+        known.emplace(record.key, record);
+    CHECK(known.size() == keys.size());
+    for (std::size_t i = 0; i < keys.size(); ++i) {
+        const Verdict &verdict{verdicts[i]};
+        INFO(keys[i] << ": " << Verdict::head() << " = " << verdict.row());
+        const auto found{known.find(keys[i])};
+        CHECK(found != known.end());
+        if (found == known.end())
+            continue;
+        CHECK(std::string{name_of(verdict.result)} == name_of(found->second.result));
+        CHECK(verdict.plan.value == Approx(found->second.p).margin(0.0015));
+        // A case which met the bar holds the limits, each said outright.
+        if (found->second.result == Result::Meets) {
+            CHECK(verdict.plan.value >= Bar + verdict.e);
+            CHECK(verdict.dent <= FaceLimit);
+            CHECK(verdict.bump <= FaceLimit);
+            CHECK(verdict.sink <= SinkLimit);
+            CHECK(verdict.layer_off <= LayerLimit);
+            CHECK(verdict.line_off <= LineLimit);
+            CHECK(verdict.excess <= ExcessLimit + 1e-6);
+            CHECK(verdict.overflow <= OverflowLimit);
+            CHECK(verdict.face_overflow <= 1e-6);
+        }
+    }
+}
+
+std::vector<std::string> keys_of(const std::vector<Join> &joins)
+{
+    std::vector<std::string> result;
+    for (const Join &join : joins)
+        result.push_back(join.key());
+    return result;
+}
+
+// BEGIN recorded walls
+const std::vector<Recorded> RecordedWalls{
+    {"W4 1x.42 0, layout 1, R 5a", Result::Meets, 1.0000},
+    {"W4 1x.42 0, layout 1, R 5b", Result::Meets, 1.0000},
+    {"W4 1x.42 0, layout 1, R 5c", Result::Meets, 1.0000},
+    {"W1 3x.42 210, layout 1, R 5a", Result::RuledOut, 0.6714},
+    {"W1 3x.42 210, layout 1, R 5b", Result::RuledOut, 0.7158},
+    {"W1 3x.42 210, layout 2, R 5a", Result::RuledOut, 0.5503},
+    {"W1 3x.42 210, layout 2, R 5b", Result::RuledOut, 0.6027},
+    {"W1 3x.42 210, layout 3, R 5a", Result::RuledOut, 0.6357},
+    {"W1 3x.42 210, layout 3, R 5b", Result::RuledOut, 0.6957},
+    {"W1 3x.42 210, layout 5, R 5c, part 0.4 tail 0.25", Result::Breaks, 1.0000},
+    {"W1 3x.42 210, layout 5, R 5b, part 0.5 tail 1", Result::Breaks, 0.9968},
+    {"W1 3x.42 210, layout 7, R 5b", Result::Meets, 0.9980},
+    {"W1 3x.42 210, layout 7, R 5c", Result::Meets, 0.9998},
+    {"W2 3x.42 012, layout 1, R 5a", Result::RuledOut, 0.6715},
+    {"W2 3x.42 012, layout 1, R 5b", Result::RuledOut, 0.7231},
+    {"W2 3x.42 012, layout 5, R 5c, part 0.4 tail 0.25", Result::Breaks, 0.9989},
+    {"W2 3x.42 012, layout 5, R 5b, part 0.5 tail 1", Result::Breaks, 0.9933},
+    {"W2 3x.42 012, layout 7, R 5b", Result::Meets, 0.9971},
+    {"W2 3x.42 012, layout 7, R 5c", Result::Meets, 0.9998},
+    {"W3 3x.42 210, layout 1, R 5a", Result::RuledOut, 0.6490},
+    {"W3 3x.42 210, layout 1, R 5b", Result::RuledOut, 0.6971},
+    {"W3 3x.42 210, layout 5, R 5c, part 0.4 tail 0.5", Result::Breaks, 0.9994},
+    {"W3 3x.42 210, layout 5, R 5c, part 0.5 tail 3", Result::Breaks, 0.9945},
+    {"W3 3x.42 210, layout 7, R 5b", Result::Meets, 0.9999},
+    {"W3 3x.42 210, layout 7, R 5c", Result::Meets, 1.0000},
+    {"W3 3x.42 012, layout 1, R 5a", Result::RuledOut, 0.6491},
+    {"W3 3x.42 012, layout 1, R 5b", Result::RuledOut, 0.7059},
+    {"W3 3x.42 012, layout 5, R 5c, part 0.4 tail 0.5", Result::Breaks, 0.9993},
+    {"W3 3x.42 012, layout 5, R 5c, part 0.5 tail 3", Result::Meets, 0.9964},
+    {"W3 3x.42 012, layout 7, R 5b", Result::Meets, 0.9999},
+    {"W3 3x.42 012, layout 7, R 5c", Result::Meets, 1.0000},
+    {"W1 pot 210, layout 1, R 5a", Result::RuledOut, 0.6399},
+    {"W1 pot 210, layout 1, R 5b", Result::RuledOut, 0.7250},
+    {"W1 pot 210, layout 2, R 5a", Result::RuledOut, 0.5493},
+    {"W1 pot 210, layout 2, R 5b", Result::RuledOut, 0.5963},
+    {"W1 pot 210, layout 3, R 5a", Result::RuledOut, 0.6042},
+    {"W1 pot 210, layout 3, R 5b", Result::RuledOut, 0.6931},
+    {"W1 pot 210, layout 5, R 5b, part 0.5 tail 0.25", Result::Breaks, 0.9968},
+    {"W1 pot 210, layout 5, R 5b, part 0.6 tail 1", Result::Breaks, 0.9892},
+    {"W1 pot 210, layout 7, R 5b", Result::Open, 0.9815},
+    {"W1 pot 210, layout 7, R 5c", Result::Breaks, 0.9829},
+    {"W2 pot 012, layout 1, R 5a", Result::RuledOut, 0.6404},
+    {"W2 pot 012, layout 1, R 5b", Result::RuledOut, 0.7252},
+    {"W2 pot 012, layout 5, R 5b, part 0.5 tail 0.25", Result::Breaks, 0.9960},
+    {"W2 pot 012, layout 5, R 5b, part 0.6 tail 1", Result::Breaks, 0.9891},
+    {"W2 pot 012, layout 7, R 5b", Result::Open, 0.9815},
+    {"W2 pot 012, layout 7, R 5c", Result::Breaks, 0.9828},
+    {"W3 pot 210, layout 1, R 5a", Result::RuledOut, 0.6170},
+    {"W3 pot 210, layout 1, R 5b", Result::RuledOut, 0.7030},
+    {"W3 pot 210, layout 5, R 5c, part 0.5 tail 0.25", Result::Breaks, 0.9995},
+    {"W3 pot 210, layout 5, R 5b, part 0.5 tail 0.5", Result::Breaks, 0.9956},
+    {"W3 pot 210, layout 7, R 5b", Result::Open, 0.9818},
+    {"W3 pot 210, layout 7, R 5c", Result::Open, 0.9832},
+    {"W3 pot 012, layout 1, R 5a", Result::RuledOut, 0.6170},
+    {"W3 pot 012, layout 1, R 5b", Result::RuledOut, 0.7030},
+    {"W3 pot 012, layout 5, R 5c, part 0.5 tail 0.25", Result::Breaks, 0.9995},
+    {"W3 pot 012, layout 5, R 5b, part 0.5 tail 0.5", Result::Breaks, 0.9956},
+    {"W3 pot 012, layout 7, R 5b", Result::Open, 0.9818},
+    {"W3 pot 012, layout 7, R 5c", Result::Open, 0.9832},
+    {"W1 2x.42 10, layout 1, R 5a", Result::RuledOut, 0.6439},
+    {"W1 2x.42 10, layout 1, R 5b", Result::RuledOut, 0.7043},
+    {"W1 2x.42 10, layout 2, R 5a", Result::RuledOut, 0.6490},
+    {"W1 2x.42 10, layout 2, R 5b", Result::RuledOut, 0.7059},
+    {"W1 2x.42 10, layout 3, R 5a", Result::RuledOut, 0.6357},
+    {"W1 2x.42 10, layout 3, R 5b", Result::RuledOut, 0.6957},
+    {"W1 2x.42 10, layout 5, R 5b, part 0.5 tail 0.25", Result::Breaks, 0.9983},
+    {"W1 2x.42 10, layout 5, R 5b, part 0.5 tail 1", Result::Breaks, 0.9927},
+    {"W1 2x.42 10, layout 7, R 5b", Result::Meets, 0.9976},
+    {"W1 2x.42 10, layout 7, R 5c", Result::Meets, 0.9998},
+    {"W2 2x.42 01, layout 1, R 5a", Result::RuledOut, 0.6439},
+    {"W2 2x.42 01, layout 1, R 5b", Result::RuledOut, 0.7044},
+    {"W2 2x.42 01, layout 5, R 5b, part 0.5 tail 0.25", Result::Breaks, 0.9977},
+    {"W2 2x.42 01, layout 5, R 5b, part 0.5 tail 1", Result::Breaks, 0.9932},
+    {"W2 2x.42 01, layout 7, R 5b", Result::Meets, 0.9968},
+    {"W2 2x.42 01, layout 7, R 5c", Result::Meets, 0.9998},
+    {"W3 2x.42 10, layout 1, R 5a", Result::RuledOut, 0.6490},
+    {"W3 2x.42 10, layout 1, R 5b", Result::RuledOut, 0.7059},
+    {"W3 2x.42 10, layout 5, R 5b, part 0.5 tail 0.25", Result::Breaks, 0.9989},
+    {"W3 2x.42 10, layout 5, R 5c, part 0.5 tail 3", Result::Meets, 0.9964},
+    {"W3 2x.42 10, layout 7, R 5b", Result::Meets, 1.0000},
+    {"W3 2x.42 10, layout 7, R 5c", Result::Meets, 0.9995},
+    {"W3 2x.42 01, layout 1, R 5a", Result::RuledOut, 0.6491},
+    {"W3 2x.42 01, layout 1, R 5b", Result::RuledOut, 0.7059},
+    {"W3 2x.42 01, layout 5, R 5b, part 0.5 tail 0.25", Result::Meets, 0.9989},
+    {"W3 2x.42 01, layout 5, R 5c, part 0.5 tail 3", Result::Meets, 0.9964},
+    {"W3 2x.42 01, layout 7, R 5b", Result::Meets, 1.0000},
+    {"W3 2x.42 01, layout 7, R 5c", Result::Meets, 0.9995},
+    {"W1 pot 210, layout 6+5, R 5c, part 0.5 tail 1", Result::RuledOut, 0.9051},
+    {"W1 pot 210, layout 6+7, R 5c", Result::RuledOut, 0.6625},
+    {"W5 first start 3x.42 01, layout 1, R 5a", Result::RuledOut, 0.6356},
+    {"W5 first start 3x.42 01, layout 1, R 5b", Result::RuledOut, 0.6957},
+    {"W5 first start 3x.42 01, layout 5, R 5b, part 0.5 tail 0.25", Result::AtBar, 0.9928},
+    {"W5 first start 3x.42 01, layout 5, R 5b, part 0.5 tail 1", Result::AtBar, 0.9914},
+    {"W5 first start 3x.42 01, layout 7, R 5b", Result::Meets, 0.9977},
+    {"W5 first start 3x.42 01, layout 7, R 5c", Result::Meets, 0.9995},
+    {"W5 first start 3x.42 21, layout 1, R 5a", Result::RuledOut, 0.6356},
+    {"W5 first start 3x.42 21, layout 1, R 5b", Result::RuledOut, 0.6872},
+    {"W5 first start 3x.42 21, layout 5, R 5b, part 0.5 tail 0.25", Result::AtBar, 0.9898},
+    {"W5 first start 3x.42 21, layout 5, R 5b, part 0.5 tail 1", Result::AtBar, 0.9902},
+    {"W5 first start 3x.42 21, layout 7, R 5b", Result::Meets, 0.9969},
+    {"W5 first start 3x.42 21, layout 7, R 5c", Result::Meets, 0.9995},
+    {"W5 last end 3x.42 10, layout 1, R 5a", Result::RuledOut, 0.6490},
+    {"W5 last end 3x.42 10, layout 1, R 5b", Result::RuledOut, 0.7059},
+    {"W5 last end 3x.42 10, layout 5, R 5b, part 0.5 tail 0.25", Result::Breaks, 0.9984},
+    {"W5 last end 3x.42 10, layout 5, R 5b, part 0.5 tail 1", Result::Breaks, 0.9881},
+    {"W5 last end 3x.42 10, layout 7, R 5b", Result::Meets, 1.0000},
+    {"W5 last end 3x.42 10, layout 7, R 5c", Result::Meets, 0.9995},
+    {"W5 last end 3x.42 12, layout 1, R 5a", Result::RuledOut, 0.6491},
+    {"W5 last end 3x.42 12, layout 1, R 5b", Result::RuledOut, 0.6971},
+    {"W5 last end 3x.42 12, layout 5, R 5b, part 0.5 tail 0.25", Result::Meets, 0.9986},
+    {"W5 last end 3x.42 12, layout 5, R 5b, part 0.5 tail 1", Result::AtBar, 0.9884},
+    {"W5 last end 3x.42 12, layout 7, R 5b", Result::Meets, 1.0000},
+    {"W5 last end 3x.42 12, layout 7, R 5c", Result::Meets, 0.9995},
+    {"W6 handover 2x.42 01, layout 1, R 5a", Result::Open, 0.9643},
+    {"W6 half and half 2x.42 01, layout 1, R 5a", Result::RuledOut, 0.8745},
+    {"W6 handover 2x.42 01, layout 1, R 5b", Result::AtBar, 0.9881},
+    {"W6 half and half 2x.42 01, layout 1, R 5b", Result::Breaks, 0.9995},
+    {"W6 handover 2x.42 01, layout 1, R 5c", Result::AtBar, 0.9881},
+    {"W6 half and half 2x.42 01, layout 1, R 5c", Result::Breaks, 0.9995},
+};
+// END recorded walls
+
+void write_table(const std::vector<Join> &joins, const std::vector<Verdict> &verdicts, const std::string &file)
+{
+    std::FILE *table{std::fopen(file.c_str(), "w")};
+    REQUIRE(table != nullptr);
+    std::fprintf(table, "case\t%s\n", Verdict::head());
+    for (std::size_t i = 0; i < joins.size(); ++i)
+        std::fprintf(table, "%s\t%s\n", joins[i].key().c_str(), verdicts[i].row().c_str());
+    std::fclose(table);
+}
+
+} // namespace
+
+TEST_CASE("Arachne 3D joins: the walls, core set", "[Arachne3D][Joins]")
+{
+    // The join length saved in the projects; the longer ones of the core set are run with the tables.
+    std::vector<Join> joins;
+    for (const Join &join : core_joins())
+        if (join.link == 5.)
+            joins.push_back(join);
+    const std::vector<Verdict> verdicts{judged(joins)};
+    check_recorded(keys_of(joins), verdicts, RecordedWalls);
+
+    // The gate of STEP-06: none of W1 to W4 is thrown out on any wall by every layout.
+    std::map<std::string, bool> left;
+    for (std::size_t i = 0; i < joins.size(); ++i) {
+        const std::string &id{joins[i].id};
+        if (id == "W1" || id == "W2" || id == "W3" || id == "W4")
+            left[id + " " + joins[i].wall.name] |= verdicts[i].result == Result::Meets ||
+                verdicts[i].result == Result::AtBar || verdicts[i].result == Result::Open;
+    }
+    CHECK(left.size() == 10);
+    for (const auto &[join, found] : left) {
+        INFO(join);
+        CHECK(found);
+    }
+}
+
+// The tables of STEP-03 and STEP-04, with a picture of each case, into A3D_OUT. Run by hand.
+TEST_CASE("Arachne 3D joins: the table of the walls", "[.][Arachne3D][Table]")
+{
+    const char *out{std::getenv("A3D_OUT")};
+    REQUIRE(out != nullptr);
+    const std::string folder{out};
+    const std::vector<Join> core{core_joins()};
+    write_table(core, judged(core, folder + "/pictures"), folder + "/walls-core.tsv");
+}
+
+TEST_CASE("Arachne 3D joins: the wide table of the walls", "[.][Arachne3D][Wide]")
+{
+    const char *out{std::getenv("A3D_OUT")};
+    REQUIRE(out != nullptr);
+    const std::vector<Join> wide{wide_joins()};
+    write_table(wide, judged(wide), std::string{out} + "/walls-wide.tsv");
+}
+
+namespace {
+// Every way at columns of 0.005 mm, best first per case: which of them are worth a full judgement. Run by hand.
+TEST_CASE("Arachne 3D joins: every way at coarse columns", "[.][Arachne3D][Explore]")
+{
+    const std::vector<Join> joins{all_ways()};
+    std::vector<std::pair<double, std::string>> found(joins.size());
+    std::vector<double> sums(joins.size(), 0.), speeds(joins.size(), 0.);
+    side_by_side(joins.size(), [&](const std::size_t i) {
+        const Built built{build(joins[i])};
+        for (const Built::Read &read : built.reads)
+            sums[i] = std::max(sums[i], std::abs(sum_of(joins[i], built, read) - 1.));
+        const Lowest lowest{lowest_of(joins[i], built, model_of(built, Readings[0], 0.005))};
+        found[i] = {lowest.value, lowest.text()};
+        double speed{turning_speed(built)};
+        if (built.climb_slope > 0.)
+            speed = std::min(speed, JerkZ / built.climb_slope);
+        speeds[i] = speed;
+    });
+    const char *out{std::getenv("A3D_OUT")};
+    std::FILE *table{out ? std::fopen((std::string{out} + "/explore.tsv").c_str(), "w") : nullptr};
+    REQUIRE(table != nullptr);
+    for (std::size_t i = 0; i < joins.size(); ++i)
+        std::fprintf(table, "%s\t%s\t%zu\t%.4f\t%s\t%.4f\t%.0f\n", joins[i].id.c_str(), joins[i].wall.name.c_str(),
+            joins[i].order.front(), found[i].first, joins[i].key().c_str(), sums[i], speeds[i]);
+    std::fclose(table);
+    WARN("cases: " << joins.size() << ", largest sum error " << *std::max_element(sums.begin(), sums.end()));
+}
+
+} // namespace
