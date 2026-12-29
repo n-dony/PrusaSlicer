@@ -1533,6 +1533,11 @@ TEST_CASE("Arachne 3D order: the columns of STEP-05B", "[.][Arachne3D][Columns]"
                 todays += Links::turn_at_crossings(pieces);
             }
         notes << "turns possible on today's links: " << todays << "\n";
+        std::size_t pieces{0};
+        for (const LayerIn &layer : plain)
+            for (const Island &island : layer.islands)
+                pieces += std::count_if(island.fills.begin(), island.fills.end(), is_sparse);
+        notes << "pieces of sparse infill today " << pieces << "\n";
     }
     notes << "bare lines " << turned.lines << ", links " << turned.links << " (" << turned.link_mm / 1000.
           << " m), ends off any border " << turned.off_border << ", odd " << turned.odd << ", too long " << turned.too_long
@@ -2115,6 +2120,29 @@ TEST_CASE("Arachne 3D order: two kinds of layer walk a wall with two faces from 
     for (std::size_t l = 1; l < order.size(); ++l)
         for (const Way &way : order[l].ways)
             CHECK(way.join.has_value());
+}
+
+TEST_CASE("Arachne 3D order: no line begins low beside the row whose upper half led to it", "[Arachne3D][Order]")
+{
+    Made made;
+    Island island;
+    island.id = 0;
+    // A wall of two lines and inside it, within reach, a line which is a row of its own (inset 3).
+    island.walls = {made.square({0., 0.}, 10., 0), made.square({0., 0.}, 9.58, 1), made.square({0., 0.}, 9.16, 3)};
+    island.fills = {made.line({{-8.71, -4.}, {8.71, -4.}})};
+    const std::vector<LayerIn> layers{layer_of({island}, 0.35)};
+    Settings settings;
+    settings.flat = 1.;
+    settings.one_visit = true;
+    const std::vector<LayerOut> order{order_of(layers, settings)};
+    CHECK(too_near(order.front(), settings) == 0);
+    bool upper{false};
+    for (std::size_t i = 1; i < order.front().items.size(); ++i)
+        if (order.front().items[i - 1].part == Part::High && order.front().items[i].part != Part::High) {
+            upper = upper || order.front().items[i].what == What::Wall;
+            CHECK_FALSE(order.front().ways[i].join == std::string{"F1"});
+        }
+    CHECK(upper); // the case is there: an upper half, then a wall line
 }
 
 TEST_CASE("Arachne 3D order: from piece to piece along the last inner lap", "[Arachne3D][Order]")

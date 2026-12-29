@@ -225,8 +225,9 @@ inline std::optional<std::string> join_case(
         // The lower lap of the innermost line runs from P to Q only and has to hold a join.
         if (a.part == Part::Low && a.inner && a.length() < settings.link)
             return std::nullopt;
+        // The face join is on low, off high: from an upper half the path steps onto no line laid in full or low.
         if (a.part != b.part)
-            return allowed("F1");
+            return a.part == Part::High ? std::nullopt : allowed("F1");
         // Between two lines on one half floor: from I2 as F3 has it, else a step at half height.
         if (a.part == Part::Low && a.inner)
             return allowed("F3");
