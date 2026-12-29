@@ -34,6 +34,8 @@
 #include "libslic3r/Point.hpp"
 #include "libslic3r/Polyline.hpp"
 
+#include "path_account.hpp"
+
 namespace RouteTest::Order3d {
 
 using namespace Slic3r;
@@ -41,61 +43,9 @@ namespace HoleWalls = Slic3r::GCode::HoleWalls;
 namespace Routes = Slic3r::GCode::Routes;
 using FillLine = Slic3r::GCode::ExtrusionOrder::FillLine;
 
-enum class Reason {
-    // walls
-    OneLineBesideTop, LaidOnce, OverAir, WallMoved, NoInner, PQClose, StartsAtHole,
-    // holes
-    HoleNotReached, HoleGrazed, HoleSmall, HoleNoRamp, HoleSolid,
-    // infill
-    SparsePiece, SolidPiece, TopLine, Monotonic, InfillAway,
-    // layer
-    Island, Support, Skirt, Brim, Ironing, GapFill, RangeBorder, HeightChange, UnequalFloors, FirstOrLast, CustomGcode,
-    // join
-    RuledOut, Breaks, Open,
-    // a lowered move
-    LowNear,
-    Other
-};
-
-inline const char *name_of(const Reason reason)
-{
-    switch (reason) {
-    case Reason::OneLineBesideTop: return "walls: one line beside a top surface";
-    case Reason::LaidOnce: return "walls: line laid once";
-    case Reason::OverAir: return "walls: over air";
-    case Reason::WallMoved: return "walls: wall moved";
-    case Reason::NoInner: return "walls: no unbroken I2 from P to Q";
-    case Reason::PQClose: return "walls: P and Q closer than one join";
-    case Reason::StartsAtHole: return "walls: layer starts at a hole";
-    case Reason::HoleNotReached: return "holes: not reached";
-    case Reason::HoleGrazed: return "holes: passed too near";
-    case Reason::HoleSmall: return "holes: too small";
-    case Reason::HoleNoRamp: return "holes: no room for the ramp";
-    case Reason::HoleSolid: return "holes: solid layer";
-    case Reason::SparsePiece: return "infill: sparse piece";
-    case Reason::SolidPiece: return "infill: bottom or inner solid piece";
-    case Reason::TopLine: return "infill: line of a top layer";
-    case Reason::Monotonic: return "infill: start fixed by a monotonic pattern";
-    case Reason::InfillAway: return "infill: ends away from the wall above";
-    case Reason::Island: return "layer: island";
-    case Reason::Support: return "layer: support";
-    case Reason::Skirt: return "layer: skirt";
-    case Reason::Brim: return "layer: brim";
-    case Reason::Ironing: return "layer: ironing";
-    case Reason::GapFill: return "layer: gap fill";
-    case Reason::RangeBorder: return "layer: range border";
-    case Reason::HeightChange: return "layer: layer height changes";
-    case Reason::UnequalFloors: return "layer: two unequal floors";
-    case Reason::FirstOrLast: return "layer: first or last layer";
-    case Reason::CustomGcode: return "layer: colour change, pause or custom G-code";
-    case Reason::RuledOut: return "join: ruled out";
-    case Reason::Breaks: return "join: breaks a limit";
-    case Reason::Open: return "join: open";
-    case Reason::LowNear: return "walls: a lowered start beside something finished";
-    case Reason::Other: break;
-    }
-    return "other";
-}
+// The reasons and their names are one list for both features (path_account.hpp).
+using RouteTest::Account::Reason;
+using RouteTest::Account::name_of;
 
 // ---- What the order works on, from a print (extraction) or made by hand (tests).
 

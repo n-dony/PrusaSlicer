@@ -70,6 +70,8 @@ add_executable(${_TEST_NAME}_tests
     test_arachne3d_joins.cpp
     arachne3d_order.hpp
     test_arachne3d_picture.cpp
+    path_account.hpp
+    test_path_account.cpp
     test_bead_model_3d.cpp
 	test_gcodefindreplace.cpp
 	test_gcodewriter.cpp

@@ -34,6 +34,7 @@
 
 using namespace Slic3r;
 using namespace RouteTest::Order3d;
+namespace Account = RouteTest::Account;
 using Catch::Approx;
 
 namespace {
@@ -251,19 +252,35 @@ std::size_t too_near(const LayerOut &layer, const Settings &settings)
     return result;
 }
 
-// ---- What follows from where the lines begin and end alone, beside which ways are joins.
+// ---- The order as a list of lines for the shared count (path_account.hpp).
 
-struct Positions
+// The path of the first layer ends where the order begins: the way from there is not known and counted as none.
+std::vector<Account::Bead> beads_of(const std::vector<LayerOut> &order)
 {
-    std::size_t retractions{0};
-    std::size_t apart{0}; // joins between ends which no path could bridge, or between two parts
-    double travel{0.};    // mm
+    std::vector<Account::Bead> result;
+    for (std::size_t l = 0; l < order.size(); ++l)
+        for (std::size_t i = 0; i < order[l].items.size(); ++i) {
+            const Item &item{order[l].items[i]};
+            const Way &way{order[l].ways[i]};
+            const Vec2d from{unscaled(item.path.front())}, to{unscaled(item.path.back())};
+            if (result.empty())
+                result.push_back({1, 0., item.island, 0, from, from});
+            result.push_back({int(l) + 2, order[l].z, item.island, 0, from, to, way.join.value_or(""), way.reason,
+                way.refused});
+        }
+    return result;
+}
+
+// What the order claims against its positions: a join between ends which no path could bridge or between two parts,
+// and a way whose length is not the distance between its ends.
+struct Claims
+{
+    std::size_t apart{0}, wrong_ways{0};
 };
 
-Positions positions_of(const std::vector<LayerOut> &order, const double retract_from, const bool layer_change,
-    const Settings &settings)
+Claims claims_of(const std::vector<LayerOut> &order, const Settings &settings)
 {
-    Positions result;
+    Claims result;
     const Item *last{nullptr};
     for (const LayerOut &layer : order)
         for (std::size_t i = 0; i < layer.items.size(); ++i) {
@@ -272,10 +289,8 @@ Positions positions_of(const std::vector<LayerOut> &order, const double retract_
             if (layer.ways[i].join)
                 result.apart += last == nullptr || last->island != item.island ||
                     gap > (last->width + item.width) / 2. + settings.reach_extra;
-            else {
-                result.travel += gap;
-                result.retractions += gap >= retract_from || (i == 0 && layer_change);
-            }
+            else
+                result.wrong_ways += std::abs(gap - layer.ways[i].length) > 1e-6;
             last = &item;
         }
     return result;
@@ -338,32 +353,38 @@ std::map<std::string, Totals> totals_of(
     const double wide = Settings{}.wide)
 {
     std::map<std::string, Totals> result;
+    const auto column{[&order](const std::size_t l) { return order[l].top ? "top" : order[l].solid ? "solid" : "rest"; }};
     bool face_before{false}; // whether the line before is a face
-    for (const LayerOut &layer : order) {
-        for (Totals *totals :
-            {&result["all"], &result[layer.top ? "top" : layer.solid ? "solid" : "rest"]}) {
+    for (std::size_t l = 0; l < order.size(); ++l) {
+        const LayerOut &layer{order[l]};
+        for (Totals *totals : {&result["all"], &result[column(l)]}) {
             ++totals->layers;
             for (std::size_t i = 0; i < layer.ways.size(); ++i) {
                 const Way &way{layer.ways[i]};
-                if (way.join) {
-                    ++totals->joins[*way.join];
-                    const Item &before{i > 0 ? layer.items[i - 1] : layer.items[i]};
-                    totals->wide_joins[*way.join] += widest_at(before, layer.items[i], *way.join) > wide;
-                    totals->short_loops += (*way.join == "W1" || *way.join == "W2" || *way.join == "W3") &&
-                        layer.items[i].loop < 2. * layer.items[i].lines * link;
-                    totals->joined_changes += i == 0;
-                    totals->face_joins += layer.items[i].face || (i > 0 ? layer.items[i - 1].face : face_before);
-                } else {
-                    ++totals->stops[name_of(*way.reason) +
-                        (way.refused.empty() ? std::string{} : " (" + way.refused + ")")];
-                    totals->travel += way.length;
-                    // Today's program retracts at every layer change which is not joined, if set to.
-                    totals->retractions += way.length >= retract_from || (i == 0 && layer_change);
-                }
+                if (!way.join)
+                    continue;
+                ++totals->joins[*way.join];
+                const Item &before{i > 0 ? layer.items[i - 1] : layer.items[i]};
+                totals->wide_joins[*way.join] += widest_at(before, layer.items[i], *way.join) > wide;
+                totals->short_loops += (*way.join == "W1" || *way.join == "W2" || *way.join == "W3") &&
+                    layer.items[i].loop < 2. * layer.items[i].lines * link;
+                totals->joined_changes += i == 0;
+                totals->face_joins += layer.items[i].face || (i > 0 ? layer.items[i - 1].face : face_before);
             }
         }
         if (!layer.items.empty())
             face_before = layer.items.back().face;
+    }
+    // Today's program retracts at every layer change which is not joined, if set to: so does the shared count.
+    const std::vector<Account::Bead> beads{beads_of(order)};
+    for (const Account::Stop &stop : Account::stops_of(beads, {retract_from, layer_change})) {
+        const Account::Bead &bead{beads[stop.bead]};
+        const std::size_t l{std::size_t(bead.layer - 2)};
+        for (Totals *totals : {&result["all"], &result[column(l)]}) {
+            ++totals->stops[name_of(*bead.why) + (bead.detail.empty() ? std::string{} : " (" + bead.detail + ")")];
+            totals->travel += stop.way;
+            totals->retractions += stop.retraction;
+        }
     }
     return result;
 }
@@ -465,88 +486,6 @@ void list(const LayerOut &layer, std::FILE *file)
     }
 }
 
-// ---- Today's G-code, from its second layer on: retractions and travel.
-
-struct Today
-{
-    std::size_t retractions{0};
-    double travel{0.}; // mm
-};
-
-Today today_of(const std::string &file)
-{
-    std::ifstream in{file};
-    Today result;
-    bool relative_e{false};
-    double x{0.}, y{0.}, e{0.};
-    int layers{0};
-    bool retracted{false};
-    std::string line;
-    while (std::getline(in, line)) {
-        if (line.rfind(";LAYER_CHANGE", 0) == 0)
-            ++layers;
-        if (line.rfind("M83", 0) == 0)
-            relative_e = true;
-        if (line.rfind("M82", 0) == 0)
-            relative_e = false;
-        if (line.rfind("G92", 0) == 0) {
-            const std::size_t at{line.find(" E")};
-            if (at != std::string::npos)
-                e = std::stod(line.substr(at + 2));
-            continue;
-        }
-        const bool arc{line.rfind("G2 ", 0) == 0 || line.rfind("G3 ", 0) == 0};
-        if (!arc && line.rfind("G0 ", 0) != 0 && line.rfind("G1 ", 0) != 0)
-            continue;
-        const std::string code{line.substr(0, line.find(';'))};
-        double new_x{x}, new_y{y}, extruded{0.};
-        double to_centre_x{0.}, to_centre_y{0.}; // of an arc, from its start
-        bool moves{false}, has_e{false};
-        std::istringstream words{code.substr(3)};
-        std::string word;
-        while (words >> word) {
-            if (word.size() < 2)
-                continue;
-            const double value{std::atof(word.c_str() + 1)};
-            if (word[0] == 'X')
-                new_x = value, moves = true;
-            else if (word[0] == 'Y')
-                new_y = value, moves = true;
-            else if (arc && word[0] == 'I')
-                to_centre_x = value, moves = true;
-            else if (arc && word[0] == 'J')
-                to_centre_y = value, moves = true;
-            else if (word[0] == 'E') {
-                has_e = true;
-                extruded = relative_e ? value : value - e;
-                e = relative_e ? e + value : value;
-            }
-        }
-        if (layers >= 2) {
-            // Travel proper: a wipe moves too, and takes filament back as it goes.
-            if (moves && !has_e) {
-                double length{std::hypot(new_x - x, new_y - y)};
-                if (arc) {
-                    const double centre_x{x + to_centre_x}, centre_y{y + to_centre_y};
-                    const double from{std::atan2(y - centre_y, x - centre_x)};
-                    const double to{std::atan2(new_y - centre_y, new_x - centre_x)};
-                    double turn{line[1] == '2' ? from - to : to - from};
-                    while (turn <= 0.)
-                        turn += 2. * M_PI;
-                    length = turn * std::hypot(to_centre_x, to_centre_y);
-                }
-                result.travel += length;
-            }
-            if (has_e && extruded < 0. && !retracted)
-                ++result.retractions, retracted = true;
-            if (has_e && extruded > 0.)
-                retracted = false;
-        }
-        x = new_x, y = new_y;
-    }
-    return result;
-}
-
 // ---- Plain shapes.
 
 struct Sliced
@@ -640,7 +579,9 @@ TEST_CASE("Arachne 3D order: every line once, none laid low beside a higher one,
                 // No line is laid low within reach of something higher.
                 INFO("layer " << l);
                 CHECK(too_near(layer, settings) == 0);
-                CHECK(positions_of(order, 1.5, true, settings).apart == 0);
+                const Claims claims{claims_of(order, settings)};
+                CHECK(claims.apart == 0);
+                CHECK(claims.wrong_ways == 0);
                 // The contour's wall comes before all infill of its island.
                 std::map<int, bool> filled;
                 for (const Item &item : layer.items) {
@@ -966,21 +907,33 @@ TEST_CASE("Arachne 3D order: a stop without a reason lands in 'other'", "[Arachn
 // Audit 064, finding 01: today's G-code retracts at every layer change which is not joined, however short the way.
 TEST_CASE("Arachne 3D order: a layer change without a join is a retraction", "[Arachne3D][Order]")
 {
-    LayerOut layer;
-    layer.items = {Item{}, Item{}};
+    // Lines of 10 mm in a row; each begins `gap` behind the end of the one before.
+    double x{0.};
+    const auto line{[&x](const double gap) {
+        Item item;
+        item.path = {Point(scaled(x + gap), 0), Point(scaled(x + gap + 10.), 0)};
+        x += gap + 10.;
+        return item;
+    }};
     Way joined, short_way;
     joined.join = "W3";
     short_way.reason = Reason::Island;
-    short_way.length = 0.4;
-    std::vector<LayerOut> order{layer, layer};
-    order[0].ways = {short_way, joined};
-    order[1].ways = {short_way, short_way};
-    // The two layer changes, not the short hop inside the second layer.
-    CHECK(totals_of(order, 1.5, true, 5.)["all"].retractions == 2);
-    CHECK(totals_of(order, 1.5, false, 5.)["all"].retractions == 0);
-    order[1].ways[0].length = 3.;
-    CHECK(totals_of(order, 1.5, true, 5.)["all"].retractions == 2);
-    CHECK(totals_of(order, 1.5, false, 5.)["all"].retractions == 1);
+    const auto order_of_two{[&](const double change) {
+        x = 0.;
+        std::vector<LayerOut> order(2);
+        order[0].items = {line(0.), line(0.)};
+        order[0].ways = {short_way, joined};
+        order[1].items = {line(change), line(0.4)};
+        order[1].ways = {short_way, short_way};
+        order[1].ways[0].length = change;
+        order[1].ways[1].length = 0.4;
+        return order;
+    }};
+    // The two layer changes (the way into the first layer of the order is one), not the short hop inside the second.
+    CHECK(totals_of(order_of_two(0.4), 1.5, true, 5.)["all"].retractions == 2);
+    CHECK(totals_of(order_of_two(0.4), 1.5, false, 5.)["all"].retractions == 0);
+    CHECK(totals_of(order_of_two(3.), 1.5, true, 5.)["all"].retractions == 2);
+    CHECK(totals_of(order_of_two(3.), 1.5, false, 5.)["all"].retractions == 1);
 }
 
 // Audit 064, finding 03: the projects are saved with arc fitting; the nozzle is at the arc's end after it.
@@ -991,7 +944,7 @@ TEST_CASE("Arachne 3D order: today's travel follows arcs", "[Arachne3D][Order]")
     std::ofstream{file.string()} << ";LAYER_CHANGE\n;LAYER_CHANGE\nM83\nG1 X0 Y0 F600\n"
                                     "G3 X10 Y0 I5 J0 E1\nG1 E-.8\nG1 X10 Y10\nG1 E.8\n"
                                     "G2 X20 Y10 I5 J0 E1\nG3 X30 Y10 I5 J0\n";
-    const Today today{today_of(file.string())};
+    const Account::Today today{Account::today_of(file.string())};
     boost::filesystem::remove(file);
     // The travel of 10 mm from the arc's end, and half a circle of radius 5 without plastic.
     CHECK(today.travel == Approx(10. + 5. * M_PI).margin(1e-3));
@@ -1130,6 +1083,19 @@ TEST_CASE("Arachne 3D order: a project", "[.][Arachne3D][Picture]")
         settings.hole_smallest = std::atof(hole);
     // STEP-06: A3D_SHORT throws out the wall and face joins on loops too short for the form which meets the bar.
     settings.own_stretch = std::getenv("A3D_SHORT") != nullptr;
+    // The rule of a planned retraction is simpler than the slicer's: the project must be one it covers.
+    {
+        const auto on = [](const std::vector<unsigned char> &values) {
+            return std::any_of(values.begin(), values.end(), [](const unsigned char value) { return value != 0; });
+        };
+        const std::optional<std::string> refused{Account::rule_refused(
+            {{"only_retract_when_crossing_perimeters",
+                 sliced.print.config().only_retract_when_crossing_perimeters.value ? "1" : "0"},
+                {"avoid_crossing_perimeters", sliced.print.config().avoid_crossing_perimeters.value ? "1" : "0"},
+                {"wipe", on(sliced.print.config().wipe.values) ? "1" : "0"}})};
+        INFO("the count does not cover " << refused.value_or(""));
+        REQUIRE_FALSE(refused);
+    }
     const double retract_from{sliced.print.config().retract_before_travel.values.front()};
     // Retraction at a layer change which no join covers: the filament's value is already in the print's config.
     const bool layer_change{sliced.print.config().retract_layer_change.get_at(0)};
@@ -1145,13 +1111,22 @@ TEST_CASE("Arachne 3D order: a project", "[.][Arachne3D][Picture]")
     text << "layers from the second on: " << order.size() << ", join length " << settings.link
          << " mm, retraction from " << retract_from << " mm of travel\n"
          << report_of(totals_of(order, retract_from, layer_change, settings.link));
-    const Positions from_positions{positions_of(order, retract_from, layer_change, settings)};
-    const Totals all{totals_of(order, retract_from, layer_change, settings.link)["all"]};
-    CHECK(from_positions.apart == 0);
-    CHECK(from_positions.retractions == all.retractions);
-    CHECK(from_positions.travel == Approx(all.travel));
-    text << "from the positions alone: retractions " << from_positions.retractions << ", travel "
-         << from_positions.travel / 1000. << " m, joins out of reach " << from_positions.apart << "\n";
+    // The count is the shared one, from the positions alone; the order's own claims are held against them.
+    const Claims claims{claims_of(order, settings)};
+    CHECK(claims.apart == 0);
+    CHECK(claims.wrong_ways == 0);
+    const Account::Count counted{Account::count_of(beads_of(order), {retract_from, layer_change})};
+    {
+        std::stringstream list;
+        Account::write_beads(list, beads_of(order));
+        std::ofstream{std::string{out} + "/order.beads"} << list.str();
+        const Account::Count again{Account::count_of(Account::read_beads(list), {retract_from, layer_change})};
+        CHECK(again.stops == counted.stops);
+        CHECK(again.retractions == counted.retractions);
+        CHECK(again.travel == Approx(counted.travel));
+    }
+    text << "from the positions alone: stops " << counted.stops << ", retractions " << counted.retractions
+         << ", travel " << counted.travel / 1000. << " m, joins out of reach " << claims.apart << "\n";
     std::size_t near{0};
     std::ostringstream where;
     for (const LayerOut &layer : order)
@@ -1167,10 +1142,11 @@ TEST_CASE("Arachne 3D order: a project", "[.][Arachne3D][Picture]")
         std::istringstream files{gcode};
         std::string file;
         while (std::getline(files, file, ':')) {
-            const Today today{today_of(file)};
+            const Account::Today today{Account::today_of(file, {retract_from, layer_change})};
             const std::size_t folder_at{file.find_last_of('/', file.find_last_of('/') - 1)};
-            text << "today " << file.substr(folder_at + 1) << ": retractions " << today.retractions
-                 << ", travel " << today.travel / 1000. << " m\n";
+            text << "today " << file.substr(folder_at + 1) << ": stops " << today.stops << ", retractions "
+                 << today.retractions << " (" << today.by_rule << " by the rule of a planned order), travel "
+                 << today.travel / 1000. << " m\n";
         }
     }
     const std::string folder{out};
