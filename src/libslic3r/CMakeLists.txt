@@ -554,6 +554,8 @@ set(SLIC3R_SOURCES
     Arachne3D/Selection.hpp
     Arachne3D/Skeleton.cpp
     Arachne3D/Skeleton.hpp
+    Arachne3D/WallLines.cpp
+    Arachne3D/WallLines.hpp
     Arachne/BeadingStrategy/BeadingStrategy.hpp
     Arachne/BeadingStrategy/BeadingStrategy.cpp
     Arachne/BeadingStrategy/BeadingStrategyFactory.hpp
