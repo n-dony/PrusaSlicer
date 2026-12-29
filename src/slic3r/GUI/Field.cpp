@@ -467,7 +467,7 @@ void TextCtrl::BUILD() {
 	}
 	case coPercent:
 	{
-		text_value = wxString::Format(_T("%i"), int(m_opt.default_value->getFloat()));
+		text_value = double_to_string(m_opt.default_value->getFloat());
         m_last_meaningful_value = text_value;
 		break;
 	}

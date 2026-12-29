@@ -1100,11 +1100,8 @@ boost::any ConfigOptionsGroup::get_config_value(const DynamicPrintConfig& config
 		ret = text_value;
 		break;
 	}
-	case coPercent:{
-		double val = config.option<ConfigOptionPercent>(opt_key)->value;
-		text_value = wxString::Format(_T("%i"), int(val));
-		ret = text_value;// += "%";
-	}
+	case coPercent:
+		ret = double_to_string(config.option<ConfigOptionPercent>(opt_key)->value);
 		break;
 	case coPercents:
 	case coFloats:
