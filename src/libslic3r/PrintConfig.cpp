@@ -358,7 +358,8 @@ CONFIG_OPTION_ENUM_DEFINE_STATIC_MAPS(ForwardCompatibilitySubstitutionRule)
 
 static t_config_enum_values s_keys_map_PerimeterGeneratorType {
     { "classic", int(PerimeterGeneratorType::Classic) },
-    { "arachne", int(PerimeterGeneratorType::Arachne) }
+    { "arachne", int(PerimeterGeneratorType::Arachne) },
+    { "arachne_3d", int(PerimeterGeneratorType::Arachne3D) }
 };
 CONFIG_OPTION_ENUM_DEFINE_STATIC_MAPS(PerimeterGeneratorType)
 
@@ -5251,13 +5252,27 @@ void PrintConfigDef::init_fff_params()
     def->tooltip = L("Classic perimeter generator produces perimeters with constant extrusion width and for "
                       "very thin areas is used gap-fill. "
                       "Arachne engine produces perimeters with variable extrusion width. "
+                      "Arachne 3D is in development: it makes the walls of Arachne, and a print is the one of "
+                      "Arachne except that neither infill nor inner walls are combined, so a print which combined "
+                      "them takes longer. It gains nothing yet. 'Continuous route' and 'Hole walls' act on its walls "
+                      "as on Arachne's. 'Thin walls' and 'External perimeter sub-layers' cannot be used with it. "
                       "This setting also affects the Concentric infill.");
     def->set_enum<PerimeterGeneratorType>({
         { "classic", L("Classic") },
-        { "arachne", L("Arachne") }
+        { "arachne", L("Arachne") },
+        { "arachne_3d", L("Arachne 3D") }
     });
     def->mode = comAdvanced;
     def->set_default_value(new ConfigOptionEnum<PerimeterGeneratorType>(PerimeterGeneratorType::Arachne));
+
+    def = this->add("arachne_3d_in_range", coBool);
+    def->label = L("Arachne 3D acts here");
+    def->category = L("Layers and Perimeters");
+    def->tooltip = L("Off: plain Arachne here. Inner walls shared with a part where it is on are still printed on "
+                     "every layer. Only with the perimeter generator 'Arachne 3D'. It can be set for an object, a "
+                     "height range, a part or a modifier.");
+    def->mode = comExpert;
+    def->set_default_value(new ConfigOptionBool(true));
 
     def = this->add("wall_transition_length", coFloatOrPercent);
     def->label = L("Perimeter transition length");

@@ -15,6 +15,7 @@
 
 #include <string>
 #include <wx/msgdlg.h>
+#include "libslic3r/Arachne3D/Selection.hpp"
 
 namespace Slic3r {
 namespace GUI {
@@ -490,7 +491,11 @@ void ConfigManipulation::toggle_print_fff_options(DynamicPrintConfig* config)
     bool have_avoid_crossing_perimeters = config->opt_bool("avoid_crossing_perimeters");
     toggle_field("avoid_crossing_perimeters_max_detour", have_avoid_crossing_perimeters);
 
-    bool have_arachne = config->opt_enum<PerimeterGeneratorType>("perimeter_generator") == PerimeterGeneratorType::Arachne;
+    const auto generator = config->opt_enum<PerimeterGeneratorType>("perimeter_generator");
+    const bool have_arachne_3d = Arachne3D::selected(generator);
+    // Arachne 3D makes the walls of Arachne, with its settings.
+    const bool have_arachne = generator == PerimeterGeneratorType::Arachne || have_arachne_3d;
+    toggle_field("arachne_3d_in_range", have_arachne_3d);
     toggle_field("wall_transition_length", have_arachne);
     toggle_field("wall_transition_filter_deviation", have_arachne);
     toggle_field("wall_transition_angle", have_arachne);
@@ -498,7 +503,7 @@ void ConfigManipulation::toggle_print_fff_options(DynamicPrintConfig* config)
     toggle_field("min_feature_size", have_arachne);
     toggle_field("min_bead_width", have_arachne);
     toggle_field("thin_walls", !have_arachne);
-    toggle_field("external_perimeter_sublayers", have_perimeters && have_arachne);
+    toggle_field("external_perimeter_sublayers", have_perimeters && generator == PerimeterGeneratorType::Arachne);
     toggle_field("bridge_anchor_length", have_perimeters &&
         two_pass_has_perims(config->opt_enum<TwoPassBridgeScope>("two_pass_bridge_scope")));
 

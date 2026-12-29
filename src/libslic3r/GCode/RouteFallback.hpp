@@ -34,7 +34,10 @@ enum class Reason {
 
 // Why an island of perimeters which takes `choice` is printed normally, whatever its walls are; empty: it is
 // not. `holder` is the region which holds its perimeters, `config` the object settings of its layer.
-std::vector<Reason> setting_refusals(const WallChoice &choice, const PrintRegion &holder, const PrintObjectConfig &config);
+// `walls_combinable`: false where the wall is printed on every layer whatever the combining settings say, that is
+// where Arachne 3D acts (LayerRegion::arachne_3d_walls()).
+std::vector<Reason> setting_refusals(const WallChoice &choice, const PrintRegion &holder, const PrintObjectConfig &config,
+    bool walls_combinable = true);
 
 // The reason counted for a wall that find_walls() or find_thin_walls() refused; nothing: not reported.
 // `externals` are those of the refused wall: fuzzy skin on one of them is named instead of NotNested,

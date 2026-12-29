@@ -165,6 +165,12 @@ public:
     bool    perimeters_moved_to_upper_layer() const { return m_perimeters_moved_to_upper_layer; }
     int     perimeter_entity_count_pre_combine() const { return m_perimeter_entity_count_pre_combine; }
 
+    // Set on the region which holds a wall if Arachne 3D acts in one of the regions which share it: that wall is
+    // not combined over layers.
+    bool    arachne_3d_walls() const { return m_arachne_3d_walls; }
+    // Set with it if the wall is shared with a region where Arachne 3D does not act.
+    bool    arachne_3d_shares_walls() const { return m_arachne_3d_shares_walls; }
+
     // True when combine_infill() voided internal infill of this region because it will be
     // printed merged at combined height on the group-top layer above this one.
     bool    infill_moved_to_upper_layer() const { return m_infill_moved_to_upper_layer; }
@@ -266,6 +272,10 @@ private:
     // every layer of a combine group, not the hollowed post-combine inventory.
     // -1 = this region is not part of a perimeter combine group.
     int     m_perimeter_entity_count_pre_combine { -1 };
+
+    // Set by Layer::make_perimeters(), see arachne_3d_walls().
+    bool    m_arachne_3d_walls { false };
+    bool    m_arachne_3d_shares_walls { false };
 
     // Set by PrintObject::combine_infill() on the lower (thin) layers of each infill combine group.
     // Reset to false at the top of combine_infill() before each run.
