@@ -2694,7 +2694,7 @@ LayerOuter outer_lines(const Layer &layer, const LoweredChecks &checks)
             const WallChoice choice{choice_of(layer, holder, lines)};
             const bool infill{!ExtrusionOrder::infill_starts(layer, island, Point{0, 0}).empty()};
             const bool holds{!infill && holds_seam(choice) &&
-                setting_refusals(choice, holder.region(), layer.object_config()).empty() &&
+                setting_refusals(choice, holder.region(), layer.object_config(), !holder.arachne_3d_walls()).empty() &&
                 !island_refusal(layer, holder.region(), fills_of(layer, lines), checks)};
             for (const ExtrusionEntity *line : lines.entities)
                 if (const auto *loop{dynamic_cast<const ExtrusionLoop *>(line)};
@@ -3057,7 +3057,8 @@ LayerResult plan_layer_with(
                 result.findings[choice.route != ContinuousRoute::Off ? choice.route : other->route].covered = true;
             if (choice.route == ContinuousRoute::Off)
                 continue;
-            const std::vector<Reason> refusals{setting_refusals(choice, layer_region->region(), layer.object_config())};
+            const std::vector<Reason> refusals{setting_refusals(
+                choice, layer_region->region(), layer.object_config(), !layer_region->arachne_3d_walls())};
             if (refusals.empty())
                 islands.push_back({lines, layer_region, choice});
             else

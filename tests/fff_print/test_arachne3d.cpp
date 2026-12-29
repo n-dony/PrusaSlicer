@@ -438,3 +438,145 @@ TEST_CASE("Arachne 3D: no combining flag is left over after a change", "[Arachne
     CHECK(walls_of(sliced->print) == combined_walls);
     CHECK(fills_of(sliced->print) == combined_fills);
 }
+
+
+// STEP-09: a route acts on the walls of Arachne 3D as on those of Arachne, and what is not applied is told.
+
+namespace {
+
+const Items routed{{"layer_height", "0.2"}, {"first_layer_height", "0.2"}, {"perimeters", "2"}, {"skirts", "0"},
+    {"fill_density", "15%"}};
+
+const std::vector<Items> wall_combining{
+    {{"second_internal_perimeter_every_layers", "2"}},
+    {{"automatic_internal_perimeters_combination", "1"}, {"first_internal_perimeter_every_layers", "3"}},
+};
+
+std::vector<std::string> warnings_of(Print &print)
+{
+    std::vector<std::string> out;
+    for (const auto &warning : print.step_state_with_warnings(psGCodeExport).warnings)
+        out.push_back(warning.message);
+    return out;
+}
+
+std::size_t count_of(const std::vector<std::string> &warnings, const std::string &part)
+{
+    return std::count_if(warnings.begin(), warnings.end(),
+        [&part](const std::string &warning) { return warning.find(part) != std::string::npos; });
+}
+
+// The body of the G-code of a ring with two walls and infill.
+std::pair<std::string, std::vector<std::string>> exported(const Items &items, const Change &change = {})
+{
+    const auto        sliced{placed(items, RouteTest::Parts::tube(10., 6., 2.), change)};
+    const std::string gcode{Test::gcode(sliced->print)};
+    return {body_of_gcode(gcode), warnings_of(sliced->print)};
+}
+
+const std::string refused_text{"Perimeters are combined over layers"};
+const std::string not_applied{"Arachne 3D prints every layer"};
+
+} // namespace
+
+TEST_CASE("Arachne 3D: a route acts though the combining of inner walls is set", "[Arachne3D]")
+{
+    for (const char *route : {"half_loops", "one_crossing", "half_height", "half_height_half_loops"}) {
+        const Items items{with(routed, {{"continuous_route", route}})};
+        const auto  was{exported(with(items, arachne))};
+        REQUIRE(count_of(was.second, refused_text) == 0);
+        for (const Items &keys : wall_combining) {
+            CAPTURE(route, keys.front().first);
+            const auto is{exported(with(with(items, arachne_3d), keys))};
+            CHECK(is.first == was.first);
+            CHECK(count_of(is.second, refused_text) == 0);
+            // Arachne itself does combine, and the route refuses those walls, as before.
+            const auto combined{exported(with(with(items, arachne), keys))};
+            CHECK(combined.first != was.first);
+            CHECK(count_of(combined.second, refused_text) == 1);
+            CHECK(count_of(combined.second, not_applied) == 0);
+        }
+    }
+}
+
+TEST_CASE("Arachne 3D: where the range option is off the route is refused for combined walls as before",
+          "[Arachne3D]")
+{
+    const Items items{with(with(routed, arachne_3d),
+        {{"continuous_route", "half_height"}, {"second_internal_perimeter_every_layers", "2"}})};
+    const auto off{exported(items, [](ModelObject &object) { set_range(object, 0.6, 1.4, {{"arachne_3d_in_range", "0"}}); })};
+    // The layers of the range: 0.6 to 1.4 mm in steps of 0.2 mm.
+    REQUIRE(count_of(off.second, refused_text) == 1);
+    CHECK(count_of(off.second, "on 4 layer(s), first at height 0.8 mm") == 1);
+}
+
+TEST_CASE("Arachne 3D: two objects with a route, one of them of Arachne 3D", "[Arachne3D]")
+{
+    const Items items{with(routed, {{"continuous_route", "half_height"}, {"second_internal_perimeter_every_layers", "2"},
+        {"perimeter_generator", "arachne"}})};
+    const auto plate = [&items](const Items &second) {
+        auto sliced{std::make_unique<Arachne3DTest::Sliced>()};
+        sliced->config = config_of(items);
+        Test::init_print(std::vector<TriangleMesh>{RouteTest::Parts::tube(10., 6., 2.), RouteTest::Parts::tube(10., 6., 2.)},
+            sliced->print, sliced->model, sliced->config);
+        for (const auto &[key, value] : second)
+            sliced->model.objects.back()->config.set_deserialize_strict(key, value);
+        sliced->print.apply(sliced->model, sliced->config);
+        return body_of_gcode(Test::gcode(sliced->print));
+    };
+    CHECK(plate({{"perimeter_generator", "arachne_3d"}}) == plate({{"second_internal_perimeter_every_layers", "1"}}));
+}
+
+TEST_CASE("Arachne 3D: every setting which is not applied is told, and only then", "[Arachne3D]")
+{
+    const Items items{with(filled, {{"continuous_route", "off"}})};
+    const auto  warnings = [&items](const Items &more, const Change &change = {}) {
+        const auto sliced{placed(with(items, more), box(3.), change)};
+        Test::gcode(sliced->print);
+        return warnings_of(sliced->print);
+    };
+    const std::vector<std::pair<std::string, Items>> labelled{
+        {"'Automatic infill combination'", {{"automatic_infill_combination", "1"}}},
+        {"'Combine infill every'", {{"infill_every_layers", "3"}}},
+        {"'Combine first internal perimeter every'", {{"first_internal_perimeter_every_layers", "2"}}},
+        {"'Combine 2nd and deeper perimeters every'", {{"second_internal_perimeter_every_layers", "2"}}},
+        {"'Automatic internal perimeters combination'", {{"automatic_internal_perimeters_combination", "1"}}},
+    };
+    CHECK(count_of(warnings(arachne_3d), "Arachne 3D") == 0);
+    for (const auto &[label, keys] : labelled) {
+        CAPTURE(label);
+        const std::vector<std::string> told{warnings(with(arachne_3d, keys))};
+        CHECK(count_of(told, not_applied) == 1);
+        CHECK(count_of(told, label) == 1);
+        CHECK(count_of(told, "The setting is unchanged") == 1);
+        CHECK(count_of(warnings(with(arachne, keys)), "Arachne 3D") == 0);
+        CHECK(count_of(warnings(with(arachne_3d, with(keys, {{"arachne_3d_in_range", "0"}}))), "Arachne 3D") == 0);
+    }
+    // One line for each cause, with the layers and the first height.
+    const std::vector<std::string> told{warnings(with(arachne_3d, {{"infill_every_layers", "2"}}))};
+    CHECK(count_of(told, "on 19 layer(s), first at height 0.35 mm") == 1);
+    // Sparse infill of no density is not combined anyway.
+    CHECK(count_of(warnings(with(arachne_3d, {{"infill_every_layers", "2"}, {"fill_density", "0"}})), "Arachne 3D") == 0);
+
+    // A modifier with the option off which shares a wall.
+    const Change      modifier{[](ModelObject &object) { add_modifier(object, {{"arachne_3d_in_range", "0"}}); }};
+    const std::string shared{"inner walls are not combined there"};
+    CHECK(count_of(warnings(with(arachne_3d, {{"second_internal_perimeter_every_layers", "2"}}), modifier), shared) == 1);
+    CHECK(count_of(warnings(arachne_3d, modifier), shared) == 0);
+    CHECK(count_of(warnings(with(arachne_3d, {{"infill_every_layers", "2"}}), modifier), shared) == 0);
+    CHECK(count_of(warnings(with(arachne, {{"second_internal_perimeter_every_layers", "2"}}), modifier), shared) == 0);
+}
+
+TEST_CASE("Arachne 3D: a spiral vase is told whose wall it is", "[Arachne3D]")
+{
+    const Items vase{{"layer_height", "0.2"}, {"first_layer_height", "0.2"}, {"skirts", "0"}, {"spiral_vase", "1"},
+        {"perimeters", "1"}, {"top_solid_layers", "0"}, {"fill_density", "0"}, {"bottom_solid_layers", "3"}};
+    const auto warnings = [&vase](const Items &generator) {
+        const auto sliced{placed(with(vase, generator), make_cylinder(10., 2.))};
+        Test::gcode(sliced->print);
+        return warnings_of(sliced->print);
+    };
+    CHECK(count_of(warnings(arachne_3d), "the wall above the base is the spiral vase's") == 1);
+    CHECK(count_of(warnings(arachne_3d), "on 7 layer(s), first at height 0.80 mm") == 1);
+    CHECK(count_of(warnings(arachne), "Arachne 3D") == 0);
+}

@@ -4,6 +4,7 @@
 #include <map>
 #include <set>
 
+#include "libslic3r/Arachne3D/Selection.hpp"
 #include "libslic3r/ExtrusionEntity.hpp"
 #include "libslic3r/ExtrusionEntityCollection.hpp"
 #include "libslic3r/GCode/TemperatureSettings.hpp"
@@ -330,6 +331,96 @@ void add_temperature_warnings(std::vector<std::string> &result, const Print &pri
     }
 }
 
+// A setting which combines layers: whether it combines infill or walls, and whether it would in a region.
+struct Combining
+{
+    const char *key;
+    bool        infill;
+    bool (*on)(const PrintRegionConfig &);
+};
+
+const Combining combining_settings[]{
+    {"automatic_infill_combination", true, [](const PrintRegionConfig &config) {
+         return config.automatic_infill_combination.value && config.fill_density.value > 0.;
+     }},
+    {"infill_every_layers", true, [](const PrintRegionConfig &config) {
+         return config.infill_every_layers.value > 1 && config.fill_density.value > 0.;
+     }},
+    {"first_internal_perimeter_every_layers", false, [](const PrintRegionConfig &config) {
+         return config.first_internal_perimeter_every_layers.value > 1 && config.perimeters.value > 0;
+     }},
+    {"second_internal_perimeter_every_layers", false, [](const PrintRegionConfig &config) {
+         return config.second_internal_perimeter_every_layers.value > 1 && config.perimeters.value > 0;
+     }},
+    {"automatic_internal_perimeters_combination", false, [](const PrintRegionConfig &config) {
+         return config.automatic_internal_perimeters_combination.value && config.perimeters.value > 0;
+     }},
+};
+
+// Whether a region of the layer is one in which `holds`.
+template<class Holds> bool any_region(const Layer &layer, Holds &&holds)
+{
+    return std::any_of(layer.regions().begin(), layer.regions().end(),
+        [&holds](const LayerRegion *region) { return holds(*region); });
+}
+
+// Arachne 3D prints every layer: each setting which would combine layers where it acts is told, and so are a spiral
+// vase and a wall it shares with a region where it does not act. The settings stay as they are.
+void add_arachne_3d_warnings(std::vector<std::string> &result, const Print &print)
+{
+    for (const PrintObject *object : print.objects()) {
+        if (!Arachne3D::selected(object->config()))
+            continue;
+        const auto acts = [object](const LayerRegion &region) {
+            return !region.slices().empty() && Arachne3D::acts(*object, region.region().config());
+        };
+        // The first layer of an object is never combined: from the second on.
+        for (const Combining &setting : combining_settings) {
+            const auto [layers, first]{count_layers(*object, 1, [&](const Layer &layer) {
+                return any_region(layer, [&](const LayerRegion &region) {
+                    // Infill belongs to the region which is filled, a wall to the region which holds it.
+                    return (setting.infill ? !region.slices().empty() &&
+                                    Arachne3D::infill_on_every_layer(*object, region.region().config()) :
+                                             region.arachne_3d_walls()) &&
+                        setting.on(region.region().config());
+                });
+            })};
+            if (layers > 0)
+                add(result, *object, Slic3r::format(_u8L("Arachne 3D prints every layer: '%3%' is not applied on %1% "
+                                                         "layer(s), first at height %2% mm. The setting is unchanged."),
+                                                    layers, Slic3r::format("%1$.2f", first),
+                                                    I18N::translate(print_config_def.get(setting.key)->label)));
+        }
+        const auto [shared, first_shared]{count_layers(*object, 1, [](const Layer &layer) {
+            return any_region(layer, [](const LayerRegion &region) {
+                return region.arachne_3d_shares_walls() && std::any_of(std::begin(combining_settings),
+                    std::end(combining_settings), [&region](const Combining &setting) {
+                        return !setting.infill && setting.on(region.region().config());
+                    });
+            });
+        })};
+        if (shared > 0)
+            add(result, *object, Slic3r::format(_u8L("Arachne 3D: where a region with 'Arachne 3D acts here' off "
+                                                     "shares a wall with one where it acts, inner walls are not "
+                                                     "combined there: %1% layer(s), first at height %2% mm."),
+                                                shared, Slic3r::format("%1$.2f", first_shared)));
+        if (!print.config().spiral_vase)
+            continue;
+        const auto [vase, first_vase]{count_layers(*object, 0, [&](const Layer &layer) {
+            return any_region(layer, [&](const LayerRegion &region) {
+                const PrintRegionConfig &config{region.region().config()};
+                // As LayerRegion::make_perimeters() decides which layers are the vase's.
+                return acts(region) && layer.id() >= size_t(config.bottom_solid_layers.value) &&
+                    layer.print_z >= config.bottom_solid_min_thickness - EPSILON;
+            });
+        })};
+        if (vase > 0)
+            add(result, *object, Slic3r::format(_u8L("Arachne 3D: the wall above the base is the spiral vase's, on "
+                                                     "%1% layer(s), first at height %2% mm."),
+                                                vase, Slic3r::format("%1$.2f", first_vase)));
+    }
+}
+
 } // namespace
 
 std::vector<std::string> settings_warnings(const Print &print,
@@ -394,6 +485,7 @@ std::vector<std::string> settings_warnings(const Print &print,
                                                      "'Seam position' is not 'Rotating'."),
                                                 layers, Slic3r::format("%1$.2f", first)));
     }
+    add_arachne_3d_warnings(result, print);
     add_temperature_warnings(result, print);
     return result;
 }

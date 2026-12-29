@@ -231,7 +231,8 @@ void follow_single_nozzle(DynamicPrintConfig &config, const std::size_t extruder
     }
 }
 
-std::vector<Reason> setting_refusals(const WallChoice &choice, const PrintRegion &holder, const PrintObjectConfig &config)
+std::vector<Reason> setting_refusals(const WallChoice &choice, const PrintRegion &holder, const PrintObjectConfig &config,
+    const bool walls_combinable)
 {
     std::vector<Reason> reasons;
     if (link_is_bad(choice) || percent_is_bad(choice.overlap_percent) || ramp_is_bad(choice) ||
@@ -242,9 +243,9 @@ std::vector<Reason> setting_refusals(const WallChoice &choice, const PrintRegion
     // Combined loops are missing on some layers and doubled on others. A group never crosses from one region
     // into another.
     const PrintRegionConfig &of_holder{holder.config()};
-    if (of_holder.first_internal_perimeter_every_layers.value > 1 ||
+    if (walls_combinable && (of_holder.first_internal_perimeter_every_layers.value > 1 ||
         of_holder.second_internal_perimeter_every_layers.value > 1 ||
-        of_holder.automatic_internal_perimeters_combination.value)
+        of_holder.automatic_internal_perimeters_combination.value))
         reasons.push_back(Reason::Combined);
     if (config.external_perimeter_sublayers.value > 1)
         reasons.push_back(Reason::SubLayers);
