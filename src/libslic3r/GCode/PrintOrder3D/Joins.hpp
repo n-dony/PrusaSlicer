@@ -35,8 +35,6 @@ struct Count
     std::map<JoinedPath::Reason, std::size_t> stops;
     double shortest_join{0.}; // mm, the shortest join length used
     bool route_set{false};    // a continuous route is set on a joined wall
-    // Some layer is one closed line in each of its parts: where the option is meant for.
-    bool candidate{false};
 };
 
 class Joins
@@ -58,8 +56,8 @@ public:
         const std::vector<ExtrusionOrder::SliceExtrusions> &normal);
 
     const std::map<const PrintObject *, Count> &counts() const { return m_counts; }
-    // What the export tells, one text for each object with the option on which has a layer the option is meant for:
-    // a print whose walls are several lines on every layer is told nothing.
+    // What the export tells, one text for each object with the option on, also where no layer change is joined: a
+    // selected option which does nothing says why.
     std::vector<std::string> warnings() const;
 
 private:

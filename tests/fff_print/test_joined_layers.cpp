@@ -535,6 +535,20 @@ TEST_CASE("Join layers: custom G-code which moves the head is a stop", "[JoinedP
     CHECK(joined_warning(moved).find("custom G-code") != std::string::npos);
 }
 
+TEST_CASE("Join layers: walls of several lines are not joined, and this is told", "[JoinedPath]")
+{
+    const Sliced2 walls{sliced(ring_items({{"perimeters", "3"}}), {ring()})};
+    const int layers{int(heights(walls.read).size())};
+    const std::string warning{joined_warning(walls)};
+    INFO(warning);
+    CHECK(warning.find(" 0 of " + std::to_string(layers - 1) + " layer changes") != std::string::npos);
+    CHECK(warning.find(std::to_string(layers - 2) + " x walls: not one closed line") != std::string::npos);
+    CHECK(warning.find("joins only a wall of one closed line") != std::string::npos);
+    // Switched off, nothing is told.
+    CHECK(joined_warning(sliced(ring_items({{"perimeters", "3"}, {"arachne_3d_join_layers", "0"}}), {ring()}))
+              .empty());
+}
+
 TEST_CASE("Join layers: the pressure equalizer keeps the bead whole", "[JoinedPath]")
 {
     const Sliced2 result{sliced(ring_items({{"max_volumetric_extrusion_rate_slope_positive", "1.8"},

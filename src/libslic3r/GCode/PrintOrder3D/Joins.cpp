@@ -33,7 +33,6 @@ struct Line1
     const ExtrusionLoop *line{nullptr};
     const LayerRegion *region{nullptr};
     Reason why{Reason::NotOneLine}; // where there is none
-    bool single{false};             // one closed line in each part of the layer, whatever else there is
 };
 
 // The lines of the walls of a layer, its collections opened.
@@ -66,7 +65,6 @@ Line1 one_line(const Layer &layer)
     for (const LayerSlice &slice : layer.lslices_ex) {
         parts += slice.islands.size();
     }
-    result.single = !lines.empty() && lines.size() == parts;
     if (parts > 1) {
         result.why = Reason::OtherPart;
         return result;
@@ -261,7 +259,6 @@ void Joins::init(const Print &print)
                 continue;
             }
             Count &count{m_counts[object]};
-            count.candidate = count.candidate || above.single || lower.single;
             const auto stop = [&](const Reason why) {
                 ++count.stops[why];
                 into_lower = why;
@@ -424,9 +421,6 @@ std::vector<std::string> Joins::warnings() const
         result.emplace_back("Arachne 3D, 'Join layers' does not act with a spiral vase, which is one bead itself.");
     }
     for (const auto &[object, count] : m_counts) {
-        if (count.joined == 0 && !count.candidate) {
-            continue;
-        }
         std::size_t changes{count.joined};
         for (const auto &[why, number] : count.stops) {
             changes += number;
