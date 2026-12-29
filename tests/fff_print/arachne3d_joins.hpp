@@ -28,6 +28,7 @@
 #include <map>
 #include <mutex>
 #include <set>
+#include <stdexcept>
 #include <string>
 #include <utility>
 #include <vector>
@@ -876,10 +877,11 @@ inline Verdict judge(const Join &join, const Built &built)
             }
     }
     verdict.overflow = built.stretch_meant > 0. ? on_stretch / built.stretch_meant : 0.;
-    // The layer's account, over all of the model: what is in a layer's space against what its lines need of it from
-    // the passes. The model lays a pass's plastic a little ahead of its nozzle, so a pass is short at its start by what
-    // lies beyond its end. Where both are in one layer this cancels; where a pass begins in one layer and ends in the
-    // other it is taken out. The reserve has no room of its own where all is full: that much may be over, and no more.
+    // The layer's account, over all of the model, which loses no plastic: what is in a layer's space against what its
+    // lines need of it from the passes. One thing is the model's own: it lays a pass's plastic a little ahead of its
+    // nozzle, so where a pass goes up into the next layer, what it brought just before is laid where the layer below is
+    // already filling, and lands above. That much is put back. The reserve has no room of its own where all is full:
+    // it may be over, and no more.
     double reserve{0.};
     std::array<double, 2> need{}, stretch{};
     for (const Built::Amount &amount : built.amounts) {
@@ -889,23 +891,26 @@ inline Verdict judge(const Join &join, const Built &built)
             std::max(0., std::min(amount.to, L + built.tail) - std::max(amount.from, 0.)) / (amount.to - amount.from);
     }
     const auto layer_at = [h](const Node &node) { return node.z <= h + 1e-6 ? 0 : node.z <= 2. * h + 1e-6 ? 1 : 2; };
+    std::array<double, 3> carried{};
+    for (std::size_t i = 0; i < built.passes.size(); ++i) {
+        const Pass &pass{built.passes[i]};
+        if (built.uncounted.count(int(i) + 1) != 0)
+            continue;
+        for (std::size_t k = 1; k < pass.nodes.size(); ++k) {
+            const Node &below{pass.nodes[k - 1]}, &above{pass.nodes[k]};
+            if (layer_at(above) != layer_at(below) + 1 || below.section <= 0.)
+                continue;
+            const double volume{below.section * lead_of(below.section, pass.layer)};
+            carried[std::size_t(layer_at(below))] += volume;
+            carried[std::size_t(layer_at(above))] -= volume;
+        }
+    }
     for (const int layer : {0, 1}) {
         if (stretch[std::size_t(layer)] <= 0.)
             continue;
-        double found{model.within([&](double, double) { return std::pair{h * layer, h * (layer + 1)}; },
-            [&](const int pass) { return built.uncounted.count(pass) == 0; })};
-        for (std::size_t i = 0; i < built.passes.size(); ++i) {
-            const Pass &pass{built.passes[i]};
-            if (built.uncounted.count(int(i) + 1) != 0 || pass.nodes.empty())
-                continue;
-            const Node &first{pass.nodes.front()}, &last{pass.nodes.back()};
-            if (layer_at(first) == layer_at(last))
-                continue;
-            if (layer_at(first) == layer && first.section > 0.)
-                found += first.section * lead_of(first.section, pass.layer);
-            if (layer_at(last) == layer && last.section > 0.)
-                found -= last.section * lead_of(last.section, pass.layer);
-        }
+        const double found{carried[std::size_t(layer)] +
+            model.within([&](double, double) { return std::pair{h * layer, h * (layer + 1)}; },
+                [&](const int pass) { return built.uncounted.count(pass) == 0; })};
         const double over{found - need[std::size_t(layer)] - reserve}, under{need[std::size_t(layer)] - found};
         verdict.layer_off = std::max({verdict.layer_off, over / stretch[std::size_t(layer)],
             under / stretch[std::size_t(layer)]});
@@ -944,6 +949,327 @@ inline Verdict judge(const Join &join, const Built &built)
     else
         verdict.result = Result::Meets;
     return verdict;
+}
+
+// STEP-04: joins of a part with infill. The layer is read in its two floors; d is `join.link`, and r = d. A line here
+// is read where the case completes it; the steps of the neighbouring lines which belong to other joins are taken as
+// done: the floor they leave open is there as a wedge, the plastic they add later is a fade.
+enum class Infill { OnLowOffHigh, Crossing, LowFromPToQ, ClimbWhole, ClimbThinned, ClimbOnePerimeter, SolidAtHole };
+
+inline Built build_infill(const Join &join, const Infill kind, const double angle = 90., const double hole = 0.)
+{
+    using namespace detail;
+    const Wall &wall{join.wall};
+    const double d{join.link}, h{join.layer};
+    const bool half_line{join.half_line()};
+    Built built;
+    built.layer = h;
+    if (hole > 0.) {
+        built.frame = Frame{0., hole / 2. + wall.widths.front() / 2.};
+        built.mirror = true;
+    }
+    Builder builder{join, built};
+    const auto half = [&](const std::size_t line) { return wall.widths[line] * h / 2.; };
+    const auto f = [&](const double u) { return curve(join.form, u); };
+    const auto run = [](const double n, const double z, const double amount) {
+        return Run{n, z, amount, amount, 0., 0, 0, 0.};
+    };
+    // Whose the plastic of a run is.
+    const auto of = [&](Run result, const std::size_t a, const std::size_t b, const double of_b) {
+        result.line_a = a, result.line_b = b;
+        result.share_b = result.amount > 0. ? of_b / result.amount : 0.;
+        return result;
+    };
+    // The place of a move from line a to line b which starts at `at` and takes `length`: 0 on a, 1 on b. With the
+    // half-line slope it moves `part` of the way on the stretch and the rest behind it.
+    const auto place = [&](const std::size_t a, const std::size_t b, const double at, const double length,
+                           const double s) {
+        double u{share((s - at) / length)};
+        if (join.form.lags) {
+            const double lag{a == 0 || b == 0 ? Routes::JointPlaceLag : Routes::JointParallelLag};
+            u = behind(u, lag, std::abs(wall.n(b) - wall.n(a)), length);
+        }
+        double result{f(u)};
+        if (half_line) {
+            const double after{s - at - length};
+            result = after <= 0. ? join.part * result : join.part + (1. - join.part) * share(after / join.tail);
+        }
+        return wall.n(a) + (wall.n(b) - wall.n(a)) * result;
+    };
+    const auto strip_wedge = [&](const std::size_t line, const double length) {
+        const double n{wall.n(line)}, width{wall.widths[line]};
+        const Form form{join.form};
+        return std::function<std::pair<double, double>(double, double)>{[=](const double s, const double at) {
+            return std::pair{0., std::abs(at - n) < width / 2. ? h / 2. * curve(form, s / length) : 0.};
+        }};
+    };
+    const auto face = [&](const std::size_t line, const int side, const double from, const double to) {
+        built.faces.push_back({line, side, 0, from, to});
+    };
+    const auto region = [&](const double s_to, const std::size_t lines) {
+        built.region = {-5., s_to + 0.5, -wall.widths.front() / 2. - 0.9, wall.n(lines - 1) + wall.widths.back() / 2. + 0.9};
+        if (built.mirror)
+            built.region = {-5., s_to + 0.5, -built.region.n_to, -built.region.n_from};
+        built.align = -wall.widths.front() / 2.;
+    };
+    const double begin{hole > 0. ? -2. : -4.5}, from{hole > 0. ? -0.5 : -1.5};
+    const double after{hole > 0. ? 1. : 3.}, read_after{hole > 0. ? 0.5 : 1.5};
+    const double tail{half_line ? join.tail : 0.};
+    built.tail = tail;
+    // Round a hole the wall closes on itself: what is modelled has to be shorter than one turn, and is laid round its
+    // middle, for the model tells a place there by its angle.
+    const auto one_turn = [&](const double s_to) {
+        if (built.frame.radius <= 0.)
+            return;
+        built.origin = (begin + s_to) / 2.;
+        built.region.s_from = begin - 0.5;
+        if (s_to + 0.5 - built.region.s_from >= 2. * 3.14159265358979323846 * built.frame.radius - 0.1)
+            throw std::logic_error("the join does not fit round this hole");
+    };
+
+    switch (kind) {
+    case Infill::OnLowOffHigh: {
+        if (join.layout == Layout::StepsApart) {
+            // Every change on its own stretch of d: I1's lower floor closes, the path goes over to the face with a flow
+            // from nothing, climbs there, and a lap later the face's lap closes before the path goes over to I1's upper
+            // floor, again from nothing.
+            const double L{4. * d};
+            built.stretch = L;
+            const double end{L + tail + after}, to{L + tail + read_after};
+            region(end, 2);
+            one_turn(end);
+            built.before = strip_wedge(1, d);
+            builder.pass(begin, end, [&](const double s) {
+                if (s < d) {
+                    const double amount{(1. - f(s / d)) * half(1)};
+                    return of(run(wall.n(1), h / 2., amount), 1, 1, amount);
+                }
+                if (s < 2. * d) {
+                    const double amount{f((s - d) / d) * half(0)};
+                    return of(run(place(1, 0, d, d, s), h / 2., amount), 0, 0, amount);
+                }
+                const double u{f((s - 2. * d) / d)};
+                const double amount{half(0) * (1. + u)};
+                return of(run(wall.n(0), h / 2. * (1. + u), amount), 0, 0, amount);
+            }, {{0., 3. * d}});
+            builder.pass(begin, end, [&](const double s) {
+                const double v{f((s - d) / d)}, u{f((s - 2. * d) / d)};
+                if (s < 2. * d) {
+                    const double amount{(2. - v) * half(0)};
+                    return of(run(wall.n(0), h, amount), 0, 0, amount);
+                }
+                if (s < 3. * d) {
+                    const double amount{(1. - u) * half(0)};
+                    return of(run(wall.n(0), h, amount), 0, 0, amount);
+                }
+                const double amount{f((s - 3. * d) / d) * half(1)};
+                return of(run(place(0, 1, 3. * d, d, s), h, amount), 1, 1, amount);
+            }, {{d, L}});
+            builder.pass(begin, L, [&](const double s) {
+                const double amount{(1. - f((s - 3. * d) / d)) * half(1)};
+                return of(run(wall.n(1), h, amount), 1, 1, amount);
+            }, {{3. * d, L}});
+            built.reads = {{0, 0, from, to}, {1, 0, from, to}};
+            face(0, -1, from, to);
+            break;
+        }
+        const double r{d}, L{d + r};
+        built.stretch = L;
+        const double end{L + tail + after}, to{L + tail + read_after};
+        region(end, 2);
+        one_turn(end);
+        built.before = strip_wedge(1, d);
+        // Pass 1: from I1's lower floor onto the face line, then up one floor on it.
+        builder.pass(begin, end, [&](const double s) {
+            const double v{f(s / d)}, u{f((s - d) / r)};
+            const double n{place(1, 0, 0., d, s)};
+            if (s < d)
+                return of(run(n, h / 2., (1. - v) * half(1) + v * half(0)), 1, 0, v * half(0));
+            const double amount{half(0) * (1. + u)};
+            return of(run(n, h / 2. * (1. + u), amount), 0, 0, amount);
+        }, {{0., L}});
+        // Pass 2: straight on the face line at the top, then off it onto I1's upper floor.
+        builder.pass(begin, end, [&](const double s) {
+            const double v{f(s / d)}, u{f((s - d) / r)};
+            if (s < d) {
+                const double amount{(2. - v) * half(0)};
+                return of(run(wall.n(0), h, amount), 0, 0, amount);
+            }
+            return of(run(place(0, 1, d, r, s), h, (1. - u) * half(0) + u * half(1)), 0, 1, u * half(1));
+        }, {{0., L}});
+        // I1's upper floor: laid before the path gets to it, closing as pass 2 comes.
+        builder.pass(begin, L, [&](const double s) {
+            const double amount{(1. - f((s - d) / r)) * half(1)};
+            return of(run(wall.n(1), h, amount), 1, 1, amount);
+        }, {{d, L}});
+        built.reads = {{0, 0, from, to}, {1, 0, from, to}};
+        face(0, -1, from, to);
+        break;
+    }
+    case Infill::Crossing: {
+        const double L{2. * d};
+        built.stretch = L;
+        const double end{L + tail + after}, to{L + tail + read_after};
+        region(end, 2);
+        built.before = strip_wedge(1, L);
+        builder.pass(begin, end, [&](const double s) {
+            const double v{f(s / L)};
+            return of(run(place(1, 0, 0., L, s), h / 2. * (1. + v), (1. - v) * half(1) + v * 2. * half(0)), 1, 0,
+                v * 2. * half(0));
+        }, {{0., L}});
+        builder.pass(begin, end, [&](const double s) {
+            const double v{f(s / L)};
+            return of(run(place(0, 1, 0., L, s), h, (1. - v) * 2. * half(0) + v * half(1)), 0, 1, v * half(1));
+        }, {{0., L}});
+        builder.pass(begin, L, [&](const double s) {
+            const double amount{(1. - f(s / L)) * half(1)};
+            return of(run(wall.n(1), h, amount), 1, 1, amount);
+        }, {{0., L}});
+        built.reads = {{0, 0, from, to}, {1, 0, from, to}};
+        face(0, -1, from, to);
+        break;
+    }
+    case Infill::LowFromPToQ: {
+        built.stretch = d;
+        const double end{d + tail + after}, to{d + tail + read_after};
+        region(end, 3);
+        // I2's lower floor ends at Q and the path goes over to I1's.
+        builder.pass(begin, end, [&](const double s) {
+            const double v{f(s / d)};
+            return of(run(place(2, 1, 0., d, s), h / 2., (1. - v) * half(2) + v * half(1)), 2, 1, v * half(1));
+        }, {{0., d}});
+        builder.pass(begin, d, [&](const double s) {
+            const double amount{(1. - f(s / d)) * half(1)};
+            return of(run(wall.n(1), h / 2., amount), 1, 1, amount);
+        }, {{0., d}});
+        builder.pass(begin, end, [&](const double) { return of(run(wall.n(0), h, 2. * half(0)), 0, 0, 2. * half(0)); }, {});
+        builder.pass(begin, end, [&](const double) { return of(run(wall.n(1), h, half(1)), 1, 1, half(1)); }, {});
+        // I2's upper lap lays the whole height where the lower floor is empty.
+        builder.pass(begin, end, [&](const double s) {
+            const double amount{half(2) * (1. + f(s / d))};
+            return of(run(wall.n(2), h, amount), 2, 2, amount);
+        }, {{0., d}});
+        built.reads = {{0, 0, from, to}, {1, 0, from, to}, {2, 0, from, to}};
+        face(0, -1, from, to);
+        break;
+    }
+    case Infill::ClimbWhole:
+    case Infill::ClimbThinned:
+    case Infill::ClimbOnePerimeter: {
+        const bool one{kind == Infill::ClimbOnePerimeter};
+        const std::size_t line{one ? 0u : 2u};
+        const double n_line{wall.n(line)}, edge{n_line + wall.widths[line] / 2.};
+        // The climb: one floor onto I2, or a whole layer onto the face of a wall of one line.
+        const double rise{one ? h : h / 2.}, section{one ? wall.widths[line] * h : half(line)};
+        built.stretch = d;
+        const double end{d + 3.}, to{d + 1.5};
+        region(end, line + 1);
+        built.region.n_to = edge + 3.5;
+        built.region.s_from = -5.;
+        const double width{0.42}; // the infill line's spacing
+        // The layer below is the walls; its infill is the one line.
+        built.before = [edge, first = -wall.widths.front() / 2., h](const double, const double n) {
+            return std::pair{0., n > first && n < edge ? h : 0.};
+        };
+        const double turn{angle * 3.14159265358979323846 / 180.};
+        // The model lays a pass's plastic a little ahead of its nozzle: the nozzle stops that much before the wall, so
+        // that the infill line's plastic ends at the wall's edge and takes none of the wall's space.
+        const double short_of{lead_of(width * h, h)};
+        const Place stop{-short_of * std::cos(turn), edge + short_of * std::sin(turn)},
+            start{-3. * std::cos(turn), edge + 3. * std::sin(turn)};
+        // Thinned: the flow of the infill falls from whole, as far before the edge as the nozzle slides on beyond it, to
+        // nothing where the nozzle stops: the same plastic, half of it on the line it goes to.
+        const double slide{stop.y - n_line};
+        const bool thinned{kind == Infill::ClimbThinned};
+        const auto falls = [&](const double left) { // mm to the end of the slide
+            return thinned ? share(left / (2. * slide)) : 1.;
+        };
+        {
+            Pass pass{{}, h};
+            constexpr int Steps{300};
+            for (int i = 0; i < Steps; ++i) {
+                const double a{double(i) / Steps}, b{double(i + 1) / Steps};
+                const double left{3. * (1. - (a + b) / 2.) + slide};
+                const double amount{falls(left) * width * h};
+                pass.nodes.push_back({start.x + a * (stop.x - start.x), start.y + a * (stop.y - start.y), h, amount});
+                pass.nodes.push_back({start.x + b * (stop.x - start.x), start.y + b * (stop.y - start.y), h, amount});
+            }
+            built.passes.push_back(pass);
+            built.uncounted.insert(int(built.passes.size()));
+        }
+        // Onto the wall's line and up, its flow from nothing.
+        {
+            Pass pass{{}, h};
+            constexpr int Slide{20};
+            for (int i = 0; i < Slide; ++i) {
+                const double a{double(i) / Slide}, b{double(i + 1) / Slide};
+                const double amount{thinned ? falls(slide * (1. - (a + b) / 2.)) * width * h : 0.};
+                pass.nodes.push_back({stop.x * (1. - a), stop.y - a * slide, h, amount});
+                pass.nodes.push_back({stop.x * (1. - b), stop.y - b * slide, h, amount});
+            }
+            constexpr double Step{0.02};
+            const double reserve{join.form.lags ? 1. + Routes::JointReserve : 1.};
+            const int count{int(std::ceil((d + 3.) / Step))};
+            for (int i = 0; i < count; ++i) {
+                const double a{(d + 3.) * i / count}, b{(d + 3.) * (i + 1) / count}, s{(a + b) / 2.};
+                const double amount{f(s / d) * section * (s < d ? reserve : 1.)};
+                pass.nodes.push_back({a, n_line, h + rise * f(a / d), amount});
+                pass.nodes.push_back({b, n_line, h + rise * f(b / d), amount});
+                built.amounts.push_back({a, b, line, 1, f(s / d) * section * (b - a), amount * (b - a)});
+            }
+            built.passes.push_back(pass);
+        }
+        // The end of the lap: it fades where the start grew.
+        builder.pass(begin, d, [&](const double s) {
+            const double amount{(1. - f(s / d)) * section};
+            return Run{n_line, h + rise, amount, 0., amount, line, line, 0.};
+        }, {{0., d}});
+        built.reads = {{line, 1, from, to, one ? 3 : 1}};
+        if (one)
+            built.faces.push_back({line, -1, 1, from, to});
+        // The infill line over its last 2 mm.
+        const double back{2. / 3.};
+        // A line left whole is today's line; only the thinned one is read along itself.
+        const Place ends{0., edge};
+        if (thinned)
+            built.across = {{{ends.x + back * (start.x - ends.x), ends.y + back * (start.y - ends.y)}, ends, width, 0.}};
+        built.climb_slope = join.form.s_curve ? rise / d * 3.0148 : rise / d;
+        break;
+    }
+    case Infill::SolidAtHole: {
+        // A hole's wall at full height when the solid infill arrives: lines 0.42 mm apart across it, those before it
+        // laid before, the others after.
+        built.stretch = 0.;
+        region(3., 2);
+        built.region.n_to = wall.n(1) + wall.widths[1] / 2. + 3.5;
+        const double width{0.42}, edge{wall.n(1) + wall.widths[1] / 2.};
+        const double short_of{lead_of(width * h, h)};
+        const auto solid = [&](const int k) {
+            const double s{width * k};
+            Pass pass{{}, h};
+            // Towards the wall the nozzle stops short, away from it it starts early: the plastic ends at the edge.
+            const double near{k % 2 == 0 ? edge + short_of : edge - short_of}, far{edge + 3.};
+            pass.nodes.push_back({s, k % 2 == 0 ? far : near, h, width * h});
+            pass.nodes.push_back({s, k % 2 == 0 ? near : far, h, width * h});
+            built.passes.push_back(pass);
+            built.uncounted.insert(int(built.passes.size()));
+        };
+        for (int k = -6; k < 0; ++k)
+            solid(k);
+        for (const std::size_t line : {std::size_t{1}, std::size_t{0}})
+            builder.pass(-3., 3., [&, line](const double) {
+                return of(run(wall.n(line), h, wall.widths[line] * h), line, line, wall.widths[line] * h);
+            }, {});
+        for (int k = 0; k <= 6; ++k)
+            solid(k);
+        built.reads = {{0, 0, -1.5, 1.5}, {1, 0, -1.5, 1.5}};
+        face(0, -1, -1.5, 1.5);
+        for (const int k : {-2, -1, 0, 1, 2})
+            built.across.push_back({{width * k, edge + 2.}, {width * k, edge}, width, 0.});
+        break;
+    }
+    }
+    return built;
 }
 
 // The passes of a case seen from above, n stretched five times, each pass in its own colour, its height as the width of

@@ -506,3 +506,469 @@ TEST_CASE("Arachne 3D joins: every way at coarse columns", "[.][Arachne3D][Explo
 }
 
 } // namespace
+
+// ---- STEP-04: the joins with infill.
+
+namespace {
+
+struct InfillCase
+{
+    Join join;
+    Infill kind;
+    double angle{90.}, hole{0.};
+
+    std::string key() const
+    {
+        std::string result{join.key()};
+        char text[64];
+        if (angle != 90.) {
+            std::snprintf(text, sizeof(text), ", line at %g deg", angle);
+            result += text;
+        }
+        if (hole > 0.) {
+            std::snprintf(text, sizeof(text), ", hole %g", hole);
+            result += text;
+        }
+        return result;
+    }
+};
+
+InfillCase infill_case(const std::string &id, const Infill kind, const Wall &wall, const std::vector<std::size_t> &order,
+    const Form form, const double d, const bool half_line = false, const double tail = 0.25, const double layer = 0.15)
+{
+    Join join{id, Kind::Steps, wall, order};
+    join.layout = half_line ? Layout::HalfLine : Layout::Same;
+    join.form = form, join.link = d, join.layer = layer, join.part = 0.5, join.tail = tail;
+    return {join, kind};
+}
+
+const Wall PotFace{"pot E/I1", {0.42, 0.64}, false};
+
+// The core set of STEP-04: layer 0.15, straight walls.
+std::vector<InfillCase> infill_core()
+{
+    std::vector<InfillCase> result;
+    // F1 and F2: the face join and the crossing, on E and I1.
+    for (const Wall *wall : {&Two, &PotFace})
+        for (const double d : {1.5, 2.5, 3.75}) {
+            for (const Form form : {Straight, Lagged, Today}) {
+                result.push_back(infill_case("F1", Infill::OnLowOffHigh, *wall, {1, 0}, form, d));
+                result.push_back(infill_case("F2", Infill::Crossing, *wall, {1, 0}, form, d));
+            }
+            for (const double tail : {0.25, 1.}) {
+                result.push_back(infill_case("F1", Infill::OnLowOffHigh, *wall, {1, 0}, Lagged, d, true, tail));
+                result.push_back(infill_case("F2", Infill::Crossing, *wall, {1, 0}, Lagged, d, true, tail));
+            }
+            for (const Form form : {Lagged, Today}) {
+                InfillCase apart{infill_case("F1", Infill::OnLowOffHigh, *wall, {1, 0}, form, d)};
+                apart.join.layout = Layout::StepsApart;
+                result.push_back(apart);
+            }
+        }
+    // Before F1 is given up: longer stretches.
+    for (const Wall *wall : {&Two, &PotFace})
+        for (const Form form : {Lagged, Today}) {
+            InfillCase apart{infill_case("F1", Infill::OnLowOffHigh, *wall, {1, 0}, form, 5.)};
+            apart.join.layout = Layout::StepsApart;
+            result.push_back(apart);
+        }
+    // F3: I2's lower floor from P to Q only.
+    for (const Wall *wall : {&Three, &Pot})
+        for (const double d : {2.5, 5.})
+            for (const Form form : {Straight, Lagged, Today})
+                result.push_back(infill_case("F3", Infill::LowFromPToQ, *wall, {2, 1, 0}, form, d));
+    // F4: from the end of an infill line up onto I2's lower floor.
+    for (const Wall *wall : {&Three, &Pot})
+        for (const double d : {2.5, 5.})
+            for (const Form form : {Straight, Lagged, Today})
+                for (const double angle : {90., 45.}) {
+                    InfillCase whole{infill_case("F4 (i)", Infill::ClimbWhole, *wall, {2}, form, d)};
+                    InfillCase thinned{infill_case("F4 (ii)", Infill::ClimbThinned, *wall, {2}, form, d)};
+                    whole.angle = thinned.angle = angle;
+                    result.push_back(whole);
+                    result.push_back(thinned);
+                }
+    // F6: F1 on a hole, with shorter joins.
+    for (const double hole : {3., 4., 6.})
+        for (const double d : {0.75, 1., 1.5, 2.5, 3.75}) {
+            InfillCase straight{infill_case("F6", Infill::OnLowOffHigh, Two, {1, 0}, Lagged, d)};
+            InfillCase half{infill_case("F6", Infill::OnLowOffHigh, Two, {1, 0}, Lagged, d, true, 0.25)};
+            straight.hole = half.hole = hole;
+            if (d < 3.) {
+                result.push_back(straight);
+                result.push_back(half);
+            }
+            // Four stretches and the lead-ins of 4 mm have to be shorter than one turn of the hole.
+            if (4. * d + 4. < 3.14159265358979323846 * (hole + 0.42) - 0.1) {
+                InfillCase apart{infill_case("F6", Infill::OnLowOffHigh, Two, {1, 0}, Today, d)};
+                apart.join.layout = Layout::StepsApart, apart.hole = hole;
+                result.push_back(apart);
+            }
+        }
+    // F7: a hole's wall at full height on arrival, with solid lines beside it.
+    for (const Wall *wall : {&Two, &PotFace})
+        result.push_back(infill_case("F7", Infill::SolidAtHole, *wall, {1, 0}, Straight, 1.));
+    // F8: one perimeter, from the infill a whole layer up onto the face.
+    for (const double d : {2.5, 5.})
+        for (const Form form : {Straight, Lagged, Today})
+            for (const double angle : {90., 45.}) {
+                InfillCase one{infill_case("F8", Infill::ClimbOnePerimeter, OneWall, {0}, form, d)};
+                one.angle = angle;
+                result.push_back(one);
+            }
+    return result;
+}
+
+// The wide set: the other join lengths and layers, for the shortest join per layer height.
+std::vector<InfillCase> infill_wide()
+{
+    std::vector<InfillCase> result;
+    for (const double layer : {0.15, 0.20, 0.24})
+        for (const double d : {0.75, 1., 1.5, 2.5, 3.75, 5.})
+            for (const Form form : {Lagged, Today}) {
+                result.push_back(infill_case("F1", Infill::OnLowOffHigh, Two, {1, 0}, form, d, false, 0.25, layer));
+                result.push_back(infill_case("F1", Infill::OnLowOffHigh, Two, {1, 0}, form, d, true, 0.25, layer));
+                result.push_back(infill_case("F4 (i)", Infill::ClimbWhole, Three, {2}, form, d, false, 0.25, layer));
+                result.push_back(
+                    infill_case("F8", Infill::ClimbOnePerimeter, OneWall, {0}, form, d, false, 0.25, layer));
+                InfillCase apart{infill_case("F1", Infill::OnLowOffHigh, Two, {1, 0}, form, d, false, 0.25, layer)};
+                apart.join.layout = Layout::StepsApart;
+                result.push_back(apart);
+                result.push_back(
+                    infill_case("F3", Infill::LowFromPToQ, Three, {2, 1, 0}, form, d, false, 0.25, layer));
+            }
+    return result;
+}
+
+std::vector<Verdict> judged_infill(const std::vector<InfillCase> &cases, const std::string &pictures = {})
+{
+    std::vector<Verdict> result(cases.size());
+    side_by_side(cases.size(), [&](const std::size_t i) {
+        const InfillCase &made{cases[i]};
+        const Built built{build_infill(made.join, made.kind, made.angle, made.hole)};
+        for (const Built::Read &read : built.reads)
+            if (std::abs(sum_of(made.join, built, read) - 1.) > 0.002)
+                throw std::logic_error("the passes of " + made.key() + " do not bring what its lines need");
+        result[i] = judge(made.join, built);
+        if (!pictures.empty()) {
+            std::string name{made.key()};
+            for (char &c : name)
+                if (c == ' ' || c == ',' || c == '/')
+                    c = '_';
+            draw(made.join, built, pictures + "/" + name + ".svg");
+        }
+    });
+    return result;
+}
+
+// The in, out, in order also steps between two lines on the upper half floor, at the path's way back to Q: a case of
+// STEP-03's kind at half the layer, which the list of F cases does not hold.
+std::vector<Join> half_steps()
+{
+    std::vector<Join> result;
+    for (const Wall *wall : {&Three, &Pot})
+        for (const std::vector<std::size_t> &order : {std::vector<std::size_t>{1, 2}, std::vector<std::size_t>{2, 1}})
+            for (const Form form : {Straight, Lagged, Today}) {
+                Join join{"W3 half", Kind::Steps, *wall, order};
+                join.layer = 0.075, join.form = form;
+                result.push_back(join);
+                join.layout = Layout::HalfLine, join.tail = 0.25, join.part = 0.5;
+                result.push_back(join);
+                join.layout = Layout::StepsApart;
+                result.push_back(join);
+            }
+    return result;
+}
+
+std::vector<std::string> keys_of(const std::vector<InfillCase> &cases)
+{
+    std::vector<std::string> result;
+    for (const InfillCase &made : cases)
+        result.push_back(made.key());
+    return result;
+}
+
+} // namespace
+
+// BEGIN recorded infill
+const std::vector<Recorded> RecordedInfill{
+    {"F1 2x.42 10, layout 1, R 1.5a", Result::RuledOut, 0.7902},
+    {"F2 2x.42 10, layout 1, R 1.5a", Result::RuledOut, 0.7324},
+    {"F1 2x.42 10, layout 1, R 1.5b", Result::RuledOut, 0.8740},
+    {"F2 2x.42 10, layout 1, R 1.5b", Result::RuledOut, 0.7620},
+    {"F1 2x.42 10, layout 1, R 1.5c", Result::RuledOut, 0.9430},
+    {"F2 2x.42 10, layout 1, R 1.5c", Result::RuledOut, 0.7925},
+    {"F1 2x.42 10, layout 5, R 1.5b, part 0.5 tail 0.25", Result::RuledOut, 0.9820},
+    {"F2 2x.42 10, layout 5, R 1.5b, part 0.5 tail 0.25", Result::RuledOut, 0.9405},
+    {"F1 2x.42 10, layout 5, R 1.5b, part 0.5 tail 1", Result::RuledOut, 0.9346},
+    {"F2 2x.42 10, layout 5, R 1.5b, part 0.5 tail 1", Result::RuledOut, 0.8360},
+    {"F1 2x.42 10, layout 7, R 1.5b", Result::RuledOut, 0.9500},
+    {"F1 2x.42 10, layout 7, R 1.5c", Result::RuledOut, 0.9472},
+    {"F1 2x.42 10, layout 1, R 2.5a", Result::RuledOut, 0.8011},
+    {"F2 2x.42 10, layout 1, R 2.5a", Result::RuledOut, 0.7383},
+    {"F1 2x.42 10, layout 1, R 2.5b", Result::RuledOut, 0.8604},
+    {"F2 2x.42 10, layout 1, R 2.5b", Result::RuledOut, 0.7600},
+    {"F1 2x.42 10, layout 1, R 2.5c", Result::RuledOut, 0.9078},
+    {"F2 2x.42 10, layout 1, R 2.5c", Result::RuledOut, 0.7662},
+    {"F1 2x.42 10, layout 5, R 2.5b, part 0.5 tail 0.25", Result::Breaks, 0.9897},
+    {"F2 2x.42 10, layout 5, R 2.5b, part 0.5 tail 0.25", Result::RuledOut, 0.9424},
+    {"F1 2x.42 10, layout 5, R 2.5b, part 0.5 tail 1", Result::RuledOut, 0.9610},
+    {"F2 2x.42 10, layout 5, R 2.5b, part 0.5 tail 1", Result::RuledOut, 0.8402},
+    {"F1 2x.42 10, layout 7, R 2.5b", Result::RuledOut, 0.9820},
+    {"F1 2x.42 10, layout 7, R 2.5c", Result::RuledOut, 0.9790},
+    {"F1 2x.42 10, layout 1, R 3.75a", Result::RuledOut, 0.8094},
+    {"F2 2x.42 10, layout 1, R 3.75a", Result::RuledOut, 0.7414},
+    {"F1 2x.42 10, layout 1, R 3.75b", Result::RuledOut, 0.8549},
+    {"F2 2x.42 10, layout 1, R 3.75b", Result::RuledOut, 0.7597},
+    {"F1 2x.42 10, layout 1, R 3.75c", Result::RuledOut, 0.8832},
+    {"F2 2x.42 10, layout 1, R 3.75c", Result::RuledOut, 0.7609},
+    {"F1 2x.42 10, layout 5, R 3.75b, part 0.5 tail 0.25", Result::Breaks, 0.9949},
+    {"F2 2x.42 10, layout 5, R 3.75b, part 0.5 tail 0.25", Result::RuledOut, 0.9464},
+    {"F1 2x.42 10, layout 5, R 3.75b, part 0.5 tail 1", Result::RuledOut, 0.9781},
+    {"F2 2x.42 10, layout 5, R 3.75b, part 0.5 tail 1", Result::RuledOut, 0.8415},
+    {"F1 2x.42 10, layout 7, R 3.75b", Result::Meets, 0.9995},
+    {"F1 2x.42 10, layout 7, R 3.75c", Result::AtBar, 0.9923},
+    {"F1 pot E/I1 10, layout 1, R 1.5a", Result::RuledOut, 0.7640},
+    {"F2 pot E/I1 10, layout 1, R 1.5a", Result::RuledOut, 0.7435},
+    {"F1 pot E/I1 10, layout 1, R 1.5b", Result::RuledOut, 0.8805},
+    {"F2 pot E/I1 10, layout 1, R 1.5b", Result::RuledOut, 0.7805},
+    {"F1 pot E/I1 10, layout 1, R 1.5c", Result::RuledOut, 0.9018},
+    {"F2 pot E/I1 10, layout 1, R 1.5c", Result::RuledOut, 0.8253},
+    {"F1 pot E/I1 10, layout 5, R 1.5b, part 0.5 tail 0.25", Result::RuledOut, 0.9841},
+    {"F2 pot E/I1 10, layout 5, R 1.5b, part 0.5 tail 0.25", Result::RuledOut, 0.9583},
+    {"F1 pot E/I1 10, layout 5, R 1.5b, part 0.5 tail 1", Result::RuledOut, 0.8783},
+    {"F2 pot E/I1 10, layout 5, R 1.5b, part 0.5 tail 1", Result::RuledOut, 0.8387},
+    {"F1 pot E/I1 10, layout 7, R 1.5b", Result::RuledOut, 0.8910},
+    {"F1 pot E/I1 10, layout 7, R 1.5c", Result::RuledOut, 0.8699},
+    {"F1 pot E/I1 10, layout 1, R 2.5a", Result::RuledOut, 0.7759},
+    {"F2 pot E/I1 10, layout 1, R 2.5a", Result::RuledOut, 0.7517},
+    {"F1 pot E/I1 10, layout 1, R 2.5b", Result::RuledOut, 0.8598},
+    {"F2 pot E/I1 10, layout 1, R 2.5b", Result::RuledOut, 0.7793},
+    {"F1 pot E/I1 10, layout 1, R 2.5c", Result::RuledOut, 0.9217},
+    {"F2 pot E/I1 10, layout 1, R 2.5c", Result::RuledOut, 0.7844},
+    {"F1 pot E/I1 10, layout 5, R 2.5b, part 0.5 tail 0.25", Result::RuledOut, 0.9541},
+    {"F2 pot E/I1 10, layout 5, R 2.5b, part 0.5 tail 0.25", Result::RuledOut, 0.9240},
+    {"F1 pot E/I1 10, layout 5, R 2.5b, part 0.5 tail 1", Result::RuledOut, 0.8934},
+    {"F2 pot E/I1 10, layout 5, R 2.5b, part 0.5 tail 1", Result::RuledOut, 0.8389},
+    {"F1 pot E/I1 10, layout 7, R 2.5b", Result::RuledOut, 0.9321},
+    {"F1 pot E/I1 10, layout 7, R 2.5c", Result::RuledOut, 0.9307},
+    {"F1 pot E/I1 10, layout 1, R 3.75a", Result::RuledOut, 0.7898},
+    {"F2 pot E/I1 10, layout 1, R 3.75a", Result::RuledOut, 0.7561},
+    {"F1 pot E/I1 10, layout 1, R 3.75b", Result::RuledOut, 0.8534},
+    {"F2 pot E/I1 10, layout 1, R 3.75b", Result::RuledOut, 0.7804},
+    {"F1 pot E/I1 10, layout 1, R 3.75c", Result::RuledOut, 0.8900},
+    {"F2 pot E/I1 10, layout 1, R 3.75c", Result::RuledOut, 0.7781},
+    {"F1 pot E/I1 10, layout 5, R 3.75b, part 0.5 tail 0.25", Result::RuledOut, 0.9220},
+    {"F2 pot E/I1 10, layout 5, R 3.75b, part 0.5 tail 0.25", Result::RuledOut, 0.9033},
+    {"F1 pot E/I1 10, layout 5, R 3.75b, part 0.5 tail 1", Result::RuledOut, 0.8942},
+    {"F2 pot E/I1 10, layout 5, R 3.75b, part 0.5 tail 1", Result::RuledOut, 0.8390},
+    {"F1 pot E/I1 10, layout 7, R 3.75b", Result::RuledOut, 0.9581},
+    {"F1 pot E/I1 10, layout 7, R 3.75c", Result::RuledOut, 0.9684},
+    {"F1 2x.42 10, layout 7, R 5b", Result::Meets, 0.9998},
+    {"F1 2x.42 10, layout 7, R 5c", Result::Meets, 1.0000},
+    {"F1 pot E/I1 10, layout 7, R 5b", Result::Open, 0.9725},
+    {"F1 pot E/I1 10, layout 7, R 5c", Result::Open, 0.9812},
+    {"F3 3x.42 210, layout 1, R 2.5a", Result::Open, 0.9575},
+    {"F3 3x.42 210, layout 1, R 2.5b", Result::Meets, 0.9996},
+    {"F3 3x.42 210, layout 1, R 2.5c", Result::Meets, 1.0000},
+    {"F3 3x.42 210, layout 1, R 5a", Result::Open, 0.9765},
+    {"F3 3x.42 210, layout 1, R 5b", Result::Meets, 1.0000},
+    {"F3 3x.42 210, layout 1, R 5c", Result::Meets, 0.9996},
+    {"F3 pot 210, layout 1, R 2.5a", Result::RuledOut, 0.9387},
+    {"F3 pot 210, layout 1, R 2.5b", Result::Meets, 0.9947},
+    {"F3 pot 210, layout 1, R 2.5c", Result::AtBar, 0.9922},
+    {"F3 pot 210, layout 1, R 5a", Result::Open, 0.9646},
+    {"F3 pot 210, layout 1, R 5b", Result::Meets, 1.0000},
+    {"F3 pot 210, layout 1, R 5c", Result::Meets, 0.9997},
+    {"F4 (i) 3x.42 2, layout 1, R 2.5a", Result::RuledOut, 0.9679},
+    {"F4 (ii) 3x.42 2, layout 1, R 2.5a", Result::RuledOut, 0.9033},
+    {"F4 (i) 3x.42 2, layout 1, R 2.5a, line at 45 deg", Result::RuledOut, 0.9681},
+    {"F4 (ii) 3x.42 2, layout 1, R 2.5a, line at 45 deg", Result::RuledOut, 0.9681},
+    {"F4 (i) 3x.42 2, layout 1, R 2.5b", Result::RuledOut, 0.9796},
+    {"F4 (ii) 3x.42 2, layout 1, R 2.5b", Result::RuledOut, 0.9033},
+    {"F4 (i) 3x.42 2, layout 1, R 2.5b, line at 45 deg", Result::RuledOut, 0.9795},
+    {"F4 (ii) 3x.42 2, layout 1, R 2.5b, line at 45 deg", Result::NotJudged, 0.9685},
+    {"F4 (i) 3x.42 2, layout 1, R 2.5c", Result::RuledOut, 0.9674},
+    {"F4 (ii) 3x.42 2, layout 1, R 2.5c", Result::RuledOut, 0.9063},
+    {"F4 (i) 3x.42 2, layout 1, R 2.5c, line at 45 deg", Result::RuledOut, 0.9706},
+    {"F4 (ii) 3x.42 2, layout 1, R 2.5c, line at 45 deg", Result::RuledOut, 0.9690},
+    {"F4 (i) 3x.42 2, layout 1, R 5a", Result::RuledOut, 0.9830},
+    {"F4 (ii) 3x.42 2, layout 1, R 5a", Result::RuledOut, 0.9044},
+    {"F4 (i) 3x.42 2, layout 1, R 5a, line at 45 deg", Result::RuledOut, 0.9830},
+    {"F4 (ii) 3x.42 2, layout 1, R 5a, line at 45 deg", Result::NotJudged, 0.9687},
+    {"F4 (i) 3x.42 2, layout 1, R 5b", Result::Meets, 0.9953},
+    {"F4 (ii) 3x.42 2, layout 1, R 5b", Result::RuledOut, 0.9044},
+    {"F4 (i) 3x.42 2, layout 1, R 5b, line at 45 deg", Result::Meets, 0.9962},
+    {"F4 (ii) 3x.42 2, layout 1, R 5b, line at 45 deg", Result::NotJudged, 0.9687},
+    {"F4 (i) 3x.42 2, layout 1, R 5c", Result::Meets, 1.0000},
+    {"F4 (ii) 3x.42 2, layout 1, R 5c", Result::RuledOut, 0.9064},
+    {"F4 (i) 3x.42 2, layout 1, R 5c, line at 45 deg", Result::Meets, 1.0000},
+    {"F4 (ii) 3x.42 2, layout 1, R 5c, line at 45 deg", Result::NotJudged, 0.9690},
+    {"F4 (i) pot 2, layout 1, R 2.5a", Result::RuledOut, 0.9679},
+    {"F4 (ii) pot 2, layout 1, R 2.5a", Result::RuledOut, 0.9033},
+    {"F4 (i) pot 2, layout 1, R 2.5a, line at 45 deg", Result::RuledOut, 0.9681},
+    {"F4 (ii) pot 2, layout 1, R 2.5a, line at 45 deg", Result::RuledOut, 0.9665},
+    {"F4 (i) pot 2, layout 1, R 2.5b", Result::RuledOut, 0.9796},
+    {"F4 (ii) pot 2, layout 1, R 2.5b", Result::RuledOut, 0.9033},
+    {"F4 (i) pot 2, layout 1, R 2.5b, line at 45 deg", Result::RuledOut, 0.9795},
+    {"F4 (ii) pot 2, layout 1, R 2.5b, line at 45 deg", Result::RuledOut, 0.9665},
+    {"F4 (i) pot 2, layout 1, R 2.5c", Result::RuledOut, 0.9674},
+    {"F4 (ii) pot 2, layout 1, R 2.5c", Result::RuledOut, 0.9063},
+    {"F4 (i) pot 2, layout 1, R 2.5c, line at 45 deg", Result::RuledOut, 0.9706},
+    {"F4 (ii) pot 2, layout 1, R 2.5c, line at 45 deg", Result::RuledOut, 0.9670},
+    {"F4 (i) pot 2, layout 1, R 5a", Result::RuledOut, 0.9830},
+    {"F4 (ii) pot 2, layout 1, R 5a", Result::RuledOut, 0.9044},
+    {"F4 (i) pot 2, layout 1, R 5a, line at 45 deg", Result::RuledOut, 0.9830},
+    {"F4 (ii) pot 2, layout 1, R 5a, line at 45 deg", Result::RuledOut, 0.9667},
+    {"F4 (i) pot 2, layout 1, R 5b", Result::Meets, 0.9953},
+    {"F4 (ii) pot 2, layout 1, R 5b", Result::RuledOut, 0.9044},
+    {"F4 (i) pot 2, layout 1, R 5b, line at 45 deg", Result::Meets, 0.9962},
+    {"F4 (ii) pot 2, layout 1, R 5b, line at 45 deg", Result::RuledOut, 0.9667},
+    {"F4 (i) pot 2, layout 1, R 5c", Result::Meets, 1.0000},
+    {"F4 (ii) pot 2, layout 1, R 5c", Result::RuledOut, 0.9064},
+    {"F4 (i) pot 2, layout 1, R 5c, line at 45 deg", Result::Meets, 1.0000},
+    {"F4 (ii) pot 2, layout 1, R 5c, line at 45 deg", Result::RuledOut, 0.9670},
+    {"F6 2x.42 10, layout 1, R 0.75b, hole 3", Result::RuledOut, 0.9060},
+    {"F6 2x.42 10, layout 5, R 0.75b, part 0.5 tail 0.25, hole 3", Result::RuledOut, 0.9589},
+    {"F6 2x.42 10, layout 7, R 0.75c, hole 3", Result::RuledOut, 0.8985},
+    {"F6 2x.42 10, layout 1, R 1b, hole 3", Result::RuledOut, 0.9039},
+    {"F6 2x.42 10, layout 5, R 1b, part 0.5 tail 0.25, hole 3", Result::RuledOut, 0.9590},
+    {"F6 2x.42 10, layout 7, R 1c, hole 3", Result::RuledOut, 0.9358},
+    {"F6 2x.42 10, layout 1, R 1.5b, hole 3", Result::RuledOut, 0.8854},
+    {"F6 2x.42 10, layout 5, R 1.5b, part 0.5 tail 0.25, hole 3", Result::RuledOut, 0.9676},
+    {"F6 2x.42 10, layout 7, R 1.5c, hole 3", Result::RuledOut, 0.9685},
+    {"F6 2x.42 10, layout 1, R 2.5b, hole 3", Result::RuledOut, 0.8699},
+    {"F6 2x.42 10, layout 5, R 2.5b, part 0.5 tail 0.25, hole 3", Result::RuledOut, 0.9808},
+    {"F6 2x.42 10, layout 1, R 0.75b, hole 4", Result::RuledOut, 0.9037},
+    {"F6 2x.42 10, layout 5, R 0.75b, part 0.5 tail 0.25, hole 4", Result::RuledOut, 0.9609},
+    {"F6 2x.42 10, layout 7, R 0.75c, hole 4", Result::RuledOut, 0.8885},
+    {"F6 2x.42 10, layout 1, R 1b, hole 4", Result::RuledOut, 0.9006},
+    {"F6 2x.42 10, layout 5, R 1b, part 0.5 tail 0.25, hole 4", Result::RuledOut, 0.9624},
+    {"F6 2x.42 10, layout 7, R 1c, hole 4", Result::RuledOut, 0.9290},
+    {"F6 2x.42 10, layout 1, R 1.5b, hole 4", Result::RuledOut, 0.8828},
+    {"F6 2x.42 10, layout 5, R 1.5b, part 0.5 tail 0.25, hole 4", Result::RuledOut, 0.9701},
+    {"F6 2x.42 10, layout 7, R 1.5c, hole 4", Result::RuledOut, 0.9671},
+    {"F6 2x.42 10, layout 1, R 2.5b, hole 4", Result::RuledOut, 0.8675},
+    {"F6 2x.42 10, layout 5, R 2.5b, part 0.5 tail 0.25, hole 4", Result::RuledOut, 0.9816},
+    {"F6 2x.42 10, layout 1, R 0.75b, hole 6", Result::RuledOut, 0.8996},
+    {"F6 2x.42 10, layout 5, R 0.75b, part 0.5 tail 0.25, hole 6", Result::RuledOut, 0.9665},
+    {"F6 2x.42 10, layout 7, R 0.75c, hole 6", Result::RuledOut, 0.8790},
+    {"F6 2x.42 10, layout 1, R 1b, hole 6", Result::RuledOut, 0.8981},
+    {"F6 2x.42 10, layout 5, R 1b, part 0.5 tail 0.25, hole 6", Result::RuledOut, 0.9667},
+    {"F6 2x.42 10, layout 7, R 1c, hole 6", Result::RuledOut, 0.9184},
+    {"F6 2x.42 10, layout 1, R 1.5b, hole 6", Result::RuledOut, 0.8798},
+    {"F6 2x.42 10, layout 5, R 1.5b, part 0.5 tail 0.25, hole 6", Result::RuledOut, 0.9731},
+    {"F6 2x.42 10, layout 7, R 1.5c, hole 6", Result::RuledOut, 0.9643},
+    {"F6 2x.42 10, layout 1, R 2.5b, hole 6", Result::RuledOut, 0.8649},
+    {"F6 2x.42 10, layout 5, R 2.5b, part 0.5 tail 0.25, hole 6", Result::RuledOut, 0.9837},
+    {"F6 2x.42 10, layout 7, R 2.5c, hole 6", Result::RuledOut, 0.9827},
+    {"F6 2x.42 10, layout 7, R 3.75c, hole 6", Result::Meets, 0.9946},
+    {"F7 2x.42 10, layout 1, R 1a", Result::Breaks, 1.0000},
+    {"F7 pot E/I1 10, layout 1, R 1a", Result::Breaks, 1.0000},
+    {"F8 1x.42 0, layout 1, R 2.5a", Result::RuledOut, 0.9679},
+    {"F8 1x.42 0, layout 1, R 2.5a, line at 45 deg", Result::RuledOut, 0.9680},
+    {"F8 1x.42 0, layout 1, R 2.5b", Result::RuledOut, 0.9795},
+    {"F8 1x.42 0, layout 1, R 2.5b, line at 45 deg", Result::RuledOut, 0.9795},
+    {"F8 1x.42 0, layout 1, R 2.5c", Result::RuledOut, 0.9672},
+    {"F8 1x.42 0, layout 1, R 2.5c, line at 45 deg", Result::RuledOut, 0.9704},
+    {"F8 1x.42 0, layout 1, R 5a", Result::RuledOut, 0.9830},
+    {"F8 1x.42 0, layout 1, R 5a, line at 45 deg", Result::RuledOut, 0.9829},
+    {"F8 1x.42 0, layout 1, R 5b", Result::Meets, 0.9952},
+    {"F8 1x.42 0, layout 1, R 5b, line at 45 deg", Result::Meets, 0.9962},
+    {"F8 1x.42 0, layout 1, R 5c", Result::Meets, 1.0000},
+    {"F8 1x.42 0, layout 1, R 5c, line at 45 deg", Result::Meets, 1.0000},
+    {"W3 half 3x.42 12, layout 1, R 5a, h 0.075", Result::RuledOut, 0.6491},
+    {"W3 half 3x.42 12, layout 5, R 5a, part 0.5 tail 0.25, h 0.075", Result::RuledOut, 0.9817},
+    {"W3 half 3x.42 12, layout 7, R 5a, h 0.075", Result::Open, 0.9775},
+    {"W3 half 3x.42 12, layout 1, R 5b, h 0.075", Result::RuledOut, 0.6971},
+    {"W3 half 3x.42 12, layout 5, R 5b, part 0.5 tail 0.25, h 0.075", Result::Meets, 0.9988},
+    {"W3 half 3x.42 12, layout 7, R 5b, h 0.075", Result::Meets, 1.0000},
+    {"W3 half 3x.42 12, layout 1, R 5c, h 0.075", Result::RuledOut, 0.7528},
+    {"W3 half 3x.42 12, layout 5, R 5c, part 0.5 tail 0.25, h 0.075", Result::Meets, 0.9947},
+    {"W3 half 3x.42 12, layout 7, R 5c, h 0.075", Result::Meets, 0.9995},
+    {"W3 half 3x.42 21, layout 1, R 5a, h 0.075", Result::RuledOut, 0.6490},
+    {"W3 half 3x.42 21, layout 5, R 5a, part 0.5 tail 0.25, h 0.075", Result::RuledOut, 0.9816},
+    {"W3 half 3x.42 21, layout 7, R 5a, h 0.075", Result::Open, 0.9775},
+    {"W3 half 3x.42 21, layout 1, R 5b, h 0.075", Result::RuledOut, 0.6971},
+    {"W3 half 3x.42 21, layout 5, R 5b, part 0.5 tail 0.25, h 0.075", Result::Meets, 0.9988},
+    {"W3 half 3x.42 21, layout 7, R 5b, h 0.075", Result::Meets, 1.0000},
+    {"W3 half 3x.42 21, layout 1, R 5c, h 0.075", Result::RuledOut, 0.7528},
+    {"W3 half 3x.42 21, layout 5, R 5c, part 0.5 tail 0.25, h 0.075", Result::Meets, 0.9946},
+    {"W3 half 3x.42 21, layout 7, R 5c, h 0.075", Result::Meets, 0.9995},
+    {"W3 half pot 12, layout 1, R 5a, h 0.075", Result::RuledOut, 0.6675},
+    {"W3 half pot 12, layout 5, R 5a, part 0.5 tail 0.25, h 0.075", Result::RuledOut, 0.9424},
+    {"W3 half pot 12, layout 7, R 5a, h 0.075", Result::AtBar, 0.9928},
+    {"W3 half pot 12, layout 1, R 5b, h 0.075", Result::RuledOut, 0.7235},
+    {"W3 half pot 12, layout 5, R 5b, part 0.5 tail 0.25, h 0.075", Result::RuledOut, 0.9698},
+    {"W3 half pot 12, layout 7, R 5b, h 0.075", Result::Meets, 0.9998},
+    {"W3 half pot 12, layout 1, R 5c, h 0.075", Result::RuledOut, 0.8206},
+    {"W3 half pot 12, layout 5, R 5c, part 0.5 tail 0.25, h 0.075", Result::RuledOut, 0.9809},
+    {"W3 half pot 12, layout 7, R 5c, h 0.075", Result::Meets, 0.9997},
+    {"W3 half pot 21, layout 1, R 5a, h 0.075", Result::RuledOut, 0.6170},
+    {"W3 half pot 21, layout 5, R 5a, part 0.5 tail 0.25, h 0.075", Result::AtBar, 0.9881},
+    {"W3 half pot 21, layout 7, R 5a, h 0.075", Result::Open, 0.9447},
+    {"W3 half pot 21, layout 1, R 5b, h 0.075", Result::RuledOut, 0.7030},
+    {"W3 half pot 21, layout 5, R 5b, part 0.5 tail 0.25, h 0.075", Result::Breaks, 0.9949},
+    {"W3 half pot 21, layout 7, R 5b, h 0.075", Result::Open, 0.9713},
+    {"W3 half pot 21, layout 1, R 5c, h 0.075", Result::RuledOut, 0.7794},
+    {"W3 half pot 21, layout 5, R 5c, part 0.5 tail 0.25, h 0.075", Result::Breaks, 0.9951},
+    {"W3 half pot 21, layout 7, R 5c, h 0.075", Result::Meets, 1.0000},
+};
+// END recorded infill
+
+TEST_CASE("Arachne 3D joins: with infill, core set", "[Arachne3D][Joins]")
+{
+    const std::vector<InfillCase> cases{infill_core()};
+    std::vector<std::string> keys{keys_of(cases)};
+    std::vector<Verdict> verdicts{judged_infill(cases)};
+    const std::vector<Join> steps{half_steps()};
+    const std::vector<Verdict> of_steps{judged(steps)};
+    for (const std::string &key : keys_of(steps))
+        keys.push_back(key);
+    verdicts.insert(verdicts.end(), of_steps.begin(), of_steps.end());
+    check_recorded(keys, verdicts, RecordedInfill);
+
+    // The gate of STEP-06: neither the face join on low, off high nor the climb from the infill is thrown out on any
+    // wall by every case.
+    std::map<std::string, bool> left;
+    for (std::size_t i = 0; i < cases.size(); ++i) {
+        const std::string &id{cases[i].join.id};
+        if (id == "F1" || id == "F4 (i)")
+            left[id + " " + cases[i].join.wall.name] |= verdicts[i].result == Result::Meets ||
+                verdicts[i].result == Result::AtBar || verdicts[i].result == Result::Open;
+    }
+    CHECK(left.size() == 4);
+    for (const auto &[join, found] : left) {
+        INFO(join);
+        CHECK(found);
+    }
+}
+
+void write_infill(const std::vector<std::string> &keys, const std::vector<Verdict> &verdicts, const std::string &file)
+{
+    std::FILE *out{std::fopen(file.c_str(), "w")};
+    REQUIRE(out != nullptr);
+    std::fprintf(out, "case\t%s\n", Verdict::head());
+    for (std::size_t i = 0; i < keys.size(); ++i)
+        std::fprintf(out, "%s\t%s\n", keys[i].c_str(), verdicts[i].row().c_str());
+    std::fclose(out);
+}
+
+TEST_CASE("Arachne 3D joins: the table of the joins with infill", "[.][Arachne3D][Table]")
+{
+    const char *out{std::getenv("A3D_OUT")};
+    REQUIRE(out != nullptr);
+    const std::string folder{out};
+    const std::vector<InfillCase> cases{infill_core()};
+    write_infill(keys_of(cases), judged_infill(cases, folder + "/pictures"), folder + "/infill-core.tsv");
+    const std::vector<Join> steps{half_steps()};
+    write_infill(keys_of(steps), judged(steps), folder + "/infill-halfsteps.tsv");
+}
+
+TEST_CASE("Arachne 3D joins: the wide table of the joins with infill", "[.][Arachne3D][Wide]")
+{
+    const char *out{std::getenv("A3D_OUT")};
+    REQUIRE(out != nullptr);
+    const std::vector<InfillCase> cases{infill_wide()};
+    write_infill(keys_of(cases), judged_infill(cases), std::string{out} + "/infill-wide.tsv");
+}
