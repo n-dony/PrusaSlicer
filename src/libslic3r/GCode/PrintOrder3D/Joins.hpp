@@ -35,6 +35,7 @@ struct Count
     std::map<JoinedPath::Reason, std::size_t> stops;
     double shortest_join{0.}; // mm, the shortest join length used
     bool route_set{false};    // a continuous route is set on a joined wall
+    bool length_differs{false}; // a change is a stop since the two layers have other join lengths
 };
 
 class Joins

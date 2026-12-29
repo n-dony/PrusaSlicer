@@ -176,6 +176,24 @@ std::vector<std::string> breaks(const Read &read, const int from)
     return result;
 }
 
+// The layers of a joined print at which a chain starts: those reached after a retraction.
+std::vector<int> chain_starts(const Read &read)
+{
+    std::vector<int> result;
+    int layer{0};
+    bool retracted{false};
+    for (const Move &move : read.moves) {
+        retracted = retracted || move.retracts();
+        if (!move.extrudes())
+            continue;
+        if (move.layer > layer && retracted)
+            result.push_back(move.layer);
+        layer = move.layer;
+        retracted = false;
+    }
+    return result;
+}
+
 // How often the height falls within the bead from the layer `from` on.
 std::size_t falls(const Read &read, const int from)
 {
@@ -399,6 +417,31 @@ TEST_CASE("Join layers: layers of two heights", "[JoinedPath]")
         INFO("layer " << layer);
         CHECK(with.at(layer) == Approx(e).epsilon(0.005));
     }
+}
+
+TEST_CASE("Join layers: where the link length changes with a height range, the change is not joined", "[JoinedPath]")
+{
+    // A climb fills what the climb below left: over 15 mm above a climb of 5 mm, up to twice the plastic fits.
+    const auto longer = [](Model &model, DynamicPrintConfig &) {
+        ModelConfig range;
+        range.set_deserialize_strict("layer_height", "0.15");
+        range.set_deserialize_strict("continuous_route_link_length", "15");
+        model.objects.front()->layer_config_ranges[{1., 2.}] = range;
+    };
+    const Sliced2 joined{sliced(ring_items(), {ring()}, 1, longer)};
+    const Sliced2 today{sliced(ring_items({{"arachne_3d_join_layers", "0"}}), {ring()}, 1, longer)};
+    const std::vector<int> starts{chain_starts(joined.read)};
+    // The chain below the range, the one in it and the one above.
+    CHECK(starts.size() == 3);
+    const std::map<int, double> with{plastic(joined.read, starts)}, without{plastic(today.read, {})};
+    for (const auto &[layer, e] : without) {
+        INFO("layer " << layer);
+        CHECK(with.at(layer) == Approx(e).epsilon(0.005));
+    }
+    const std::string warning{joined_warning(joined)};
+    INFO(warning);
+    CHECK(warning.find("2 x layer: range border") != std::string::npos);
+    CHECK(warning.find("'Continuous route: link length' changes") != std::string::npos);
 }
 
 TEST_CASE("Join layers: a ring on a base is joined from its first layer which is a wall only", "[JoinedPath]")

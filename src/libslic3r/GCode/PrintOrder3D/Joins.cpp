@@ -278,6 +278,13 @@ void Joins::init(const Print &print)
                 stop(Reason::RangeBorder);
                 continue;
             }
+            // A climb fills what the climb below left over its own length: the two have to be the same.
+            const double length{config.continuous_route_link_length.value};
+            if (lower.region->region().config().continuous_route_link_length.value != length) {
+                count.length_differs = true;
+                stop(Reason::RangeBorder);
+                continue;
+            }
             const Points before{lower.line->as_polyline().points}, after{above.line->as_polyline().points};
             const double width{above.line->paths.front().width()};
             const double limit{scaled<double>(config.continuous_route_max_overhang.value / 100. * width)};
@@ -286,7 +293,6 @@ void Joins::init(const Print &print)
                 stop(Reason::WallMoved);
                 continue;
             }
-            const double length{config.continuous_route_link_length.value};
             // A lap holds the climb and, at the top, the fading end apart from it.
             if (std::min(lower.line->length(), above.line->length()) < scaled<double>(2. * length)) {
                 stop(Reason::ShortLoop);
@@ -433,6 +439,10 @@ std::vector<std::string> Joins::warnings() const
                 text += " " + std::to_string(number) + " x " + JoinedPath::name_of(why) + ";";
             }
             text.back() = '.';
+        }
+        if (count.length_differs) {
+            text += " Where 'Continuous route: link length' changes, as a height range can make it, that layer change "
+                    "is not joined.";
         }
         if (count.joined == 0) {
             text += " This build joins only a wall of one closed line with nothing else on its layer.";
