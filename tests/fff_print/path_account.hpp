@@ -24,102 +24,18 @@
 #include <string>
 #include <vector>
 
+#include "libslic3r/GCode/JoinedPath/Reasons.hpp"
 #include "libslic3r/Point.hpp"
 
 namespace RouteTest::Account {
 
-// ---- Why the bead ends: one list for both features. The word is written in files, the text in reports.
-
-#define PATH_ACCOUNT_REASONS(X)                                                       \
-    /* walls */                                                                       \
-    X(OneLineBesideTop, "walls: one line beside a top surface")                       \
-    X(LaidOnce, "walls: line laid once")                                              \
-    X(OverAir, "walls: over air")                                                     \
-    X(WallMoved, "walls: wall moved")                                                 \
-    X(NoInner, "walls: no unbroken I2 from P to Q")                                   \
-    X(PQClose, "walls: P and Q closer than one join")                                 \
-    X(StartsAtHole, "walls: layer starts at a hole")                                  \
-    /* holes */                                                                       \
-    X(HoleNotReached, "holes: not reached")                                           \
-    X(HoleGrazed, "holes: passed too near")                                           \
-    X(HoleSmall, "holes: too small")                                                  \
-    X(HoleNoRamp, "holes: no room for the ramp")                                      \
-    X(HoleSolid, "holes: solid layer")                                                \
-    /* infill */                                                                      \
-    X(SparsePiece, "infill: sparse piece")                                            \
-    X(SolidPiece, "infill: bottom or inner solid piece")                              \
-    X(TopLine, "infill: line of a top layer")                                         \
-    X(Monotonic, "infill: start fixed by a monotonic pattern")                        \
-    X(InfillAway, "infill: ends away from the wall above")                            \
-    /* layer */                                                                       \
-    X(Island, "layer: island")                                                        \
-    X(Support, "layer: support")                                                      \
-    X(Skirt, "layer: skirt")                                                          \
-    X(Brim, "layer: brim")                                                            \
-    X(Ironing, "layer: ironing")                                                      \
-    X(GapFill, "layer: gap fill")                                                     \
-    X(RangeBorder, "layer: range border")                                             \
-    X(HeightChange, "layer: layer height changes")                                    \
-    X(UnequalFloors, "layer: two unequal floors")                                     \
-    X(FirstOrLast, "layer: first or last layer")                                      \
-    X(CustomGcode, "layer: colour change, pause or custom G-code")                    \
-    /* join */                                                                        \
-    X(RuledOut, "join: ruled out")                                                    \
-    X(Breaks, "join: breaks a limit")                                                 \
-    X(Open, "join: open")                                                             \
-    /* a lowered move */                                                              \
-    X(LowNear, "walls: a lowered start beside something finished")                    \
-    /* Arachne3D2 */                                                                  \
-    X(LinkTooLong, "link: longer than the longest")                                   \
-    X(LinkDoesNotFit, "link: does not fit")                                           \
-    X(OddEnds, "graph: odd number of line ends")                                      \
-    X(OrderRule, "order: a rule keeps it")                                            \
-    X(NoResultForJoin, "join: no result for it")                                      \
-    X(ShortLoop, "join: loop too short for its stretch")                              \
-    X(OtherPart, "layer: another part which does not touch")                          \
-    X(PlateTurn, "plate: turn to another object")                                     \
-    X(OtherFirst, "order: something else comes first")                                \
-    X(RowVisitedAgain, "walls: a row visited again")                                  \
-    X(CrossingNotUsed, "infill: a crossing not used")                                 \
-    X(Branch, "walls: a branch which no path takes")                                  \
-    X(HoleRefused, "holes: refused")                                                  \
-    X(OneWayLines, "order: lines printed in one direction")                           \
-    X(Bridge, "order: a bridge in its direction")                                     \
-    X(Other, "other")
-
-enum class Reason {
-#define PATH_ACCOUNT_ENUM(word, text) word,
-    PATH_ACCOUNT_REASONS(PATH_ACCOUNT_ENUM)
-#undef PATH_ACCOUNT_ENUM
-};
-
-struct ReasonName
-{
-    Reason reason;
-    const char *word;
-    const char *text;
-};
-
-inline const std::vector<ReasonName> &reasons()
-{
-    static const std::vector<ReasonName> all{
-#define PATH_ACCOUNT_NAME(word, text) {Reason::word, #word, text},
-        PATH_ACCOUNT_REASONS(PATH_ACCOUNT_NAME)
-#undef PATH_ACCOUNT_NAME
-    };
-    return all;
-}
-
-inline const char *name_of(const Reason reason) { return reasons()[std::size_t(reason)].text; }
-inline const char *word_of(const Reason reason) { return reasons()[std::size_t(reason)].word; }
-
-inline std::optional<Reason> reason_of(const std::string &word)
-{
-    for (const ReasonName &one : reasons())
-        if (word == one.word)
-            return one.reason;
-    return std::nullopt;
-}
+// Why the bead ends: the one list of both features and of the export (JoinedPath/Reasons.hpp).
+using Slic3r::GCode::JoinedPath::name_of;
+using Slic3r::GCode::JoinedPath::Reason;
+using Slic3r::GCode::JoinedPath::reason_of;
+using Slic3r::GCode::JoinedPath::ReasonName;
+using Slic3r::GCode::JoinedPath::reasons;
+using Slic3r::GCode::JoinedPath::word_of;
 
 // ---- A planned order, from where its beads begin and end alone.
 

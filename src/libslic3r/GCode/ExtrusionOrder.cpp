@@ -8,6 +8,7 @@
 #include <unordered_set>
 
 #include "libslic3r/GCode/HoleWalls.hpp"
+#include "libslic3r/GCode/JoinedPath/PathExport.hpp"
 #include "libslic3r/GCode/RouteChoice.hpp"
 #include "libslic3r/GCode/RouteOrder.hpp"
 #include "libslic3r/GCode/SeamPlacer.hpp"
@@ -1302,6 +1303,9 @@ std::vector<NormalExtrusions> get_normal_extrusions(
                 routes,
                 holes
             );
+            // A path planned for this copy takes the place of its walls and infill.
+            JoinedPath::take_plan(*layer, instance.instance_id, offset, result.back().slices_extrusions,
+                previous_position);
         }
     }
     return result;
