@@ -116,18 +116,14 @@ TEST_CASE("Path account: a list of a path written to a file and read back", "[Ar
 TEST_CASE("Path account: the rule of a planned retraction refuses what it does not cover", "[Arachne3D][Account]")
 {
     std::map<std::string, std::string> settings{{"only_retract_when_crossing_perimeters", "0"},
-        {"avoid_crossing_perimeters", "0"}, {"wipe", "0"}, {"filament_wipe", "nil"}};
+        {"avoid_crossing_perimeters", "0"}, {"wipe", "1"}, {"filament_wipe", "1"}};
+    // Wipe does not decide whether a travel retracts.
     CHECK_FALSE(rule_refused(settings));
-    settings["wipe"] = "1";
-    CHECK(rule_refused(settings) == std::optional<std::string>{"wipe"});
-    settings["filament_wipe"] = "0"; // the filament's value comes first
-    CHECK_FALSE(rule_refused(settings));
-    settings["filament_wipe"] = "1";
-    CHECK(rule_refused(settings) == std::optional<std::string>{"wipe"});
-    settings["filament_wipe"] = "nil";
-    settings["wipe"] = "0";
     settings["avoid_crossing_perimeters"] = "1";
     CHECK(rule_refused(settings) == std::optional<std::string>{"avoid_crossing_perimeters"});
+    settings["avoid_crossing_perimeters"] = "0";
+    settings["only_retract_when_crossing_perimeters"] = "1";
+    CHECK(rule_refused(settings) == std::optional<std::string>{"only_retract_when_crossing_perimeters"});
 
     std::istringstream file{"; wipe = 9\n; prusaslicer_config = begin\n; wipe = 1\n; prusaslicer_config = end\n"};
     CHECK(settings_in(file).at("wipe") == "1");

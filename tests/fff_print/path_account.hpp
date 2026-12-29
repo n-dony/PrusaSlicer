@@ -148,14 +148,12 @@ inline bool retracts(const double way, const bool layer_change, const Rules &rul
 }
 
 // The rule above is simpler than the slicer's needs_retraction: it holds only where these settings are off. The first
-// which is on, else nothing. A filament's own value of wipe comes first.
+// which is on, else nothing. Wipe is not one of them: needs_retraction does not read it, and it moves the nozzle only
+// while the filament is taken back, after the travel was decided to retract.
 inline std::optional<std::string> rule_refused(const std::map<std::string, std::string> &settings)
 {
-    for (const char *key : {"only_retract_when_crossing_perimeters", "avoid_crossing_perimeters", "wipe"}) {
-        auto found{settings.find(key)};
-        const auto own{settings.find(std::string{"filament_"} + key)};
-        if (own != settings.end() && own->second.find("nil") == std::string::npos)
-            found = own;
+    for (const char *key : {"only_retract_when_crossing_perimeters", "avoid_crossing_perimeters"}) {
+        const auto found{settings.find(key)};
         if (found != settings.end() && found->second.find_first_not_of("0,; ") != std::string::npos)
             return std::string{key};
     }
