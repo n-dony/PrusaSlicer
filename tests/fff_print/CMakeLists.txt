@@ -71,6 +71,8 @@ add_executable(${_TEST_NAME}_tests
     arachne3d_order.hpp
     test_arachne3d_picture.cpp
     test_bead_model_3d.cpp
+    arachne3d_fixtures.hpp
+    test_arachne3d.cpp
 	test_gcodefindreplace.cpp
 	test_gcodewriter.cpp
 	test_cancel_object.cpp

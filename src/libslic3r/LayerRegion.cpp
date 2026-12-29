@@ -44,6 +44,8 @@
 #include "libslic3r/Utils.hpp"
 #include "libslic3r/libslic3r.h"
 #include "LayerRegion.hpp"
+#include "libslic3r/Arachne3D/Generator.hpp"
+#include "libslic3r/Arachne3D/Selection.hpp"
 
 namespace Slic3r {
 
@@ -327,7 +329,22 @@ void LayerRegion::make_perimeters(
         auto perimeters_begin      = uint32_t(m_perimeters.size());
         auto gap_fills_begin       = uint32_t(m_thin_fills.size());
         auto fill_expolygons_begin = uint32_t(fill_expolygons.size());
-        if (this->layer()->object()->config().perimeter_generator.value == PerimeterGeneratorType::Arachne && !spiral_vase)
+        // The wall of a spiral vase is the vase's own, whatever the generator.
+        if (!spiral_vase && Arachne3D::acts(*this->layer()->object(), region_config))
+            Arachne3D::process_arachne_3d(
+                // input:
+                params,
+                surface,
+                lower_slices,
+                upper_slices,
+                lower_layer_polygons_cache,
+                // output:
+                m_perimeters,
+                m_thin_fills,
+                fill_expolygons);
+        // Where Arachne 3D does not act because of 'arachne_3d_in_range', the walls are Arachne's.
+        else if (this->layer()->object()->config().perimeter_generator.value != PerimeterGeneratorType::Classic &&
+                 !spiral_vase)
             PerimeterGenerator::process_arachne(
                 // input:
                 params,

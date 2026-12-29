@@ -215,7 +215,9 @@ enum class PerimeterGeneratorType
     Classic,
     // Perimeter generator with variable extrusion width based on the paper
     // "A framework for adaptive width control of dense contour-parallel toolpaths in fused deposition modeling" ported from Cura.
-    Arachne
+    Arachne,
+    // The lines of Arachne, and which line lies beside which (libslic3r/Arachne3D).
+    Arachne3D
 };
 
 enum class TopOnePerimeterType
@@ -888,6 +890,8 @@ PRINT_CONFIG_CLASS_DEFINE(
 PRINT_CONFIG_CLASS_DEFINE(
     PrintRegionConfig,
 
+    // Arachne 3D: where the perimeter generator of that name acts. Elsewhere it is plain Arachne.
+    ((ConfigOptionBool,                 arachne_3d_in_range))
     ((ConfigOptionBool,                 automatic_infill_combination))
     ((ConfigOptionFloatOrPercent,       automatic_infill_combination_max_layer_height))
     ((ConfigOptionFloat,                bridge_angle))

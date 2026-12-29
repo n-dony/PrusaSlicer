@@ -1,0 +1,283 @@
+// Arachne 3D, stage 1: the third perimeter generator (docs: plan 2026-12-29-arachne-3d-plan.md, STEP-07 to
+// STEP-13). In this stage it makes the walls of Arachne and keeps beside them which line lies beside which.
+
+#include <algorithm>
+#include <cstddef>
+#include <memory>
+#include <string>
+#include <vector>
+
+#include <boost/filesystem.hpp>
+#include <catch2/catch_test_macros.hpp>
+#include <catch2/matchers/catch_matchers_floating_point.hpp>
+
+#include "arachne3d_fixtures.hpp"
+#include "libslic3r/Arachne3D/Selection.hpp"
+#include "libslic3r/Format/3mf.hpp"
+#include "route_fixtures.hpp"
+
+using namespace Slic3r;
+using namespace Arachne3DTest;
+using Catch::Matchers::WithinAbs;
+
+namespace {
+
+const Items arachne{{"perimeter_generator", "arachne"}};
+const Items arachne_3d{{"perimeter_generator", "arachne_3d"}};
+const Items classic{{"perimeter_generator", "classic"}};
+
+const Items plain{{"layer_height", "0.2"}, {"first_layer_height", "0.2"}, {"perimeters", "4"}, {"skirts", "0"}};
+
+// A wall of 1.3 mm: Arachne fills it with lines of its own widths, Classic with loops and gap fill.
+TriangleMesh ring() { return RouteTest::Parts::tube(10., 8.7, 1.2); }
+
+// A box of 20 x 20 mm and `height`.
+TriangleMesh box(const double height = 1.2) { return make_cube(20., 20., height); }
+
+// The box of two parts side by side, the second of which has `items`.
+void split_in_two_parts(ModelObject &object, const Items &items)
+{
+    TriangleMesh half{make_cube(10., 20., 1.2)};
+    half.translate(10.f, 0.f, 0.f);
+    ModelVolume *volume{object.add_volume(std::move(half))};
+    for (const auto &[key, value] : items)
+        volume->config.set_deserialize_strict(key, value);
+}
+
+// A modifier over the right half of a box of 20 x 20 mm.
+void add_modifier(ModelObject &object, const Items &items)
+{
+    TriangleMesh mesh{make_cube(10., 22., 3.)};
+    mesh.translate(10.f, -1.f, -1.f);
+    ModelVolume *volume{object.add_volume(std::move(mesh), ModelVolumeType::PARAMETER_MODIFIER)};
+    for (const auto &[key, value] : items)
+        volume->config.set_deserialize_strict(key, value);
+}
+
+void set_range(ModelObject &object, const double from, const double to, const Items &items)
+{
+    ModelConfig &range{object.layer_config_ranges[{from, to}]};
+    range.set_deserialize_strict("layer_height", "0.2");
+    for (const auto &[key, value] : items)
+        range.set_deserialize_strict(key, value);
+}
+
+std::size_t regions_with_slices(const Layer &layer)
+{
+    return std::count_if(layer.regions().begin(), layer.regions().end(),
+        [](const LayerRegion *region) { return !region->slices().empty(); });
+}
+
+} // namespace
+
+TEST_CASE("Arachne 3D: a ring has the lines of Arachne, not those of Classic", "[Arachne3D]")
+{
+    const auto made = [](const Items &generator, TriangleMesh mesh) {
+        return walls_of(processed(with(plain, generator), std::move(mesh))->print);
+    };
+    const std::vector<std::string> of_arachne{made(arachne, ring())};
+    const std::vector<std::string> of_classic{made(classic, ring())};
+    const std::vector<std::string> of_3d{made(arachne_3d, ring())};
+    REQUIRE(of_arachne.size() == 6);
+    // Without this the test would prove nothing: the two generators differ on this ring.
+    REQUIRE(of_arachne != of_classic);
+    CHECK(of_3d == of_arachne);
+    CHECK(of_3d != of_classic);
+
+    CHECK(made(arachne_3d, box()) == made(arachne, box()));
+}
+
+TEST_CASE("Arachne 3D: the G-code of a print with a route is that of Arachne", "[Arachne3D]")
+{
+    const Items items{with(plain, {{"continuous_route", "half_height"}, {"fill_density", "15%"}, {"perimeters", "2"}})};
+    for (const bool ringed : {true, false}) {
+        CAPTURE(ringed);
+        const auto was{placed(with(items, arachne), ringed ? ring() : box())};
+        const auto is{placed(with(items, arachne_3d), ringed ? ring() : box())};
+        CHECK(body_of_gcode(Test::gcode(is->print)) == body_of_gcode(Test::gcode(was->print)));
+    }
+}
+
+TEST_CASE("Arachne 3D: the range option per object, height range, part and modifier", "[Arachne3D]")
+{
+    const Items items{with(plain, arachne_3d)};
+    const auto on = [](const LayerRegion &region) {
+        return Arachne3D::acts(*region.layer()->object(), region.region().config());
+    };
+
+    SECTION("on by default") {
+        const auto sliced{processed(items, box())};
+        for (const Layer *layer : sliced->object().layers())
+            for (const LayerRegion *region : layer->regions()) {
+                CHECK(region->region().config().arachne_3d_in_range.value);
+                CHECK(on(*region));
+            }
+    }
+    SECTION("not with another generator") {
+        const auto sliced{processed(with(plain, arachne), box())};
+        for (const Layer *layer : sliced->object().layers())
+            for (const LayerRegion *region : layer->regions())
+                CHECK_FALSE(on(*region));
+    }
+    SECTION("per object") {
+        const auto sliced{processed(items, box(), [](ModelObject &object) {
+            object.config.set_deserialize_strict("arachne_3d_in_range", "0");
+        })};
+        for (const Layer *layer : sliced->object().layers())
+            for (const LayerRegion *region : layer->regions())
+                CHECK_FALSE(on(*region));
+    }
+    SECTION("per height range") {
+        const auto sliced{processed(items, box(), [](ModelObject &object) {
+            set_range(object, 0.4, 0.8, {{"arachne_3d_in_range", "0"}});
+        })};
+        std::size_t off{0};
+        for (const Layer *layer : sliced->object().layers())
+            for (const LayerRegion *region : layer->regions())
+                if (!region->slices().empty()) {
+                    CAPTURE(layer->slice_z);
+                    const bool inside{layer->slice_z > 0.4 && layer->slice_z < 0.8};
+                    CHECK(on(*region) != inside);
+                    off += inside;
+                }
+        CHECK(off == 2);
+    }
+    SECTION("per part") {
+        const auto sliced{processed(items, make_cube(10., 20., 1.2),
+            [](ModelObject &object) { split_in_two_parts(object, {{"arachne_3d_in_range", "0"}}); })};
+        for (const Layer *layer : sliced->object().layers()) {
+            std::vector<std::pair<coord_t, bool>> parts;
+            for (const LayerRegion *region : layer->regions())
+                if (!region->slices().empty())
+                    parts.emplace_back(get_extents(to_expolygons(region->slices().surfaces)).center().x(), on(*region));
+            std::sort(parts.begin(), parts.end());
+            REQUIRE(parts.size() == 2);
+            CHECK(parts.front().second);
+            CHECK_FALSE(parts.back().second);
+        }
+    }
+    SECTION("per modifier") {
+        const auto sliced{processed(items, box(),
+            [](ModelObject &object) { add_modifier(object, {{"arachne_3d_in_range", "0"}}); })};
+        for (const Layer *layer : sliced->object().layers()) {
+            REQUIRE(regions_with_slices(*layer) == 2);
+            CHECK(std::count_if(layer->regions().begin(), layer->regions().end(), [&on](const LayerRegion *region) {
+                return !region->slices().empty() && on(*region);
+            }) == 1);
+        }
+    }
+}
+
+TEST_CASE("Arachne 3D: a modifier with the option off adds no line and cuts no wall", "[Arachne3D]")
+{
+    const Change modifier{[](ModelObject &object) { add_modifier(object, {{"arachne_3d_in_range", "0"}}); }};
+    const auto   with_modifier{processed(with(plain, arachne_3d), box(), modifier)};
+    const auto   without{processed(with(plain, arachne_3d), box())};
+    REQUIRE(with_modifier->object().layers().size() == without->object().layers().size());
+    for (std::size_t i = 0; i < without->object().layers().size(); ++i) {
+        CAPTURE(i);
+        const Layer &is{*with_modifier->object().layers()[i]};
+        const Layer &was{*without->object().layers()[i]};
+        CHECK(wall_paths(is).size() == wall_paths(was).size());
+        CHECK_THAT(wall_length(is), WithinAbs(wall_length(was), 1e-3));
+    }
+    // And with the same modifier Arachne makes the very same lines: the option itself changes none.
+    CHECK(walls_of(with_modifier->print) == walls_of(processed(with(plain, arachne), box(), modifier)->print));
+}
+
+TEST_CASE("Arachne 3D: external perimeter sub-layers are refused, and the text names Arachne 3D", "[Arachne3D]")
+{
+    const std::string classic_text{"External perimeter sub-layers greater than 1 requires the Arachne perimeter generator."};
+    const auto        refusal = [](const Items &items, const Change &change = {}) {
+        return placed(with(plain, items), box(), change)->print.validate();
+    };
+    const Items sublayers{{"external_perimeter_sublayers", "2"}};
+    const Change in_range{[](ModelObject &object) {
+        set_range(object, 0.4, 0.8, {{"external_perimeter_sublayers", "2"}});
+    }};
+
+    CHECK(refusal(with(arachne_3d, sublayers)).find("Arachne 3D") != std::string::npos);
+    CHECK(refusal(arachne_3d, in_range).find("Arachne 3D") != std::string::npos);
+    CHECK(refusal(with(classic, sublayers)) == classic_text);
+    CHECK(refusal(classic, in_range) == classic_text);
+    CHECK(refusal(with(arachne, sublayers)).empty());
+    CHECK(refusal(arachne_3d).empty());
+}
+
+TEST_CASE("Arachne 3D: in a spiral vase the wall is the vase's own, as with Arachne", "[Arachne3D]")
+{
+    const Items vase{with(plain, {{"spiral_vase", "1"}, {"perimeters", "1"}, {"top_solid_layers", "0"},
+        {"fill_density", "0"}, {"bottom_solid_layers", "3"}})};
+    const auto  made = [&vase](const Items &generator) {
+        return walls_of(processed(with(vase, generator), make_cylinder(10., 2.))->print);
+    };
+    const std::vector<std::string> of_arachne{made(arachne)};
+    REQUIRE(of_arachne.size() == 10);
+    CHECK(made(arachne_3d) == of_arachne);
+    // The vase's wall is the one of Classic, above the base.
+    CHECK(made(classic).back() == of_arachne.back());
+}
+
+TEST_CASE("Arachne 3D: the choice and the range option survive saving a project", "[Arachne3D]")
+{
+    DynamicPrintConfig config{config_of(with(arachne_3d, {{"arachne_3d_in_range", "0"}}))};
+    Model              model;
+    ModelObject       *object{model.add_object()};
+    object->name = "part.stl";
+    object->add_volume(box());
+    object->add_instance();
+    object->config.set_deserialize_strict("arachne_3d_in_range", "0");
+    set_range(*object, 0.4, 0.8, {{"arachne_3d_in_range", "1"}});
+    add_modifier(*object, {{"arachne_3d_in_range", "1"}});
+
+    const boost::filesystem::path file{
+        boost::filesystem::temp_directory_path() / boost::filesystem::unique_path("a3d-%%%%-%%%%.3mf")};
+    REQUIRE(store_3mf(file.string().c_str(), &model, &config, false));
+    DynamicPrintConfig        loaded_config;
+    Model                     loaded;
+    ConfigSubstitutionContext context{ForwardCompatibilitySubstitutionRule::Disable};
+    boost::optional<Semver>   version;
+    const bool                ok{load_3mf(file.string().c_str(), loaded_config, context, &loaded, false, version)};
+    boost::filesystem::remove(file);
+    REQUIRE(ok);
+
+    CHECK(loaded_config.opt_serialize("perimeter_generator") == "arachne_3d");
+    CHECK(loaded_config.opt_serialize("arachne_3d_in_range") == "0");
+    REQUIRE(loaded.objects.size() == 1);
+    const ModelObject &back{*loaded.objects.front()};
+    CHECK(back.config.opt_serialize("arachne_3d_in_range") == "0");
+    REQUIRE(back.layer_config_ranges.size() == 1);
+    CHECK(back.layer_config_ranges.begin()->second.opt_serialize("arachne_3d_in_range") == "1");
+    REQUIRE(back.volumes.size() == 2);
+    CHECK(back.volumes[1]->config.opt_serialize("arachne_3d_in_range") == "1");
+}
+
+TEST_CASE("Arachne 3D: a change after slicing gives what a fresh slice gives", "[Arachne3D]")
+{
+    SECTION("the range option") {
+        auto sliced{processed(with(plain, arachne_3d), box())};
+        sliced->config.set_deserialize_strict("arachne_3d_in_range", "0");
+        sliced->print.apply(sliced->model, sliced->config);
+        const PrintObject &object{sliced->object()};
+        // The walls again, not the slices.
+        CHECK(object.is_step_done(posSlice));
+        CHECK_FALSE(object.is_step_done(posPerimeters));
+        CHECK_FALSE(object.is_step_done(posPrepareInfill));
+        sliced->print.process();
+        const auto fresh{processed(with(plain, with(arachne_3d, {{"arachne_3d_in_range", "0"}})), box())};
+        CHECK(walls_of(sliced->print) == walls_of(fresh->print));
+        for (const Layer *layer : sliced->object().layers())
+            for (const LayerRegion *region : layer->regions())
+                CHECK_FALSE(Arachne3D::acts(sliced->object(), region->region().config()));
+    }
+    SECTION("the generator, there and back") {
+        auto sliced{processed(with(plain, arachne), ring())};
+        const std::vector<std::string> before{walls_of(sliced->print)};
+        for (const char *generator : {"arachne_3d", "arachne"}) {
+            sliced->config.set_deserialize_strict("perimeter_generator", generator);
+            sliced->print.apply(sliced->model, sliced->config);
+            sliced->print.process();
+            CHECK(walls_of(sliced->print) == before);
+        }
+    }
+}

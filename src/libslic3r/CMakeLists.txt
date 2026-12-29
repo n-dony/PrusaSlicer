@@ -548,6 +548,10 @@ set(SLIC3R_SOURCES
     BranchingTree/BranchingTree.hpp
     BranchingTree/PointCloud.cpp
     BranchingTree/PointCloud.hpp
+    Arachne3D/Generator.cpp
+    Arachne3D/Generator.hpp
+    Arachne3D/Selection.cpp
+    Arachne3D/Selection.hpp
     Arachne/BeadingStrategy/BeadingStrategy.hpp
     Arachne/BeadingStrategy/BeadingStrategy.cpp
     Arachne/BeadingStrategy/BeadingStrategyFactory.hpp

@@ -752,7 +752,8 @@ bool PrintObject::invalidate_state_by_config_options(
             || opt_key == "combine_perimeters_atomic_fragments"
             || opt_key == "combine_perimeters_method"
             || opt_key == "combine_perimeters_min_arc"
-            || opt_key == "high_def_print") {
+            || opt_key == "high_def_print"
+            || opt_key == "arachne_3d_in_range") {
             steps.emplace_back(posPerimeters);
         } else if (
                opt_key == "gap_fill_enabled"
