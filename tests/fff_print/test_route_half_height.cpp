@@ -13,6 +13,8 @@
 #include <string>
 #include <vector>
 
+#include "libslic3r/AABBTreeLines.hpp"
+#include "libslic3r/ClipperUtils.hpp"
 #include "libslic3r/Flow.hpp"
 #include "libslic3r/GCode/RouteClearance.hpp"
 #include "libslic3r/GCode/RouteDefaults.hpp"
@@ -2171,6 +2173,93 @@ TEST_CASE("Half height: a short start lays no second bead where the path ends ov
             CHECK(volume_of(*built, loops) == Approx(volume_of(*without, loops)).epsilon(0.001));
         }
     }
+}
+
+namespace {
+
+// The lines of a square of side 40 with a narrow hook on its upper side, innermost first: the hook holds the external
+// and the outer internal line, not the innermost one, and it runs along the side it stands on.
+std::vector<LoopLine> finned_lines()
+{
+    Polygon outline;
+    for (const Vec2d &corner : {Vec2d{-20., -20.}, Vec2d{20., -20.}, Vec2d{20., 20.}, Vec2d{-9.1, 20.},
+             Vec2d{-9.1, 22.2}, Vec2d{2., 22.2}, Vec2d{2., 24.}, Vec2d{-10.9, 24.}, Vec2d{-10.9, 20.},
+             Vec2d{-20., 20.}})
+        outline.points.emplace_back(Point::new_scale(corner.x(), corner.y()));
+    std::vector<LoopLine> loops;
+    for (int inwards = 2; inwards >= 0; --inwards) {
+        const Polygons inset{offset(outline, -scaled<float>(Width / 2. + inwards * spacing()), ClipperLib::jtMiter)};
+        REQUIRE(inset.size() == 1);
+        std::vector<Vec2d> points;
+        for (const Point &point : inset.front().points)
+            points.push_back(unscaled(point));
+        loops.push_back(loop_of(std::move(points),
+            inwards == 0 ? ExtrusionRole::ExternalPerimeter : ExtrusionRole::Perimeter));
+    }
+    return loops;
+}
+
+// mm of the loop which no bead of one half passes within three quarters of a line spacing: of the lower and of the
+// upper half. A full bead is one of both.
+std::pair<double, double> missed(const Built &built, const LoopLine &loop)
+{
+    Linesf lower, upper;
+    for (const Segment &segment : segments_of(built)) {
+        if (segment.length < 1e-6)
+            continue;
+        const bool full{segment.height > 0.75};
+        if (full || segment.z_to < 1. - 1e-9)
+            lower.emplace_back(segment.from, segment.to);
+        if (full || segment.z_to > 1. - 1e-9)
+            upper.emplace_back(segment.from, segment.to);
+    }
+    const AABBTreeLines::LinesDistancer<Linef> below{lower}, above{upper};
+    std::pair<double, double> result{0., 0.};
+    constexpr double Step{0.1};
+    for (std::size_t i = 0; i + 1 < loop.points.size(); ++i) {
+        const double length{(loop.points[i + 1] - loop.points[i]).norm()};
+        for (double at = Step / 2.; at < length; at += Step) {
+            const Vec2d point{loop.points[i] + (loop.points[i + 1] - loop.points[i]) * (at / length)};
+            if (below.distance_from_lines<false>(point) > 0.75 * spacing())
+                result.first += Step;
+            if (above.distance_from_lines<false>(point) > 0.75 * spacing())
+                result.second += Step;
+        }
+    }
+    return result;
+}
+
+} // namespace
+
+// A link followed along one of its loops can find its other end far from where the plan has it on the other loop:
+// beside a hook only one of the two lines goes into. The other line's lap then stops where the link begins,
+// and a stretch of it has one half bead only (audit 2026-12-29-061, FINDING-03).
+TEST_CASE("Half height: both halves of a line cover the same places, also where its lines part",
+    "[Routes][HalfHeight]")
+{
+    const std::vector<LoopLine> loops{finned_lines()};
+    Request request{request_of(loops)};
+    std::size_t built_paths{0};
+    for (double seam = 0.; seam < loops.back().arc.back(); seam += 0.25) {
+        const LinkLengths lengths{link_lengths(loops, loops.size(), seam, request.shape.link, request.shape.ramp)};
+        if (lengths.fitting < loops.size())
+            continue;
+        request.lengths = lengths.lengths;
+        const PlanResult planned{half_height(request)};
+        REQUIRE(planned.plan.has_value());
+        const std::optional<Built> built{
+            build(loops, *planned.plan, request.shape, seam, nullptr, request.lengths)};
+        if (!built)
+            continue; // a link does not fit there: its step is moved
+        ++built_paths;
+        for (std::size_t loop = 0; loop + 1 < loops.size(); ++loop) {
+            INFO("seam " << seam << ", loop " << loop);
+            const auto [lower, upper]{missed(*built, loops[loop])};
+            CHECK(lower < 1.);
+            CHECK(upper < 1.);
+        }
+    }
+    CHECK(built_paths > 200);
 }
 
 TEST_CASE("Half height: walls without a short form keep the plain start", "[Routes][HalfHeight][Join]")

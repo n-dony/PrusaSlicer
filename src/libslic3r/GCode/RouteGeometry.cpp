@@ -453,6 +453,15 @@ Sides sides(const Trace &way, const Station &at)
                             Sides{at.partner_point, at.point, at.partner, at.walk};
 }
 
+// Whether the link reaches, on the loop it does not follow, the place arc `wanted` where the plan has it: the
+// partner of its centre is within half a link of it. Followed along the inner loop, the partner is the nearest point
+// of the outer one, and beside a feature only one of the two loops goes into that is far from the plan's place. The
+// laps of the outer loop would then stop short of the link, or pass the stretch between twice.
+bool meets_plan(const Trace &way, const Ring &other, const double wanted, const double link)
+{
+    return std::abs(other.shortest(way.stations[way.middle].partner, wanted)) <= link / 2.;
+}
+
 // The way along the loop its link leaves (`leaves`) or goes to, between arc `centre` there and an end of
 // the link: from `centre` to the end (`after`), else from the start to `centre`. Half a link can cover
 // more than half of a short loop, where shortest() alone takes the other way round: the stations say
@@ -2133,8 +2142,11 @@ bool StepFinder::fits(const std::size_t i, const double centre) const
         if (!(share >= 0.5 && share <= 1.5))
             return false;
     }
-    return trace(outer, ring, centre, m_data->shape.link, true, m_data->shape.tuning.link_step).has_value() ||
-        trace(ring, outer, inner, m_data->shape.link, false, m_data->shape.tuning.link_step).has_value();
+    if (trace(outer, ring, centre, m_data->shape.link, true, m_data->shape.tuning.link_step))
+        return true;
+    const std::optional<Trace> way{
+        trace(ring, outer, inner, m_data->shape.link, false, m_data->shape.tuning.link_step)};
+    return way && meets_plan(*way, outer, centre, m_data->shape.link);
 }
 
 double StepFinder::external_span(const double seam) const
@@ -2161,13 +2173,16 @@ StepFinder::External StepFinder::external_fits(const double seam, const double l
     std::optional<std::size_t> walked, onto_only;
     for (const std::size_t walk : {top, beside}) {
         const std::size_t other{walk == top ? beside : top};
-        if (!trace(m_data->rings[walk], m_data->rings[other], this->place(walk, seam - onto / 2.), link,
-                walk == beside, link_step))
+        const auto fits_at = [&](const double t, const bool walks_from) {
+            const std::optional<Trace> way{
+                trace(m_data->rings[walk], m_data->rings[other], this->place(walk, t), link, walks_from, link_step)};
+            return way && meets_plan(*way, m_data->rings[other], this->place(other, t), link);
+        };
+        if (!fits_at(seam - onto / 2., walk == beside))
             continue;
         if (!onto_only)
             onto_only = walk;
-        if (trace(m_data->rings[walk], m_data->rings[other], this->place(walk, seam + ramp + onto / 2. + late),
-                link, walk == top, link_step)) {
+        if (fits_at(seam + ramp + onto / 2. + late, walk == top)) {
             walked = walk;
             break;
         }
@@ -2322,8 +2337,11 @@ std::optional<Built> build(
     const auto along = [&](const std::size_t index, const std::size_t walked) {
         const Link &link{plan.links[index]};
         const std::size_t other{walked == link.from ? link.to : link.from};
-        return trace(rings[walked], rings[other], centre_of(walked, index, link.at), shape.link, walked == link.from,
-            shape.tuning.link_step);
+        std::optional<Trace> way{trace(rings[walked], rings[other], centre_of(walked, index, link.at), shape.link,
+            walked == link.from, shape.tuning.link_step)};
+        if (way && !meets_plan(*way, rings[other], centre_of(other, index, link.at), shape.link))
+            way.reset();
+        return way;
     };
     std::vector<Trace> ways;
     std::vector<std::size_t> walks;
