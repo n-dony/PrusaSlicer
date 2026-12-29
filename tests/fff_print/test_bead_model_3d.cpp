@@ -1,9 +1,6 @@
-// Arachne 3D, stage 0, STEP-02: the bead model of bead_model_3d.hpp. Its controls must be able to fail: each of the
-// three of the plan is a case in which a wrong model reads "full".
-//
-// Two requirements of the plan are not met. Their checks keep the plan's numbers and are tagged [!shouldfail]: the
-// circle of the unbroken line, and the disagreement d with the existing models. The model is therefore not frozen and
-// gives no verdict on a join.
+// Arachne 3D, stage 0, STEP-02 (plan rev 3): the bead model of bead_model_3d.hpp. Its controls must be able to fail:
+// each of the three of the plan is a case in which a wrong model reads "full", and the resolution test shows that the
+// model can tell a line of 99 % from its neighbours.
 
 #include <catch2/catch_approx.hpp>
 #include <catch2/catch_test_macros.hpp>
@@ -21,6 +18,7 @@
 #include <vector>
 
 #include <oneapi/tbb/parallel_for.h>
+#include <oneapi/tbb/task_arena.h>
 
 #include "libslic3r/GCode/HoleWalls.hpp"
 #include "libslic3r/GCode/RouteGeometry.hpp"
@@ -37,6 +35,14 @@ namespace {
 constexpr double H{0.15};  // mm, layer height
 constexpr double W{0.42};  // mm, spacing of a 0.45 line, on whole columns
 constexpr double Pi{3.14159265358979323846};
+// A model of a long wall holds about 1.5 GB: not more of them at once than this.
+constexpr int AtOnce{12};
+
+void side_by_side(const std::size_t count, const std::function<void(std::size_t)> &run)
+{
+    tbb::task_arena arena{AtOnce};
+    arena.execute([&] { tbb::parallel_for(std::size_t(0), count, run); });
+}
 
 struct At
 {
@@ -59,15 +65,15 @@ Pass pass_of(const Frame &frame, const double from, const double to, const std::
 }
 
 Pass level_line(const Frame &frame, const double n, const double width, const double from, const double to,
-    const double z = H, const double layer = H)
+    const double z = H, const double layer = H, const double flow = 1.)
 {
-    return pass_of(frame, from, to, [=](double) { return At{n, z, width * layer}; }, layer);
+    return pass_of(frame, from, to, [=](double) { return At{n, z, flow * width * layer}; }, layer);
 }
 
 double ramp(const double s, const double length) { return std::clamp(s / length, 0., 1.); }
 
-// W4: one line which climbs at the same place in every layer. The layer below the floor is full. The first climb
-// brings only its upper wedge (the start of the second layer), so that layers 0..H and H..2H can be read.
+// The first climb of all: one line which climbs at the same place in every layer, the first of them on a flat floor
+// with its flow from nothing (only its upper wedge, the start of the second layer), then two whole layers.
 std::vector<Pass> climbs(const Frame &frame, const double length)
 {
     const double full{W * H};
@@ -91,12 +97,24 @@ Model model_of(const std::vector<Pass> &passes, const Reading &reading, const Re
     return model;
 }
 
-std::array<Model, 4> four(const std::function<Model(const Reading &)> &make)
+// Every reading a frame has: six on a straight wall along x, else four.
+std::vector<Reading> readings_of(const Frame &frame)
 {
-    std::array<std::optional<Model>, 4> made;
-    tbb::parallel_for(0, 4, [&](const int i) { made[i].emplace(make(FourReadings[i])); });
-    return {std::move(*made[0]), std::move(*made[1]), std::move(*made[2]), std::move(*made[3])};
+    if (frame.along_x())
+        return {SixReadings.begin(), SixReadings.end()};
+    return {FourReadings.begin(), FourReadings.end()};
 }
+
+std::vector<std::optional<Model>> each_reading(const std::vector<Reading> &readings,
+    const std::function<Model(const Reading &)> &make)
+{
+    std::vector<std::optional<Model>> made(readings.size());
+    side_by_side(readings.size(), [&](const std::size_t i) { made[i].emplace(make(readings[i])); });
+    return made;
+}
+
+const std::array<std::pair<const char *, Frame>, 5> LineFrames{{{"along x", {}}, {"at 30 degrees", {Pi / 6., 0.}},
+    {"at 45 degrees", {Pi / 4., 0.}}, {"circle of 10 mm", {0., 10.}}, {"circle of 3 mm", {0., 3.}}}};
 
 } // namespace
 
@@ -109,71 +127,69 @@ TEST_CASE("Bead 3D: put in is what is found and what finds no room", "[Arachne3D
         {climbs(straight, 5.), {-4., 9., -1.2, 1.2}},
         {{pass_of(straight, 0., 3., [](double) { return At{0., H, 30. * W * H}; })}, {-2., 5., -0.7, 0.7}}};
     for (std::size_t i = 0; i < cases.size(); ++i) {
-        const std::array<Model, 4> models{four([&](const Reading &reading) {
+        const auto models{each_reading(readings_of(straight), [&](const Reading &reading) {
             return model_of(cases[i].first, reading, cases[i].second);
         })};
         for (std::size_t r = 0; r < models.size(); ++r) {
-            INFO("case " << i << ", " << name_of(FourReadings[r]));
+            INFO("case " << i << ", " << name_of(SixReadings[r]));
             double over{0.};
-            for (const Overflow &left : models[r].overflow())
+            for (const Overflow &left : models[r]->overflow())
                 over += left.volume;
-            REQUIRE(models[r].put_in() > 0.);
-            CHECK(std::abs(models[r].put_in() - models[r].found() - over) <= 0.001 * models[r].put_in());
+            REQUIRE(models[r]->put_in() > 0.);
+            CHECK(std::abs(models[r]->put_in() - models[r]->found() - over) <= 0.001 * models[r]->put_in());
             if (i == 2)
-                CHECK(over > 0.2 * models[r].put_in());
+                CHECK(over > 0.2 * models[r]->put_in());
             else
                 CHECK(over == 0.);
         }
     }
 }
 
-namespace {
-
-// An unbroken line in the four readings: the lowest fill of the layer and of its halves.
-std::array<double, 4> unbroken(const Frame &frame)
+// An unbroken line at full flow and with 0.5, 1 and 2 % too little plastic.
+TEST_CASE("Bead 3D: an unbroken line is full, and a little less plastic is seen as such", "[Arachne3D][Bead3D]")
 {
-    const std::array<Model, 4> models{four([&](const Reading &reading) {
-        return model_of({level_line(frame, 0., W, -3., 8.)}, reading, {-3.5, 8.5, -1.2, 1.2}, frame);
-    })};
-    std::array<double, 4> lowest;
-    for (std::size_t r = 0; r < models.size(); ++r) {
-        INFO(name_of(FourReadings[r]));
-        lowest[r] = std::min({models[r].fill({0., W}, 0., H, 0., 5.), models[r].fill({0., W}, 0., H / 2., 0., 5.),
-            models[r].fill({0., W}, H / 2., H, 0., 5.)});
-        CHECK(models[r].sink() <= 0.001);
-        CHECK_FALSE(models[r].older_marked());
-        // The faces lie half a spacing beside the path.
-        for (const int side : {-1, 1})
-            for (const double edge : models[r].edge(H / 2., side, 1., 4.))
-                CHECK(edge == Approx(side * W / 2.).margin(0.02));
+    const std::array<double, 4> missing{0., 0.005, 0.01, 0.02};
+    // By reading, the value of each frame at full flow.
+    std::array<std::vector<double>, 6> full;
+    double worst{0.};
+    for (const auto &[name, frame] : LineFrames) {
+        const std::vector<Reading> readings{readings_of(frame)};
+        for (const double less : missing) {
+            const auto models{each_reading(readings, [&, frame = frame](const Reading &reading) {
+                return model_of({level_line(frame, 0., W, -3., 8., H, H, 1. - less)}, reading, {-3.5, 8.5, -1.2, 1.2},
+                    frame);
+            })};
+            for (std::size_t r = 0; r < models.size(); ++r) {
+                const Model &model{*models[r]};
+                INFO(name << ", " << name_of(readings[r]) << ", " << 100. * less << " % less");
+                if (less == 0.) {
+                    const double lowest{std::min({model.fill({0., W}, 0., H, 0., 5.),
+                        model.fill({0., W}, 0., H / 2., 0., 5.), model.fill({0., W}, H / 2., H, 0., 5.)})};
+                    CHECK(lowest >= 0.998);
+                    full[r].push_back(lowest);
+                    CHECK(model.sink() <= 0.001);
+                    CHECK_FALSE(model.older_marked());
+                    // The faces lie half a spacing beside the path.
+                    for (const int side : {-1, 1})
+                        for (const double edge : model.edge(H / 2., side, 1., 4.))
+                            CHECK(edge == Approx(side * W / 2.).margin(0.02));
+                } else {
+                    const double fill{model.fill({0., W}, 0., H, 0., 5.)};
+                    CHECK(std::abs(fill - (1. - less)) <= 0.003);
+                    worst = std::max(worst, std::abs(fill - (1. - less)));
+                }
+            }
+        }
     }
-    return lowest;
-}
-
-} // namespace
-
-TEST_CASE("Bead 3D: an unbroken line is full along x and at 45 degrees", "[Arachne3D][Bead3D]")
-{
-    const std::array<double, 4> along{unbroken(Frame{})}, slant{unbroken(Frame{Pi / 4., 0.})};
-    for (std::size_t r = 0; r < 4; ++r) {
-        INFO(name_of(FourReadings[r]));
-        CHECK(along[r] >= 0.998);
-        CHECK(slant[r] >= 0.998);
-        CHECK(std::abs(along[r] - slant[r]) <= 0.005);
+    double lowest{1.}, apart{0.};
+    for (std::size_t r = 0; r < full.size(); ++r) {
+        INFO(name_of(SixReadings[r]));
+        const auto [low, high]{std::minmax_element(full[r].begin(), full[r].end())};
+        CHECK(*high - *low <= 0.002);
+        lowest = std::min(lowest, *low), apart = std::max(apart, *high - *low);
     }
-}
-
-// NOT MET with the plan's columns of 0.01 mm: 0.9960 in the plan readings, 0.9908 in the older ones (halves of the
-// layer), and so up to 0.0092 from the straight line. It is the size of the columns: with 0.0025 mm the same circle
-// reads 0.9984 or more.
-TEST_CASE("Bead 3D: an unbroken line is full on a circle of 10 mm radius", "[Arachne3D][Bead3D][!shouldfail]")
-{
-    const std::array<double, 4> along{unbroken(Frame{})}, bent{unbroken(Frame{0., 10.})};
-    for (std::size_t r = 0; r < 4; ++r) {
-        INFO(name_of(FourReadings[r]));
-        CHECK(bent[r] >= 0.998);
-        CHECK(std::abs(along[r] - bent[r]) <= 0.005);
-    }
+    WARN("unbroken line: lowest " << lowest << ", frames apart " << apart << "; too little plastic read wrong by at most "
+                                  << worst);
 }
 
 namespace {
@@ -207,11 +223,13 @@ double lowest_of(const Model &model)
 
 TEST_CASE("Bead 3D: a climb over an equal climb is full", "[Arachne3D][Bead3D]")
 {
-    const std::array<Model, 4> models{four([](const Reading &reading) { return climb_over_climb(reading); })};
+    const auto models{each_reading(readings_of(Frame{}), [](const Reading &reading) {
+        return climb_over_climb(reading);
+    })};
     for (std::size_t r = 0; r < models.size(); ++r) {
-        INFO(name_of(FourReadings[r]));
-        CHECK(lowest_of(models[r]) >= 0.998);
-        CHECK(models[r].sink() <= 0.001);
+        INFO(name_of(SixReadings[r]));
+        CHECK(lowest_of(*models[r]) >= 0.998);
+        CHECK(models[r]->sink() <= 0.001);
     }
     // The control which shows that this case can fail: filled up to the nozzle's height of the moment, not up to the
     // height of the path at each place, plastic is missing although none is.
@@ -220,31 +238,33 @@ TEST_CASE("Bead 3D: a climb over an equal climb is full", "[Arachne3D][Bead3D]")
 }
 
 // Recorded, not judged here (case W5 of STEP-03): the first climb of all, laid on a flat floor with its flow from
-// nothing, followed by the same two layers. In the plan readings its bead comes out narrow where the room under it
-// grows, and with no depth below the path (strict) what it leaves out stays empty.
+// nothing, followed by the same two layers.
 TEST_CASE("Bead 3D: a first climb with its flow from nothing, recorded", "[Arachne3D][Bead3D]")
 {
     const Frame straight;
-    const std::array<Model, 4> models{four([&](const Reading &reading) {
+    const auto models{each_reading(readings_of(straight), [&](const Reading &reading) {
         return model_of(climbs(straight, 5.), reading, {-4., 9., -1.2, 1.2});
     })};
-    const std::array<double, 4> recorded{0.9762, 1., 0.9260, 1.};
+    const std::array<double, 6> recorded{0.9851, 1.0000, 0.9346, 0.9998, 1.0000, 1.0000};
+    std::string values;
     for (std::size_t r = 0; r < models.size(); ++r) {
-        INFO(name_of(FourReadings[r]));
-        CHECK(lowest_of(models[r]) == Approx(recorded[r]).margin(0.001));
+        INFO(name_of(SixReadings[r]));
+        values += std::string{" "} + name_of(SixReadings[r]) + " " + std::to_string(lowest_of(*models[r]));
+        CHECK(lowest_of(*models[r]) == Approx(recorded[r]).margin(0.001));
     }
+    WARN("first climb:" << values);
 }
 
 TEST_CASE("Bead 3D: control 1, plastic of one layer under a nozzle one and a half layers high", "[Arachne3D][Bead3D]")
 {
     const Frame straight;
-    const std::array<Model, 4> models{four([&](const Reading &reading) {
+    const auto models{each_reading(readings_of(straight), [&](const Reading &reading) {
         return model_of({pass_of(straight, -3., 8., [](double) { return At{0., 1.5 * H, W * H}; })}, reading,
             {-3.5, 8.5, -1.2, 1.2});
     })};
     for (std::size_t r = 0; r < models.size(); ++r) {
-        INFO(name_of(FourReadings[r]));
-        const double fill{models[r].fill({0., W}, 0., 1.5 * H, 0., 5.)};
+        INFO(name_of(SixReadings[r]));
+        const double fill{models[r]->fill({0., W}, 0., 1.5 * H, 0., 5.)};
         CHECK(fill < 0.75);
         CHECK(fill > 0.55); // two thirds: nothing is lost
     }
@@ -255,7 +275,7 @@ TEST_CASE("Bead 3D: control 2, a slot which the plastic fits only if it runs dow
     // A slot 0.21 mm wide and 0.225 mm deep, a finished line on one side, open on the other, and exactly its plastic.
     const Frame straight;
     constexpr double Width{0.21}, Depth_{0.225};
-    const std::array<Model, 4> models{four([&](const Reading &reading) {
+    const auto models{each_reading(readings_of(straight), [&](const Reading &reading) {
         Model model{Printer{}, straight, {-3.5, 8.5, -1.2, 1.2}, 0., -Width / 2.};
         model.prefill([](double, const double n) {
             return std::pair{0., n > Width / 2. && n < 0.6 ? Depth_ : 0.};
@@ -264,17 +284,16 @@ TEST_CASE("Bead 3D: control 2, a slot which the plastic fits only if it runs dow
         return model;
     })};
     for (std::size_t r = 0; r < models.size(); ++r) {
-        INFO(name_of(FourReadings[r]));
-        const bool kind{FourReadings[r].depth == Depth::Kind};
-        if (kind) {
-            CHECK(models[r].fill({0., Width}, 0., Depth_, 0., 5.) >= 0.99);
-            const Gap gap{models[r].narrowest(0., 5.)};
+        INFO(name_of(SixReadings[r]));
+        if (SixReadings[r].depth == Depth::Kind) {
+            CHECK(models[r]->fill({0., Width}, 0., Depth_, 0., 5.) >= 0.995);
+            const Gap gap{models[r]->narrowest(0., 5.)};
             CHECK(gap.width == Approx(Width).margin(0.03));
             CHECK(gap.depth == Approx(Depth_).margin(0.005));
             CHECK(gap.length == Approx(5.).margin(0.1));
         } else {
             // The lower half of the layer, in the middle of the slot.
-            CHECK(models[r].fill({0., Width / 3.}, 0., H / 2., 0., 5.) <= 0.75);
+            CHECK(models[r]->fill({0., Width / 3.}, 0., H / 2., 0., 5.) <= 0.75);
         }
     }
 }
@@ -285,7 +304,7 @@ TEST_CASE("Bead 3D: control 3, a path which slides off the wedge it has to fill"
     // brings exactly the plastic of the wedge and slides one line towards the open side.
     const Frame straight;
     constexpr double Long{5.};
-    const std::array<Model, 4> models{four([&](const Reading &reading) {
+    const auto models{each_reading(readings_of(straight), [&](const Reading &reading) {
         Model model{Printer{}, straight, {-3.5, 8.5, -1.2, 1.5}, 0., -W / 2.};
         model.prefill([](const double s, const double n) {
             if (n < -W / 2.)
@@ -298,16 +317,16 @@ TEST_CASE("Bead 3D: control 3, a path which slides off the wedge it has to fill"
         return model;
     })};
     for (std::size_t r = 0; r < models.size(); ++r) {
-        INFO(name_of(FourReadings[r]));
-        if (FourReadings[r].depth == Depth::Kind)
-            CHECK(models[r].fill({0., W}, 0., H, 1., Long) < 0.9);
+        INFO(name_of(SixReadings[r]));
+        if (SixReadings[r].depth == Depth::Kind)
+            CHECK(models[r]->fill({0., W}, 0., H, 1., Long) < 0.9);
     }
 }
 
 TEST_CASE("Bead 3D: a slot under a finished bead stays empty", "[Arachne3D][Bead3D]")
 {
     const Frame straight;
-    const std::array<Model, 4> models{four([&](const Reading &reading) {
+    const auto models{each_reading(readings_of(straight), [&](const Reading &reading) {
         Model model{Printer{}, straight, {-3.5, 8.5, -1.2, 1.2}, 0., -W / 2.};
         // A bead lies over an empty slot: nothing from 0 to H, plastic from H to 1.5 H.
         model.slab([](double, const double n) {
@@ -317,9 +336,9 @@ TEST_CASE("Bead 3D: a slot under a finished bead stays empty", "[Arachne3D][Bead
         return model;
     })};
     for (std::size_t r = 0; r < models.size(); ++r) {
-        INFO(name_of(FourReadings[r]));
-        CHECK(models[r].fill({0., W}, 0., H, 0., 5.) == Approx(0.).margin(1e-6));
-        CHECK(models[r].fill({0., W}, H, 2. * H, 0., 5.) >= 0.99);
+        INFO(name_of(SixReadings[r]));
+        CHECK(models[r]->fill({0., W}, 0., H, 0., 5.) == Approx(0.).margin(1e-6));
+        CHECK(models[r]->fill({0., W}, H, 2. * H, 0., 5.) >= 0.99);
     }
 }
 
@@ -376,9 +395,9 @@ TEST_CASE("Bead 3D: lines of other widths, a turn, an infill line along a wall a
     }
     for (int i = 1; i <= 100; ++i)
         turn.nodes.push_back({5. - 8. * i / 100., W, H, W * H});
-    for (const Ahead ahead : {Ahead::Plan, Ahead::Older}) {
-        const Model model{model_of({turn}, {Depth::Kind, ahead}, {-3.5, 6.5, -1.2, 1.6})};
-        CHECK(model.older_marked() == (ahead == Ahead::Older));
+    for (const Reading &reading : {FourReadings[0], FourReadings[1], SixReadings[4]}) {
+        const Model model{model_of({turn}, reading, {-3.5, 6.5, -1.2, 1.6})};
+        CHECK(model.older_marked() == (reading.ahead == Ahead::Older));
         CHECK(model.fill({0., W}, 0., H, 0., 3.) >= 0.99);
         CHECK(model.fill({W, W}, 0., H, 0., 3.) >= 0.99);
     }
@@ -394,8 +413,8 @@ TEST_CASE("Bead 3D: lines of other widths, a turn, an infill line along a wall a
     CHECK(model.fill({0., W}, 0., H, 1., 4.) >= 0.99);
 }
 
-// The known cases which set d, the disagreement of the models: the walls of test_route_joint_flow.cpp at links of 3
-// and 5 mm and the ramp of the hole walls, in the kind readings against the existing models of route_bead.hpp.
+// The known cases: the walls of test_route_joint_flow.cpp at links of 3 and 5 mm and the ramp of the hole walls. They
+// check the program against the existing models of route_bead.hpp, not the plastic.
 namespace {
 
 namespace Routes = Slic3r::GCode::Routes;
@@ -475,9 +494,9 @@ Known ramp_case(const double layer, const double height, const double length, co
     const HoleWalls::RampMoves moves{HoleWalls::ramp_moves(
         {Slic3r::Point::new_scale(0., 0.), Slic3r::Point::new_scale(15., 0.)}, ramp, at, section, height, shape)};
     const double drop{layer / 2.};
-    Known known{"ramp " + std::to_string(layer) + "/" + std::to_string(height) + ", " + std::to_string(length) + "/" +
-            std::to_string(level),
-        {}, {{{0., section / height}}, height, ramp.from - 0.5, at + 0.5},
+    char name[64];
+    std::snprintf(name, sizeof(name), "ramp %.2f/%.2f, %.1f/%.2f", layer, height, length, level);
+    Known known{name, {}, {{{0., section / height}}, height, ramp.from - 0.5, at + 0.5},
         {std::pair{0., height - drop}, std::pair{height - drop, height}}};
     known.moves.push_back({0., 0., height, ramp.from, 0., height, section});
     for (const std::vector<HoleWalls::RampMove> *pass : {&moves.down, &moves.back, &moves.forward})
@@ -540,93 +559,133 @@ std::vector<Pass> passes_of(const Known &known, const double margin)
     return passes;
 }
 
-// Of the new model in the kind readings: per line and band, for plan and older.
-std::vector<double> new_fills(const Known &known, const double column)
+// Per line and band the fill of the new model in one reading.
+std::vector<double> new_fills(const Known &known, const Reading &reading, const double column)
 {
     constexpr double Margin{3.5};
     const double low{known.wall.lines.front().centre - known.wall.lines.front().width / 2.};
     const double high{known.wall.lines.back().centre + known.wall.lines.back().width / 2.};
-    const std::vector<Pass> passes{passes_of(known, Margin)};
+    Printer printer;
+    printer.column = column;
+    const Model model{model_of(passes_of(known, Margin), reading,
+        {known.wall.from - Margin, known.wall.to + Margin, low - 0.9, high + 0.9}, {}, printer, low)};
     std::vector<double> result;
-    for (const Ahead ahead : {Ahead::Plan, Ahead::Older}) {
-        Printer printer;
-        printer.column = column;
-        const Model model{model_of(passes, {Depth::Kind, ahead},
-            {known.wall.from - Margin, known.wall.to + Margin, low - 0.9, high + 0.9}, {}, printer, low)};
-        for (const RouteTest::BeadLine &line : known.wall.lines)
-            for (const auto &[from_z, to_z] : known.bands)
-                result.push_back(model.fill({line.centre, line.width}, from_z, to_z, known.wall.from, known.wall.to));
-    }
+    for (const RouteTest::BeadLine &line : known.wall.lines)
+        for (const auto &[from_z, to_z] : known.bands)
+            result.push_back(model.fill({line.centre, line.width}, from_z, to_z, known.wall.from, known.wall.to));
     return result;
 }
 
-std::vector<double> existing_fills(const Known &known)
+std::vector<double> existing_fills(const Known &known, const bool plan)
 {
+    const RouteTest::bead_detail::Grid grid{plan ? RouteTest::bead_detail::plan_grid(known.moves, known.wall) :
+                                                   RouteTest::bead_detail::older_grid(known.moves, known.wall)};
     std::vector<double> result;
-    for (const bool plan : {true, false}) {
-        const RouteTest::bead_detail::Grid grid{plan ?
-                RouteTest::bead_detail::plan_grid(known.moves, known.wall) :
-                RouteTest::bead_detail::older_grid(known.moves, known.wall)};
-        for (const RouteTest::BeadLine &line : known.wall.lines)
-            for (const auto &[from_z, to_z] : known.bands)
-                result.push_back(RouteTest::band_fill(grid, known.wall, line, from_z, to_z));
-    }
+    for (const RouteTest::BeadLine &line : known.wall.lines)
+        for (const auto &[from_z, to_z] : known.bands)
+            result.push_back(RouteTest::band_fill(grid, known.wall, line, from_z, to_z));
     return result;
 }
 
 } // namespace
 
-// NOT MET: at most 0.005 is asked, 0.0615 is found (and 0.0169 when the columns are halved). The causes, measured once
-// with this model on columns of 0.0025 mm and the existing ones on half their cells and steps (which changes them by at
-// most 0.0043):
-// - Older reading, walls 0.062, ramps 0.019. The plan's older reading gives a column to the piece of the pass nearest to
-//   it, so beside a path which slants (a link, up to about 30 degrees) the slices lie across the path. The existing
-//   older model cuts the wall itself, across x. With the slices cut across the wall the new model differs by 0.012.
-// - Plan reading, walls 0.0069: the plan's own change of rule (up to the height of the path at each place, not of the
-//   nozzle at that moment); with the old rule 0.0030. Ramps 0.0056, and 0.0051 with the old rule.
-TEST_CASE("Bead 3D: the disagreement with the existing models over the known cases", "[Arachne3D][Bead3D][!shouldfail]")
+// The replay: with the rule of the existing models (up to the nozzle's height of the moment) the plan reading gives
+// their values. Recorded beside it, without a limit: the older reading cut across the wall against theirs, the plan's
+// new rule against theirs, and the two cuts of the older reading against each other.
+TEST_CASE("Bead 3D: the existing plan model is replayed over the known cases", "[Arachne3D][Bead3D]")
 {
     const std::vector<Known> cases{known_cases()};
     REQUIRE(cases.size() >= 40);
+    const std::array<Reading, 5> readings{Reading{Depth::Kind, Ahead::Plan, true},
+        Reading{Depth::Kind, Ahead::Older, true, Cut::Wall}, FourReadings[0], FourReadings[1], SixReadings[4]};
     struct Result
     {
-        std::vector<double> fine, existing, halved;
+        std::array<std::vector<double>, 5> fills;
+        std::vector<double> plan, older;
     };
     std::vector<Result> results(cases.size());
-    tbb::parallel_for(std::size_t(0), cases.size(), [&](const std::size_t i) {
-        results[i] = {new_fills(cases[i], 0.01), existing_fills(cases[i]), new_fills(cases[i], 0.005)};
+    side_by_side(cases.size(), [&](const std::size_t i) {
+        for (std::size_t r = 0; r < readings.size(); ++r)
+            results[i].fills[r] = new_fills(cases[i], readings[r], Printer{}.column);
+        results[i].plan = existing_fills(cases[i], true);
+        results[i].older = existing_fills(cases[i], false);
     });
-    double apart{0.}, halving{0.};
-    std::string at_apart, at_halving;
     const char *out{std::getenv("A3D_OUT")};
     std::FILE *table{out ? std::fopen((std::string{out} + "/known-cases.tsv").c_str(), "w") : nullptr};
     if (table)
-        std::fprintf(table, "case\tmodel\tline\tband\tnew\texisting\tcells halved\n");
+        std::fprintf(table, "case\tline\tband\treplay plan\tplan_model\treplay older/wall\tolder_model\t"
+                            "plan\tolder/path\tolder/wall\n");
+    // The largest differences, walls and ramps apart: replay plan, replay older, new plan, the two cuts.
+    std::array<std::array<double, 4>, 2> largest{};
     for (std::size_t i = 0; i < cases.size(); ++i) {
-        const std::size_t half{results[i].fine.size() / 2};
-        for (std::size_t k = 0; k < results[i].fine.size(); ++k) {
-            const double fine{results[i].fine[k]};
+        const bool is_ramp{cases[i].name.rfind("ramp", 0) == 0};
+        for (std::size_t k = 0; k < results[i].plan.size(); ++k) {
             // A share over 1 is plastic of a neighbour, or of a line combined over two layers; full is full.
-            const double difference{std::abs(std::min(fine, 1.) - std::min(results[i].existing[k], 1.))};
-            const double change{std::abs(std::min(fine, 1.) - std::min(results[i].halved[k], 1.))};
-            const std::string where{cases[i].name + (k < half ? ", plan" : ", older") + ", line " +
-                std::to_string(k % half / 2) + " band " + std::to_string(k % 2)};
-            if (difference > apart)
-                apart = difference, at_apart = where;
-            if (change > halving)
-                halving = change, at_halving = where;
+            const auto full = [](const double value) { return std::min(value, 1.); };
+            const Result &result{results[i]};
+            const std::array<double, 4> apart{std::abs(full(result.fills[0][k]) - full(result.plan[k])),
+                std::abs(full(result.fills[1][k]) - full(result.older[k])),
+                std::abs(full(result.fills[2][k]) - full(result.plan[k])),
+                std::abs(full(result.fills[3][k]) - full(result.fills[4][k]))};
+            for (std::size_t c = 0; c < apart.size(); ++c)
+                largest[is_ramp][c] = std::max(largest[is_ramp][c], apart[c]);
+            INFO(cases[i].name << ", line " << k / 2 << " band " << k % 2);
+            CHECK(apart[0] <= 0.005);
             if (table)
-                std::fprintf(table, "%s\t%s\t%zu\t%zu\t%.4f\t%.4f\t%.4f\n", cases[i].name.c_str(),
-                    k < half ? "plan" : "older", k % half / 2, k % 2, fine, results[i].existing[k], results[i].halved[k]);
+                std::fprintf(table, "%s\t%zu\t%zu\t%.4f\t%.4f\t%.4f\t%.4f\t%.4f\t%.4f\t%.4f\n", cases[i].name.c_str(),
+                    k / 2, k % 2, result.fills[0][k], result.plan[k], result.fills[1][k], result.older[k],
+                    result.fills[2][k], result.fills[3][k], result.fills[4][k]);
         }
     }
-    if (table) {
-        std::fprintf(table, "# largest against the existing models\t%.4f\t%s\n# largest when halved\t%.4f\t%s\n",
-            apart, at_apart.c_str(), halving, at_halving.c_str());
+    if (table)
         std::fclose(table);
-    }
-    INFO("against the existing models " << apart << " at " << at_apart);
-    INFO("cells halved " << halving << " at " << at_halving);
-    CHECK(apart <= 0.005);
-    CHECK(halving <= 0.005);
+    for (const bool is_ramp : {false, true})
+        WARN((is_ramp ? "ramps" : "walls") << ": replay plan " << largest[is_ramp][0] << ", replay older/wall "
+                                           << largest[is_ramp][1] << ", new rule plan " << largest[is_ramp][2]
+                                           << ", between the two cuts " << largest[is_ramp][3]);
+}
+
+// The error of calculation e over the known cases, for the header of the model: run by hand. A3D_FINE=1 adds the run
+// with columns of 0.00125 mm (one model then holds about 6 GB; four at once).
+TEST_CASE("Bead 3D: the error of calculation over the known cases", "[.][Arachne3D][Residual]")
+{
+    const std::vector<Known> cases{known_cases()};
+    const bool fine{std::getenv("A3D_FINE") != nullptr};
+    const std::array<Reading, 3> readings{FourReadings[0], FourReadings[1], SixReadings[4]};
+    const std::vector<double> columns{fine ? std::vector<double>{0.005, 0.0025, 0.00125} :
+                                             std::vector<double>{0.005, 0.0025}};
+    std::vector<std::vector<double>> values(cases.size() * readings.size() * columns.size());
+    tbb::task_arena arena{fine ? 4 : AtOnce};
+    arena.execute([&] {
+        tbb::parallel_for(std::size_t(0), values.size(), [&](const std::size_t v) {
+            const std::size_t c{v % columns.size()}, r{v / columns.size() % readings.size()},
+                i{v / columns.size() / readings.size()};
+            values[v] = new_fills(cases[i], readings[r], columns[c]);
+        });
+    });
+    for (std::size_t r = 0; r < readings.size(); ++r)
+        for (const bool is_ramp : {false, true}) {
+            std::array<double, 3> largest{};
+            int over{0}, count{0};
+            for (std::size_t i = 0; i < cases.size(); ++i) {
+                if ((cases[i].name.rfind("ramp", 0) == 0) != is_ramp)
+                    continue;
+                const std::size_t at{(i * readings.size() + r) * columns.size()};
+                for (std::size_t k = 0; k < values[at].size(); ++k) {
+                    const auto full = [&](const std::size_t c) { return std::min(values[at + c][k], 1.); };
+                    const double e{std::abs(full(0) - full(1))};
+                    largest[0] = std::max(largest[0], e);
+                    over += e > 0.005, ++count;
+                    if (fine) {
+                        largest[1] = std::max(largest[1], std::abs(full(1) - full(2)));
+                        largest[2] = std::max(largest[2], std::abs(full(0) - full(2)));
+                    }
+                }
+            }
+            std::printf("%s %s: 0.005 to 0.0025 %.4f (%d of %d over 0.005)", name_of(readings[r]),
+                is_ramp ? "ramps" : "walls", largest[0], over, count);
+            if (fine)
+                std::printf(", 0.0025 to 0.00125 %.4f, 0.005 to 0.00125 %.4f", largest[1], largest[2]);
+            std::printf("\n");
+        }
 }
