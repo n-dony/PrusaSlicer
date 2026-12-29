@@ -959,27 +959,28 @@ void follow_short(
 
     const double z{bead_of(upper ? Level::Upper : Level::Lower).z};
     const double half{bead_of(upper ? Level::Upper : Level::Lower).height};
-    // The sample which ends at way `to`, inside the stretch between the cuts `i` - 1 and `i`.
-    const auto add = [&](const double to, const std::size_t i, const bool at_cut) {
-        const double middle{(cuts[i - 1] + cuts[i]) / 2.};
-        const double x{ring.wrap(x0 + middle)};
+    // The sample which ends at way `to`, inside the stretch between the cuts `i` - 1 and `i`. `inside`: a way on the
+    // piece which ends there. The flow of the start holds from cut to cut, what the line is does not: that stretch is
+    // the whole rest of the lap, along which the width of the line can change.
+    const auto add = [&](const double to, const std::size_t i, const bool at_cut, const double inside) {
+        const double x{ring.wrap(x0 + (cuts[i - 1] + cuts[i]) / 2.)};
         const double value{upper ? start.rest(x) : start.rise(x)};
-        const std::size_t segment{ring.segment(from + middle)};
+        const std::size_t segment{ring.segment(from + inside)};
         const bool changes{value != 1. && value != 2.};
         const double height{upper ? std::min(1., half * value) : half};
         points.add({ring.point(from + to), distance > 0. ? t0 + (t1 - t0) * to / distance : t1,
-                       value * half * ring.attributes(from + middle).mm3_per_mm, z, loop, segment, height},
+                       value * half * ring.attributes(from + inside).mm3_per_mm, z, loop, segment, height},
             {changes, ring.at_sharp_vertex(from + to) || at_cut ? Keep::Corner : Keep::No});
     };
     if (points.samples.empty()) {
         // The first point of the path: no segment ends here, it takes the values of the one that starts.
-        add(0., 1, true);
+        add(0., 1, true, std::min(cuts[1], ring.to_vertex(from, 1)) / 2.);
     }
     double done{0.};
     for (std::size_t i = 1; i < cuts.size(); ++i)
         while (done < cuts[i] - ArcTolerance) {
             const double to{std::min(cuts[i], done + ring.to_vertex(from + done, 1))};
-            add(to, i, to >= cuts[i] - ArcTolerance);
+            add(to, i, to >= cuts[i] - ArcTolerance, (done + to) / 2.);
             done = to;
         }
 }

@@ -1978,3 +1978,69 @@ TEST_CASE("Routes join: how far off a start of the infill is beside the wall is 
     CHECK(chosen(5.).start == std::optional<std::size_t>{1});
     CHECK(chosen(5.).beside);
 }
+
+// STEP-06: the upper half fills the long rest of its last lap in one go. Where Arachne varies the width, each piece of
+// that rest is laid with the flow of the line at its own place (audit 2026-12-29-061, FINDING-01).
+TEST_CASE("Routes join: where the width varies, each piece takes the flow of its own place", "[Routes][Join]")
+{
+    // A plate from 2 to 4.2 mm wide: the width of its inner lines changes along it.
+    const auto mesh = []() { return prism({{0., 0.}, {40., 0.}, {40., 4.2}, {0., 2.}}, 2.); };
+    const Items items{{"layer_height", "0.2"}, {"first_layer_height", "0.2"}};
+    const auto sliced{slice_mesh(config_with(joined("half_height", "arachne", true, items)), mesh())};
+    const Planned planned{sliced->print};
+    std::size_t checked{0};
+    double thinnest{std::numeric_limits<double>::infinity()}, thickest{0.};
+    for (std::size_t layer = 1; layer < layers_of(*sliced); ++layer)
+        for (const Route *path : paths_of_layer(*sliced, planned.planner, layer)) {
+            // The inner lines as sliced, each segment with its flow.
+            std::vector<std::pair<Linef, double>> lines;
+            for (const ExtrusionEntity *member : path->members)
+                if (const auto *loop{dynamic_cast<const ExtrusionLoop *>(member)};
+                    loop != nullptr && !loop->role().is_external())
+                    for (const ExtrusionPath &of : loop->paths)
+                        for (std::size_t i = 1; i < of.polyline.points.size(); ++i)
+                            lines.push_back({Linef{unscaled(of.polyline.points[i - 1]),
+                                unscaled(of.polyline.points[i])}, of.mm3_per_mm()});
+            const auto flow_at = [&lines](const Vec2d &point) {
+                double nearest{0.02}, flow{0.};
+                for (const auto &[line, mm3] : lines)
+                    if (const double away{line_alg::distance_to(line, point)}; away < nearest) {
+                        nearest = away;
+                        flow = mm3;
+                    }
+                return flow;
+            };
+            for (std::size_t k = 0; k < path->path.size(); ++k) {
+                const GCode::SmoothPathElement &element{path->path[k]};
+                // A whole bead on its line: nothing else is laid at its place. No link, end or ramp.
+                if (element.path_attributes.role.is_external() || element.path_attributes.height < 0.199f ||
+                    (!path->limits.empty() && (std::isfinite(path->limits[k].bend) || path->limits[k].climbs ||
+                                                  path->limits[k].between)))
+                    continue;
+                for (std::size_t i = 1; i < element.path.size(); ++i) {
+                    const Vec2d a{unscaled(element.path[i - 1].point)}, b{unscaled(element.path[i].point)};
+                    if ((b - a).norm() < 0.1)
+                        continue;
+                    // The mean of the line along the piece, which may be merged from several.
+                    double needed{0.};
+                    int on_line{0};
+                    for (int part = 0; part < 8; ++part)
+                        if (const double flow{flow_at(Vec2d{a + (b - a) * ((part + 0.5) / 8.)})}; flow > 0.) {
+                            needed += flow;
+                            ++on_line;
+                        }
+                    if (on_line < 8)
+                        continue;
+                    needed /= on_line;
+                    INFO("layer " << layer << " at " << a.x() << " " << a.y());
+                    CHECK(element.path_attributes.mm3_per_mm * element.path[i].e_fraction ==
+                        Approx(needed).epsilon(0.05));
+                    ++checked;
+                    thinnest = std::min(thinnest, needed);
+                    thickest = std::max(thickest, needed);
+                }
+            }
+        }
+    CHECK(checked > 100);
+    CHECK(thickest > 1.2 * thinnest);
+}
