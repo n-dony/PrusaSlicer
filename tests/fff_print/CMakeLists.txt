@@ -64,6 +64,8 @@ add_executable(${_TEST_NAME}_tests
     test_route_tuning.cpp
     test_seam_below.cpp
     test_settings_per_range.cpp
+    bead_model_3d.hpp
+    test_bead_model_3d.cpp
 	test_gcodefindreplace.cpp
 	test_gcodewriter.cpp
 	test_cancel_object.cpp
