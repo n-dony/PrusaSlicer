@@ -79,6 +79,7 @@ WallChoice choice_from(const PrintRegionConfig &config)
         config.continuous_route_max_overhang_length.value,
         config.continuous_route_join_reach.value,
         config.continuous_route_join_min_gain.value,
+        config.continuous_route_seam_below_reach.value,
         config.continuous_route_crossing_extra_flow.value / 100.,
         config.continuous_route_crossing_fade_lag.value,
         config.continuous_route_crossing_back_lag.value,

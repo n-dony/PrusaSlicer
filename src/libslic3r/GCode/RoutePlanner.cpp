@@ -2165,7 +2165,7 @@ Outcome plan_wall(
             found->seam_arc - nearest_on(external, seam.point).second, external.arc.back()));
         of_route.held_off = (*result.routes.back().seam - held->place).norm();
         // Held, but not where the layer below has it: told, with the cause.
-        if (of_route.held_off > JoinGain) {
+        if (of_route.held_off > HoldWarnDistance) {
             const auto [cause, mm]{held_elsewhere.value_or(std::pair{HoldFailure::Unfit, 0.})};
             of_route.hold_failed = cause;
             of_route.hold_needed = mm;
@@ -2699,7 +2699,8 @@ LayerOuter outer_lines(const Layer &layer, const LoweredChecks &checks)
             for (const ExtrusionEntity *line : lines.entities)
                 if (const auto *loop{dynamic_cast<const ExtrusionLoop *>(line)};
                     loop != nullptr && HoleWalls::is_outer_line(*loop)) {
-                    result.lines.push_back({loop, loop->is_clockwise(), loop->paths.front().width()});
+                    result.lines.push_back(
+                        {loop, loop->is_clockwise(), loop->paths.front().width(), choice.tuning.seam_below_reach});
                     result.of.push_back({&lines, &holder, choice, infill, holds});
                 }
         });
@@ -2858,7 +2859,7 @@ void hold_lines_on_their_own(
         // It is told as a held path is.
         const LoopLine line{loop_line(*loop, seam.clockwise)};
         Findings &findings{result.findings[outer.of[k].choice.route]};
-        if (held->second.off && (at - held->second.place).norm() > JoinGain) {
+        if (held->second.off && (at - held->second.place).norm() > HoldWarnDistance) {
             double &mm{findings.hold_failed[held->second.off->first]};
             mm = std::max(mm, held->second.off->second);
         }
@@ -2936,7 +2937,7 @@ LayerHeld held_on_layer(
         }
         // A painted seam stays where it is painted.
         if (painted) {
-            if ((*painted - place).norm() > JoinGain)
+            if ((*painted - place).norm() > HoldWarnDistance)
                 fail(HoldFailure::Painted);
             continue;
         }
@@ -2961,7 +2962,7 @@ LayerHeld held_on_layer(
             };
             if (apart(tries.arcs.front(), tries.first) > EPSILON)
                 held.off = {HoldFailure::Limit, apart(tries.first, nearest_on(line, seam.point).second)};
-            else if (apart(tries.first, at_place) > JoinGain)
+            else if (apart(tries.first, at_place) > HoldWarnDistance)
                 held.off = {HoldFailure::BlockedThere, 0.};
             held.place = nearest_on(line, place).first;
             for (const double arc : tries.arcs)

@@ -4063,6 +4063,11 @@ void PrintConfigDef::init_fff_params()
         new ConfigOptionFloat(GCode::Routes::JoinGain), 0, 50, L("mm"),
         L("'Seam on layers without infill', 'Where the nozzle arrives': the seam is moved only if that "
           "shortens the travel by at least this much."));
+    add_tuning("continuous_route_seam_below_reach", L("Continuous route: seam of the layer below, reach"),
+        new ConfigOptionFloat(GCode::Routes::HoldReach), 0.5, 50, L("mm"),
+        L("'Seam on layers without infill', 'Same as the layer below': a wall takes the seam of a wall on the layer "
+          "below only if it passes within this distance of that seam. Further off it counts as a new wall, and "
+          "the seam settings place its seam."));
     add_tuning("continuous_route_crossing_extra_flow", L("Continuous route: crossing order, extra flow"),
         new ConfigOptionPercent(GCode::Routes::DefaultCrossingExtraFlowPercent), 0, 20, L("%"),
         L("Thin wall order 'Hole part way (crossing)': extra plastic along its joint."));
@@ -7054,7 +7059,8 @@ const std::vector<std::string>& route_tuning_keys()
         "continuous_route_face_end_outside", "continuous_route_face_end_retreat", "continuous_route_thread_flow",
         "continuous_route_ramp_step", "continuous_route_link_step", "continuous_route_flat_after_ramp",
         "continuous_route_late_step", "continuous_route_max_overhang_length", "continuous_route_join_reach",
-        "continuous_route_join_min_gain", "continuous_route_crossing_extra_flow", "continuous_route_crossing_fade_lag",
+        "continuous_route_join_min_gain", "continuous_route_seam_below_reach",
+        "continuous_route_crossing_extra_flow", "continuous_route_crossing_fade_lag",
         "continuous_route_crossing_back_lag", "continuous_route_crossing_descent",
     };
     return keys;

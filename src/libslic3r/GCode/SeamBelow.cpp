@@ -90,7 +90,7 @@ std::vector<Held> held_places(const std::vector<OuterLine> &above, const std::ve
         const Vec2d &seam{*seams_below[pair.below]};
         const Vec2d place{nearest_on_loop(*above[pair.above].loop, seam)};
         const double distance{(place - seam).norm()};
-        if (distance <= HoldReach)
+        if (distance <= above[pair.above].reach)
             known.push_back(
                 {{std::max(distance, above[pair.above].width), -pair.overlap, pair.above, pair.below}, place});
     }

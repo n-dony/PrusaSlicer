@@ -6,6 +6,7 @@
 #include <optional>
 #include <vector>
 
+#include "libslic3r/GCode/RouteDefaults.hpp"
 #include "libslic3r/GCode/RouteGeometry.hpp"
 #include "libslic3r/Point.hpp"
 
@@ -24,6 +25,8 @@ struct OuterLine
     const ExtrusionLoop *loop;
     bool hole;
     double width; // mm
+    // How near to the seam below the line must pass to take it, mm.
+    double reach{HoldReach};
 };
 
 // Two lines of one kind, of two layers, whose enclosed areas overlap.
@@ -44,7 +47,8 @@ struct Held
 // For each line above, the place on it which holds the seam of the same wall below. `seams_below`: of each line
 // below, in mm; nothing: not known. The pairs are taken one to one, the best first: by the distance from the seam
 // below to the line above, where all up to one line width count as equal, then by the larger overlap, then by the
-// order in the lists. Lines whose seam below is not known are paired last. A distance over HoldReach is no match.
+// order in the lists. Lines whose seam below is not known are paired last. A distance over the reach of the line
+// above is no match.
 std::vector<Held> held_places(const std::vector<OuterLine> &above, const std::vector<OuterLine> &below,
     const std::vector<LinePair> &pairs, const std::vector<std::optional<Vec2d>> &seams_below);
 

@@ -129,6 +129,7 @@ TEST_CASE("The default tuning is today's numbers", "[Routes][Tuning]")
     CHECK(values.max_overhang_length == MaxOverhangLength);
     CHECK(values.join_reach == JoinReach);
     CHECK(values.join_min_gain == JoinGain);
+    CHECK(values.seam_below_reach == HoldReach);
     CHECK(values.crossing_extra == CrossingReserve);
     CHECK(values.crossing_fade_lag == CrossingFadeLag);
     CHECK(values.crossing_back_lag == CrossingBackLag);
@@ -459,6 +460,21 @@ std::vector<std::string> modified_walls(const Items &items, const double from, c
     return moves;
 }
 
+// A cylinder of radius 10 and on it one of radius 8.
+TriangleMesh stepped_cylinder()
+{
+    TriangleMesh mesh{make_cylinder(10., 0.6)};
+    TriangleMesh top{make_cylinder(8., 0.6)};
+    top.translate(0.f, 0.f, 0.6f);
+    mesh.merge(top);
+    return mesh;
+}
+
+// The join on, no infill, a rotating seam, and the seam of the layer below held.
+const Items held_without_infill{{"fill_density", "0%"}, {"top_solid_layers", "0"}, {"bottom_solid_layers", "0"},
+    {"seam_position", "rotating"}, {"seam_rotation_count", "8"}, {"continuous_route_join_at_infill", "1"},
+    {"continuous_route_seam_without_infill", "layer_below"}};
+
 } // namespace
 
 TEST_CASE("A fine tuning setting reaches the G-code", "[Routes][Tuning][Gcode]")
@@ -470,6 +486,9 @@ TEST_CASE("A fine tuning setting reaches the G-code", "[Routes][Tuning][Gcode]")
     crossing.emplace_back("continuous_route_thin_wall_order", "crossing");
     const Items bare{{"continuous_route", "half_height"}, {"perimeter_generator", "classic"}, {"seam_position", "rear"},
         {"continuous_route_join_at_infill", "1"}, {"continuous_route_seam_without_infill", "nozzle_arrival"}};
+
+    Items held{held_without_infill};
+    held.emplace_back("continuous_route", "half_height");
 
     struct Case
     {
@@ -484,6 +503,7 @@ TEST_CASE("A fine tuning setting reaches the G-code", "[Routes][Tuning][Gcode]")
         {"pieces", half_height, make_cylinder(10., 2.), "continuous_route_ramp_step", "0.6", "0.2"},
         {"steps and join", bare, round_wall(15., 13.3, 2.), "continuous_route_join_min_gain", "50", "1"},
         {"crossing", crossing, round_wall(11.29, 10., 2.), "continuous_route_crossing_extra_flow", "10%", "3.5%"},
+        {"seam below", held, stepped_cylinder(), "continuous_route_seam_below_reach", "1", "5"},
     };
     for (const Case &c : cases) {
         INFO(c.group << ": " << c.key);
@@ -621,6 +641,7 @@ std::vector<SweepPart> sweep_parts()
             {{"fill_density", "20%"}, {"solid_infill_below_area", "0"}, {"top_solid_layers", "0"},
                 {"fill_pattern", "archimedeanchords"}, {"infill_overlap", "-0.4"}, {"seam_position", "rear"},
                 {"continuous_route_join_at_infill", "1"}}},
+        {"held over a step", stepped_cylinder(), held_without_infill},
         {"join, spiral infill", make_cylinder(10., 1.2),
             {{"fill_density", "20%"}, {"solid_infill_below_area", "0"}, {"top_solid_layers", "0"},
                 {"fill_pattern", "archimedeanchords"}, {"seam_position", "rear"},
@@ -837,6 +858,7 @@ TEST_CASE("Every fine tuning key gives a valid print at both ends of its range",
         {"max_overhang_length", "0", "20", all, {"overhang", "leaning cylinder"}},
         {"join_reach", "0.5", "5", half_height, {"join at infill", "join, infill off the wall", "join, spiral infill"}},
         {"join_min_gain", "0", "50", half_height, {"join without infill"}},
+        {"seam_below_reach", "0.5", "50", half_height, {"held over a step"}},
         {"crossing_extra_flow", "0%", "20%", crossing, {"thin wall with a hole"}},
         {"crossing_fade_lag", "0", "2", crossing, {"thin wall with a hole"}},
         {"crossing_back_lag", "0", "2", crossing, {"thin wall with a hole"}},

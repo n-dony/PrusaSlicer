@@ -207,6 +207,11 @@ TEST_CASE("Seam below: a new wall far from the seam below takes nothing", "[Rout
     const std::vector<Held> close{held(Walls{}.add(circle(25. - HoldReach + 0.01)), Walls{}.add(circle(25.)),
         {Vec2d{25., 0.}})};
     CHECK(close.front().place);
+    // Each line above has its own reach: a region can set another one.
+    Walls narrow{Walls{}.add(circle(23.))};
+    CHECK(held(narrow, Walls{}.add(circle(25.)), {Vec2d{25., 0.}}).front().place);
+    narrow.lines.front().reach = 1.;
+    CHECK_FALSE(held(narrow, Walls{}.add(circle(25.)), {Vec2d{25., 0.}}).front().place);
 }
 
 TEST_CASE("Seam below: a wall below whose seam is not known is told", "[Routes][SeamBelow]")
@@ -980,6 +985,38 @@ TEST_CASE("Seam below: without infill on the first layer its seam is held", "[Ro
         for (const Vec2d &joint : first)
             nearest = std::min(nearest, (joint - shift - seams.front().at).norm());
         CHECK(nearest < 0.5);
+    }
+}
+
+TEST_CASE("Seam below: the reach says how near a wall must pass to the seam below", "[Routes][SeamBelow][Layers]")
+{
+    // A cylinder of radius 10 and on it one of radius 8: above the step the wall passes 2 mm from the seam below.
+    TriangleMesh mesh{make_cylinder(10., 1.)};
+    TriangleMesh top{make_cylinder(8., 1.)};
+    top.translate(0.f, 0.f, 1.f);
+    mesh.merge(top);
+    const Items layers{plus(no_infill, {{"layer_height", "0.2"}, {"first_layer_height", "0.2"}})};
+    constexpr std::size_t above{5};
+    for (const std::string &generator : generators) {
+        INFO(generator);
+        const auto seams_above = [&](const std::string &choice, const Items &more, std::vector<SeamAt> *below = nullptr) {
+            const auto sliced{slice_mesh(config_with(layered(generator, plus(layers, more), choice)), mesh)};
+            const Planned planned{sliced->print};
+            REQUIRE(sliced->print.objects().front()->layers()[above]->print_z == Approx(1.2));
+            if (below != nullptr)
+                *below = seams_on(*sliced, planned.planner, above - 1);
+            return seams_on(*sliced, planned.planner, above);
+        };
+        const std::vector<SeamAt> set{seams_above("seam_settings", {})};
+        std::vector<SeamAt> below;
+        // Within the 5 mm of the default: the seam of the layer below, straight in from it.
+        const std::vector<SeamAt> held{seams_above("layer_below", {}, &below)};
+        REQUIRE(held.size() == 1);
+        REQUIRE(set.size() == 1);
+        CHECK(from_below(held.front(), below) == Approx(2.).margin(0.3));
+        CHECK((held.front().at - set.front().at).norm() > 3.);
+        // Beyond a reach of 1 mm it is a new wall: the seam settings place its seam.
+        check_same_seams(set, seams_above("layer_below", {{"continuous_route_seam_below_reach", "1"}}));
     }
 }
 

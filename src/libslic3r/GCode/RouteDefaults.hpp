@@ -73,9 +73,12 @@ constexpr double ShortGain{0.1};
 // the travel only, not for less than this, mm.
 constexpr double JoinGain{1.};
 // 'Same as the layer below' (SeamBelow), mm: a wall is that of the layer below only where its line passes this near
-// to the seam below, else it is a new wall; and the places along a line are searched in steps of this length.
+// to the seam below, else it is a new wall (default of a fine tuning setting); and the places along a line are
+// searched in steps of this length.
 constexpr double HoldReach{5.};
 constexpr double HoldStep{1.};
+// A held seam further than this from where the layer below has it is told as not the same, mm.
+constexpr double HoldWarnDistance{1.};
 // Held places of a layer which differ by no more than this are the same: the layer is not planned again for it, mm.
 constexpr double HoldSame{0.05};
 // The end of a path on a face (audit 2026-12-27-049). Half height ends on the hole's external of a thin wall: its end
@@ -269,7 +272,7 @@ struct Tuning
     double face_end_flow{FaceEndFlow}, face_end_outside{FaceEndOutside}, face_end_retreat{FaceEndRetreat},
         thread_flow{MinFlowFraction}, ramp_step{RampStep}, link_step{LinkStep}, flat_after_ramp{MinRampBlock};
     double late_step{LateStepLinks}, max_overhang_length{MaxOverhangLength}, join_reach{JoinReach},
-        join_min_gain{JoinGain};
+        join_min_gain{JoinGain}, seam_below_reach{HoldReach};
     double crossing_extra{CrossingReserve}, crossing_fade_lag{CrossingFadeLag}, crossing_back_lag{CrossingBackLag},
         crossing_descent{CrossingDescent};
 
@@ -283,7 +286,8 @@ struct Tuning
             face_end_retreat == o.face_end_retreat && thread_flow == o.thread_flow && ramp_step == o.ramp_step &&
             link_step == o.link_step && flat_after_ramp == o.flat_after_ramp && late_step == o.late_step &&
             max_overhang_length == o.max_overhang_length && join_reach == o.join_reach &&
-            join_min_gain == o.join_min_gain && crossing_extra == o.crossing_extra &&
+            join_min_gain == o.join_min_gain && seam_below_reach == o.seam_below_reach &&
+            crossing_extra == o.crossing_extra &&
             crossing_fade_lag == o.crossing_fade_lag && crossing_back_lag == o.crossing_back_lag &&
             crossing_descent == o.crossing_descent;
     }

@@ -961,6 +961,7 @@ PRINT_CONFIG_CLASS_DEFINE(
     ((ConfigOptionFloat,                  continuous_route_max_overhang_length))
     ((ConfigOptionFloat,                  continuous_route_join_reach))
     ((ConfigOptionFloat,                  continuous_route_join_min_gain))
+    ((ConfigOptionFloat,                  continuous_route_seam_below_reach))
     ((ConfigOptionPercent,                continuous_route_crossing_extra_flow))
     ((ConfigOptionFloat,                  continuous_route_crossing_fade_lag))
     ((ConfigOptionFloat,                  continuous_route_crossing_back_lag))

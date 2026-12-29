@@ -322,6 +322,7 @@ TEST_CASE("Routes choice: choice_from() reads each fine tuning value", "[Routes]
         {"continuous_route_max_overhang_length", "2.5"},
         {"continuous_route_join_reach", "2"},
         {"continuous_route_join_min_gain", "3"},
+        {"continuous_route_seam_below_reach", "8"},
         {"continuous_route_crossing_extra_flow", "5%"},
         {"continuous_route_crossing_fade_lag", "1"},
         {"continuous_route_crossing_back_lag", "0.7"},
@@ -348,6 +349,7 @@ TEST_CASE("Routes choice: choice_from() reads each fine tuning value", "[Routes]
     CHECK(all.tuning.max_overhang_length == Approx(2.5));
     CHECK(all.tuning.join_reach == Approx(2));
     CHECK(all.tuning.join_min_gain == Approx(3));
+    CHECK(all.tuning.seam_below_reach == Approx(8));
     CHECK(all.tuning.crossing_extra == Approx(5 / 100.));
     CHECK(all.tuning.crossing_fade_lag == Approx(1));
     CHECK(all.tuning.crossing_back_lag == Approx(0.7));
