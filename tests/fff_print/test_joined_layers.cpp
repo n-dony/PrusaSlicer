@@ -338,6 +338,31 @@ TEST_CASE("Join layers: the climb is as slow as the Z axis needs", "[JoinedPath]
     CHECK(fastest_flat == Approx(7200.).margin(1.));
 }
 
+TEST_CASE("Join layers: the climb keeps within the filament's volumetric speed", "[JoinedPath]")
+{
+    // A climb into a thinner layer starts with the plastic of the thicker one below.
+    const auto thinner = [](Model &model, DynamicPrintConfig &) {
+        ModelConfig range;
+        range.set_deserialize_strict("layer_height", "0.1");
+        model.objects.front()->layer_config_ranges[{1., 2.}] = range;
+    };
+    // The speed as set, and the automatic one. The Z jerk is not to slow the climb.
+    for (const std::string speed : {"200", "0"}) {
+        INFO("speed " << speed);
+        const Sliced2 result{sliced(ring_items({{"layer_height", "0.3"}, {"external_perimeter_speed", speed},
+            {"perimeter_speed", speed}, {"max_volumetric_speed", speed == "0" ? "3" : "0"},
+            {"filament_max_volumetric_speed", "3"}, {"machine_max_jerk_z", "100"}}), {ring()}, 1, thinner)};
+        CHECK(breaks(result.read, 1) == std::vector<std::string>{});
+        double fastest{0.};
+        for (const Move &move : result.read.moves)
+            // Below that length the rounding of E and of the coordinates shows.
+            if (move.extrudes() && move.length > 0.1)
+                fastest = std::max(fastest, move.e * M_PI * 1.75 * 1.75 / 4. / (move.length / (move.f / 60.)));
+        CHECK(fastest > 2.9);
+        CHECK(fastest <= 3. * 1.02);
+    }
+}
+
 TEST_CASE("Join layers: the shape written out is W4 of the bead model", "[JoinedPath]")
 {
     namespace A3d = RouteTest::A3d;

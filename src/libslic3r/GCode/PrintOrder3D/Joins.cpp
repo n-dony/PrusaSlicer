@@ -399,7 +399,13 @@ std::optional<JoinedPath::LayerPath> Joins::plan(const Layer &layer, const std::
     SmoothPath whole;
     const auto add = [&](SmoothPath &&part, const double most_speed) {
         for (SmoothPathElement &element : part) {
-            joined->ramp.push_back({element.path_attributes.mm3_per_mm, most_speed, wall.keeps_temperature});
+            // Where the layer below is thicker, the climb starts with more plastic than a line of this layer holds:
+            // the volumetric limits and the automatic speed go by the largest section on the element.
+            float flow{1.f};
+            for (const Geometry::ArcWelder::Segment &segment : element.path) {
+                flow = std::max(flow, segment.e_fraction);
+            }
+            joined->ramp.push_back({element.path_attributes.mm3_per_mm * flow, most_speed, wall.keeps_temperature});
             whole.push_back(std::move(element));
         }
     };
