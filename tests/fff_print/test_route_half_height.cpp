@@ -2134,6 +2134,45 @@ TEST_CASE("Half height: a short start holds with slid steps", "[Routes][HalfHeig
     }
 }
 
+// The places of a plan are those of the outer line. On a wall with fins it is far longer than the inner lines, and a
+// start which the outer line puts in front of the end may lie behind it on the first loop: the lower half then lies
+// where the path ends (audit 2026-12-29-061, FINDING-02). Here the start is put there directly.
+TEST_CASE("Half height: a short start lays no second bead where the path ends over its lower half",
+    "[Routes][HalfHeight][Join]")
+{
+    for (const std::size_t count : {3u, 4u}) {
+        const std::vector<LoopLine> loops{circles(count)};
+        Request request{request_of(loops)};
+        const Plan plain{plan_of(request, half_height)};
+        const std::optional<Landing> room{landing_of(plain, request)};
+        REQUIRE(room.has_value());
+        request.lands = room->from;
+        Plan plan{plan_of(request, half_height)};
+        REQUIRE(plan.lands);
+        const double length{request.lengths.back()};
+        // From the first link to the last one, onto the first loop again.
+        const double shift{wrapped(plan.links.back().at - plan.links.front().at, length)};
+        REQUIRE(shift > 4.);
+        // The start as far before the first link: the path ends just behind its start, ends far behind it, and starts
+        // beside its own first link.
+        for (const double before : {length - shift + 1., length - shift / 2., length - 1.}) {
+            INFO(count << " loops, start " << before << " mm before the first link, lap " << length);
+            plan.start = plan.links.front().at - before;
+            const std::optional<Built> built{build(loops, plan, request.shape, 0.)};
+            const std::optional<Built> without{build(loops, plain, request.shape, 0.)};
+            const std::optional<Built> built_bare{build(loops, plan, without_rule(request.shape), 0.)};
+            const std::optional<Built> bare{build(loops, plain, without_rule(request.shape), 0.)};
+            REQUIRE(built.has_value());
+            REQUIRE(without.has_value());
+            REQUIRE(built_bare.has_value());
+            REQUIRE(bare.has_value());
+            CHECK(plastic_apart(*built_bare, *bare, count) < 0.01);
+            CHECK(volume_of(*built_bare, loops) == Approx(volume_of(*bare, loops)).epsilon(0.001));
+            CHECK(volume_of(*built, loops) == Approx(volume_of(*without, loops)).epsilon(0.001));
+        }
+    }
+}
+
 TEST_CASE("Half height: walls without a short form keep the plain start", "[Routes][HalfHeight][Join]")
 {
     const std::vector<LoopLine> two{circles(2)};

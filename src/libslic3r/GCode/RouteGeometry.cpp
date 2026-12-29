@@ -884,40 +884,58 @@ std::vector<Piece> pieces_of(const Doubled &doubled, const double from_x, const 
     return pieces;
 }
 
-// STEP-06: the first loop around the start of a short path. Places are x mm along the loop from the start.
+// STEP-06: the first loop around the start of a short path. Places are x mm along the loop from the start. The lower
+// half begins there and ends with the link which leaves the loop, up to a lap later. Which places of the loop it lies
+// on follows from this way alone: the plan's places are those of the outer line, which on a wall with fins is far
+// longer than the inner ones, so the path may end where the lower half lies as well as where it does not.
 struct ShortStart
 {
     double at;   // arc of the start on the first loop
+    double lap;  // the length of that loop
     double link; // over which the flow rises
     double steepness, reserve;
     // The extra of the lower link which leaves the first loop, and of the upper half over it (JointOverStartReserve):
     // where a short start begins that link is what the start bead is elsewhere. 0 unless the link is short or steep.
     double over_link;
-    // x and u (0 to 1 along the link) of the lower link which leaves the first loop.
+    // Way from the start and u (0 to 1 along the link) of the lower link which leaves the first loop. The way goes past
+    // a lap where the link leaves over the start.
     std::vector<std::pair<double, double>> leaving{};
     double link_step{LinkStep}; // Tuning
 
     // Of the lower half, as a share of its half bead: rising from the start.
     double rise(const double x) const { return (1. + reserve) * sigmoid(x / link, steepness); }
 
-    // Of the upper half on its last lap, in half beads: what the lower one has not laid. Two where nothing lies.
-    double rest(const double x) const
+    bool leaves_at(const double way) const
     {
-        if (x < link)
-            return (1. + reserve) * (2. - sigmoid(x / link, steepness));
-        if (leaving.empty())
+        return !leaving.empty() && way >= leaving.front().first && way <= leaving.back().first;
+    }
+
+    // Of the half bead of the lower half, what it lays on the loop `way` mm from the start, its extra plastic aside.
+    double lower(const double way) const
+    {
+        if (way < link)
+            return sigmoid(way / link, steepness);
+        if (leaving.empty() || way < leaving.front().first)
             return 1.;
-        if (x < leaving.front().first)
-            return 1.;
-        if (x > leaving.back().first)
-            return 2.;
-        const auto after{std::lower_bound(leaving.begin(), leaving.end(), x,
+        if (way > leaving.back().first)
+            return 0.;
+        const auto after{std::lower_bound(leaving.begin(), leaving.end(), way,
             [](const std::pair<double, double> &knot, const double value) { return knot.first < value; })};
         const std::pair<double, double> &b{*after};
         const std::pair<double, double> &a{after == leaving.begin() ? b : *std::prev(after)};
-        const double u{b.first > a.first ? a.second + (b.second - a.second) * (x - a.first) / (b.first - a.first) :
+        const double u{b.first > a.first ? a.second + (b.second - a.second) * (way - a.first) / (b.first - a.first) :
                                           b.second};
-        return (1. + over_link) * (1. + sigmoid(u, steepness));
+        return 1. - sigmoid(u, steepness);
+    }
+
+    // At x, in half beads: what the lower half has not laid there. Two where nothing lies.
+    double left(const double x) const { return 2. - lower(x) - (leaving.empty() ? 0. : lower(x + lap)); }
+
+    // Of the upper half on its last lap, in half beads.
+    double rest(const double x) const
+    {
+        const double extra{x < link ? reserve : leaves_at(x) || leaves_at(x + lap) ? over_link : 0.};
+        return (1. + extra) * left(x);
     }
 };
 
@@ -940,7 +958,7 @@ void follow_short(
     // Where the flow changes, as ways from `from`: the same places of the loop on both passes. Between two of these
     // one value holds, so that the pieces between close vertices can be merged.
     std::vector<double> cuts{0., distance};
-    for (const double lap : {0., ring.length(), 2. * ring.length()}) {
+    for (const double lap : {-ring.length(), 0., ring.length(), 2. * ring.length()}) {
         const auto cut = [&](const double x) {
             if (const double at{lap + x - x0}; at > ArcTolerance && at < distance - ArcTolerance)
                 cuts.push_back(at);
@@ -1199,11 +1217,12 @@ enum class End { Start, Finish };
 // level it is on. The bead curves like a link, half as far to the side: its samples have the tightest bend
 // of that curve (STEP-35), which is returned. `off`: of an end bead which lies on a face. It never becomes a thread and
 // stays near the middle of its loop, and `off` gets the way from its end onto the other loop (RouteDefaults,
-// FaceEndFlow).
+// FaceEndFlow). `under`: of the end of a short path (STEP-06), `bead` being a full one: the end bead has what the lower
+// half has not laid at its place.
 double ramp(
     Points &points, const Trace &way, const End end, const Ring &ring, const std::size_t loop,
     const Ring &walked, const double centre, const double span, const Shape &shape, const Bead bead,
-    const JointRule &rule, std::vector<Vec2d> *off
+    const JointRule &rule, std::vector<Vec2d> *off, const ShortStart *under = nullptr
 )
 {
     const Sides middle{sides(way, way.stations[way.stations.size() / 2])};
@@ -1234,7 +1253,7 @@ double ramp(
     const double bend{bend_radius(ring, begin, run, distance, away, end == End::Finish, shape.link, shape.steepness,
         lag_share(place_lag, pitch, shape.link))};
 
-    double u_before{0.};
+    double u_before{0.}, arc_before{begin};
     bool after_corner{false}; // the last point is the mitre of a corner
     // Of the last point: its place on the loop and how far it is from it.
     double end_arc{0.}, end_aside{0.};
@@ -1246,6 +1265,8 @@ double ramp(
             sigmoid(behind(u, lag_share(place_lag, step.spacing, shape.link)), shape.steepness)};
         const double across{sigmoid((u_before + u) / 2., shape.steepness)};
         u_before = u;
+        const double middle{arc_before + ring.shortest(arc_before, arc) / 2.};
+        arc_before = arc;
         if (off != nullptr && 1. - across < shape.tuning.thread_flow)
             break;
         const ExtrusionAttributes &attributes{ring.attributes(arc)};
@@ -1268,8 +1289,10 @@ double ramp(
         const double share{(1. + rule.reserve) * (off != nullptr ? std::max(profile, shape.tuning.face_end_flow) : profile)};
         const Keep keep{walked.at_sharp_vertex(step.walk) ? Keep::Corner :
             i == 0 || i + 1 == way.stations.size() ? Keep::LinkEnd : Keep::No};
-        points.add({beside.point, centre + (u - 0.5) * span, share * bead.height * attributes.mm3_per_mm, bead.z,
-            loop, ring.segment(arc), bead.height, bend}, {true, keep});
+        const double height{under == nullptr ? bead.height :
+                                              bead.height * under->left(ring.wrap(middle - under->at)) / 2.};
+        points.add({beside.point, centre + (u - 0.5) * span, share * height * attributes.mm3_per_mm, bead.z,
+            loop, ring.segment(arc), height, bend}, {true, keep});
         end_arc = arc;
         end_aside = aside;
     }
@@ -2464,11 +2487,12 @@ std::optional<Built> build(
                     [](const ExtrusionAttributes &attributes) { return attributes.role.is_external(); }))};
         const double span{span_between(shape.link, link)};
         // Half height ends on the upper level, or on a thin wall's hole at full height (half_height()).
-        // STEP-06: nothing lies under the end of a short path: its last tip has the full height.
+        // STEP-06: the last tip of a short path has the full height where nothing lies under it (ramp()).
         const Bead bead{bead_of(!halves || (plan.lands && end == End::Finish) ? Level::Full :
             end == End::Start ? Level::Lower : plan.links.back().level_after)};
         const double bend{ramp(points, ways[index], end, rings[on], on, rings[walks[index]],
-            end == End::Start ? plan.start : plan.end, span, shape, bead, rule, face ? &built.retreat : nullptr)};
+            end == End::Start ? plan.start : plan.end, span, shape, bead, rule, face ? &built.retreat : nullptr,
+            plan.lands && end == End::Finish ? &*short_start : nullptr)};
         built.tightest_bend = std::min(built.tightest_bend, bend);
         return span;
     };
@@ -2477,7 +2501,8 @@ std::optional<Built> build(
         // STEP-06: along the first loop from the start, the flow rising over one link length.
         const double rise{on_external(shape.link, length, lengths.empty() ? rings[loop].length() : lengths[loop],
             lengths.empty() ? rings[loop].length() : lengths[loop])};
-        short_start = ShortStart{from, shape.link, shape.steepness, rule.reserve, rule.over_start, {}, shape.tuning.link_step};
+        short_start = ShortStart{from, rings[loop].length(), shape.link, shape.steepness, rule.reserve, rule.over_start,
+            {}, shape.tuning.link_step};
         follow_short(points, rings[loop], loop, from, shape.link, t, t + rise, *short_start, false, 0.);
         from = rings[loop].wrap(from + shape.link);
         ahead = shape.link;
@@ -2633,20 +2658,27 @@ std::optional<Built> build(
             if (leaves || arrives)
                 section = std::max(section, shape.tuning.thread_flow * target.attributes(on_target(step)).mm3_per_mm);
             if (fills) {
-                // STEP-06: no lower half lies under the end of this link: it lays a full bead there, its plastic,
-                // height and width going over from the half bead as on the link onto a hole's line. `height` is
-                // set from the written width.
+                // STEP-06: onto the loop of the short start this link lays what the lower half has not: a full bead
+                // where nothing lies under its end, its plastic, height and width going over from the half bead as on
+                // the link onto a hole's line. `height` is set from the written width.
                 const ExtrusionAttributes &from_wall{source.attributes(on_source(step))};
                 const ExtrusionAttributes &to_wall{target.attributes(on_target(step))};
                 const double half{bead.height};
-                section = of_source * half * from_wall.mm3_per_mm + of_target * to_wall.mm3_per_mm;
+                const double before{on_target(previous)};
+                const double x{target.wrap(before + target.shortest(before, on_target(step)) / 2. - short_start->at)};
+                const double there{short_start->left(x) * half};
+                section = of_source * half * from_wall.mm3_per_mm + of_target * there * to_wall.mm3_per_mm;
                 height = 1.;
                 across = (1. - share) * width_of_bead(half * from_wall.mm3_per_mm, half * from_wall.height) +
-                    share * width_of_bead(to_wall.mm3_per_mm, to_wall.height);
+                    share * width_of_bead(there * to_wall.mm3_per_mm, there * to_wall.height);
             }
-            if (lone)
-                short_start->leaving.emplace_back(
-                    rings[link.from].wrap(on_source(step) - short_start->at), u);
+            if (lone) {
+                std::vector<std::pair<double, double>> &leaving{short_start->leaving};
+                const double way{leaving.empty() ?
+                        source.wrap(on_source(step) - short_start->at) :
+                        leaving.back().first + source.shortest(short_start->at + leaving.back().first, on_source(step))};
+                leaving.emplace_back(way, u);
+            }
             if (beside_bead) {
                 const double extra{leaves_external ? rule.step_reserve :
                                                      rule.reserve + (lone ? short_start->over_link : 0.)};
