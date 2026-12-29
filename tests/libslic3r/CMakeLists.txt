@@ -11,6 +11,7 @@ add_executable(${_TEST_NAME}_tests
     arachne3d_outlines.hpp
     test_arachne3d.cpp
     test_arachne3d_lines.cpp
+    test_arachne3d_walls.cpp
 	test_arc_welder.cpp
 	test_clipper_offset.cpp
 	test_clipper_utils.cpp

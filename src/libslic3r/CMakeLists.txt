@@ -552,6 +552,8 @@ set(SLIC3R_SOURCES
     Arachne3D/Generator.hpp
     Arachne3D/Selection.cpp
     Arachne3D/Selection.hpp
+    Arachne3D/Walls.cpp
+    Arachne3D/Walls.hpp
     Arachne3D/Skeleton.cpp
     Arachne3D/Skeleton.hpp
     Arachne3D/WallLines.cpp

@@ -580,3 +580,21 @@ TEST_CASE("Arachne 3D: a spiral vase is told whose wall it is", "[Arachne3D]")
     CHECK(count_of(warnings(arachne_3d), "on 7 layer(s), first at height 0.80 mm") == 1);
     CHECK(count_of(warnings(arachne), "Arachne 3D") == 0);
 }
+
+// STEP-12: Arachne 3D makes its perimeters itself; parts and modifiers with walls of their own keep Arachne's lines.
+
+TEST_CASE("Arachne 3D: with parts and modifiers of their own walls, the walls are those of Arachne", "[Arachne3D]")
+{
+    const Items walls{{"perimeters", "2"}, {"external_perimeters_first", "1"}};
+    const std::vector<std::pair<std::string, Change>> changes{
+        {"two parts", [&walls](ModelObject &object) { split_in_two_parts(object, walls); }},
+        {"a modifier", [&walls](ModelObject &object) { add_modifier(object, walls); }},
+    };
+    for (const auto &[name, change] : changes) {
+        CAPTURE(name);
+        const auto made{processed(with(plain, arachne_3d), box(), change)};
+        const auto expected{processed(with(plain, arachne), box(), change)};
+        CHECK(walls_of(made->print) == walls_of(expected->print));
+        CHECK(fills_of(made->print) == fills_of(expected->print));
+    }
+}

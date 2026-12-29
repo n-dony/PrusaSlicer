@@ -892,6 +892,8 @@ PRINT_CONFIG_CLASS_DEFINE(
 
     // Arachne 3D: where the perimeter generator of that name acts. Elsewhere it is plain Arachne.
     ((ConfigOptionBool,                 arachne_3d_in_range))
+    ((ConfigOptionFloat,                arachne_3d_neighbour_tolerance))
+    ((ConfigOptionFloat,                arachne_3d_station_spacing))
     ((ConfigOptionBool,                 automatic_infill_combination))
     ((ConfigOptionFloatOrPercent,       automatic_infill_combination_max_layer_height))
     ((ConfigOptionFloat,                bridge_angle))

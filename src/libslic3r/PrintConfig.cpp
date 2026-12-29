@@ -5274,6 +5274,31 @@ void PrintConfigDef::init_fff_params()
     def->mode = comExpert;
     def->set_default_value(new ConfigOptionBool(true));
 
+    def = this->add("arachne_3d_neighbour_tolerance", coFloat);
+    def->label = L("Arachne 3D: neighbour tolerance");
+    def->category = L("Layers and Perimeters");
+    def->tooltip = L("A wall line has another one beside it where the two are half of both widths apart, within this "
+                     "much. Used where making the walls does not link the two by itself: at corners, at the ends of "
+                     "narrow parts, and between the two runs made for one perimeter on top surfaces. Only with the "
+                     "perimeter generator 'Arachne 3D'.");
+    def->sidetext = L("mm");
+    def->min = 0;
+    def->max = 0.5;
+    def->mode = comExpert;
+    def->set_default_value(new ConfigOptionFloat(0.05));
+
+    def = this->add("arachne_3d_station_spacing", coFloat);
+    def->label = L("Arachne 3D: station spacing");
+    def->category = L("Layers and Perimeters");
+    def->tooltip = L("How far apart at most the places along a wall line are at which its neighbours and the layer "
+                     "below are noted. 0: the nozzle diameter. It changes no G-code. Only with the perimeter "
+                     "generator 'Arachne 3D'.");
+    def->sidetext = L("mm");
+    def->min = 0;
+    def->max = 10;
+    def->mode = comExpert;
+    def->set_default_value(new ConfigOptionFloat(0.));
+
     def = this->add("wall_transition_length", coFloatOrPercent);
     def->label = L("Perimeter transition length");
     def->category = L("Advanced");
