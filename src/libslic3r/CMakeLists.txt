@@ -278,10 +278,14 @@ set(SLIC3R_SOURCES
     GCode/ExtrusionOrder.hpp
     GCode/HoleWalls.cpp
     GCode/HoleWalls.hpp
+    GCode/JoinedPath/JoinShape.cpp
+    GCode/JoinedPath/JoinShape.hpp
     GCode/JoinedPath/PathExport.cpp
     GCode/JoinedPath/PathExport.hpp
     GCode/JoinedPath/PathPlan.hpp
     GCode/JoinedPath/Reasons.hpp
+    GCode/PrintOrder3D/Joins.cpp
+    GCode/PrintOrder3D/Joins.hpp
     GCode.cpp
     GCode.hpp
     GCodeReader.cpp

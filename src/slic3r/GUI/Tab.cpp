@@ -1570,6 +1570,7 @@ void TabPrint::build()
         optgroup->append_single_option_line("gap_fill_enabled", category_path + "fill-gaps");
         optgroup->append_single_option_line("perimeter_generator");
         optgroup->append_single_option_line("arachne_3d_in_range");
+        optgroup->append_single_option_line("arachne_3d_join_layers");
 
         optgroup = page->new_optgroup(L("Fuzzy skin (experimental)"));
         category_path = "fuzzy-skin_246186/#";

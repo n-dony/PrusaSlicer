@@ -2,6 +2,8 @@
 
 #include <utility>
 
+#include "libslic3r/GCode/PrintOrder3D/Joins.hpp"
+
 namespace Slic3r::GCode::JoinedPath {
 
 namespace {
@@ -29,6 +31,7 @@ struct Repeat
         piece.reversed = perimeter.reversed;
         piece.wipe_offset = perimeter.wipe_offset;
         piece.part = perimeter.part;
+        piece.joined = perimeter.joined;
         return piece;
     }
 
@@ -84,7 +87,7 @@ struct Repeat
 
 Perimeter perimeter_of(const Piece &piece)
 {
-    return Perimeter{piece.path, piece.reversed, piece.line, piece.wipe_offset, piece.part, piece.region};
+    return Perimeter{piece.path, piece.reversed, piece.line, piece.wipe_offset, piece.part, piece.region, piece.joined};
 }
 
 // Writes pieces back into the slices, islands, ranges and visits of the export.
@@ -223,12 +226,13 @@ std::vector<SliceExtrusions> to_slices(const LayerPath &path)
 }
 
 void take_plan(const Layer &layer, const std::size_t instance, const Point &offset,
-    std::vector<SliceExtrusions> &normal, std::optional<Point> &position)
+    std::vector<SliceExtrusions> &normal, std::optional<Point> &position, PrintOrder3D::Joins *joins)
 {
-    if (!plan_for_test) {
+    if (!plan_for_test && joins == nullptr) {
         return;
     }
-    const std::optional<LayerPath> plan{plan_for_test(layer, instance, normal)};
+    const std::optional<LayerPath> plan{
+        plan_for_test ? plan_for_test(layer, instance, normal) : joins->plan(layer, instance, normal)};
     if (!plan) {
         return;
     }

@@ -66,6 +66,8 @@
     X(Bridge, "order: a bridge in its direction")                                     \
     /* the export */                                                                  \
     X(AsToday, "order: as the normal print has it")                                   \
+    X(NotOneLine, "walls: not one closed line and nothing else")                      \
+    X(TemperatureWait, "layer: a temperature which is waited for")                    \
     X(Other, "other")
 
 namespace Slic3r::GCode::JoinedPath {

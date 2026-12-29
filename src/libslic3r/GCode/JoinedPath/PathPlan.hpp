@@ -75,6 +75,8 @@ struct Piece
     Routes::Part part{Routes::Part::Whole};     // Half height: a half of a line
 
     std::optional<Visit> visit;
+    // A wall with a climb over its layer change.
+    std::shared_ptr<const ExtrusionOrder::JoinedWall> joined{};
     // Infill on the ramp of a hole set: what the export needs of each element.
     std::vector<ExtrusionOrder::RampElement> ramp;
 };

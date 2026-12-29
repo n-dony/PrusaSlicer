@@ -74,6 +74,7 @@ add_executable(${_TEST_NAME}_tests
     arachne3d_links.hpp
     test_path_account.cpp
     test_joined_path.cpp
+    test_joined_layers.cpp
     test_bead_model_3d.cpp
     arachne3d_fixtures.hpp
     test_arachne3d.cpp
