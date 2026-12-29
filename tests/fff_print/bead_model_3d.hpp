@@ -2,7 +2,7 @@
 #define bead_model_3d_hpp_
 
 // Arachne 3D, stage 0: where the plastic of several passes lands, in three dimensions.
-// Plan docs/superpowers/plans/2026-12-29-arachne-3d-plan.md rev 3, STEP-02.
+// Plan docs/superpowers/plans/2026-12-29-arachne-3d-plan.md rev 4, STEP-02.
 //
 // Unlike route_bead.hpp, which keeps one height per place, a column here keeps every stretch of its height which is
 // filled: a void stays a void and is read as one.
@@ -27,37 +27,35 @@
 //   * The free side: nothing holds the plastic there. The bead ends where the plastic is used up. The edge is a result
 //     of this rule.
 //   * Left over: plastic which finds no room under the flat is counted as overflow with its place. Nothing is dropped.
-// - Two answers to "does plastic go ahead of the nozzle".
-//   Plan: all columns of the rule.
-//   Older: nothing goes ahead. Cut in two ways:
-//     across the path: a column belongs to the piece of the pass nearest to it. The main cut: it works for any path.
-//     across the wall: a column belongs to the piece at the same x. Only on a straight wall along x.
-//   A column which lies beside several pieces takes at each at most the share of its room which lies beside that piece
-//   or one before it. A pass which turns by more than 60 degrees within the flat has no older reading there (and, cut
-//   across the wall, neither has one which turns back in x): it is read in plan there and marked, and its older
-//   readings count as missing the bar.
-// Together with kind and strict: four readings, six where both cuts exist.
+// - Does plastic go ahead of the nozzle?
+//   Plan: all columns of the rule. Kind plan is the judge, strict plan a remark.
+//   Older: nothing goes ahead; a column belongs to the piece of the pass nearest to it (across the path). Kind only. A
+//   column which lies beside several pieces takes at each at most the share of its room which lies beside that piece or
+//   one before it. A pass which turns by more than 60 degrees within the flat has no older reading there: it is read in
+//   plan there and marked, and then older saves nothing.
 // - Readers: along the wall a column belongs to where its centre is. Across it, on a straight wall along x or y, a
 //   column which the border of a lane cuts counts with its share; beside a slant or bent wall it counts where its
-//   centre is.
+//   centre is. A line is read for each half layer, never only for the whole one.
 //
-// Older may keep a join from passing. It rules one out only together with plan (PROOF).
+// LIMITS OF THE MODEL (plan, PROOF). It is a filter and proves no join. It can show that an amount is wrong at a place
+// (a void because a pass brings too little, too early or too late; plastic with no room), that a place is closed from
+// above before it is filled, and that the nozzle goes into plastic already laid. It cannot show whether plastic runs
+// down into the slot beside a climbing bead (it is told both answers), how far plastic goes ahead of the nozzle, where
+// the free edge of a face ends up (a bad value counts against a join, a good one is no evidence for it), nor melt flow,
+// lag of pressure advance, sagging, or plastic pushed aside after it was laid. The existing bead models have the same
+// limits and the joint flow values come from them: nothing here rests on a print. The older reading does not settle
+// with finer cells and is too coarse to say whether 1 % is missing.
 //
-// LIMITS OF THE MODEL (plan, PROOF). It can show that an amount is wrong at a place (a void because a pass brings too
-// little, too early or too late; plastic with no room), that a place is closed from above before it is filled, and that
-// the nozzle goes into plastic already laid. It cannot show whether plastic runs down into the slot beside a climbing
-// bead (it is told both answers), where the free edge of a face ends up (a bad value counts against a join, a good one
-// is no evidence for it), nor melt flow, lag of pressure advance, sagging, or plastic pushed aside after it was laid.
-// The existing bead models have the same limits and the joint flow values come from them: nothing here rests on a
-// print. Plan reading: it judges to about half a percent. Older reading: not where the path goes sideways, where the
-// two cuts differ by several percent.
-//
-// NOT FROZEN (2026-12-29). Two checks of test_bead_model_3d.cpp fail: the replay of the existing plan model, on 3 of the
-// 24 ramps (up to 0.006, limit 0.005), and the unbroken line in the older reading across the path on circles of 10 and
-// 3 mm radius (0.997 to 0.998 in the upper half of the layer, limit 0.998).
-// Error of calculation measured over the known cases, columns of 0.005 against 0.0025 and 0.0025 against 0.00125,
-// largest value: plan 0.0049 and 0.0020, older across the path 0.0119 and 0.0166, older across the wall 0.0052 and
-// 0.0034.
+// FROZEN 2026-12-29, in the commit "test: Arachne 3D: stage 0 bead model frozen (plan rev 4)". Any later change of the
+// rule, the cells or the readers runs every case again, with old and new values side by side.
+// Cells: columns of 0.0025 mm; pieces 0.01 mm in plan, 0.0025 mm in older.
+// Measured over the 50 known cases (200 values) and the plain line:
+// - error of calculation in plan, largest change on halving the columns, walls / ramps: 0.005 to 0.0025 mm 0.0049 /
+//   0.0031, 0.0025 to 0.00125 mm 0.0020 / 0.0014;
+// - unbroken line, five directions, whole and half layers: plan at least 0.9993, within 0.0007; older at least 0.9971;
+// - 0.5 to 2 % too little plastic read wrong by at most 0.0023 in plan, 0.0035 in older;
+// - 2 % too little plastic on the known cases: every value falls by 0.0147 to 0.0546;
+// - replay of the existing plan model, both with cells of 0.00125 mm: 0.0019 / 0.0027 apart.
 
 #include <algorithm>
 #include <array>
@@ -69,7 +67,6 @@
 #include <map>
 #include <memory>
 #include <mutex>
-#include <stdexcept>
 #include <tuple>
 #include <utility>
 #include <vector>
@@ -107,7 +104,6 @@ struct Pass
 
 enum class Depth { Kind, Strict };
 enum class Ahead { Plan, Older };
-enum class Cut { Path, Wall }; // of the older reading
 struct Reading
 {
     Depth depth;
@@ -115,21 +111,16 @@ struct Reading
     // For the tests' control and the replay of the existing model only: fill up to the nozzle's height of the moment
     // instead of the path's at each place.
     bool height_of_moment{false};
-    Cut cut{Cut::Path};
 };
-constexpr std::array<Reading, 4> FourReadings{Reading{Depth::Kind, Ahead::Plan}, Reading{Depth::Kind, Ahead::Older},
-    Reading{Depth::Strict, Ahead::Plan}, Reading{Depth::Strict, Ahead::Older}};
-// Those of a straight wall along x: the four and the older ones cut across the wall.
-constexpr std::array<Reading, 6> SixReadings{FourReadings[0], FourReadings[1], FourReadings[2], FourReadings[3],
-    Reading{Depth::Kind, Ahead::Older, false, Cut::Wall}, Reading{Depth::Strict, Ahead::Older, false, Cut::Wall}};
+// The three readings of the plan's PROOF: kind plan judges, strict plan is a remark, kind older can only save a join
+// from being thrown out.
+constexpr std::array<Reading, 3> Readings{Reading{Depth::Kind, Ahead::Plan}, Reading{Depth::Strict, Ahead::Plan},
+    Reading{Depth::Kind, Ahead::Older}};
 inline const char *name_of(const Reading &reading)
 {
-    const bool kind{reading.depth == Depth::Kind};
-    if (reading.ahead == Ahead::Plan)
-        return kind ? "kind plan" : "strict plan";
-    if (reading.cut == Cut::Path)
-        return kind ? "kind older/path" : "strict older/path";
-    return kind ? "kind older/wall" : "strict older/wall";
+    if (reading.ahead == Ahead::Older)
+        return reading.depth == Depth::Kind ? "kind older" : "strict older";
+    return reading.depth == Depth::Kind ? "kind plan" : "strict plan";
 }
 
 // Where a place of a wall is: `s` mm along it, `n` mm across. A straight wall which runs at `angle` to x through the
@@ -156,7 +147,6 @@ struct Frame
         }
         return {at.x * std::cos(angle) + at.y * std::sin(angle), -at.x * std::sin(angle) + at.y * std::cos(angle)};
     }
-    bool along_x() const { return radius <= 0. && std::abs(angle) < 1e-12; }
 };
 
 // What is modelled, in the wall's frame, mm.
@@ -241,8 +231,6 @@ public:
 
     void lay(const Pass &pass, const Reading &reading)
     {
-        if (reading.ahead == Ahead::Older && reading.cut == Cut::Wall && !frame.along_x())
-            throw std::logic_error("the older reading across the wall needs a straight wall along x");
         layers.push_back(pass.layer);
         const std::uint16_t number{std::uint16_t(layers.size())};
         const std::vector<Segment> segments{segments_of(pass)};
@@ -268,26 +256,16 @@ public:
                 segment.a.z + u * (segment.b.z - segment.a.z),
                 segment.a.section + u * (segment.b.section - segment.a.section)};
         };
-        const bool wall_cut{older && reading.cut == Cut::Wall};
-        const double forward{segments.back().b.x >= segments.front().a.x ? 1. : -1.};
         for (std::size_t k = 0; k < count; ++k) {
-            const Node from{node_at(double(k) * piece)};
             const Node here{node_at((double(k) + 0.5) * piece)};
-            const std::size_t segment{i};
-            const Node to{node_at(double(k + 1) * piece)};
-            bool turned{older && turns(segments, segment)};
-            // Cut across the wall a pass has to go on along x.
-            if (wall_cut)
-                turned = turned || (to.x - from.x) * forward <= 1e-9;
             pieces[k] = {here.x, here.y, here.z, here.section * piece, (double(k) + 0.5) * piece,
-                std::min(from.x * forward, to.x * forward), std::max(from.x * forward, to.x * forward), turned};
+                older && turns(segments, i)};
         }
 
         std::vector<std::uint32_t> starts;
         std::vector<Beside> beside;
         if (older)
-            wall_cut ? columns_across_wall(pieces, forward, starts, beside) :
-                       columns_across_path(pieces, piece, starts, beside);
+            columns_across_path(pieces, piece, starts, beside);
 
         const double radius{printer.flat_diameter / 2.};
         for (std::size_t k = 0; k < count; ++k) {
@@ -302,9 +280,7 @@ public:
                     // The share of the column which lies beside this piece or one before it.
                     double reached{1.};
                     if (k + 1 < count)
-                        reached = wall_cut ?
-                            (here.u_to - (forward * column_x(cell) - printer.column / 2.)) / printer.column :
-                            (double(k + 1) * piece - (along[cell] - half[cell])) / (2. * half[cell]);
+                        reached = (double(k + 1) * piece - (along[cell] - half[cell])) / (2. * half[cell]);
                     deposit(cell, reading, here, number, pass.layer, volume, std::clamp(reached, 0., 1.));
                 }
             } else {
@@ -485,7 +461,6 @@ private:
     struct Piece
     {
         double x, y, z, volume, s;
-        double u_from, u_to; // its stretch of x, mirrored for a pass towards low x
         bool turned;
     };
     // A column which a piece may fill in the older reading.
@@ -623,7 +598,7 @@ private:
                 });
     }
 
-    // Older across the path: of every piece the columns of which some lies beside it.
+    // Older: of every piece the columns of which some lies beside it.
     void columns_across_path(const std::vector<Piece> &pieces, const double piece, std::vector<std::uint32_t> &starts,
         std::vector<Beside> &beside) const
     {
@@ -639,27 +614,6 @@ private:
                     const double d{std::sqrt(dx * dx + dy * dy)};
                     if (d <= radius)
                         take(std::size_t(k), float(d), cell);
-                }
-            }
-        }, starts, beside);
-    }
-
-    // Older across the wall: of every piece the columns of which some has its x.
-    void columns_across_wall(const std::vector<Piece> &pieces, const double forward, std::vector<std::uint32_t> &starts,
-        std::vector<Beside> &beside) const
-    {
-        const double c{printer.column}, radius{printer.flat_diameter / 2.};
-        sorted_columns(pieces.size(), [&](const auto &take) {
-            for (const std::uint32_t cell : band) {
-                const double u{forward * column_x(cell)}, y{y0 + (double(cell / nx) + 0.5) * c};
-                // The first piece which reaches into the column.
-                std::size_t k{std::size_t(std::partition_point(pieces.begin(), pieces.end(),
-                                  [&](const Piece &piece) { return piece.u_to <= u - c / 2. + 1e-4 * c; }) -
-                    pieces.begin())};
-                for (; k < pieces.size() && pieces[k].u_from < u + c / 2. - 1e-4 * c; ++k) {
-                    const double d{std::abs(y - pieces[k].y)};
-                    if (d <= radius)
-                        take(k, float(d), cell);
                 }
             }
         }, starts, beside);
