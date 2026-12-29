@@ -8,6 +8,8 @@ add_executable(${_TEST_NAME}_tests
 	test_aabbindirect.cpp
 	test_kdtreeindirect.cpp
 	test_arachne.cpp
+    arachne3d_outlines.hpp
+    test_arachne3d.cpp
 	test_arc_welder.cpp
 	test_clipper_offset.cpp
 	test_clipper_utils.cpp
