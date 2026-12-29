@@ -1411,6 +1411,8 @@ struct Tally
     std::size_t rows_halvable{0}, rows_full{0}, rows_short{0}, near{0}, told{0}, other{0};
     std::size_t contour_late{0}, holes_late{0};
     std::map<Reason, std::pair<std::size_t, std::size_t>> by_reason; // stops, retractions
+    std::map<std::string, std::size_t> joins;                        // by their case
+    std::size_t short_half{0}; // of "W3 half": on loops too short for "own stretch", which the order does not ask
 };
 
 // `layers`: what the order was made from, to check the rules of the order; none: they are not checked.
@@ -1428,6 +1430,13 @@ Tally tally_of(const std::vector<LayerOut> &order, const Settings &settings, con
         result.by_reason[why].second += stop.retraction;
     }
     for (const LayerOut &layer : order) {
+        for (std::size_t i = 0; i < layer.ways.size() && i < layer.items.size(); ++i)
+            if (const std::optional<std::string> &join{layer.ways[i].join}) {
+                ++result.joins[*join];
+                const Item &to{layer.items[i]};
+                if (*join == "W3 half" && to.loop < 2. * to.lines * settings.link)
+                    ++result.short_half;
+            }
         result.rows_halvable += layer.rows_halvable;
         result.rows_full += layer.rows_full;
         result.rows_short += layer.rows_short;
@@ -1554,7 +1563,8 @@ TEST_CASE("Arachne 3D order: the columns of STEP-05B", "[.][Arachne3D][Columns]"
     refuse(fails, std::getenv("A3D_REFUSED_FAILS"));
 
     const std::string folder{out};
-    std::ofstream columns{folder + "/columns.tsv"}, reasons{folder + "/reasons.tsv"};
+    std::ofstream columns{folder + "/columns.tsv"}, reasons{folder + "/reasons.tsv"}, joins{folder + "/joins.tsv"};
+    joins << "column\twhich\tjoin\tcount\n";
     columns << "column\twhich\tstops\tretractions\ttravel_m\trows_halvable\trows_full\trows_short\tlaid_low_near"
                "\tcontour_late\tholes_late\n";
     reasons << "column\twhich\treason\tstops\tretractions\n";
@@ -1576,6 +1586,9 @@ TEST_CASE("Arachne 3D order: the columns of STEP-05B", "[.][Arachne3D][Columns]"
             for (const auto &[why, counts] : tally.by_reason)
                 reasons << name << '\t' << which << '\t' << name_of(why) << '\t' << counts.first << '\t' << counts.second
                         << std::endl;
+            for (const auto &[join, count] : tally.joins)
+                joins << name << '\t' << which << '\t' << join << '\t' << count << std::endl;
+            joins << name << '\t' << which << "\tW3 half on a loop too short\t" << tally.short_half << std::endl;
             if (!failing)
                 found[name] = tally;
         }
@@ -1623,6 +1636,13 @@ TEST_CASE("Arachne 3D order: the columns of STEP-05B", "[.][Arachne3D][Columns]"
     };
     column("all but S2", crossed, everything, true);
     column("all but S1 and S2", plain, everything, true);
+    // Without the lap entry and the branches, for which audit 065 finds no shape which passes.
+    const auto holes_too = [&best](Settings &s) { best(s), s.hole_full = true; };
+    const auto holes_plain = [&](Settings &s) { kept ? kept_laps(s) : last_row(s), s.hole_full = true; };
+    column("A: 1+S4+S5", plain, holes_plain, true);
+    column("B: 1+S4+S5+2+3", crossed, holes_too, true);
+    column("C: 1+S5", plain, holes_plain);
+    column("D: 1+S5+2+3", crossed, holes_too);
 
     if (combining) {
         const std::vector<LayerIn> tall{slice(true, false, of_tall)};
