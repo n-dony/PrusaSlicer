@@ -281,3 +281,160 @@ TEST_CASE("Arachne 3D: a change after slicing gives what a fresh slice gives", "
         }
     }
 }
+
+
+// STEP-08: the infill of Arachne on every layer, and inner walls on every layer.
+
+namespace {
+
+// Each of the settings which combine, alone, and what has to be on beside it so that it combines something.
+const std::vector<std::pair<const char *, Items>> combining{
+    {"automatic_infill_combination", {{"automatic_infill_combination", "1"}}},
+    {"infill_every_layers", {{"infill_every_layers", "3"}}},
+    {"first_internal_perimeter_every_layers", {{"first_internal_perimeter_every_layers", "2"}}},
+    {"second_internal_perimeter_every_layers", {{"second_internal_perimeter_every_layers", "2"}}},
+    {"automatic_internal_perimeters_combination",
+        {{"automatic_internal_perimeters_combination", "1"}, {"second_internal_perimeter_every_layers", "3"}}},
+};
+
+const Items filled{{"layer_height", "0.15"}, {"first_layer_height", "0.2"}, {"perimeters", "4"}, {"skirts", "0"},
+    {"fill_density", "20%"}};
+
+// Walls or infill moved up: what was not printed on its own layer.
+struct Moved
+{
+    std::size_t walls{0};
+    std::size_t infill{0};
+};
+
+Moved moved_up(const Print &print)
+{
+    Moved moved;
+    for (const Layer *layer : print.objects().front()->layers())
+        for (const LayerRegion *region : layer->regions()) {
+            moved.walls += region->perimeters_moved_to_upper_layer();
+            moved.infill += region->infill_moved_to_upper_layer();
+            if (!region->perimeters_moved_to_upper_layer() && !region->infill_moved_to_upper_layer())
+                CHECK(region->combine_sub_mask() == 0);
+        }
+    return moved;
+}
+
+} // namespace
+
+TEST_CASE("Arachne 3D: no infill and no inner wall is combined, and the settings stay", "[Arachne3D]")
+{
+    const auto expected{processed(with(filled, arachne), box(3.))};
+    for (const auto &[key, items] : combining) {
+        CAPTURE(key);
+        // The setting does something with Arachne, else this would prove nothing.
+        const auto combined{processed(with(with(filled, arachne), items), box(3.))};
+        const Moved by_arachne{moved_up(combined->print)};
+        REQUIRE(by_arachne.walls + by_arachne.infill > 0);
+
+        const auto made{processed(with(with(filled, arachne_3d), items), box(3.))};
+        CHECK(walls_of(made->print) == walls_of(expected->print));
+        CHECK(fills_of(made->print) == fills_of(expected->print));
+        const Moved moved{moved_up(made->print)};
+        CHECK(moved.walls == 0);
+        CHECK(moved.infill == 0);
+        for (const auto &[item, value] : items) {
+            CHECK(made->object().printing_region(0).config().opt_serialize(item) == value);
+            CHECK(made->config.opt_serialize(item) == value);
+        }
+    }
+}
+
+TEST_CASE("Arachne 3D: in a height range with the option off, walls and infill are combined as with Arachne",
+          "[Arachne3D]")
+{
+    const Items keys{{"infill_every_layers", "3"}, {"second_internal_perimeter_every_layers", "2"}};
+    const Change off{[](ModelObject &object) { set_range(object, 2., 4., {{"arachne_3d_in_range", "0"}}); }};
+    const Change keys_there{[&keys](ModelObject &object) { set_range(object, 2., 4., keys); }};
+    const auto made{processed(with(with(filled, arachne_3d), keys), box(6.), off)};
+    const auto expected{processed(with(filled, arachne), box(6.), keys_there)};
+    CHECK(fills_of(made->print) == fills_of(expected->print));
+
+    const auto       layers{made->object().layers()};
+    std::size_t      walls{0}, infill{0};
+    const auto inside = [](const Layer &layer) { return layer.slice_z > 2. && layer.slice_z < 4.; };
+    for (std::size_t i = 0; i < layers.size(); ++i)
+        for (const LayerRegion *region : layers[i]->regions()) {
+            if (!region->perimeters_moved_to_upper_layer() && !region->infill_moved_to_upper_layer())
+                continue;
+            CAPTURE(i, layers[i]->slice_z);
+            // A sub-layer of a group, and the layer above it in its group: both inside the range.
+            CHECK(inside(*layers[i]));
+            REQUIRE(i + 1 < layers.size());
+            CHECK(inside(*layers[i + 1]));
+            walls += region->perimeters_moved_to_upper_layer();
+            infill += region->infill_moved_to_upper_layer();
+        }
+    CHECK(walls > 0);
+    CHECK(infill > 0);
+}
+
+TEST_CASE("Arachne 3D: a modifier with the option off combines its infill, not the wall it shares", "[Arachne3D]")
+{
+    const Items keys{{"infill_every_layers", "3"}, {"second_internal_perimeter_every_layers", "2"}};
+    const auto  made{processed(with(with(filled, arachne_3d), keys), box(3.),
+        [](ModelObject &object) { add_modifier(object, {{"arachne_3d_in_range", "0"}}); })};
+    const Moved moved{moved_up(made->print)};
+    CHECK(moved.walls == 0);
+    CHECK(moved.infill > 0);
+    for (const Layer *layer : made->object().layers())
+        for (const LayerRegion *region : layer->regions()) {
+            if (region->infill_moved_to_upper_layer())
+                CHECK_FALSE(Arachne3D::acts(made->object(), region->region().config()));
+            // The region which holds the shared wall knows that a part of it is Arachne 3D's.
+            CHECK(region->arachne_3d_walls() == !region->perimeters().empty());
+        }
+}
+
+TEST_CASE("Arachne 3D: concentric infill is that of Arachne", "[Arachne3D]")
+{
+    const Items concentric{{"fill_pattern", "concentric"}, {"top_fill_pattern", "concentric"},
+        {"bottom_fill_pattern", "concentric"}};
+    const Items items{with(filled, concentric)};
+    // A box: it has sparse, bottom and top infill, all concentric.
+    const auto made{processed(with(items, arachne_3d), box(3.))};
+    const auto expected{processed(with(items, arachne), box(3.))};
+    CHECK(walls_of(made->print) == walls_of(expected->print));
+    CHECK(fills_of(made->print) == fills_of(expected->print));
+}
+
+TEST_CASE("Arachne 3D: solid infill every so many layers still acts", "[Arachne3D]")
+{
+    const Items every{{"solid_infill_every_layers", "4"}};
+    const auto  made{processed(with(with(filled, arachne_3d), every), box(3.))};
+    const auto  expected{processed(with(with(filled, arachne), every), box(3.))};
+    CHECK(fills_of(made->print) == fills_of(expected->print));
+    CHECK(fills_of(made->print) != fills_of(processed(with(filled, arachne_3d), box(3.))->print));
+}
+
+TEST_CASE("Arachne 3D: no combining flag is left over after a change", "[Arachne3D]")
+{
+    const Items keys{{"infill_every_layers", "3"}, {"second_internal_perimeter_every_layers", "2"}};
+    auto        sliced{processed(with(with(filled, arachne), keys), box(3.))};
+    const std::vector<std::string> combined_walls{walls_of(sliced->print)}, combined_fills{fills_of(sliced->print)};
+    REQUIRE(moved_up(sliced->print).walls > 0);
+    REQUIRE(moved_up(sliced->print).infill > 0);
+    const auto set = [&sliced](const char *key, const char *value) {
+        sliced->config.set_deserialize_strict(key, value);
+        sliced->print.apply(sliced->model, sliced->config);
+        sliced->print.process();
+    };
+    set("perimeter_generator", "arachne_3d");
+    CHECK(moved_up(sliced->print).walls == 0);
+    CHECK(moved_up(sliced->print).infill == 0);
+    // The walls are made again, the slices stay: the flags of the layers have to be reset.
+    set("arachne_3d_in_range", "0");
+    CHECK(walls_of(sliced->print) == combined_walls);
+    CHECK(fills_of(sliced->print) == combined_fills);
+    set("arachne_3d_in_range", "1");
+    CHECK(moved_up(sliced->print).walls == 0);
+    CHECK(moved_up(sliced->print).infill == 0);
+    set("perimeter_generator", "arachne");
+    CHECK(walls_of(sliced->print) == combined_walls);
+    CHECK(fills_of(sliced->print) == combined_fills);
+}

@@ -17,6 +17,9 @@ bool selected(PerimeterGeneratorType generator);
 bool selected(const PrintObjectConfig &config);
 // Whether Arachne 3D acts in a region of `object`: selected, and not switched off there.
 bool acts(const PrintObject &object, const PrintRegionConfig &region);
+// Whether the infill of a region of `object` is printed on every layer, whatever 'Combine infill every' and
+// 'Automatic infill combination' say: where Arachne 3D acts.
+bool infill_on_every_layer(const PrintObject &object, const PrintRegionConfig &region);
 
 } // namespace Slic3r::Arachne3D
 

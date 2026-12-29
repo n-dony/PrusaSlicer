@@ -15,4 +15,6 @@ bool acts(const PrintObject &object, const PrintRegionConfig &region)
     return selected(object.config()) && region.arachne_3d_in_range.value;
 }
 
+bool infill_on_every_layer(const PrintObject &object, const PrintRegionConfig &region) { return acts(object, region); }
+
 } // namespace Slic3r::Arachne3D

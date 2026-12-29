@@ -67,6 +67,7 @@
 #include "tcbspan/span.hpp"
 #include "libslic3r/Point.hpp"
 #include "libslic3r/InfillAboveBridges.hpp"
+#include "libslic3r/Arachne3D/Selection.hpp"
 #include "Feature/FullSpectrum/VirtualExtruder.hpp"
 
 using Slic3r::FullSpectrum::VirtualExtruders;
@@ -3226,6 +3227,10 @@ void PrintObject::combine_infill()
         if (!enable_combine_infill || region.config().fill_density == 0.) {
             continue;
         }
+        // The settings stay as they are.
+        if (Arachne3D::infill_on_every_layer(*this, region.config())) {
+            continue;
+        }
 
         // Limit the number of combined layers to the maximum height allowed by this regions' nozzle.
         //FIXME limit the layer height to max_layer_height
@@ -4365,6 +4370,12 @@ void PrintObject::combine_perimeters()
             cfg.perimeter_extruder.value - 1);
         const double max_combine_h = nozzle_d;
 
+        // A wall of which Arachne 3D made a part is printed on its own layer: it is neither the top of a group nor
+        // below one. The first layer never is.
+        const auto takes_no_part = [this, region_id](const size_t idx) {
+            return m_layers[idx]->id() == 0 || m_layers[idx]->m_regions[region_id]->arachne_3d_walls();
+        };
+
         const std::array<RoleSpec, 2> specs = {{
             { ExtrusionRole::FirstInternalPerimeter,  cfg.first_internal_perimeter_every_layers.value  },
             { ExtrusionRole::SecondInternalPerimeter, cfg.second_internal_perimeter_every_layers.value },
@@ -4412,6 +4423,14 @@ void PrintObject::combine_perimeters()
                     const Layer &layer = *m_layers[idx];
                     if (layer.id() == 0)
                         continue; // may not be first in array (raft)
+                    if (takes_no_part(idx)) {
+                        // The group below ends here.
+                        if (n > 0)
+                            combine[idx - 1] = n;
+                        current_h = 0.;
+                        n         = 0;
+                        continue;
+                    }
                     if (current_h + layer.height >= max_combine_h + EPSILON ||
                         n >= size_t(spec.every_layers)) {
                         combine[idx - 1] = n;
@@ -5737,10 +5756,10 @@ void PrintObject::combine_perimeters()
                     size_t s_hi = 1;
                     {
                         double height_sum = m_layers[i - 1]->height;
-                        if (m_layers[i - 1]->id() != 0)
+                        if (!takes_no_part(i - 1))
                             for (size_t s = 2; s <= size_t(spec.every_layers) && s <= i; ++ s) {
                                 const Layer &layer = *m_layers[i - s];
-                                if (layer.id() == 0)
+                                if (takes_no_part(i - s))
                                     break;
                                 height_sum += layer.height;
                                 if (height_sum > H_max + EPSILON)
@@ -5821,7 +5840,7 @@ void PrintObject::combine_perimeters()
                 size_t start = 0;
                 while (start < m_layers.size()) {
                     m_print->throw_if_canceled();
-                    if (m_layers[start]->id() == 0) {
+                    if (takes_no_part(start)) {
                         ++ start;
                         continue;
                     }
@@ -5829,7 +5848,7 @@ void PrintObject::combine_perimeters()
                     double height_sum = 0.;
                     for (size_t s = 1; start + s - 1 < m_layers.size() && s <= size_t(spec.every_layers); ++ s) {
                         const Layer &layer = *m_layers[start + s - 1];
-                        if (layer.id() == 0)
+                        if (takes_no_part(start + s - 1))
                             break;
                         height_sum += layer.height;
                         if (s > 1 && height_sum >= max_combine_h + EPSILON)
