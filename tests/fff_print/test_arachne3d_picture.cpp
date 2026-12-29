@@ -3,6 +3,8 @@
 #include <catch2/catch_approx.hpp>
 #include <catch2/catch_test_macros.hpp>
 
+#include <boost/filesystem.hpp>
+
 #include <algorithm>
 #include <cmath>
 #include <cstddef>
@@ -194,6 +196,91 @@ std::vector<LayerOut> order_of(const std::vector<LayerIn> &layers, const Setting
     return result;
 }
 
+// ---- What runs below the height of its layer.
+
+// What stands of the lines laid before item `end` of the layer: all but the lower halves and where a line goes down.
+std::vector<Routes::FinishedLine> standing_before(const LayerOut &layer, const std::size_t end)
+{
+    std::vector<Routes::FinishedLine> result;
+    for (std::size_t k = 0; k < end; ++k) {
+        const Item &item{layer.items[k]};
+        if (item.part == Part::Low)
+            continue;
+        // The end of an infill line which goes down to a hole's wall does not stand.
+        const Points path{item.lowered_end > 0. ?
+                RouteTest::Order3d::detail::piece(item.path, 0., std::max(0., item.length() - item.lowered_end)) :
+                item.path};
+        for (std::size_t i = 1; i < path.size(); ++i)
+            result.push_back({unscaled(path[i - 1]), unscaled(path[i]), item.width, layer.z});
+    }
+    return result;
+}
+
+// Whether `path`, printed half a layer low as part of item `i`, keeps clear of what stands.
+bool clear_low(const LayerOut &layer, const std::size_t i, const Points &path, const Settings &settings)
+{
+    std::vector<Routes::LoweredSegment> low;
+    for (std::size_t k = 1; k < path.size(); ++k)
+        low.push_back({unscaled(path[k - 1]), unscaled(path[k]), layer.z - layer.height / 2.});
+    return low.empty() || Routes::stays_clear(low, standing_before(layer, i), settings.flat);
+}
+
+// The stretch of a face which a face join from a lower half runs low: the step onto the face, then the climb on it.
+Points low_start(const Item &item, const Settings &settings)
+{
+    return RouteTest::Order3d::detail::piece(item.path, 0., std::min(item.length(), 2. * settings.link));
+}
+
+// The lines with a move below the layer's height within reach of something higher which was printed before them: lower
+// halves, where an infill line goes down to a hole's wall, and where a face begins low.
+std::size_t too_near(const LayerOut &layer, const Settings &settings)
+{
+    std::size_t result{0};
+    for (std::size_t i = 0; i < layer.items.size(); ++i) {
+        const Item &item{layer.items[i]};
+        Points low;
+        if (item.part == Part::Low)
+            low = item.path;
+        else if (item.lowered_end > 0.)
+            low = RouteTest::Order3d::detail::piece(
+                item.path, std::max(0., item.length() - item.lowered_end), item.length());
+        else if (layer.ways[i].join == std::string{"F1"} && item.part == Part::Full)
+            low = low_start(item, settings);
+        result += !clear_low(layer, i, low, settings);
+    }
+    return result;
+}
+
+// ---- What follows from where the lines begin and end alone, beside which ways are joins.
+
+struct Positions
+{
+    std::size_t retractions{0};
+    std::size_t apart{0}; // joins between ends which no path could bridge, or between two parts
+    double travel{0.};    // mm
+};
+
+Positions positions_of(const std::vector<LayerOut> &order, const double retract_from, const bool layer_change,
+    const Settings &settings)
+{
+    Positions result;
+    const Item *last{nullptr};
+    for (const LayerOut &layer : order)
+        for (std::size_t i = 0; i < layer.items.size(); ++i) {
+            const Item &item{layer.items[i]};
+            const double gap{last != nullptr ? distance_of(last->path.back(), item.path.front()) : 0.};
+            if (layer.ways[i].join)
+                result.apart += last == nullptr || last->island != item.island ||
+                    gap > (last->width + item.width) / 2. + settings.reach_extra;
+            else {
+                result.travel += gap;
+                result.retractions += gap >= retract_from || (i == 0 && layer_change);
+            }
+            last = &item;
+        }
+    return result;
+}
+
 // ---- The count, taken from the finished order alone.
 
 // The ways between two items of the order which no join covers.
@@ -213,7 +300,10 @@ std::size_t recount(const std::vector<LayerIn> &layers, const std::vector<LayerO
             const Item &item{order[l].items[i]};
             Change now{change};
             now.first = last == nullptr;
-            if (last == nullptr || !join_case(*last, item, i == 0, now, settings))
+            const auto found{last != nullptr ? join_case(*last, item, i == 0, now, settings) : std::nullopt};
+            // A face join from a lower half is none where the face would begin low beside something finished.
+            if (!found || (*found == "F1" && last->part == Part::Low && item.part == Part::Full &&
+                              !clear_low(order[l], i, low_start(item, settings), settings)))
                 ++result;
             last = &item;
         }
@@ -225,6 +315,7 @@ struct Totals
 {
     std::map<std::string, std::size_t> stops;
     std::map<std::string, std::size_t> joins; // by case
+    std::map<std::string, std::size_t> wide_joins; // of these, at a wide wall
     std::size_t layers{0}, joined_changes{0}, face_joins{0}, retractions{0};
     // Joins on a wall (W1 to W3) whose line is shorter than two join lengths for each line of its row: the one form
     // which meets the bar gives every change its own stretch and does not fit there.
@@ -243,7 +334,8 @@ struct Totals
 // The columns of the report: all layers, those with top solid infill, the other solid ones, the rest (sparse infill
 // or walls only).
 std::map<std::string, Totals> totals_of(
-    const std::vector<LayerOut> &order, const double retract_from, const double link)
+    const std::vector<LayerOut> &order, const double retract_from, const bool layer_change, const double link,
+    const double wide = Settings{}.wide)
 {
     std::map<std::string, Totals> result;
     bool face_before{false}; // whether the line before is a face
@@ -255,6 +347,8 @@ std::map<std::string, Totals> totals_of(
                 const Way &way{layer.ways[i]};
                 if (way.join) {
                     ++totals->joins[*way.join];
+                    const Item &before{i > 0 ? layer.items[i - 1] : layer.items[i]};
+                    totals->wide_joins[*way.join] += widest_at(before, layer.items[i], *way.join) > wide;
                     totals->short_loops += (*way.join == "W1" || *way.join == "W2" || *way.join == "W3") &&
                         layer.items[i].loop < 2. * layer.items[i].lines * link;
                     totals->joined_changes += i == 0;
@@ -263,7 +357,8 @@ std::map<std::string, Totals> totals_of(
                     ++totals->stops[name_of(*way.reason) +
                         (way.refused.empty() ? std::string{} : " (" + way.refused + ")")];
                     totals->travel += way.length;
-                    totals->retractions += way.length >= retract_from;
+                    // Today's program retracts at every layer change which is not joined, if set to.
+                    totals->retractions += way.length >= retract_from || (i == 0 && layer_change);
                 }
             }
         }
@@ -289,8 +384,13 @@ std::string report_of(const std::map<std::string, Totals> &totals)
             << "\n";
         for (const auto &[reason, count] : t.stops)
             out << "  stop " << reason << ": " << count << " (per 100 layers " << double(count) * per << ")\n";
-        for (const auto &[id, count] : t.joins)
-            out << "  join " << id << ": " << count << "\n";
+        for (const auto &[id, count] : t.joins) {
+            const auto wide{t.wide_joins.find(id)};
+            out << "  join " << id << ": " << count;
+            if (wide != t.wide_joins.end() && wide->second > 0)
+                out << ", at a wide wall " << wide->second;
+            out << "\n";
+        }
     }
     return out.str();
 }
@@ -395,10 +495,12 @@ Today today_of(const std::string &file)
                 e = std::stod(line.substr(at + 2));
             continue;
         }
-        if (line.rfind("G0 ", 0) != 0 && line.rfind("G1 ", 0) != 0)
+        const bool arc{line.rfind("G2 ", 0) == 0 || line.rfind("G3 ", 0) == 0};
+        if (!arc && line.rfind("G0 ", 0) != 0 && line.rfind("G1 ", 0) != 0)
             continue;
         const std::string code{line.substr(0, line.find(';'))};
         double new_x{x}, new_y{y}, extruded{0.};
+        double to_centre_x{0.}, to_centre_y{0.}; // of an arc, from its start
         bool moves{false}, has_e{false};
         std::istringstream words{code.substr(3)};
         std::string word;
@@ -410,6 +512,10 @@ Today today_of(const std::string &file)
                 new_x = value, moves = true;
             else if (word[0] == 'Y')
                 new_y = value, moves = true;
+            else if (arc && word[0] == 'I')
+                to_centre_x = value, moves = true;
+            else if (arc && word[0] == 'J')
+                to_centre_y = value, moves = true;
             else if (word[0] == 'E') {
                 has_e = true;
                 extruded = relative_e ? value : value - e;
@@ -418,8 +524,19 @@ Today today_of(const std::string &file)
         }
         if (layers >= 2) {
             // Travel proper: a wipe moves too, and takes filament back as it goes.
-            if (moves && !has_e)
-                result.travel += std::hypot(new_x - x, new_y - y);
+            if (moves && !has_e) {
+                double length{std::hypot(new_x - x, new_y - y)};
+                if (arc) {
+                    const double centre_x{x + to_centre_x}, centre_y{y + to_centre_y};
+                    const double from{std::atan2(y - centre_y, x - centre_x)};
+                    const double to{std::atan2(new_y - centre_y, new_x - centre_x)};
+                    double turn{line[1] == '2' ? from - to : to - from};
+                    while (turn <= 0.)
+                        turn += 2. * M_PI;
+                    length = turn * std::hypot(to_centre_x, to_centre_y);
+                }
+                result.travel += length;
+            }
             if (has_e && extruded < 0. && !retracted)
                 ++result.retractions, retracted = true;
             if (has_e && extruded > 0.)
@@ -465,29 +582,6 @@ TriangleMesh three_islands()
         TriangleMesh other{make_cube(10., 10., 2.)};
         other.translate(float(x), 0.f, 0.f);
         result.merge(other);
-    }
-    return result;
-}
-
-// The lines laid low within reach of something higher which was printed before them in the layer.
-std::size_t too_near(const LayerOut &layer, const double flat)
-{
-    std::size_t result{0};
-    std::vector<Routes::FinishedLine> standing;
-    for (const Item &item : layer.items) {
-        std::vector<Routes::LoweredSegment> low;
-        // The end of an infill line which goes down to a hole's wall does not stand.
-        const Points path{item.lowered_end > 0. ?
-                RouteTest::Order3d::detail::piece(item.path, 0., std::max(0., item.length() - item.lowered_end)) :
-                item.path};
-        for (std::size_t i = 1; i < path.size(); ++i) {
-            const Vec2d a{unscaled(path[i - 1])}, b{unscaled(path[i])};
-            if (item.part == Part::Low)
-                low.push_back({a, b, layer.z - layer.height / 2.});
-            else
-                standing.push_back({a, b, item.width, layer.z});
-        }
-        result += !low.empty() && !Routes::stays_clear(low, standing, flat);
     }
     return result;
 }
@@ -545,7 +639,8 @@ TEST_CASE("Arachne 3D order: every line once, none laid low beside a higher one,
                 }
                 // No line is laid low within reach of something higher.
                 INFO("layer " << l);
-                CHECK(too_near(layer, settings.flat) == 0);
+                CHECK(too_near(layer, settings) == 0);
+                CHECK(positions_of(order, 1.5, true, settings).apart == 0);
                 // The contour's wall comes before all infill of its island.
                 std::map<int, bool> filled;
                 for (const Item &item : layer.items) {
@@ -635,10 +730,10 @@ struct Made
 
     // A square wall line of half side `half` mm round `at`.
     const ExtrusionEntity *square(const Vec2d &at, const double half, const int inset,
-        const ExtrusionRole role = ExtrusionRole::Perimeter)
+        const ExtrusionRole role = ExtrusionRole::Perimeter, const float width = 0.45f)
     {
         const ExtrusionAttributes attributes{
-            inset == 0 ? ExtrusionRole::ExternalPerimeter : role, ExtrusionFlow{0.063, 0.45f, 0.15f}, uint16_t(inset)};
+            inset == 0 ? ExtrusionRole::ExternalPerimeter : role, ExtrusionFlow{0.063, width, 0.15f}, uint16_t(inset)};
         ExtrusionPath path{attributes};
         for (const Vec2d &corner : {Vec2d{-half, -half}, Vec2d{half, -half}, Vec2d{half, half}, Vec2d{-half, half},
                  Vec2d{-half, -half}})
@@ -868,6 +963,111 @@ TEST_CASE("Arachne 3D order: a stop without a reason lands in 'other'", "[Arachn
     CHECK(found.count(Reason::Other) == 1);
 }
 
+// Audit 064, finding 01: today's G-code retracts at every layer change which is not joined, however short the way.
+TEST_CASE("Arachne 3D order: a layer change without a join is a retraction", "[Arachne3D][Order]")
+{
+    LayerOut layer;
+    layer.items = {Item{}, Item{}};
+    Way joined, short_way;
+    joined.join = "W3";
+    short_way.reason = Reason::Island;
+    short_way.length = 0.4;
+    std::vector<LayerOut> order{layer, layer};
+    order[0].ways = {short_way, joined};
+    order[1].ways = {short_way, short_way};
+    // The two layer changes, not the short hop inside the second layer.
+    CHECK(totals_of(order, 1.5, true, 5.)["all"].retractions == 2);
+    CHECK(totals_of(order, 1.5, false, 5.)["all"].retractions == 0);
+    order[1].ways[0].length = 3.;
+    CHECK(totals_of(order, 1.5, true, 5.)["all"].retractions == 2);
+    CHECK(totals_of(order, 1.5, false, 5.)["all"].retractions == 1);
+}
+
+// Audit 064, finding 03: the projects are saved with arc fitting; the nozzle is at the arc's end after it.
+TEST_CASE("Arachne 3D order: today's travel follows arcs", "[Arachne3D][Order]")
+{
+    const boost::filesystem::path file{
+        boost::filesystem::temp_directory_path() / boost::filesystem::unique_path("a3d-%%%%-%%%%.gcode")};
+    std::ofstream{file.string()} << ";LAYER_CHANGE\n;LAYER_CHANGE\nM83\nG1 X0 Y0 F600\n"
+                                    "G3 X10 Y0 I5 J0 E1\nG1 E-.8\nG1 X10 Y10\nG1 E.8\n"
+                                    "G2 X20 Y10 I5 J0 E1\nG3 X30 Y10 I5 J0\n";
+    const Today today{today_of(file.string())};
+    boost::filesystem::remove(file);
+    // The travel of 10 mm from the arc's end, and half a circle of radius 5 without plastic.
+    CHECK(today.travel == Approx(10. + 5. * M_PI).margin(1e-3));
+    CHECK(today.retractions == 1);
+}
+
+// Audit 064, finding 05: a ramp which would begin over the wall of a hole printed before it.
+TEST_CASE("Arachne 3D order: no ramp goes down over a finished hole wall", "[Arachne3D][Order]")
+{
+    Made made;
+    // The infill ends on the wall of the hole at x 3. The hole beside the line, 0.5 mm from it, is not reached by the
+    // infill and so is printed before it.
+    const auto part = [&made](const double beside) {
+        Island island{made.filled({0., 0.}, 0)};
+        island.fills = {made.line({{-8.72, 0.}, {0.66, 0.}})};
+        island.holes = {{made.square({-1., beside + 1.}, 1., 0)},
+            {made.square({3., 0.}, 1.5, 0), made.square({3., 0.}, 1.92, 1)}};
+        return std::vector<LayerIn>{layer_of({island}, 0.35)};
+    };
+    {
+        const std::vector<LayerOut> order{order_of(part(2.), Settings{})};
+        CHECK(too_near(order.front(), Settings{}) == 0);
+        CHECK(reasons_of(part(2.)).count(Reason::HoleNoRamp) == 0);
+    }
+    const std::vector<LayerOut> order{order_of(part(0.5), Settings{})};
+    CHECK(too_near(order.front(), Settings{}) == 0);
+    CHECK(reasons_of(part(0.5)).count(Reason::HoleNoRamp) == 1);
+}
+
+// Audit 064, finding 05: the first stretch on a face runs half a layer low. Here another part's wall stands there.
+TEST_CASE("Arachne 3D order: no face begins low beside another part's finished wall", "[Arachne3D][Order]")
+{
+    Made made;
+    const auto parts = [&made](const double around) {
+        return std::vector<LayerIn>{
+            layer_of({made.ring({0., 0.}, 1, around), made.filled({0., 0.}, 0)}, 0.35)};
+    };
+    {
+        const std::vector<LayerOut> order{order_of(parts(13.), Settings{})};
+        CHECK(too_near(order.front(), Settings{}) == 0);
+        CHECK(reasons_of(parts(13.)).count(Reason::LowNear) == 0);
+    }
+    // The ring's inner line runs 0.5 mm outside the face.
+    const std::vector<LayerOut> order{order_of(parts(10.92), Settings{})};
+    CHECK(too_near(order.front(), Settings{}) == 0);
+    CHECK(reasons_of(parts(10.92)).count(Reason::LowNear) == 1);
+}
+
+// Audit 064, finding 06: what the model leaves open on the pot's wide wall is not open on narrow lines.
+TEST_CASE("Arachne 3D order: a join open on a wide wall is refused there only", "[Arachne3D][Order]")
+{
+    Made made;
+    const auto wall = [&made](const float middle) {
+        Island island;
+        island.walls = {made.square({0., 0.}, 10., 0), made.square({0., 0.}, 9.5, 1, ExtrusionRole::Perimeter, middle),
+            made.square({0., 0.}, 9., 0)};
+        return std::vector<LayerIn>{layer_of({island}, 0.35), layer_of({island}, 0.50)};
+    };
+    Settings settings;
+    settings.refused_wide = {{"W1", Reason::Open}, {"W3", Reason::Open}, {"F1", Reason::Open}};
+    CHECK(reasons_of(wall(0.45f), settings).count(Reason::Open) == 0);
+    CHECK(reasons_of(wall(0.67f), settings).count(Reason::Open) == 1);
+
+    // With infill: the face join is judged by its two lines, not by the wall.
+    const auto filled = [&made](const float innermost, const float beside) {
+        Island island{made.filled({0., 0.}, 0)};
+        island.walls = {made.square({0., 0.}, 10., 0), made.square({0., 0.}, 9.58, 1, ExtrusionRole::Perimeter, beside),
+            made.square({0., 0.}, 9.16, 2, ExtrusionRole::Perimeter, innermost)};
+        return std::vector<LayerIn>{layer_of({island}, 0.35)};
+    };
+    Settings face;
+    face.refused_wide = {{"F1", Reason::Open}};
+    CHECK(reasons_of(filled(0.67f, 0.45f), face).count(Reason::Open) == 0);
+    CHECK(reasons_of(filled(0.45f, 0.67f), face).count(Reason::Open) == 1);
+}
+
 // STEP-05 on a project: A3D_3MF names a copy without post_process (or a shape, with its settings in A3D_INI), A3D_OUT
 // the folder for the report, the list and the pictures. A3D_GCODE: today's G-code files of the same project, separated
 // by ':'. A3D_Z: heights to draw.
@@ -917,9 +1117,12 @@ TEST_CASE("Arachne 3D order: a project", "[.][Arachne3D][Picture]")
             REQUIRE(at != std::string::npos);
             const std::string why{one.substr(at + 1)};
             REQUIRE((why == "ruled" || why == "breaks" || why == "open"));
-            settings.refused[one.substr(0, at)] = why == "ruled" ? Reason::RuledOut :
-                why == "breaks"                                  ? Reason::Breaks :
-                                                                   Reason::Open;
+            // "W1@wide=open": at a wide wall only.
+            std::string id{one.substr(0, at)};
+            const std::size_t where{id.find("@wide")};
+            std::map<std::string, Reason> &into{where == std::string::npos ? settings.refused : settings.refused_wide};
+            id = id.substr(0, where);
+            into[id] = why == "ruled" ? Reason::RuledOut : why == "breaks" ? Reason::Breaks : Reason::Open;
         }
     }
     // STEP-06: A3D_HOLE is the length of the shortest hole wall line the model finds joinable, in mm.
@@ -928,6 +1131,8 @@ TEST_CASE("Arachne 3D order: a project", "[.][Arachne3D][Picture]")
     // STEP-06: A3D_SHORT throws out the wall and face joins on loops too short for the form which meets the bar.
     settings.own_stretch = std::getenv("A3D_SHORT") != nullptr;
     const double retract_from{sliced.print.config().retract_before_travel.values.front()};
+    // Retraction at a layer change which no join covers: the filament's value is already in the print's config.
+    const bool layer_change{sliced.print.config().retract_layer_change.get_at(0)};
     const std::vector<LayerOut> order{order_of(layers, settings)};
 
     std::size_t told{0};
@@ -939,11 +1144,18 @@ TEST_CASE("Arachne 3D order: a project", "[.][Arachne3D][Picture]")
     std::ostringstream text;
     text << "layers from the second on: " << order.size() << ", join length " << settings.link
          << " mm, retraction from " << retract_from << " mm of travel\n"
-         << report_of(totals_of(order, retract_from, settings.link));
+         << report_of(totals_of(order, retract_from, layer_change, settings.link));
+    const Positions from_positions{positions_of(order, retract_from, layer_change, settings)};
+    const Totals all{totals_of(order, retract_from, layer_change, settings.link)["all"]};
+    CHECK(from_positions.apart == 0);
+    CHECK(from_positions.retractions == all.retractions);
+    CHECK(from_positions.travel == Approx(all.travel));
+    text << "from the positions alone: retractions " << from_positions.retractions << ", travel "
+         << from_positions.travel / 1000. << " m, joins out of reach " << from_positions.apart << "\n";
     std::size_t near{0};
     std::ostringstream where;
     for (const LayerOut &layer : order)
-        if (const std::size_t count{too_near(layer, settings.flat)}; count > 0) {
+        if (const std::size_t count{too_near(layer, settings)}; count > 0) {
             near += count;
             where << ' ' << layer.z;
         }

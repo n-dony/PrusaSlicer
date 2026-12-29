@@ -52,6 +52,8 @@ enum class Reason {
     Island, Support, Skirt, Brim, Ironing, GapFill, RangeBorder, HeightChange, UnequalFloors, FirstOrLast, CustomGcode,
     // join
     RuledOut, Breaks, Open,
+    // a lowered move
+    LowNear,
     Other
 };
 
@@ -89,6 +91,7 @@ inline const char *name_of(const Reason reason)
     case Reason::RuledOut: return "join: ruled out";
     case Reason::Breaks: return "join: breaks a limit";
     case Reason::Open: return "join: open";
+    case Reason::LowNear: return "walls: a lowered start beside something finished";
     case Reason::Other: break;
     }
     return "other";
@@ -132,6 +135,10 @@ struct Settings
     HoleWalls::RampShape shape{};
     // Cases which give no join, with why.
     std::map<std::string, Reason> refused;
+    // Cases which give no join at a wide wall only (audit 064, finding 06): the wall joins W1 to W3 by the widest line
+    // of the wall, every other case by the two lines it joins.
+    std::map<std::string, Reason> refused_wide;
+    double wide{0.56}; // mm, midway between the widest lines of the two walls of the tables, 0.45 and 0.67
     // STEP-06: the only forms of the wall and face joins which meet the bar give every change its own stretch: two join
     // lengths for each line of the row on a wall, four for the face join. On shorter loops every form is thrown out.
     bool own_stretch{false};
@@ -157,8 +164,9 @@ struct Item
     bool inner{false}; // the innermost line of its wall
     ExtrusionRole role{ExtrusionRole::None};
     const ExtrusionEntity *entity{nullptr};
-    double lowered_end{0.}; // mm at its end where an infill line goes down to a hole's wall
+    double lowered_end{0.}; // mm at its end on which an infill line runs below the layer's height, down to a hole's wall
     double loop{0.};        // mm, of a wall's whole line
+    double widest{0.45};    // mm, the widest line of its wall
 
     double length() const
     {
@@ -196,6 +204,13 @@ inline double distance_of(const Point &a, const Point &b) { return unscaled((a -
 inline bool is_top(const ExtrusionRole role) { return role == ExtrusionRole::TopSolidInfill; }
 inline bool is_solid(const ExtrusionRole role) { return role.is_solid_infill(); }
 
+// The widths a join is judged by: of a climb or a step of a wall the wall's widest line, else the two lines joined.
+inline double widest_at(const Item &a, const Item &b, const std::string &id)
+{
+    const bool wall_join{id == "W1" || id == "W2" || id == "W3"};
+    return wall_join ? std::max(a.widest, b.widest) : std::max(a.width, b.width);
+}
+
 // The case by which the path goes from the end of `a` to the start of `b`, or none. `up`: b is on the layer above a.
 // This is the whole of what a join needs; the order and the count afterwards both ask here.
 inline std::optional<std::string> join_case(
@@ -203,6 +218,8 @@ inline std::optional<std::string> join_case(
 {
     const auto allowed = [&a, &b, &settings](const std::string &id) -> std::optional<std::string> {
         if (settings.refused.count(id) != 0)
+            return std::nullopt;
+        if (settings.refused_wide.count(id) != 0 && widest_at(a, b, id) > settings.wide)
             return std::nullopt;
         const bool wall_join{id == "W1" || id == "W2" || id == "W3"};
         if (settings.own_stretch && (wall_join || id == "F1") &&
@@ -567,6 +584,32 @@ inline Run run_from(const std::vector<Points> &lines, const std::vector<double> 
     return run;
 }
 
+// What stands of the lines laid: all but the lower halves and where an infill line goes down to a hole's wall.
+inline std::vector<Routes::FinishedLine> standing_of(const std::vector<Item> &items, const double z)
+{
+    std::vector<Routes::FinishedLine> result;
+    for (const Item &item : items) {
+        if (item.part == Part::Low)
+            continue;
+        const Points path{
+            item.lowered_end > 0. ? piece(item.path, 0., std::max(0., item.length() - item.lowered_end)) : item.path};
+        for (std::size_t i = 1; i < path.size(); ++i)
+            result.push_back({unscaled(path[i - 1]), unscaled(path[i]), item.width, z});
+    }
+    return result;
+}
+
+// A face join from a lower half: the path steps onto the face and climbs there, so the face begins low over two join
+// lengths (the case of F1). Whether nothing finished stands within the nozzle's reach there.
+inline bool face_begins_clear(const LayerOut &out, const Item &face, const Settings &settings)
+{
+    const Points start{piece(face.path, 0., std::min(face.length(), 2. * settings.link))};
+    std::vector<Routes::LoweredSegment> low;
+    for (std::size_t i = 1; i < start.size(); ++i)
+        low.push_back({unscaled(start[i - 1]), unscaled(start[i]), out.z - out.height / 2.});
+    return Routes::stays_clear(low, standing_of(out.items, out.z), settings.flat);
+}
+
 } // namespace detail
 
 // The order of the layers given, which follow each other: the first of them is the second layer of the print.
@@ -607,12 +650,18 @@ inline void Ordering::put(LayerOut &out, Item item, const Reason why)
     now.first = !last;
     if (last)
         way.join = join_case(*last, item, up, now, settings);
+    // The one join which lays a wall's line low from its start: it may not go by another part's finished wall.
+    const bool face_near{way.join && *way.join == "F1" && last->part == Part::Low && item.part == Part::Full &&
+        !detail::face_begins_clear(out, item, settings)};
+    if (face_near)
+        way.join.reset();
     if (!way.join) {
         way.length = last && !last->path.empty() && !item.path.empty() ?
             distance_of(last->path.back(), item.path.front()) :
             0.;
         Settings any{settings};
         any.refused.clear();
+        any.refused_wide.clear();
         any.own_stretch = false;
         Reason reason{why};
         // What is never part of the path keeps the way behind it too.
@@ -624,10 +673,21 @@ inline void Ordering::put(LayerOut &out, Item item, const Reason why)
             case What::Ironing: reason = Reason::Ironing; break;
             default: break;
             }
-        if (const auto refused{last ? join_case(*last, item, up, now, any) : std::nullopt}) {
-            const bool named{settings.refused.count(*refused) != 0};
-            reason = named ? settings.refused.at(*refused) : Reason::RuledOut;
-            way.refused = named ? *refused : *refused + ", loop too short for the form which meets the bar";
+        if (face_near) {
+            reason = Reason::LowNear;
+            way.refused = "F1";
+        } else if (const auto refused{last ? join_case(*last, item, up, now, any) : std::nullopt}) {
+            if (const auto named{settings.refused.find(*refused)}; named != settings.refused.end()) {
+                reason = named->second;
+                way.refused = *refused;
+            } else if (const auto wide{settings.refused_wide.find(*refused)};
+                       wide != settings.refused_wide.end() && widest_at(*last, item, *refused) > settings.wide) {
+                reason = wide->second;
+                way.refused = *refused + ", wide wall";
+            } else {
+                reason = Reason::RuledOut;
+                way.refused = *refused + ", loop too short for the form which meets the bar";
+            }
         } else if (!last)
             reason = Reason::FirstOrLast;
         else if (up && now.custom)
@@ -711,6 +771,13 @@ inline void Ordering::walls(LayerOut &out, const Island &island, const std::vect
         std::size_t line;
         int count;      // of its row
         bool innermost; // of its row
+        double widest;  // of its row, mm
+    };
+    const auto widest_of = [&lines](const std::vector<std::size_t> &row) {
+        double result{0.};
+        for (const std::size_t line : row)
+            result = std::max(result, lines[line].width);
+        return result;
     };
     std::vector<std::vector<std::size_t>> rows{group};
     detail::by_nearest(lines, rows, 1, detail::nearest_of(lines, rows.front(), q).point);
@@ -718,14 +785,16 @@ inline void Ordering::walls(LayerOut &out, const Island &island, const std::vect
     std::size_t lines_of_group{0};
     for (const std::vector<std::size_t> &row : rows)
         for (std::size_t i = 0; i < row.size(); ++i, ++lines_of_group)
-            (lines[row[i]].face ? faces : lower).push_back({row[i], int(row.size()), i == 0});
+            (lines[row[i]].face ? faces : lower).push_back({row[i], int(row.size()), i == 0, widest_of(row)});
 
     // A hole's wall is entered where the infill arrives on it, the contour's where the path is.
     const auto at = [this, &q]() { return last && !last->path.empty() ? last->path.back() : q; };
     // The reason of the first way into the wall is the caller's; between its own lines it is the line laid once.
     Reason reason{why};
     const auto add = [&](const Laid &laid, Points path, const Part part) {
-        put(out, item_of(island, lines[laid.line], std::move(path), part, laid.innermost, laid.count, hole), reason);
+        Item item{item_of(island, lines[laid.line], std::move(path), part, laid.innermost, laid.count, hole)};
+        item.widest = laid.widest;
+        put(out, std::move(item), reason);
         reason = Reason::LaidOnce;
     };
     if (infill && !over_air && lines_of_group > 1 && !lower.empty()) {
@@ -790,7 +859,7 @@ inline void Ordering::walls(LayerOut &out, const Island &island, const std::vect
         const bool in{!over_air && detail::nearest(outer.points, at()).distance <= outer.width / 2. + 0.01};
         for (std::size_t i = 0; i < row.size(); ++i) {
             const std::size_t k{in ? row.size() - 1 - i : i};
-            add({row[k], int(row.size()), k == 0}, detail::lap(lines[row[k]], at()), Part::Full);
+            add({row[k], int(row.size()), k == 0, widest_of(row)}, detail::lap(lines[row[k]], at()), Part::Full);
         }
     }
 }
@@ -980,7 +1049,12 @@ inline void Ordering::island_of(LayerOut &out, const LayerIn &layer, const Islan
         for (std::size_t i = 0; i < found.size(); ++i)
             walls(out, island, sets[set], found[i], from, infill, false, true, i == 0 ? why : Reason::LaidOnce);
     };
-    std::vector<Visit> visits;
+    struct Candidate
+    {
+        std::size_t set, line;
+        double entry, at; // mm along the line: where it comes within reach, and the stop
+    };
+    std::vector<Candidate> candidates;
     std::vector<std::pair<std::size_t, Reason>> before;
     for (std::size_t s = 0; s < sets.size(); ++s) {
         if (sets[s].empty())
@@ -1030,57 +1104,85 @@ inline void Ordering::island_of(LayerOut &out, const LayerIn &layer, const Islan
             before.push_back({s, Reason::HoleGrazed});
             continue;
         }
-        // All that stands when the walls are reached: the island's walls, the lines of infill before and the arriving
-        // line up to the ramp. The ramp and the lowered passes have to stay clear of it.
-        std::vector<Routes::FinishedLine> standing;
-        const auto add_standing = [&layer](std::vector<Routes::FinishedLine> &to, const Points &points,
-                                      const double width) {
-            for (std::size_t i = 1; i < points.size(); ++i)
-                to.push_back({unscaled(points[i - 1]), unscaled(points[i]), width, layer.z});
-        };
-        for (const Wall &wall : contour)
-            add_standing(standing, wall.points, wall.width);
-        for (std::size_t i = 0; i < line; ++i)
-            add_standing(standing, fill_item(island, printed[i], printed[i].flipped).path, fill_widths[run.order[i].first]);
-        Points local{arriving.path};
-        for (Point &point : local)
-            point -= island.shift;
-        const bool at_start{at < HoleWalls::StartSnap};
-        std::optional<HoleWalls::Ramp> ramp;
-        if (!at_start) {
-            ramp = HoleWalls::ramp_at(local, arrival.stop->at, at, layer.z, layer.height / 2., settings.ramp, 0.,
-                [&](const std::vector<Routes::LoweredSegment> &pieces, const double from) {
-                    std::vector<Routes::FinishedLine> all{standing};
-                    add_standing(all, detail::piece(arriving.path, 0., std::max(0., from - 1.)), arriving.width);
-                    std::vector<Routes::LoweredSegment> moved{pieces};
-                    for (Routes::LoweredSegment &piece : moved) {
-                        piece.from += unscaled(island.shift);
-                        piece.to += unscaled(island.shift);
-                    }
-                    return Routes::stays_clear(moved, all, settings.flat);
-                },
-                settings.shape);
-            if (!ramp) {
-                before.push_back({s, Reason::HoleNoRamp});
-                continue;
+        candidates.push_back({s, line, arrival.stop->at, at});
+    }
+    std::sort(candidates.begin(), candidates.end(), [](const Candidate &a, const Candidate &b) {
+        return a.line != b.line ? a.line < b.line : a.at < b.at;
+    });
+
+    // The ramp and the lowered passes of a hole have to stay clear of all that stands when its walls are reached: what
+    // the layer has so far, of this and of other parts, the walls of the holes printed before the infill, the lines of
+    // infill before the arriving one, the walls of the holes reached before, and the arriving line up to the ramp. A
+    // hole which cannot be so reached is printed before the infill, and then stands for all others: look again.
+    const auto add_standing = [&layer](std::vector<Routes::FinishedLine> &to, const Points &points, const double width) {
+        for (std::size_t i = 1; i < points.size(); ++i)
+            to.push_back({unscaled(points[i - 1]), unscaled(points[i]), width, layer.z});
+    };
+    const auto add_walls = [&sets, &add_standing](std::vector<Routes::FinishedLine> &to, const std::size_t set) {
+        for (const Wall &wall : sets[set])
+            add_standing(to, wall.points, wall.width);
+    };
+    std::vector<Visit> visits;
+    for (bool again{true}; again;) {
+        again = false;
+        visits.clear();
+        std::vector<Routes::FinishedLine> standing{detail::standing_of(out.items, layer.z)};
+        for (const auto &[set, why] : before)
+            add_walls(standing, set);
+        std::size_t infilled{0};
+        for (std::size_t c = 0; c < candidates.size() && !again; ++c) {
+            const auto [s, line, entry, at]{candidates[c]};
+            const auto refuse = [&before, &candidates, &again, c, s = s](const Reason why) {
+                before.push_back({s, why});
+                candidates.erase(candidates.begin() + std::ptrdiff_t(c));
+                again = true;
+            };
+            for (; infilled < line; ++infilled)
+                add_standing(standing, fill_item(island, printed[infilled], printed[infilled].flipped).path,
+                    fill_widths[run.order[infilled].first]);
+            const Item arriving{fill_item(island, printed[line], printed[line].flipped)};
+            Points local{arriving.path};
+            for (Point &point : local)
+                point -= island.shift;
+            const bool at_start{at < HoleWalls::StartSnap};
+            std::optional<HoleWalls::Ramp> ramp;
+            if (!at_start) {
+                ramp = HoleWalls::ramp_at(local, entry, at, layer.z, layer.height / 2., settings.ramp, 0.,
+                    [&](const std::vector<Routes::LoweredSegment> &pieces, const double from) {
+                        std::vector<Routes::FinishedLine> all{standing};
+                        add_standing(all, detail::piece(arriving.path, 0., std::max(0., from - 1.)), arriving.width);
+                        std::vector<Routes::LoweredSegment> moved{pieces};
+                        for (Routes::LoweredSegment &piece : moved) {
+                            piece.from += unscaled(island.shift);
+                            piece.to += unscaled(island.shift);
+                        }
+                        return Routes::stays_clear(moved, all, settings.flat);
+                    },
+                    settings.shape);
+                if (!ramp) {
+                    refuse(Reason::HoleNoRamp);
+                    continue;
+                }
             }
-        }
-        if (sets[s].size() > 1) {
-            std::vector<Routes::LoweredSegment> lanes;
-            for (const Wall &wall : sets[s])
-                if (!wall.face)
-                    for (std::size_t i = 1; i < wall.points.size(); ++i)
-                        lanes.push_back(
-                            {unscaled(wall.points[i - 1]), unscaled(wall.points[i]), layer.z - layer.height / 2.});
-            std::vector<Routes::FinishedLine> all{standing};
-            if (ramp)
-                add_standing(all, detail::piece(arriving.path, 0., std::max(0., ramp->from)), arriving.width);
-            if (!Routes::stays_clear(lanes, all, settings.flat)) {
-                before.push_back({s, Reason::HoleGrazed});
-                continue;
+            if (sets[s].size() > 1) {
+                std::vector<Routes::LoweredSegment> lanes;
+                for (const Wall &wall : sets[s])
+                    if (!wall.face)
+                        for (std::size_t i = 1; i < wall.points.size(); ++i)
+                            lanes.push_back({unscaled(wall.points[i - 1]), unscaled(wall.points[i]),
+                                layer.z - layer.height / 2.});
+                std::vector<Routes::FinishedLine> all{standing};
+                if (ramp)
+                    add_standing(all, detail::piece(arriving.path, 0., std::max(0., ramp->from)), arriving.width);
+                if (!Routes::stays_clear(lanes, all, settings.flat)) {
+                    refuse(Reason::HoleGrazed);
+                    continue;
+                }
             }
+            // The nozzle is below the layer's height from where the flow has begun to fall by `lead`.
+            visits.push_back({s, line, at_start ? 0. : at, ramp ? at - ramp->from - settings.shape.lead : 0.});
+            add_walls(standing, s);
         }
-        visits.push_back({s, line, at_start ? 0. : at, ramp ? at - ramp->from : 0.});
     }
     const Reason last_before{before.empty() ? Reason::Other : before.back().second};
     for (std::size_t n = 0; n < before.size(); ++n) {
@@ -1098,10 +1200,6 @@ inline void Ordering::island_of(LayerOut &out, const LayerIn &layer, const Islan
         std::swap(before[n], before[best]);
         hole_walls(before[n].first, at, before[n].second);
     }
-    std::sort(visits.begin(), visits.end(), [](const Visit &a, const Visit &b) {
-        return a.line != b.line ? a.line < b.line : a.at < b.at;
-    });
-
     // The infill, with the walls of holes where it arrives on them.
     const auto infill_reason = [&](const Item &item) {
         return island.monotonic_top && is_top(item.role) ? Reason::Monotonic :
