@@ -1175,8 +1175,12 @@ inline Built build_infill(const Join &join, const Infill kind, const double angl
         // The model lays a pass's plastic a little ahead of its nozzle: the nozzle stops that much before the wall, so
         // that the infill line's plastic ends at the wall's edge and takes none of the wall's space.
         const double short_of{lead_of(width * h, h)};
-        const Place stop{-short_of * std::cos(turn), edge + short_of * std::sin(turn)},
-            start{-3. * std::cos(turn), edge + 3. * std::sin(turn)};
+        // A line which runs almost along the wall ends in its anchor, its bead against the wall; the others' plastic ends
+        // at the wall's edge.
+        const bool along{angle < 30. || angle > 150.};
+        const Place stop{-short_of * std::cos(turn), along ? edge + width / 2. : edge + short_of * std::sin(turn)};
+        const Place start{along ? Place{stop.x - 3. * std::cos(turn), stop.y + 3. * std::sin(turn)} :
+                                  Place{-3. * std::cos(turn), edge + 3. * std::sin(turn)}};
         // Thinned: the flow of the infill falls from whole, as far before the edge as the nozzle slides on beyond it, to
         // nothing where the nozzle stops: the same plastic, half of it on the line it goes to.
         const double slide{stop.y - n_line};
@@ -1219,18 +1223,31 @@ inline Built build_infill(const Join &join, const Infill kind, const double angl
             }
             built.passes.push_back(pass);
         }
-        // The end of the lap: it fades where the start grew.
-        builder.pass(begin, d, [&](const double s) {
-            const double amount{(1. - f(s / d)) * section};
-            return Run{n_line, h + rise, amount, 0., amount, line, line, 0.};
-        }, {{0., d}});
-        built.reads = {{line, 1, from, to, one ? 3 : 1}};
-        if (one)
+        const auto upper = [&](const std::size_t which, const double z, const double amount) {
+            return Run{wall.n(which), z, amount, 0., amount, which, which, 0.};
+        };
+        if (one) {
+            // The end of the lap: it fades where the start grew.
+            builder.pass(begin, d, [&](const double s) {
+                return upper(line, h + rise, (1. - f(s / d)) * section);
+            }, {{0., d}});
             built.faces.push_back({line, -1, 1, from, to});
+        } else {
+            // As the order has it: the lower pass of I2 runs from P to Q only, so its lower floor stays empty behind P.
+            // Then I1's lower lap, the face, I1's upper lap, and last I2's upper lap, which lays the whole height where
+            // the lower floor is empty.
+            builder.pass(begin, end, [&](const double) { return upper(1, h + h / 2., half(1)); }, {});
+            builder.pass(begin, end, [&](const double) { return upper(0, 2. * h, 2. * half(0)); }, {});
+            builder.pass(begin, end, [&](const double) { return upper(1, 2. * h, half(1)); }, {});
+            builder.pass(begin, end, [&](const double s) {
+                return upper(line, 2. * h, half(line) * (2. - f(s / d)));
+            }, {{0., d}});
+        }
+        built.reads = {{line, 1, from, to, 3}};
         // The infill line over its last 2 mm.
         const double back{2. / 3.};
         // A line left whole is today's line; only the thinned one is read along itself.
-        const Place ends{0., edge};
+        const Place ends{0., along ? stop.y : edge};
         if (thinned)
             built.across = {{{ends.x + back * (start.x - ends.x), ends.y + back * (start.y - ends.y)}, ends, width, 0.}};
         built.climb_slope = join.form.s_curve ? rise / d * 3.0148 : rise / d;
