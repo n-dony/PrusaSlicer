@@ -819,7 +819,9 @@ inline void Ordering::full_rows(LayerOut &out, const Island &island, const std::
     Reason reason{why};
     for (const std::vector<std::size_t> &row : rows_given) {
         const std::vector<Laid> laid{laid_of(lines, row)};
-        if (way == Direction::AsArrived) {
+        // A wall with a face at each end has no 'out' and no 'in': it is walked from the face the path is on.
+        const bool two_faces{row.size() > 1 && lines[row.front()].face && lines[row.back()].face};
+        if (way == Direction::AsArrived || two_faces) {
             const Wall &outer{lines[row.back()]};
             const bool in{!over_air && detail::nearest(outer.points, at()).distance <= outer.width / 2. + 0.01};
             for (std::size_t i = 0; i < laid.size(); ++i) {

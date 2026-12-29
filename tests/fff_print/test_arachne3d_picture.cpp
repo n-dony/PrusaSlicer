@@ -1617,6 +1617,7 @@ TEST_CASE("Arachne 3D order: the columns of STEP-05B", "[.][Arachne3D][Columns]"
             set(s);
     };
     column("all but S2", crossed, everything, true);
+    column("all but S1 and S2", plain, everything, true);
 
     if (combining) {
         const std::vector<LayerIn> tall{slice(true, false, of_tall)};
@@ -1627,6 +1628,7 @@ TEST_CASE("Arachne 3D order: the columns of STEP-05B", "[.][Arachne3D][Columns]"
         column("S2", tall, [](Settings &s) { s.combined = true; });
         column("1+2+3 +S2", tall_crossed, [&best](Settings &s) { best(s), s.combined = true; });
         column("all with S2", tall_crossed, [&everything](Settings &s) { everything(s), s.combined = true; }, true);
+        column("all with S2, without S1", tall, [&everything](Settings &s) { everything(s), s.combined = true; }, true);
     } else
         notes << "S2: the project does not combine infill\n";
 
@@ -2092,6 +2094,27 @@ TEST_CASE("Arachne 3D order: two kinds of layer have no half line", "[Arachne3D]
     const std::size_t usual{lows(settings)};
     settings.combined = true;
     CHECK(lows(settings) < usual);
+}
+
+TEST_CASE("Arachne 3D order: two kinds of layer walk a wall with two faces from the face it ended on",
+    "[Arachne3D][Order]")
+{
+    Made made;
+    Island island;
+    island.id = 0;
+    island.walls = {made.square({0., 0.}, 10., 0), made.square({0., 0.}, 9.58, 1), made.square({0., 0.}, 9.16, 0)};
+    std::vector<LayerIn> layers;
+    for (int l = 0; l < 4; ++l)
+        layers.push_back(layer_of({island}, 0.35 + 0.15 * l));
+    Settings settings;
+    settings.flat = 1.;
+    settings.combined = true;
+    // The first layer of the order starts at a corner, where the next line is further off than a step reaches.
+    const std::vector<LayerOut> order{order_of(layers, settings)};
+    REQUIRE(order.size() == 4);
+    for (std::size_t l = 1; l < order.size(); ++l)
+        for (const Way &way : order[l].ways)
+            CHECK(way.join.has_value());
 }
 
 TEST_CASE("Arachne 3D order: from piece to piece along the last inner lap", "[Arachne3D][Order]")
