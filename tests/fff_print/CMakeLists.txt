@@ -68,6 +68,8 @@ add_executable(${_TEST_NAME}_tests
     route_bead_half.hpp
     arachne3d_joins.hpp
     test_arachne3d_joins.cpp
+    arachne3d_links.hpp
+    test_arachne3d_links.cpp
     arachne3d_order.hpp
     test_arachne3d_picture.cpp
     test_bead_model_3d.cpp
