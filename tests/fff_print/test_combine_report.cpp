@@ -2,6 +2,7 @@
 
 #include <catch2/catch_approx.hpp>
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/generators/catch_generators.hpp>
 
 #include <algorithm>
 #include <cmath>
@@ -135,6 +136,15 @@ ExPolygon plate(Polygon contour, Polygons holes)
 TriangleMesh short_frame(const double height)
 {
     return prism(plate(rectangle(-15., -15., 15., 15.), {rectangle(-13.55, -13.55, 13.55, 13.55)}), 0., height);
+}
+
+// The frame with its right side `move` further out in the upper half.
+TriangleMesh frame_with_moved_side(const double move, const double height)
+{
+    TriangleMesh mesh = short_frame(height / 2.);
+    mesh.merge(prism(plate(rectangle(-15., -15., 15. + move, 15.), {rectangle(-13.55, -13.55, 13.55 + move, 13.55)}),
+                     height / 2., height));
+    return mesh;
 }
 
 // Arachne walls, the first internal perimeter combined every 2 layers, the second not.
@@ -439,21 +449,72 @@ TEST_CASE("Combine report: a second hole which begins inside a group", "[Perimet
     CHECK(has(warnings.front(), "The number of walls there changes between the layers: 2 wall(s)."));
 }
 
-TEST_CASE("Combine report: walls which meet, on a short frame", "[Perimeters][CombineReport]")
+// The walls of a frame left uncombined on layers which do have a group. The one layer left over at the top of an even
+// number of layers is not among them.
+size_t refused(const CombineReport::Role &role) { return role.walls - role.of(Reason::NoGroup); }
+
+TEST_CASE("Combine report: a short frame, whose walls meet, is combined as a long one is",
+          "[Perimeters][CombineReport][CombineMatch]")
 {
-    // The walls are the same on every layer: none has moved and none is missing.
-    const auto s = slice(short_frame(6.), config(0.2));
-    const CombineReport::Role &role = s->first();
-    REQUIRE(role.walls > 0);
-    CHECK(role.of(Reason::Unassigned) > 0);
-    CHECK(role.of(Reason::Unassigned) + role.of(Reason::NoGroup) == role.walls);
+    // The same walls on every layer. A middle line ends on the loop of a corner, so that its end is as near to that
+    // loop as to the same line of the other layer.
+    const std::string method = GENERATE("loop_tolerant", "loop_strict");
+    const std::string shift  = GENERATE("20%", "0");
+    CAPTURE(method, shift);
+    const auto s = slice(short_frame(6.), config(0.2, {{"combine_perimeters_method", method},
+                                                       {"combine_perimeters_max_shift", shift}}));
+    REQUIRE(s->layer_count() == 30);
+    CHECK(s->first().windows_combined == 14);
+    CHECK(refused(s->first()) == 0);
+    CHECK(with(s->warnings(), "walls meet").empty());
+}
+
+TEST_CASE("Combine report: walls which meet are combined when they have moved a little",
+          "[Perimeters][CombineReport][CombineMatch]")
+{
+    // The upper half of the frame is 0.04 mm further along x and y, which is within the max shift. Walls which share the
+    // point where they meet are equally near to it.
+    TriangleMesh mesh = short_frame(3.);
+    mesh.merge(prism(plate(rectangle(-14.96, -14.96, 15.04, 15.04), {rectangle(-13.51, -13.51, 13.59, 13.59)}), 3., 6.));
+    const auto s = slice(mesh, config(0.2));
+    REQUIRE(s->layer_count() == 30);
+    CHECK(s->first().windows_combined == 14);
+    CHECK(refused(s->first()) == 0);
+}
+
+TEST_CASE("Combine report: walls which meet and are turned a little are not all assigned",
+          "[Perimeters][CombineReport][CombineMatch]")
+{
+    // The upper half of the frame is turned by 0.1 degree: at some corners a sample is then strictly nearer to another
+    // wall than to its own of the other layer, and that one counts as before.
+    TriangleMesh mesh  = short_frame(3.);
+    TriangleMesh upper = prism(plate(rectangle(-15., -15., 15., 15.), {rectangle(-13.55, -13.55, 13.55, 13.55)}), 3., 6.);
+    upper.rotate_z(0.00175f);
+    mesh.merge(upper);
+    const auto s = slice(mesh, config(0.2));
+    REQUIRE(s->layer_count() == 30);
+    CHECK(s->first().of(Reason::Unassigned) > 0);
+    CHECK(s->first().of(Reason::Moved) == 0);
+    CHECK(s->first().of(Reason::NoWall) == 0);
     const std::vector<std::string> warnings = with(s->warnings(), "not combined");
     REQUIRE(warnings.size() == 1);
     INFO(warnings.front());
-    CHECK(has(warnings.front(), "Cannot be assigned to one wall of the other layers (walls meet or touch there, or "
-                                "are cut differently): "));
-    CHECK_FALSE(has(warnings.front(), "No such wall"));
-    CHECK_FALSE(has(warnings.front(), "Moves too far"));
+    CHECK(has(warnings.front(), "walls meet or touch there"));
+}
+
+TEST_CASE("Combine report: one wall over two walls in line is not matched", "[Perimeters][CombineReport][CombineMatch]")
+{
+    // Below, a long and a short thin wall in line; above, one wall over both. The samples of the upper wall over the
+    // short one are nearer to that one: more than 2 % of them, so the pair of the long walls is refused by itself, not
+    // only because the two layers have not the same number of walls.
+    TriangleMesh mesh = prism(plate(rectangle(-30., 0., 30., 1.45), {}), 0., 0.8);
+    mesh.merge(prism(plate(rectangle(30.3, 0., 33., 1.45), {}), 0., 0.8));
+    mesh.merge(prism(plate(rectangle(-30., 0., 33., 1.45), {}), 0.8, 1.2));
+    const auto s = slice(mesh, config(0.2));
+    REQUIRE(s->layer_count() == 6);
+    CHECK(s->first().windows_combined == 1);
+    CHECK(s->first().of(Reason::CountChanges) == 0);
+    CHECK(refused(s->first()) == 3);
 }
 
 TEST_CASE("Combine report: the advice for the automatic combination only where it can help",
@@ -476,9 +537,12 @@ TEST_CASE("Combine report: the advice for the automatic combination only where i
 TEST_CASE("Combine report: lines which 'Keep wall fragments together' leaves out", "[Perimeters][CombineReport]")
 {
     size_t dropped = 0;
-    for (const auto &[w, top_scale] : {std::pair<float, float>{1.1f, 1.f}, {1.1f, 0.85f}, {0.8f, 0.85f}}) {
-        CAPTURE(w, top_scale);
-        const TriangleMesh mesh = plus_sign(15.f, w, top_scale, 8.f);
+    // On a plus sign which is the same on every layer all fragments match; on the frame one side has moved.
+    const std::vector<TriangleMesh> meshes{plus_sign(15.f, 1.1f, 1.f, 8.f), plus_sign(15.f, 1.1f, 0.85f, 8.f),
+                                           plus_sign(15.f, 0.8f, 0.85f, 8.f), frame_with_moved_side(0.3, 8.)};
+    for (size_t i = 0; i < meshes.size(); ++i) {
+        CAPTURE(i);
+        const TriangleMesh &mesh = meshes[i];
         const Items        items{{"second_internal_perimeter_every_layers", "2"}};
         Items              atomic = items;
         atomic.emplace_back("combine_perimeters_atomic_fragments", "1");

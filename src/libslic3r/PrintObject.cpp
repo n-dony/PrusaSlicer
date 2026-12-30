@@ -3432,6 +3432,8 @@ struct RoleLoop {
     BoundingBox            bbox;
     double                 min_spacing_path { 0. };     // scaled; min of width - height * (1 - pi/4)
     double                 length           { 0. };     // scaled
+    size_t                 line_begin       { 0 };      // its segments among those of its index
+    size_t                 line_end         { 0 };
 };
 
 // Per-island loop counts, so that two layers can be compared for equal topology.
@@ -3505,6 +3507,7 @@ public:
                 if (pts.size() < 2)
                     continue;
                 rl.bbox = BoundingBox(pts);
+                rl.line_begin = lines.size();
                 const uint32_t loop_idx = uint32_t(m_loops.size());
                 for (size_t i = 0; i + 1 < pts.size(); ++ i) {
                     lines.emplace_back(pts[i], pts[i + 1]);
@@ -3520,6 +3523,7 @@ public:
                     depth_owner[rl.perimeter_index].emplace_back(loop_idx);
                     rl.length += lines.back().length();
                 }
+                rl.line_end = lines.size();
                 m_loops.emplace_back(std::move(rl));
             }
         }
@@ -3572,6 +3576,32 @@ public:
         line_dir   = len > 0. ? Vec2d(dir / len) : Vec2d(1., 0.);
         nearest_pt = np;
         return true;
+    }
+
+    // The nearest segment of one loop which is within max_dist of pt and whose direction is within ~60 degrees of t.
+    bool nearest_along(const Point &pt, size_t loop_idx, double max_dist, const Vec2d &t, Vec2d &line_dir,
+                       Vec2d &nearest_pt) const
+    {
+        const RoleLoop &loop  = m_loops[loop_idx];
+        const Vec2d     p     = pt.cast<double>();
+        bool            found = false;
+        for (size_t i = loop.line_begin; i < loop.line_end; ++ i) {
+            const Line  &l   = m_distancer.get_line(i);
+            const Vec2d  a   = l.a.cast<double>();
+            const Vec2d  ab  = l.b.cast<double>() - a;
+            const double len = ab.norm();
+            if (len <= 0. || std::abs(t.dot(ab)) < 0.5 * len)
+                continue;
+            const Vec2d  np = a + ab * std::clamp((p - a).dot(ab) / (len * len), 0., 1.);
+            const double d  = (p - np).norm();
+            if (d <= max_dist) {
+                max_dist   = d;
+                line_dir   = ab / len;
+                nearest_pt = np;
+                found      = true;
+            }
+        }
+        return found;
     }
 
     RoleIslandTopology topology() const
@@ -3773,10 +3803,13 @@ static RoleLoopProbe probe_role_loop(const RoleLoop &loop, const RoleLoopIndex &
     const Points  pts = role_loop_points(loop);
     if (pts.size() < 2)
         return result;
+    struct Sample { Point p; Vec2d t; double dist; size_t target; double lateral; };
+    std::vector<Sample>      used; // the samples which count
     std::map<size_t, size_t> counts;
-    size_t total = 0, usable = 0;
-    double max_lat = 0.;
-    std::vector<double> laterals;
+    size_t total = 0;
+    auto lateral_of = [](const Point &p, const Vec2d &line_dir, const Vec2d &np) {
+        return std::abs((p.cast<double>() - np).dot(Vec2d(- line_dir.y(), line_dir.x())));
+    };
     auto sample = [&](const Point &p, const Vec2d &t) {
         ++ total;
         double d; size_t lid; Vec2d line_dir, np;
@@ -3785,12 +3818,8 @@ static RoleLoopProbe probe_role_loop(const RoleLoop &loop, const RoleLoopIndex &
         result.max_distance = std::max(result.max_distance, d);
         if (std::abs(t.dot(line_dir)) < 0.5)
             return;
-        ++ usable;
+        used.push_back({ p, t, d, lid, lateral_of(p, line_dir, np) });
         ++ counts[lid];
-        const Vec2d n(- line_dir.y(), line_dir.x());
-        const double lat = std::abs((p.cast<double>() - np).dot(n));
-        max_lat = std::max(max_lat, lat);
-        laterals.emplace_back(lat);
     };
     const size_t n_pts = pts.size();
     const size_t n_seg = (loop.is_open || n_pts < 3) ? n_pts - 1 : n_pts;
@@ -3814,6 +3843,7 @@ static RoleLoopProbe probe_role_loop(const RoleLoop &loop, const RoleLoopIndex &
             sample(Point(coord_t(std::llround(q.x())), coord_t(std::llround(q.y()))), t);
         }
     }
+    const size_t usable = used.size();
     if (total == 0 || usable < 2 || usable * 2 < total)
         return result; // too few usable samples
     size_t best = 0, best_count = 0;
@@ -3822,14 +3852,35 @@ static RoleLoopProbe probe_role_loop(const RoleLoop &loop, const RoleLoopIndex &
             best       = kv.first;
             best_count = kv.second;
         }
+    // Where walls meet, a sample is as near to a second wall as to the dominant one (the end of a line which stops on
+    // the loop of a corner), and the search keeps either: it counts for the dominant one. Only asked where the probe
+    // would refuse, so that a match found without it is not touched.
+    if (best_count * 100 < usable * 98) {
+        size_t nearer_others = 0; // samples which are strictly nearer to another wall
+        for (Sample &s : used) {
+            if (s.target == best)
+                continue;
+            Vec2d line_dir, np;
+            if (other.nearest_along(s.p, best, s.dist + SCALED_EPSILON, s.t, line_dir, np)) {
+                s.target  = best;
+                s.lateral = lateral_of(s.p, line_dir, np);
+                ++ best_count;
+            } else if ((usable - ++ nearer_others) * 100 < usable * 98)
+                break; // refused whatever the other samples are
+        }
+    }
     if (best_count * 100 < usable * 98) {
         result.split = true;
         return result; // no dominant target
     }
-    result.target      = int(best);
-    result.max_lateral = max_lat;
+    result.target = int(best);
+    std::vector<double> laterals;
+    laterals.reserve(usable);
+    for (const Sample &s : used)
+        laterals.emplace_back(s.lateral);
+    result.max_lateral = *std::max_element(laterals.begin(), laterals.end());
     if (laterals.size() < 10)
-        result.p90_lateral = max_lat;
+        result.p90_lateral = result.max_lateral;
     else {
         const size_t k = (laterals.size() * 9) / 10;
         std::nth_element(laterals.begin(), laterals.begin() + k, laterals.end());
