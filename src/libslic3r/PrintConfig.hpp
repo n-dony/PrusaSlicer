@@ -340,6 +340,12 @@ enum CombinePerimetersMethod {
     cpmArcCoverage,
 };
 
+// Who decides in which order, and along which paths, the walls and the infill of an object are printed.
+enum class PrintPathType : uint8_t {
+    Normal,
+    Arachne3D2,
+};
+
 enum class TwoPassBridgeScope : uint8_t {
     Disabled,
     BridgeInfillOnly,
@@ -405,6 +411,7 @@ CONFIG_OPTION_ENUM_DECLARE_STATIC_MAPS(CoolingCombineLogicType)
 CONFIG_OPTION_ENUM_DECLARE_STATIC_MAPS(CombinedLayersCooling)
 CONFIG_OPTION_ENUM_DECLARE_STATIC_MAPS(ToolChangeOrderingType)
 CONFIG_OPTION_ENUM_DECLARE_STATIC_MAPS(TwoPassBridgeScope)
+CONFIG_OPTION_ENUM_DECLARE_STATIC_MAPS(PrintPathType)
 CONFIG_OPTION_ENUM_DECLARE_STATIC_MAPS(CombinePerimetersMethod)
 
 #undef CONFIG_OPTION_ENUM_DECLARE_STATIC_MAPS
@@ -855,6 +862,7 @@ PRINT_CONFIG_CLASS_DEFINE(
     // The rest
     ((ConfigOptionBool,                thick_bridges))
     ((ConfigOptionEnum<TwoPassBridgeScope>, two_pass_bridge_scope))
+    ((ConfigOptionEnum<PrintPathType>, print_path))
     ((ConfigOptionInt,                 external_perimeter_sublayers))
     ((ConfigOptionEnum<CombinedLayersCooling>, combined_layers_cooling))
     ((ConfigOptionBool,                enable_temperature_offsets))
@@ -891,6 +899,7 @@ PRINT_CONFIG_CLASS_DEFINE(
     ((ConfigOptionBool,                 automatic_infill_combination))
     ((ConfigOptionFloatOrPercent,       automatic_infill_combination_max_layer_height))
     ((ConfigOptionFloat,                bridge_angle))
+    ((ConfigOptionBool,                 arachne_3d2_in_range))
     ((ConfigOptionInt,                  bottom_solid_layers))
     ((ConfigOptionFloat,                bottom_solid_min_thickness))
     ((ConfigOptionFloat,                bridge_flow_ratio))

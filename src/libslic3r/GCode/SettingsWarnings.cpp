@@ -4,6 +4,7 @@
 #include <map>
 #include <set>
 
+#include "libslic3r/Arachne3D2/Selection.hpp"
 #include "libslic3r/ExtrusionEntity.hpp"
 #include "libslic3r/ExtrusionEntityCollection.hpp"
 #include "libslic3r/GCode/TemperatureSettings.hpp"
@@ -395,6 +396,10 @@ std::vector<std::string> settings_warnings(const Print &print,
                                                 layers, Slic3r::format("%1$.2f", first)));
     }
     add_temperature_warnings(result, print);
+    // Arachne3D² has its step and its final volume; nothing is printed from its path yet.
+    for (const PrintObject *object : print.objects())
+        if (Arachne3D2::selected(object->config()))
+            add(result, *object, _u8L("Print path Arachne3D²: not active yet, the object is printed in the normal order."));
     return result;
 }
 

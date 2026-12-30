@@ -22,6 +22,7 @@
 ///|/
 #include "Exception.hpp"
 #include "Print.hpp"
+#include "Arachne3D2/Selection.hpp"
 #include "BoundingBox.hpp"
 #include "Brim.hpp"
 #include "ClipperUtils.hpp"
@@ -537,6 +538,12 @@ std::string Print::validate(std::vector<std::string>* warnings) const
         if (std::string error{GCode::Routes::route_error(*this, *object)}; !error.empty())
             return error;
 
+    // The spiral vase rises all the way round; the path of Arachne3D² is made of the finished layers.
+    if (m_config.spiral_vase &&
+        std::any_of(m_objects.begin(), m_objects.end(),
+                    [](const PrintObject *object) { return Arachne3D2::selected(object->config()); }))
+        return _u8L("Spiral vase cannot be used together with the print path Arachne3D².");
+
     for (const PrintObject *object : m_objects)
         if (object->any_config([](const PrintObjectConfig &config) { return config.external_perimeter_sublayers.value > 1; })) {
             if (m_config.spiral_vase)
@@ -980,6 +987,7 @@ void Print::process()
             obj.generate_support_material();
             obj.estimate_curled_extrusions();
             obj.calculate_overhanging_perimeters();
+            obj.generate_arachne_3d2();
         }
     }, tbb::simple_partitioner());
 

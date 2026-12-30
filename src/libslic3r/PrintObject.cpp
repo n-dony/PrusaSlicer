@@ -32,6 +32,8 @@
 #include <cstdlib>
 
 #include "AABBTreeLines.hpp"
+#include "Arachne3D2/Selection.hpp"
+#include "Arachne3D2/Volume.hpp"
 #include "ExPolygon.hpp"
 #include "Flow.hpp"
 #include "libslic3r/GCode/ExtrusionProcessor.hpp"
@@ -919,6 +921,8 @@ bool PrintObject::invalidate_state_by_config_options(
                 steps.emplace_back(posSlice);
             steps.emplace_back(posPerimeters);
             steps.emplace_back(posSupportMaterial);
+        } else if (opt_key == "print_path" || opt_key == "arachne_3d2_in_range") {
+            steps.emplace_back(posArachne3D2);
         } else if (opt_key == "two_pass_bridge_scope" || opt_key == "bridge_anchor_length") {
             steps.emplace_back(posPerimeters);
             steps.emplace_back(posInfill);
@@ -1068,6 +1072,10 @@ bool PrintObject::invalidate_step(PrintObjectStep step)
         m_slicing_params.valid = false;
     }
 
+    // The volume of Arachne3D² is a copy of what the other steps made.
+    if (step != posArachne3D2)
+        invalidated |= Inherited::invalidate_step(posArachne3D2);
+
     // invalidate alerts step always, since it depends on everything (except supports, but with supports enabled it is skipped anyway.)
     invalidated |= m_print->invalidate_step(psAlertWhenSupportsNeeded);
     // Wipe tower depends on the ordering of extruders, which in turn depends on everything.
@@ -1095,6 +1103,21 @@ void PrintObject::cleanup()
         this->clear_fills();
     if (this->query_reset_dirty_step_unguarded(posSupportMaterial))
         this->clear_support_layers();
+    if (this->query_reset_dirty_step_unguarded(posArachne3D2))
+        m_arachne_3d2_volume.reset();
+}
+
+void PrintObject::generate_arachne_3d2()
+{
+    if (this->set_started(posArachne3D2)) {
+        m_arachne_3d2_volume.reset();
+        if (Arachne3D2::selected(this->config())) {
+            BOOST_LOG_TRIVIAL(debug) << "Arachne3D2: final volume - start";
+            m_arachne_3d2_volume = Arachne3D2::make_volume(*this, [this]() { m_print->throw_if_canceled(); });
+            BOOST_LOG_TRIVIAL(debug) << "Arachne3D2: final volume - end";
+        }
+        this->set_done(posArachne3D2);
+    }
 }
 
 // This function analyzes slices of a region (SurfaceCollection slices).

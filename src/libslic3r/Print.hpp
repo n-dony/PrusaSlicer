@@ -57,6 +57,10 @@ class Print;
 class PrintObject;
 class SupportLayer;
 
+namespace Arachne3D2 {
+    struct Volume;
+}; // namespace Arachne3D2
+
 namespace FillAdaptive {
     struct Octree;
     struct OctreeDeleter;
@@ -88,7 +92,8 @@ enum PrintStep : unsigned int {
 
 enum PrintObjectStep : unsigned int {
     posSlice, posPerimeters, posPrepareInfill,
-    posInfill, posIroning, posSupportSpotsSearch, posSupportMaterial, posEstimateCurledExtrusions, posCalculateOverhangingPerimeters, posCount,
+    posInfill, posIroning, posSupportSpotsSearch, posSupportMaterial, posEstimateCurledExtrusions, posCalculateOverhangingPerimeters,
+    posArachne3D2, posCount,
 };
 
 // A PrintRegion object represents a group of volumes to print
@@ -297,6 +302,8 @@ public:
     const Vec3crd&               size() const			{ return m_size; }
     const PrintObjectConfig&     config() const         { return m_config; }    
     auto                         layers() const         { return SpanOfConstPtrs<Layer>(const_cast<const Layer* const* const>(m_layers.data()), m_layers.size()); }
+    // Arachne3D²: the final volume, made by the step posArachne3D2; null where the print path is another.
+    const Arachne3D2::Volume*    arachne_3d2_volume() const { return m_arachne_3d2_volume.get(); }
     auto                         support_layers() const { return SpanOfConstPtrs<SupportLayer>(const_cast<const SupportLayer* const* const>(m_support_layers.data()), m_support_layers.size()); }
     const Transform3d&           trafo() const          { return m_trafo; }
     // Trafo with the center_offset() applied after the transformation, to center the object in XY before slicing.
@@ -459,6 +466,7 @@ private:
     void generate_support_material();
     void estimate_curled_extrusions();
     void calculate_overhanging_perimeters();
+    void generate_arachne_3d2();
 
     void slice_volumes();
     // Has any support (not counting the raft).
@@ -507,6 +515,8 @@ private:
     SlicingParameters                       m_slicing_params;
     LayerPtrs                               m_layers;
     SupportLayerPtrs                        m_support_layers;
+    // Arachne3D²: the final volume of this object; only where that print path is selected.
+    std::shared_ptr<const Arachne3D2::Volume> m_arachne_3d2_volume;
 
     // this is set to true when LayerRegion->slices is split in top/internal/bottom
     // so that next call to make_perimeters() performs a union() before computing loops
