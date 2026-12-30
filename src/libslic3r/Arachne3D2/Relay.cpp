@@ -1243,7 +1243,7 @@ std::vector<std::string> Relay::warnings() const
                 }
                 text << '.';
             }
-            text << " The passes of a wall are not joined yet: more stops than Half height, no more retractions.";
+            text << " The passes of a wall are not joined yet: more stops than Half height, and there can be more retractions.";
         }
         out.push_back(text.str());
         if (!told.far.empty())
