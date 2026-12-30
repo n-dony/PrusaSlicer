@@ -38,11 +38,13 @@ Shaped climb_over(const SmoothPath &lap, const SmoothPath &below, const Climb &c
 // After the last lap: once more over the join length at the height of the layer, its flow fading to nothing.
 SmoothPath last_end(const SmoothPath &lap, const Climb &climb);
 
-// The climb lengths of a wall of one line (W4) which the bead model has judged and found to meet the bar, mm. From
-// 15 mm on it breaks a limit.
+// What the bead model has judged of the climb of a wall of one line (W4), as climb_over() lays it, a straight slope
+// without extra plastic: everything in these ranges meets the bar.
 namespace LineRange {
-constexpr double Shortest{0.5}, Longest{10.};
-}
+constexpr double Shortest{0.5}, Longest{30.};          // mm of climb
+constexpr double LowestLayer{0.10}, HighestLayer{0.30}; // mm
+constexpr double Narrowest{0.34}, Widest{0.68};        // mm of the line
+} // namespace LineRange
 
 // ---- The climb from the infill onto the first wall of a Half height (plan of the order, CL-01) ----
 

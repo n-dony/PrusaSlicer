@@ -41,7 +41,6 @@ struct Count
     std::size_t joined{0};
     std::size_t climbed{0}; // of them from the infill onto the wall
     std::map<JoinedPath::Reason, std::size_t> stops;
-    double shortest_join{0.}; // mm, the shortest climb length used on a wall of one line
     bool route_set{false};    // a continuous route is set on a joined wall of one line
     bool length_differs{false}; // a change is a stop since the two layers have other climb lengths
     std::string command;        // of the layer change G-code, where it makes changes stops
@@ -50,6 +49,9 @@ struct Count
     // Of the changes refused only for their climb length: the length set, from which one they are joined and from which
     // one they fill fully, mm.
     double short_length{0.}, joins_from{0.}, fills_from{0.};
+    // Of the changes which the climb length set keeps from the infill or leaves no room: how many would be joined at
+    // which shorter one, mm, and the steepest rise of those climbs, mm per mm.
+    std::map<double, std::pair<std::size_t, double>> shorter;
     // Of the climbs from the infill which are slower than their line: the slowest of them and the speed of its line.
     double climb_speed{0.}, line_speed{0.}; // mm/s
 };
@@ -117,6 +119,7 @@ private:
     std::set<const Layer *> m_unmade; // planned as joined to the layer below, and not written so
     Bead m_bead;
     double m_resolution{0.}; // scaled
+    double m_z_jerk{0.};     // mm/s of the printer, 0: none
     bool m_vase{false};      // asked for, with a spiral vase
 };
 

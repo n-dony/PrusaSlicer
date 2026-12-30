@@ -447,7 +447,7 @@ private:
     GCode::HoleWalls::Report            m_hole_walls;
     // 'Join layers' of Arachne 3D.
     GCode::PrintOrder3D::Joins          m_joins;
-    // The first path of this layer climbs from the infill of the layer below, and is still to be written.
+    // The first path of this layer climbs from the infill of the layer below, and is not yet written.
     bool                                m_climb_pending{false};
     // The planners of the print (GCode/JoinedPath/PathExport.hpp), and the continuous routes as the export asks for
     // them: none for what a planner orders.

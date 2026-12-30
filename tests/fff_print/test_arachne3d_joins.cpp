@@ -1178,14 +1178,6 @@ const std::vector<Recorded> RecordedClimbs{
     {"F4 (i) 3x.42 I2 .68 2, layout 1, R 2.5c", Result::AtBar, 0.9914},
     {"F4 (i) 3x.42 I2 .68 2, layout 1, R 3.75c", Result::Meets, 0.9999},
     {"F4 (i) 3x.42 I2 .68 2, layout 1, R 5c", Result::Meets, 1.0000},
-    {"W4 1x.42 0, layout 1, R 10c", Result::Meets, 1.0000},
-    {"W4 1x.42 0, layout 1, R 30c", Result::Breaks, 1.0000},
-    {"W4 1x.42 0, layout 1, R 0.5c", Result::Meets, 0.9996},
-    {"W4 1x.42 0, layout 1, R 1c", Result::Meets, 1.0000},
-    {"W4 1x.42 0, layout 1, R 2c", Result::Meets, 1.0000},
-    {"W4 1x.42 0, layout 1, R 3c", Result::Meets, 1.0000},
-    {"W4 1x.42 0, layout 1, R 15c", Result::Breaks, 1.0000},
-    {"W4 1x.42 0, layout 1, R 20c", Result::Breaks, 1.0000},
 };
 // END recorded climbs
 
@@ -1194,18 +1186,29 @@ TEST_CASE("Arachne 3D joins: the climb from the infill over its ranges", "[Arach
     const std::vector<InfillCase> cases{climb_ranges()};
     std::vector<std::string> keys{keys_of(cases)};
     std::vector<Verdict> verdicts{judged_infill(cases)};
-    // The one-line wall climbs over the same setting.
-    std::vector<Join> walls;
-    for (const double length : {0.5, 1., 2., 3., 10., 15., 20., 30.}) {
-        Join join{join_of("W4", Kind::OneLine, OneWall, {0}, Layout::Same, Today)};
-        join.link = length;
-        walls.push_back(join);
-    }
-    const std::vector<Verdict> of_walls{judged(walls)};
-    for (const std::string &key : keys_of(walls))
-        keys.push_back(key);
-    verdicts.insert(verdicts.end(), of_walls.begin(), of_walls.end());
     check_recorded(keys, verdicts, RecordedClimbs);
+
+    // The one-line wall climbs over the same setting, as the product lays it (climb_over()): a straight slope without
+    // extra plastic. Every case is to meet the bar: the lengths at the usual layer and width, and the ends of the
+    // length at the ends of both, together as well.
+    static const Wall thin{"1x.34", {0.34}, false}, broad{"1x.68", {0.68}, false};
+    std::vector<Join> walls;
+    const auto wall = [&walls](const Wall &of, const double layer, const double length) {
+        Join join{join_of("W4", Kind::OneLine, of, {0}, Layout::Same, Straight)};
+        join.link = length, join.layer = layer;
+        walls.push_back(join);
+    };
+    for (const double length : {0.5, 1., 1.5, 2., 3., 10., 15., 20., 30.})
+        wall(OneWall, 0.15, length);
+    for (const Wall *of : {&thin, &broad})
+        for (const double layer : {0.10, 0.30})
+            for (const double length : {0.5, 3., 30.})
+                wall(*of, layer, length);
+    const std::vector<std::string> of_walls{keys_of(walls)};
+    std::vector<Recorded> all_meet;
+    for (const std::string &key : of_walls)
+        all_meet.push_back({key.c_str(), Result::Meets, 1.});
+    check_recorded(of_walls, judged(walls), all_meet);
 }
 
 void write_infill(const std::vector<std::string> &keys, const std::vector<Verdict> &verdicts, const std::string &file)

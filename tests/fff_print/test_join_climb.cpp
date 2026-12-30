@@ -33,6 +33,7 @@ struct Move
     double e{0.};           // relative
     double length{0.};      // mm in XY
     double f{0.};           // mm/min in force
+    std::size_t line{0};    // of the G-code
     std::string type;       // of the last ;TYPE:
 
     bool moves_xy() const { return length > 1e-6; }
@@ -48,7 +49,8 @@ std::vector<Move> moves_of(const std::string &gcode)
     int layer{-1};
     std::string line, type;
     bool relative{false};
-    while (std::getline(stream, line)) {
+    std::size_t number{0};
+    for (; std::getline(stream, line); ++number) {
         if (line.rfind(";LAYER_CHANGE", 0) == 0)
             ++layer;
         if (line.rfind(";TYPE:", 0) == 0)
@@ -61,6 +63,7 @@ std::vector<Move> moves_of(const std::string &gcode)
             continue;
         Move move;
         move.layer = layer;
+        move.line = number;
         move.x0 = x, move.y0 = y, move.z0 = z;
         move.type = type;
         const bool arc{word == "G2" || word == "G3"};
@@ -116,6 +119,7 @@ struct Printed
     std::string gcode;
     std::string report; // the 'Join layers' warning
     std::size_t layers{0};
+    std::size_t second_islands{0}; // of the second layer
 };
 
 Printed printed(const Items &items, std::vector<TriangleMesh> meshes = {drum()}, const unsigned copies = 1,
@@ -134,6 +138,8 @@ Printed printed(const Items &items, std::vector<TriangleMesh> meshes = {drum()},
     result.gcode = Test::gcode(print);
     result.moves = moves_of(result.gcode);
     result.layers = print.objects().front()->layers().size();
+    for (const LayerSlice &slice : print.objects().front()->layers()[1]->lslices_ex)
+        result.second_islands += slice.islands.size();
     for (const auto &warning : print.step_state_with_warnings(psGCodeExport).warnings)
         if (warning.message.find("'Join layers'") != std::string::npos)
             result.report = warning.message;
@@ -157,10 +163,15 @@ struct Change
     double start_z{0.}, end_z{0.};  // of the climb: where the first move starts, where the height stops rising
     double length{0.};           // mm of the climb
     bool falls{false};           // a move of the climb goes down
+    bool waited{false};          // the printer waits for a temperature before the first extrusion
 };
 
 std::vector<Change> changes_of(const Printed &of)
 {
+    std::vector<std::string> lines;
+    std::istringstream stream{of.gcode};
+    for (std::string line; std::getline(stream, line);)
+        lines.push_back(line);
     std::vector<Change> result;
     for (std::size_t layer = 1; layer < of.layers; ++layer) {
         std::size_t first{0};
@@ -179,6 +190,8 @@ std::vector<Change> changes_of(const Printed &of)
             change.travel += of.moves[i].length;
             change.travel_z = std::max(change.travel_z, of.moves[i].z);
         }
+        for (std::size_t i = of.moves[last - 1].line; i < of.moves[first].line; ++i)
+            change.waited = change.waited || lines[i].rfind("M109", 0) == 0;
         change.start_z = of.moves[first].z0;
         change.end_z = of.moves[first].z0;
         // Its end is where the height is up by half a layer. The curve is flat at both ends: pieces there may show no
@@ -198,6 +211,41 @@ std::vector<Change> changes_of(const Printed &of)
                 break;
         }
         result.push_back(change);
+    }
+    return result;
+}
+
+// The layers on which something is extruded below the lower half of a line after something was extruded at or above
+// it: only a climb goes down there, and it has to be the first of its layer.
+std::size_t layers_with_a_dip(const Printed &of)
+{
+    const std::vector<Change> changes{changes_of(of)};
+    std::size_t result{0};
+    for (std::size_t layer = 1; layer < of.layers; ++layer) {
+        const double half{changes[layer - 1].below + 0.075 - 2e-3};
+        bool up{false}, dips{false};
+        for (const Move &move : of.moves)
+            if (move.layer == int(layer) && move.extrudes()) {
+                dips = dips || (up && move.z < half);
+                up = up || move.z >= half;
+            }
+        result += dips ? 1 : 0;
+    }
+    return result;
+}
+
+// Where the line on the face starts, layer by layer above the first one.
+std::vector<std::pair<int, Vec2d>> face_starts(const Printed &of)
+{
+    std::vector<std::pair<int, Vec2d>> result;
+    bool on_face{false};
+    for (const Move &move : of.moves) {
+        if (!move.moves_xy())
+            continue;
+        const bool face{move.extrudes() && move.type == "External perimeter"};
+        if (face && !on_face && move.layer > 0)
+            result.emplace_back(move.layer, Vec2d{move.x0, move.y0});
+        on_face = face;
     }
     return result;
 }
@@ -246,7 +294,19 @@ TEST_CASE("Join layers: the first wall of a Half height climbs from the infill",
     CAPTURE(at_infill);
     const Printed with{printed(climb_items({{"continuous_route_join_at_infill", at_infill}}))};
     INFO(with.report);
-    told_climbs(with);
+    // Every change of this part is joined, but where the infill ends too far from where the wall may start.
+    CHECK(told_climbs(with) == (at_infill == std::string{"0"} ? 11 : 10));
+    CHECK(layers_with_a_dip(with) == 0);
+    // The climb moves no seam.
+    const Printed without{printed(climb_items(
+        {{"continuous_route_join_at_infill", at_infill}, {"arachne_3d_join_layers", "0"}}))};
+    const auto starts{face_starts(with)}, before{face_starts(without)};
+    REQUIRE(starts.size() == before.size());
+    for (std::size_t i = 0; i < starts.size(); ++i) {
+        CAPTURE(starts[i].first);
+        CHECK(starts[i].first == before[i].first);
+        CHECK((starts[i].second - before[i].second).norm() < 2e-3);
+    }
 
     const std::vector<Change> changes{changes_of(with)};
     for (std::size_t i = 0; i < changes.size(); ++i) {
@@ -312,6 +372,32 @@ TEST_CASE("Join layers: a climb shorter than the bead model joins is not made, a
         " more could be joined from 1.5 mm on, 2.5 mm fills fully."));
 }
 
+// How many changes the report says would be joined at a climb length of `length` mm.
+std::size_t would_join(const Printed &of, const std::string &length)
+{
+    const std::size_t at{of.report.find(" of these changes would be joined at a climb length of " + length + " mm")};
+    if (at == std::string::npos)
+        return 0;
+    return std::stoul(of.report.substr(of.report.rfind(' ', at - 1) + 1));
+}
+
+TEST_CASE("Join layers: where the climb length set keeps the climbs away, the report names the one which would not",
+    "[Arachne3D][Joins][Climb]")
+{
+    // A small part and a long climb: no room before the first step inwards, or the infill ends beside what is left.
+    const Printed longer{printed(climb_items({{"arachne_3d_climb_length", "30"}}), {drum(6.)})};
+    const Printed shorter{printed(climb_items({{"arachne_3d_climb_length", "2.5"}}), {drum(6.)})};
+    INFO(longer.report);
+    INFO(shorter.report);
+    CHECK(would_join(longer, "2.5") > 0);
+    CHECK(climbs_in(longer) + would_join(longer, "2.5") == climbs_in(shorter));
+    CHECK(says(longer, "; the Z jerk limit then allows "));
+    // At the length named, nothing is left to name.
+    CHECK_FALSE(says(shorter, "would be joined at a climb length of"));
+    // Thin walls are told where a change stops for want of infill below, and not for another stop.
+    CHECK_FALSE(says(longer, "Thin walls"));
+}
+
 TEST_CASE("Join layers: every way the nozzle's place can be unknown has a reason", "[Arachne3D][Joins][Climb]")
 {
     using Unknown = Slic3r::GCode::Routes::ArrivalUnknown;
@@ -348,6 +434,8 @@ TEST_CASE("Join layers: each stop of a climb is told", "[Arachne3D][Joins][Climb
         {"two walls only", {{"perimeters", "1"}}, 10., "x no wall with a lower pass to climb onto"},
         {"no infill", {{"fill_density", "0"}, {"bottom_solid_layers", "0"}, {"top_solid_layers", "0"}}, 10.,
             "x no infill below to climb from"},
+        {"no infill, and what is not covered", {{"fill_density", "0"}, {"bottom_solid_layers", "0"},
+            {"top_solid_layers", "0"}}, 10., "such as a pot's, are not covered yet."},
         {"infill first", {{"infill_first", "1"}}, 10., "x something else comes first"},
         {"a skirt", {{"skirts", "1"}, {"skirt_height", "100"}}, 10., "x the skirt is printed in between"},
         {"a wait in the layer change", {{"layer_gcode", "G92 E0\nM109 S205"}}, 10.,
@@ -462,4 +550,82 @@ TEST_CASE("Join layers: a layer with a climb still has its route, whole", "[Arac
         INFO("layer " << layer);
         CHECK(climbed.at(layer) == Approx(e).epsilon(0.005));
     }
+}
+
+TEST_CASE("Join layers: no climb where a temperature would be waited for at its start", "[Arachne3D][Joins][Climb]")
+{
+    const Items waited{{"enable_temperature_offsets", "1"}, {"temperature_wait_for_region_change", "1"}};
+    const std::vector<std::string> fills{"infill_temperature_offset", "solid_infill_temperature_offset",
+        "top_solid_infill_temperature_offset", "bridge_temperature_offset", "gap_fill_temperature_offset"};
+    const std::vector<std::string> walls{"first_internal_perimeter_temperature_offset",
+        "second_internal_perimeter_temperature_offset", "perimeter_temperature_offset"};
+    const auto offsets = [&waited](const std::vector<std::string> &keys, const char *value) {
+        Items items{waited};
+        for (const std::string &key : keys)
+            items.emplace_back(key, value);
+        return items;
+    };
+    Items items;
+    std::size_t most{0}, least{0};
+    std::string name;
+    SECTION("sparse infill alone at another offset") {
+        name = "sparse";
+        items = offsets(walls, "0");
+        items.emplace_back("infill_temperature_offset", "10");
+        // The changes from a layer with solid infill alone: two at the bottom and two at the top of this part.
+        most = 4, least = 1;
+    }
+    SECTION("all infill at another offset") {
+        name = "all infill";
+        items = offsets(walls, "0");
+        for (const std::string &key : fills)
+            items.emplace_back(key, "10");
+        // The first layer is printed without offsets.
+        most = 1, least = 0;
+    }
+    SECTION("all at one offset") {
+        name = "one offset";
+        std::vector<std::string> all{fills};
+        all.insert(all.end(), walls.begin(), walls.end());
+        items = offsets(all, "-5");
+        // Not onto the second layer: the first one is printed without offsets.
+        most = 100, least = 8;
+    }
+    const Printed of{printed(climb_items(items))};
+    CAPTURE(name);
+    INFO(of.report);
+    CHECK(says(of, "x a temperature which is waited for"));
+    CHECK(climbs_in(of) <= most);
+    CHECK(climbs_in(of) >= least);
+    CHECK(says(of, joined_of(of, climbs_in(of))));
+    const std::vector<Change> changes{changes_of(of)};
+    for (std::size_t i = 0; i < changes.size(); ++i)
+        if (changes[i].length > 0. && !changes[i].retracted) {
+            CAPTURE(i + 1);
+            CHECK_FALSE(changes[i].waited);
+        }
+}
+
+TEST_CASE("Join layers: a climb is the first thing of its layer or is not made", "[Arachne3D][Joins][Climb]")
+{
+    // Two walls of one slice on the second layer, apart from each other by an empty stripe, so that each has its own
+    // order: which is printed first is known at the export only. The start of the climb is in reach wherever
+    // the infill below ends.
+    const Printed of{printed(climb_items({{"retract_before_travel", "100"}}), {drum()}, 1,
+        [](Model &model, DynamicPrintConfig &) {
+            ModelObject &object{*model.objects.front()};
+            const BoundingBoxf3 box{object.raw_mesh_bounding_box()};
+            TriangleMesh stripe{make_cube(6., box.size().y() + 2., 0.1)};
+            stripe.translate(float(box.center().x() - 3.), float(box.min.y() - 1.), float(box.min.z() + 0.22));
+            ModelVolume *volume{object.add_volume(std::move(stripe), ModelVolumeType::PARAMETER_MODIFIER)};
+            for (const char *key : {"perimeters", "bottom_solid_layers", "top_solid_layers"})
+                volume->config.set_deserialize_strict(key, "0");
+            volume->config.set_deserialize_strict("fill_density", "0%");
+        })};
+    INFO(of.report);
+    REQUIRE(of.second_islands >= 3);
+    CHECK(layers_with_a_dip(of) == 0);
+    CHECK(changes_of(of).front().length == 0.);
+    CHECK(says(of, "2 x the layer has several separate parts"));
+    CHECK(says(of, joined_of(of, climbs_in(of))));
 }

@@ -3356,8 +3356,6 @@ LayerResult GCodeGenerator::process_layer(
     const GCode::Routes::Route *climbing{first->perimeter != nullptr ? m_routes_view.find(first->perimeter) : nullptr};
     const bool climbs{climbing != nullptr && climbing->climbs &&
         this->climb_can_start(first->segment.point, climbing->climbs_after, extrusions, instances_to_print)};
-    if (climbing != nullptr && climbing->climbs && !climbs)
-        m_joins.not_climbed(*layers[instances_to_print.front().object_layer_to_print_id].object_layer);
     m_climb_pending = climbs;
     // update caches
     const coordf_t previous_layer_z{m_last_layer_z};
@@ -4071,9 +4069,13 @@ std::string GCodeGenerator::extrude_perimeters(
             if (on_climb && m_layer != nullptr)
                 m_joins.climbs_at(*m_layer, on_climb->first, on_climb->second);
             // A climb from the infill starts where the nozzle already is, without a move to the height of the layer.
-            const bool from_infill{route->climbs && std::exchange(m_climb_pending, false)};
+            const bool from_infill{route->climbs && m_climb_pending};
+            if (route->climbs && !from_infill && m_layer != nullptr)
+                m_joins.not_climbed(*m_layer);
             gcode += this->extrude_smooth_path(perimeter.smooth_path, false, comment_perimeter, -1.0, 0, motion,
                                                false, false, {}, (arrives_low && index == 0) || from_infill);
+            if (from_infill)
+                m_climb_pending = false;
             // A route ends at the height of its layer. Should one not, the head must not wipe or travel
             // from below it.
             gcode += m_writer.travel_to_z(m_last_layer_z, "back to the height of the layer");
@@ -4620,8 +4622,11 @@ std::string GCodeGenerator::_extrude(
         // settings differ, it may follow lines of another object at their offset.
         if (m_layer->id() != 0 || (m_temperature_settings_differ && !on_first_print_layer(*m_layer))) {
             bool waits{false};
-            const std::string temperature{
-                this->set_region_temperature(role, !emit_modifiers.route || emit_modifiers.route_start, &waits)};
+            // Nothing is waited for at the start of a climb from the infill: the nozzle is on the part and was not
+            // retracted. There is no climb where the temperature would have to change there (Joins::init()); what
+            // is sent is what the nozzle has, sent again since the layer G-code may set temperatures.
+            const bool may_wait{!emit_modifiers.route || (emit_modifiers.route_start && !m_climb_pending)};
+            const std::string temperature{this->set_region_temperature(role, may_wait, &waits)};
             if (down_already && waits) {
                 gcode += m_writer.travel_to_z(m_last_layer_z, "up to wait for the temperature");
                 down_already = false;

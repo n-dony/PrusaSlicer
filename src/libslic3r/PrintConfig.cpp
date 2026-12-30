@@ -5300,7 +5300,8 @@ void PrintConfigDef::init_fff_params()
                      "longer climb is flatter and can be printed faster. In a bead model (not yet a print) a climb "
                      "fills from 1.5 mm on where the line is up to 0.42 mm wide, fully from 2.5 mm, and from 2.5 mm on "
                      "where it is wider; a shorter one is not joined, and the export says so. A wall of one line is "
-                     "joined up to 10 mm. The length is never changed by the slicer.");
+                     "joined at every length of this setting, at layers of 0.1 to 0.3 mm and lines 0.34 to 0.68 mm "
+                     "wide. The length is never changed by the slicer.");
     def->sidetext = L("mm");
     def->min = 0.5;
     def->max = 30;

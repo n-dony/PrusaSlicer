@@ -2,6 +2,7 @@
 // changes. The G-code is read back move by move.
 
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/generators/catch_generators.hpp>
 #include <catch2/catch_approx.hpp>
 
 #include <algorithm>
@@ -562,13 +563,25 @@ TEST_CASE("Join layers: a continuous route gives way on joined walls, and this i
     const Sliced2 routed{sliced(ring_items({{"continuous_route", "half_height"}}), {ring()})};
     CHECK(breaks(routed.read, 1) == std::vector<std::string>{});
     CHECK(joined_warning(routed).find("'Continuous route' does not act") != std::string::npos);
-    // A short climb of a wall of one line meets the bar in the bead model; one longer than 10 mm does not, and is
-    // told.
-    const Sliced2 short_join{sliced(ring_items({{"arachne_3d_climb_length", "1"}}), {ring()})};
-    CHECK(breaks(short_join.read, 1) == std::vector<std::string>{});
-    const Sliced2 long_join{sliced(ring_items({{"arachne_3d_climb_length", "15"}}), {ring()})};
-    CHECK(breaks(long_join.read, 1).size() > 0);
-    CHECK(joined_warning(long_join).find("x outside what the bead model has judged") != std::string::npos);
+    // The climb of a wall of one line meets the bar in the bead model at every length of the setting.
+    for (const char *length : {"0.5", "30"}) {
+        CAPTURE(length);
+        const Sliced2 joined{sliced(ring_items({{"arachne_3d_climb_length", length}}), {ring()})};
+        CHECK(breaks(joined.read, 1) == std::vector<std::string>{});
+    }
+}
+
+TEST_CASE("Join layers: a wall of one line outside the judged layer heights and widths is not joined", "[JoinedPath]")
+{
+    const Items outside{GENERATE(Items{{"layer_height", "0.35"}},
+        Items{{"external_perimeter_extrusion_width", "0.75"}, {"perimeter_extrusion_width", "0.75"}})};
+    CAPTURE(outside.front().first);
+    const Sliced2 not_joined{sliced(ring_items(outside), {ring()})};
+    INFO(joined_warning(not_joined));
+    CHECK(breaks(not_joined.read, 1).size() > 0);
+    CHECK(joined_warning(not_joined).find("x outside what the bead model has judged") != std::string::npos);
+    CHECK(joined_warning(not_joined).find("layers of 0.1 to 0.3 mm and lines 0.34 to 0.68 mm wide. Outside") !=
+        std::string::npos);
 }
 
 TEST_CASE("Join layers: a temperature which is waited for is not waited for inside the bead", "[JoinedPath]")

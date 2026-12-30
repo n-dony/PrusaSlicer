@@ -240,6 +240,68 @@ std::optional<Reason> nothing_to_climb_from(const Print &print, const Layer &low
     return print.config().infill_first ? std::optional<Reason>{Reason::OtherFirst} : std::nullopt;
 }
 
+// Whether the printer would wait for a temperature where a climb starts. The nozzle stands at the offset of the infill
+// printed last, and the wall which climbs asks for its own. Which of the infills is last and which of the inner walls
+// climbs is known at the export only: any of the two which differ.
+bool waits_at_climb(const Layer &lower, const Layer &upper, const std::size_t index, const bool topmost)
+{
+    const GCode::TemperatureSettings below{GCode::TemperatureSettings::from_config(lower.object_config())};
+    const GCode::TemperatureSettings here{GCode::TemperatureSettings::from_config(upper.object_config())};
+    if (!here.enabled || !here.wait) {
+        return false;
+    }
+    // By their place in TemperatureSettings::offset_keys.
+    const auto offset_of = [&below](const ExtrusionRole role) {
+        const std::size_t key{role == ExtrusionRole::InternalInfill ? std::size_t{4} :
+            role == ExtrusionRole::TopSolidInfill                   ? std::size_t{6} :
+            role == ExtrusionRole::BridgeInfill                     ? std::size_t{9} :
+            role == ExtrusionRole::GapFill                          ? std::size_t{11} :
+                                                                      std::size_t{5}};
+        return below.offsets[key];
+    };
+    std::set<int> stands;
+    // The first layer of an object takes no offsets.
+    if (index == 1) {
+        stands.insert(0);
+    } else {
+        for (const LayerRegion *region : lower.regions()) {
+            const ExtrusionEntityCollection fills{region->fills().flatten()};
+            for (const ExtrusionEntity *fill : fills.entities) {
+                stands.insert(offset_of(fill->role()));
+            }
+        }
+    }
+    const bool skipped{topmost && here.layers == TemperatureOffsetLayers::SkipTopmost};
+    // The first and the second internal wall and the further ones.
+    for (const std::size_t key : {1, 2, 3}) {
+        const int asked{skipped ? 0 : here.offsets[key]};
+        if (std::any_of(stands.begin(), stands.end(), [asked](const int offset) { return offset != asked; })) {
+            return true;
+        }
+    }
+    return false;
+}
+
+// Whether the bead model has judged the climb of a wall of one line at this length, layer height and line width.
+bool judged_one_line(const double length, const Layer &upper, const ExtrusionLoop &below, const ExtrusionLoop &above)
+{
+    namespace Range = JoinedPath::LineRange;
+    // Widths and heights come from scaled and single precision numbers.
+    constexpr double Width{0.005}, Height{1e-4};
+    if (length < Range::Shortest - EPSILON || length > Range::Longest + EPSILON ||
+        upper.height < Range::LowestLayer - Height || upper.height > Range::HighestLayer + Height) {
+        return false;
+    }
+    for (const ExtrusionLoop *line : {&below, &above}) {
+        for (const ExtrusionPath &path : line->paths) {
+            if (path.width() < Range::Narrowest - Width || path.width() > Range::Widest + Width) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
 // A colour change, a pause or custom G-code at the start of `upper`.
 bool has_custom_gcode(const Print &print, const Layer &lower, const Layer &upper)
 {
@@ -411,6 +473,7 @@ void Joins::init(const Print &print, const JoinedPath::Planners &before)
     }
     const std::vector<double> &jerks{print.config().machine_max_jerk_z.values};
     const double jerk{jerks.empty() ? 0. : jerks.front()};
+    m_z_jerk = jerk;
     // The layer's G-code is written inside the bead: the bead cannot go on over a command there which moves the head
     // or makes the printer wait.
     std::optional<Stopper> in_layer_gcode{stopper_in(print.config().before_layer_gcode.value)};
@@ -502,6 +565,10 @@ void Joins::init(const Print &print, const JoinedPath::Planners &before)
                 if (!why) {
                     why = in_between();
                 }
+                if (!why && print.config().autoemit_temperature_commands &&
+                    waits_at_climb(under, upper, index, index + 1 == layers.size())) {
+                    why = Reason::TemperatureWait;
+                }
                 if (why) {
                     stop(*why);
                 } else {
@@ -525,8 +592,7 @@ void Joins::init(const Print &print, const JoinedPath::Planners &before)
                 stop(Reason::RangeBorder);
                 continue;
             }
-            namespace OneLine = JoinedPath::LineRange;
-            if (length < OneLine::Shortest - EPSILON || length > OneLine::Longest + EPSILON) {
+            if (!judged_one_line(length, upper, *lower.line, *above.line)) {
                 stop(Reason::NoResultForJoin);
                 continue;
             }
@@ -553,7 +619,6 @@ void Joins::init(const Print &print, const JoinedPath::Planners &before)
             }
 
             ++count.joined;
-            count.shortest_join = count.shortest_join > 0. ? std::min(count.shortest_join, length) : length;
             count.route_set = count.route_set || config.continuous_route.value != ContinuousRoute::Off;
             const double most{jerk > 0. ? jerk * length / upper.height : std::numeric_limits<double>::infinity()};
             const auto wall = [&](const Layer &layer, const Line1 &of) -> Wall & {
@@ -611,6 +676,11 @@ void Joins::take(const Routes::Planner &routes)
         // No route was planned at all.
         const Reason why{outcome != nullptr ? *outcome->stop : Reason::NoLowStart};
         ++count.stops[why];
+        if (outcome != nullptr && outcome->joins_shorter > 0.) {
+            auto &[number, rise]{count.shorter[outcome->joins_shorter]};
+            ++number;
+            rise = std::max(rise, outcome->shorter_rise);
+        }
         if (why == Reason::ClimbTooShort) {
             count.short_length = outcome->length;
             count.joins_from = std::max(count.joins_from, outcome->joins_from);
@@ -748,7 +818,17 @@ std::vector<std::string> Joins::warnings() const
             }
             text.back() = '.';
         }
-        if (!stops.empty()) {
+        for (const auto &[length, found] : count.shorter) {
+            const auto &[number, rise]{found};
+            text += " " + std::to_string(number) + " of these changes would be joined at a climb length of " +
+                    number_of(length) + " mm";
+            if (m_z_jerk > 0. && rise > 0.) {
+                text += "; the Z jerk limit then allows " + number_of(std::round(m_z_jerk / rise)) +
+                        " mm/s on the climb";
+            }
+            text += ".";
+        }
+        if (stops.count(Reason::NoInfillBelow) > 0) {
             text += " Thin walls of two or more lines without infill, such as a pot's, are not covered yet.";
         }
         if (unmade > 0) {
@@ -783,8 +863,10 @@ std::vector<std::string> Joins::warnings() const
                 number_of(Climbed::Narrowest) + " to " + number_of(Climbed::Widest) +
                 " mm wide and a curve steepness of " + number_of(Climbed::Flattest) + " to " +
                 number_of(Climbed::Steepest) + "; a wall of one line at climb lengths of " +
-                number_of(OneLine::Shortest) + " to " + number_of(OneLine::Longest) +
-                " mm. Outside, nothing is joined.";
+                number_of(OneLine::Shortest) + " to " + number_of(OneLine::Longest) + " mm, layers of " +
+                number_of(OneLine::LowestLayer) + " to " + number_of(OneLine::HighestLayer) + " mm and lines " +
+                number_of(OneLine::Narrowest) + " to " + number_of(OneLine::Widest) +
+                " mm wide. Outside, nothing is joined.";
         }
         if (count.climb_speed > 0.) {
             text += " The climb is written at " + number_of(std::round(count.climb_speed)) +

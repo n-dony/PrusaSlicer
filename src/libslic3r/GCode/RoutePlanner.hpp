@@ -78,6 +78,9 @@ struct ClimbOutcome
     // Of ClimbTooShort: the climb length set, the one from which this one would be joined, and the one from which it
     // fills fully, mm.
     double joins_from{0.}, fills_from{0.}, length{0.};
+    // Of InfillAway and ShortLoop: the climb length at which this one would be joined, where the length set keeps it
+    // away, mm, and the rise of that climb, mm per mm. 0: it would not.
+    double joins_shorter{0.}, shorter_rise{0.};
 };
 
 // Why a seam on a layer without infill is not that of the layer below.

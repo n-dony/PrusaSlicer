@@ -2119,20 +2119,47 @@ Outcome plan_wall(
         const auto near = [&from, reach](const Climbed &of) {
             return (of.built.samples.front().point - from).norm() < reach;
         };
+        // What the model says of a climb of `over` mm: by the widths of the line over it.
+        const auto judged = [&](const double over, const Built &built) {
+            double narrowest{std::numeric_limits<double>::infinity()}, widest{0.};
+            for (const Sample &sample : built.samples)
+                if (sample.climb) {
+                    const double width{found->lines[sample.loop].attributes[sample.segment].width};
+                    narrowest = std::min(narrowest, width);
+                    widest = std::max(widest, width);
+                }
+            return JoinedPath::climb_model(over, layer.height, narrowest, widest, shape.steepness);
+        };
+        // The climb length set may be what keeps the start from the infill or leaves the wall no room: whether the
+        // shortest one which the model joins would be made here, so that the report can name it.
+        const auto not_made = [&](const Reason why) {
+            ClimbOutcome result{why};
+            double over{JoinedPath::climb_model(
+                length, layer.height, Model::NarrowLine, Model::NarrowLine, shape.steepness).shortest};
+            // Twice at most: the line over a climb, which says what is shortest, is known once it is laid.
+            while (over < length - EPSILON) {
+                const std::optional<Climbed> probe{climbed(over)};
+                if (!probe || !near(*probe))
+                    break;
+                const JoinedPath::ClimbModel model{judged(over, probe->built)};
+                if (model.verdict == JoinedPath::ClimbVerdict::TooShort) {
+                    over = model.shortest;
+                    continue;
+                }
+                if (model.verdict == JoinedPath::ClimbVerdict::Joins) {
+                    result.joins_shorter = over;
+                    result.shorter_rise = probe->built.steepest_climb * layer.height;
+                }
+                break;
+            }
+            return result;
+        };
         std::optional<Climbed> made{climbed(length)};
         if (!made)
-            return {Reason::ShortLoop};
+            return not_made(Reason::ShortLoop);
         if (!near(*made))
-            return {Reason::InfillAway};
-        double narrowest{std::numeric_limits<double>::infinity()}, widest{0.};
-        for (const Sample &sample : made->built.samples)
-            if (sample.climb) {
-                const double width{found->lines[sample.loop].attributes[sample.segment].width};
-                narrowest = std::min(narrowest, width);
-                widest = std::max(widest, width);
-            }
-        const JoinedPath::ClimbModel model{
-            JoinedPath::climb_model(length, layer.height, narrowest, widest, shape.steepness)};
+            return not_made(Reason::InfillAway);
+        const JoinedPath::ClimbModel model{judged(length, made->built)};
         if (model.verdict == JoinedPath::ClimbVerdict::NoResult)
             return {Reason::NoResultForJoin};
         if (model.verdict == JoinedPath::ClimbVerdict::TooShort) {
@@ -2674,8 +2701,10 @@ std::optional<Vec2d> join_island(
         if (!asked)
             return;
         const WallRecord *record{paths[front].record};
-        // On the second layer no plan of routes tells where the first one ends.
-        const std::optional<Vec2d> from{position ? position : plan.below_end};
+        // On the second layer no plan of routes tells where the first one ends. That end is not the place of the
+        // nozzle where the order of the islands is known at the export only.
+        const std::optional<Vec2d> from{
+            position ? position : unknown == ArrivalUnknown::Before ? plan.below_end : std::nullopt};
         if (record == nullptr || record->thin || !record->wall.short_start) {
             no_climb(JoinedPath::Reason::NoLowStart);
         } else if (infill_first || !first_is_path) {
@@ -3756,7 +3785,9 @@ LayerResult plan_layer(
             return as_set && joined && *joined > *as_set - (join.tries.empty() ? 0. : join.min_gain);
         };
         for (const WallJoin &join : walls)
-            if (routed_lines(result, join.lines) < routed_lines(plain, join.lines)) {
+            if (climb_only(join)) {
+                continue; // it changes no line and no order: it is never dropped
+            } else if (routed_lines(result, join.lines) < routed_lines(plain, join.lines)) {
                 dropped.insert(join.lines);
                 if (!join.tries.empty() && !join.visit)
                     unfit.insert(join.route);
@@ -3772,6 +3803,8 @@ LayerResult plan_layer(
         // A line which another island loses is taken to be lost by the joins beside it.
         if (dropped.empty() && routed_lines(result) < routed_lines(plain)) {
             for (const WallJoin &join : walls) {
+                if (climb_only(join))
+                    continue;
                 dropped.insert(join.lines);
                 if (!join.tries.empty())
                     unfit.insert(join.route);
@@ -3789,16 +3822,6 @@ LayerResult plan_layer(
                             return dropped.count(join.lines) != 0 && !climb_only(join);
                         }),
             walls.end());
-        // A climb alone changes no line and no order: it is never dropped a second time.
-        if (std::all_of(walls.begin(), walls.end(), climb_only)) {
-            if (!walls.empty()) {
-                result = plan_layer_with(object, layer_index, seam_placer, prefer_clockwise_movements, lowered, walls,
-                    false, split, held_seams());
-                if (result.climb && result.climb->stop)
-                    refused_climb = result.climb;
-            }
-            break;
-        }
     }
     if (walls.empty())
         result = std::move(plain);
