@@ -166,7 +166,8 @@ public:
     bool    perimeters_moved_to_upper_layer() const { return m_perimeters_moved_to_upper_layer; }
     int     perimeter_entity_count_pre_combine() const { return m_perimeter_entity_count_pre_combine; }
 
-    // Arachne 3D: what lies beside what in the walls which this region holds. Empty where it does not act.
+    // Arachne 3D: what lies beside what in the walls which this region holds. Empty where it does not act, and unless
+    // Print::ask_for_lane_tables() was called.
     const Arachne3D::LaneTable &lane_table() const { return m_lane_table; }
 
     // Set on the region which holds a wall if Arachne 3D acts in one of the regions which share it: that wall is

@@ -773,7 +773,7 @@ TEST_CASE("Arachne 3D table: stations, neighbours and lengths", "[Arachne3D]")
             CAPTURE(name, spacing);
             const Items items{with(table_items, {{"arachne_3d_station_spacing", spacing},
                 {"enable_dynamic_overhang_speeds", name == "ledge" ? "1" : "0"}})};
-            const auto sliced{processed(items, std::move(mesh))};
+            const auto sliced{processed_with_tables(items, std::move(mesh))};
             const double asked{std::string{spacing} == "0" ? 0.4 : 1.0};
             TableCheck   sum;
             std::size_t  entities{0};
@@ -806,14 +806,28 @@ TEST_CASE("Arachne 3D table: stations, neighbours and lengths", "[Arachne3D]")
     }
 }
 
+TEST_CASE("Arachne 3D table: a slice which did not ask for it keeps none", "[Arachne3D]")
+{
+    // Nothing in a slice reads the table yet, and it costs memory with the length of all walls.
+    const auto sliced{processed(table_items, box())};
+    for (const Layer *layer : sliced->object().layers())
+        for (const LayerRegion *region : layer->regions())
+            CHECK(region->lane_table().empty());
+    // Asking for it changes nothing which is printed.
+    const auto asked{processed_with_tables(table_items, box())};
+    CHECK_FALSE(regions_of(*asked, 1).front()->lane_table().empty());
+    CHECK(walls_of(asked->print) == walls_of(sliced->print));
+    CHECK(body_of_gcode(Test::gcode(asked->print)) == body_of_gcode(Test::gcode(sliced->print)));
+}
+
 TEST_CASE("Arachne 3D table: the first layer and regions where it does not act have none", "[Arachne3D]")
 {
-    const auto sliced{processed(table_items, box())};
+    const auto sliced{processed_with_tables(table_items, box())};
     for (const LayerRegion *region : regions_of(*sliced, 0))
         CHECK(region->lane_table().empty());
     CHECK_FALSE(regions_of(*sliced, 1).front()->lane_table().empty());
-    const auto off{processed(with(table_items, {{"arachne_3d_in_range", "0"}}), box())};
-    const auto arachne_print{processed(with(table_items, {{"perimeter_generator", "arachne"}}), box())};
+    const auto off{processed_with_tables(with(table_items, {{"arachne_3d_in_range", "0"}}), box())};
+    const auto arachne_print{processed_with_tables(with(table_items, {{"perimeter_generator", "arachne"}}), box())};
     for (const auto *print : {off.get(), arachne_print.get()})
         for (std::size_t i = 0; i < print->object().layers().size(); ++i)
             for (const LayerRegion *region : regions_of(*print, i))
@@ -823,7 +837,7 @@ TEST_CASE("Arachne 3D table: the first layer and regions where it does not act h
 TEST_CASE("Arachne 3D table: marks", "[Arachne3D]")
 {
     SECTION("a ring of 1.3 mm: two faces and one line between them") {
-        const auto sliced{processed(table_items, ring())};
+        const auto sliced{processed_with_tables(table_items, ring())};
         const LayerRegion &region{*regions_of(*sliced, 2).front()};
         std::size_t faces{0}, middles{0};
         for (const Arachne3D::Lane &lane : region.lane_table().lanes()) {
@@ -837,12 +851,12 @@ TEST_CASE("Arachne 3D table: marks", "[Arachne3D]")
         CHECK(count_stations(*sliced, 2, [](const Arachne3D::Station &s) { return s.beside_infill; }) == 0);
     }
     SECTION("a box: its innermost lines lie beside the infill, E does not") {
-        const auto sliced{processed(table_items, box())};
+        const auto sliced{processed_with_tables(table_items, box())};
         CHECK(count_stations(*sliced, 2, [](const Arachne3D::Station &s) { return s.beside_infill; }) > 0);
         CHECK(count_stations(*sliced, 2, [](const Arachne3D::Station &s) { return s.face && s.beside_infill; }) == 0);
     }
     SECTION("a wedge ends in dead ends and a middle line") {
-        const auto sliced{processed(table_items, RouteTest::Parts::prism({{0., 0.}, {20., 0.9}, {0., 1.8}}, 1.2))};
+        const auto sliced{processed_with_tables(table_items, RouteTest::Parts::prism({{0., 0.}, {20., 0.9}, {0., 1.8}}, 1.2))};
         CHECK(count_stations(*sliced, 2, [](const Arachne3D::Station &s) { return s.dead_end; }) > 0);
         CHECK(count_stations(*sliced, 2, [](const Arachne3D::Station &s) { return s.single_middle; }) > 0);
     }
@@ -850,7 +864,7 @@ TEST_CASE("Arachne 3D table: marks", "[Arachne3D]")
         // The first layer of the plate: its outer line's centre lies half its width in from the edge of the plate,
         // that is `by` - 0.21 mm past the column.
         const auto over_air = [](const double by, const double limit) {
-            const auto sliced{processed(table_items, ledge(by))};
+            const auto sliced{processed_with_tables(table_items, ledge(by))};
             return count_stations(*sliced, 5,
                 [limit](const Arachne3D::Station &s) { return s.over_air(limit) && s.face; });
         };
@@ -866,7 +880,7 @@ TEST_CASE("Arachne 3D table: marks", "[Arachne3D]")
         // hangs_past_half() and rests_fully() are the route's rule at 50 % and at 0 %.
         std::size_t walls{0}, past_half{0}, not_fully{0};
         for (const double by : {0.1, 0.15, 0.28, 0.5}) {
-            const auto sliced{processed(table_items, ledge(by))};
+            const auto sliced{processed_with_tables(table_items, ledge(by))};
             for (std::size_t i = 1; i < sliced->object().layers().size(); ++i) {
                 const Layer &layer{*sliced->object().layers()[i]};
                 for (const LayerRegion *region : layer.regions())
@@ -893,7 +907,7 @@ TEST_CASE("Arachne 3D table: marks", "[Arachne3D]")
         CHECK(walls > not_fully);
     }
     SECTION("beside a top surface") {
-        const auto sliced{processed(with(table_items, {{"top_one_perimeter_type", "top"}}), stepped_cone())};
+        const auto sliced{processed_with_tables(with(table_items, {{"top_one_perimeter_type", "top"}}), stepped_cone())};
         CHECK(count_stations(*sliced, 4, [](const Arachne3D::Station &s) { return s.beside_top; }) > 0);
         CHECK(count_stations(*sliced, 2, [](const Arachne3D::Station &s) { return s.beside_top; }) == 0);
     }
@@ -904,13 +918,13 @@ TEST_CASE("Arachne 3D table: the same with one thread and with many, and new aft
     const Items items{with(table_items, {{"top_one_perimeter_type", "top"}})};
     const auto  text = [&items](const int threads) {
         tbb::global_control control(tbb::global_control::max_allowed_parallelism, threads);
-        return table_text(processed(items, stepped_cone())->print);
+        return table_text(processed_with_tables(items, stepped_cone())->print);
     };
     const std::string one{text(1)};
     REQUIRE(one.size() > 1000);
     CHECK(text(8) == one);
 
-    auto sliced{processed(items, box())};
+    auto sliced{processed_with_tables(items, box())};
     const std::string before{table_text(sliced->print)};
     const std::string walls{[&sliced] { std::string all; for (const auto &l : walls_of(sliced->print)) all += l; return all; }()};
     const auto set = [&sliced](const char *key, const char *value) {

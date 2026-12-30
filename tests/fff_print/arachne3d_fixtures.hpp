@@ -81,6 +81,16 @@ inline std::unique_ptr<Sliced> processed(const Items &items, TriangleMesh mesh, 
     return sliced;
 }
 
+// processed(), with the tables which say what lies beside the walls: a slice keeps none unless asked to.
+inline std::unique_ptr<Sliced> processed_with_tables(const Items &items, TriangleMesh mesh, const Change &change = {})
+{
+    auto sliced{placed(items, std::move(mesh), change)};
+    sliced->print.set_status_silent();
+    sliced->print.ask_for_lane_tables();
+    sliced->print.process();
+    return sliced;
+}
+
 inline void write_points(std::ostream &out, const Points &points)
 {
     for (const Point &point : points)
