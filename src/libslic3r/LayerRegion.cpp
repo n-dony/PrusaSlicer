@@ -285,6 +285,7 @@ void LayerRegion::make_perimeters(
 {
     m_perimeters.clear();
     m_thin_fills.clear();
+    m_lane_table.clear();
     m_external_sub_passes.clear();
     m_external_sub_passes_missed = false;
 
@@ -341,7 +342,8 @@ void LayerRegion::make_perimeters(
                 // output:
                 m_perimeters,
                 m_thin_fills,
-                fill_expolygons);
+                fill_expolygons,
+                this->layer()->object()->print()->lane_tables_asked_for() ? &m_lane_table : nullptr);
         // Where Arachne 3D does not act because of 'arachne_3d_in_range', the walls are Arachne's.
         else if (this->layer()->object()->config().perimeter_generator.value != PerimeterGeneratorType::Classic &&
                  !spiral_vase)
@@ -373,6 +375,8 @@ void LayerRegion::make_perimeters(
             ExtrusionRange{ gap_fills_begin,  uint32_t(m_thin_fills.size()) });
         fill_expolygons_ranges.emplace_back(ExtrusionRange{ fill_expolygons_begin, uint32_t(fill_expolygons.size()) });
     }
+    // The table is complete: what its surfaces shared goes.
+    m_lane_table.release_below();
 
     // External perimeter resolution. Only the single LayerRegion layers without PerimeterRegions are supported for now.
     // TODO: layers merging several LayerRegions (slices merged from their sub-slices) and layers with PerimeterRegions fall back to k = 1.

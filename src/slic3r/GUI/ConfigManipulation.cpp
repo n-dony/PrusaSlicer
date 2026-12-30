@@ -497,6 +497,8 @@ void ConfigManipulation::toggle_print_fff_options(DynamicPrintConfig* config)
     const bool have_arachne = generator == PerimeterGeneratorType::Arachne || have_arachne_3d;
     toggle_field("arachne_3d_in_range", have_arachne_3d);
     toggle_field("arachne_3d_join_layers", have_arachne_3d);
+    toggle_field("arachne_3d_neighbour_tolerance", have_arachne_3d);
+    toggle_field("arachne_3d_station_spacing", have_arachne_3d);
     toggle_field("wall_transition_length", have_arachne);
     toggle_field("wall_transition_filter_deviation", have_arachne);
     toggle_field("wall_transition_angle", have_arachne);

@@ -7,6 +7,8 @@
 
 namespace Slic3r::Arachne3D {
 
+class LaneTable;
+
 // The perimeters of one surface of a layer region where Arachne 3D acts. Parameters and results are those of
 // PerimeterGenerator::process_arachne().
 void process_arachne_3d(
@@ -20,7 +22,9 @@ void process_arachne_3d(
     // Output:
     ExtrusionEntityCollection            &out_loops,
     ExtrusionEntityCollection            &out_gap_fill,
-    ExPolygons                           &out_fill_expolygons);
+    ExPolygons                           &out_fill_expolygons,
+    // What lies beside what is added to it; none on the first layer of an object, which is Arachne's.
+    LaneTable                            *lane_table = nullptr);
 
 } // namespace Slic3r::Arachne3D
 
