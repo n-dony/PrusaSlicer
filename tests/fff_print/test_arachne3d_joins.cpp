@@ -2083,12 +2083,10 @@ PerMm read_per_mm(const ThinThree &wall, const std::vector<InsideMove> &moves, c
 
 // Plan rev 3, gap 0: today's print with the start where the last layer ended (the start bead behind the end) against
 // form O (the start bead on the end, on M's middle, the two passes one low half; on W1 also half a line towards E and
-// back) and form G (the start behind the end, M's low half shared). As the model reads it: O is below the bar on W2, W3
-// and W4 and breaks 'bump' on the E face of layer n on all four walls; G is below the bar on all four. Today's print at
-// the same gap is below it on W1 to W3, on the link onto E.
-// Not explained: every fill below .99 lies within 1.7 mm after the start of a window of inside_read(), and on W1 one
-// window from B - 1 to B + 8 reads .9979 where the reading of the whole joint has O's .9941. Settle that before any of
-// these fills decides anything.
+// back) and form G (the start behind the end, M's low half shared).
+// THE FILLS RECORDED HERE BELOW .99 ARE THE READING'S, NOT THE PRINT'S: a window of inside_read() starts inside the
+// joint. See "the reading of the layer change placed three ways": with one window over the joint, today's print and
+// form O read .994 or more on W1 to W4. G has not been read so. They are kept here as what this windowing reads.
 // With A3D_OUT set, the cut through the lowest place of O on M's middle is drawn there; with A3D_OVER set, form O is
 // read alone.
 TEST_CASE("Arachne 3D joins: the start moved onto the end inside a thin wall", "[Arachne3D][Joins][Inside]")
@@ -2219,5 +2217,206 @@ TEST_CASE("Arachne 3D joins: what moves the bump of form O", "[.][Arachne3D][Ins
             name, face, face_at, read.lowest, read.bump_read);
         WARN(text);
         CHECK(read.judged);
+    }
+}
+
+// ---- Where the windows of the reading lie ----
+
+namespace {
+
+// A plain wall, no join: E and H whole layers, M in two halves, both layers, each line one bead over -30 to 80 mm of s.
+std::vector<InsideMove> plain_wall(const ThinThree &wall)
+{
+    const Wall lines{wall.wall()};
+    const double h{wall.layer};
+    const double step{wall.radius > 0. ? 2. * PI * wall.radius / PotFacets : 110.};
+    std::vector<InsideMove> moves;
+    for (const int layer : {0, 1})
+        for (const auto &[line, top, part] : std::vector<std::array<double, 3>>{
+                 {0., 1., 1.}, {1., .5, .5}, {1., 1., .5}, {2., 1., 1.}}) {
+            const std::size_t at{std::size_t(line)};
+            const double n{lines.n(at)}, z{h * (layer + top)};
+            for (int k = int(std::floor(-30. / step)); k * step < 80.; ++k) {
+                const double a{wall.radius > 0. ? k * step : -30.}, c{a + step};
+                InsideMove move{a, c, faceted(wall, a, n), faceted(wall, c, n), z, z};
+                move.meant[std::size_t(layer)] = move.brought[std::size_t(layer)] =
+                    part * h * lines.widths[at] * step * (wall.radius > 0. ? 1. - n / wall.radius : 1.);
+                move.line = at;
+                moves.push_back(move);
+                if (wall.radius <= 0.)
+                    break;
+            }
+        }
+    return moves;
+}
+
+struct Placed
+{
+    double lowest{1e9}, at{0.};   // fill over 0.3 mm of any line and half layer; s of it
+    std::array<double, 4> bump{}; // how far a face reaches out: E of layer n, of n+1, H of n, of n+1
+};
+
+// What lies from `from` to `to` mm of s, laid in windows of at most `longest` mm, the first beginning at `first`. The
+// windows' places follow from these numbers alone.
+Placed read_placed(const ThinThree &wall, const std::vector<InsideMove> &path, const double lap_s, const double first,
+    const double from, const double to, const double longest = 10., const double column = Printer{}.column)
+{
+    const int count{std::max(1, int(std::ceil((to - first) / longest - 1e-9)))};
+    const double part{(to - first) / count};
+    const Join join{inside_join(wall)};
+    std::vector<Placed> found(static_cast<std::size_t>(count));
+    tbb::task_arena arena{wall.radius > 0. ? 1 : 2};
+    arena.execute([&] {
+        tbb::parallel_for(0, count, [&](const int i) {
+            const double start{first + i * part}, end{std::min(to, first + (i + 1) * part + 0.3)};
+            if (std::min(end, to) - std::max(start, from) < 0.3)
+                return;
+            const InsideWindow window{inside_window(wall, path, lap_s, start, end)};
+            const Built &built{window.built};
+            const Model model{model_of(built, Readings[0], column)};
+            const double low{std::max(start, from) - start - built.origin};
+            const double high{std::min(end, to) - start - built.origin};
+            Placed &result{found[std::size_t(i)]};
+            for (const Built::Read &read : built.reads) {
+                const Lane lane{join.wall.n(read.line), join.wall.widths[read.line]};
+                for (const std::size_t half : {0u, 1u}) {
+                    const double z{wall.layer * read.layer + half * wall.layer / 2.};
+                    const double value{model.fill(lane, z, z + wall.layer / 2., low, high)};
+                    if (value >= result.lowest)
+                        continue;
+                    result.lowest = value;
+                    for (double at = low; at < high - 0.3; at += 1.)
+                        if (model.fill(lane, z, z + wall.layer / 2., at, std::min(high, at + 1.3)) < value + 1e-9) {
+                            result.at = start + built.origin + (at + std::min(high, at + 1.3)) / 2.;
+                            break;
+                        }
+                }
+            }
+            for (const Built::Face &face : built.faces) {
+                const double expected{join.wall.n(face.line) + face.side * join.wall.widths[face.line] / 2.};
+                double &bump{result.bump[(face.line == 0 ? 0u : 2u) + std::size_t(face.layer)]};
+                for (const double z : {wall.layer * face.layer + wall.layer / 4.,
+                         wall.layer * face.layer + 3. * wall.layer / 4.})
+                    for (const double edge : model.edge(z, face.side, low, high))
+                        if (const double out{face.side * (edge - expected)}; out > bump)
+                            bump = out;
+            }
+        });
+    });
+    Placed result;
+    for (const Placed &one : found) {
+        if (one.lowest < result.lowest)
+            result.lowest = one.lowest, result.at = one.at;
+        for (std::size_t i = 0; i < 4; ++i)
+            result.bump[i] = std::max(result.bump[i], one.bump[i]);
+    }
+    return result;
+}
+
+// The low half of M of layer n+1 from S to T over what it needs, the least and the most, per mm: the start bead as
+// `start` lays it, and what the second visit brings, as build_over() counts it.
+std::array<double, 2> today_share(const ThinThree &wall, const TodayPrint &today)
+{
+    const InsideLayer &above{today.above};
+    const auto [start, rest]{split_at(above.moves, 0.)};
+    const double half{wall.layer * wall.wall().widths[1] / 2.}, mm_m{today.below.mm_of_m(wall)};
+    std::array<double, 2> result{1e9, 0.};
+    for (double a = today.s; a < today.t - 1e-6; a += 1.) {
+        const double c{std::min(today.t, a + 1.)};
+        double low{0.};
+        const auto add = [&](const InsideMove &move, const double plastic) {
+            const double laps{std::round(((move.s0 + move.s1) / 2. - (today.s + today.t) / 2.) / above.lap_s)};
+            const double from{std::min(move.s0, move.s1) - laps * above.lap_s};
+            const double to{std::max(move.s0, move.s1) - laps * above.lap_s};
+            if (to - from > 1e-12)
+                low += plastic * std::max(0., std::min(to, c) - std::max(from, a)) / (to - from);
+        };
+        for (const InsideMove &move : start)
+            add(move, move.meant[1]);
+        for (const InsideMove &move : rest) {
+            // The second visit alone.
+            if (move.t0 < above.lap_t / 2. || move.t1 > above.lap_t + 1e-6)
+                continue;
+            const double u{((move.t0 + move.t1) / 2. - (above.lap_t - above.onto)) / above.onto};
+            add(move, u <= 0. ? move.meant[1] :
+                                (1. - Routes::sigmoid(u, wall.steepness)) * half * mm_m * (move.s1 - move.s0));
+        }
+        const double share{low / (half * mm_m * (c - a))};
+        result = {std::min(result[0], share), std::max(result[1], share)};
+    }
+    return result;
+}
+
+} // namespace
+
+// Today's print, form O and form O with its bead 0.06 mm towards H, each read from B - 5 to T + 5 with the windows
+// placed three ways: as inside_read() places them, the whole joint in one window, and beginning 2.5 mm earlier. The
+// control, a plain wall with no join, is read so as well and must be full. Run with A3D_WIDE and A3D_PRINT set.
+// Read so: the same print differs by up to .017 between placements, only the placement of inside_read() reads any below
+// .99, and finer columns (0.00125, placed so) keep those lows. The control is full on the straight walls (.9978 or
+// more); on the ring of W4 it reads .9946 to .9964, so its six checks FAIL. Why a window's start is felt some mm on is
+// not known.
+TEST_CASE("Arachne 3D joins: the reading of the layer change placed three ways", "[.][Arachne3D][Inside][Wide]")
+{
+    if (std::getenv("A3D_WIDE") == nullptr)
+        return;
+    struct Placement
+    {
+        const char *name;
+        double earlier, longest;
+    };
+    const std::array<Placement, 3> placements{
+        Placement{"as before", 0., 10.}, Placement{"one window", 0., 100.}, Placement{"2.5 mm earlier", 2.5, 10.}};
+    for (const ThinThree &wall : {InsideW1, InsideW2, InsideW3, InsideW4}) {
+        const TodayPrint today{today_print(wall, 0.)};
+        const InsidePrint over{build_over(wall, false)};
+        const InsidePrint moved{build_over(wall, false, 1., {0.06})};
+        const std::vector<InsideMove> plain{plain_wall(wall)};
+        struct Read
+        {
+            const char *name;
+            const std::vector<InsideMove> &moves;
+            double lap_s, b, t;
+            std::array<double, 2> share;
+        };
+        const std::array<double, 2> full{1., 1.};
+        for (const Read &read : {
+                 Read{"control of today's places", plain, 1e9, today.b, today.t, full},
+                 Read{"control of O's places", plain, 1e9, over.b, over.t, full},
+                 Read{"today", today.moves, today.below.lap_s, today.b, today.t, today_share(wall, today)},
+                 Read{"O", over.moves, over.lap_s, over.b, over.t, {over.share_low, over.share_high}},
+                 Read{"O moved 0.06", moved.moves, moved.lap_s, moved.b, moved.t,
+                     {moved.share_low, moved.share_high}},
+             }) {
+            const bool control{read.lap_s == 1e9};
+            for (const Placement &placement : placements) {
+                const double from{read.b - 5.}, to{read.t + 5.};
+                const Placed placed{read_placed(wall, read.moves, read.lap_s, from - placement.earlier, from, to,
+                    placement.longest)};
+                char text[320];
+                std::snprintf(text, sizeof(text),
+                    "PLACED|%s|%s|%s|lowest %.4f|at B%+.2f|bump En %.4f En1 %.4f Hn %.4f Hn1 %.4f|sum %.4f %.4f|",
+                    wall.name.c_str(), read.name, placement.name, placed.lowest, placed.at - read.b, placed.bump[0],
+                    placed.bump[1], placed.bump[2], placed.bump[3], read.share[0], read.share[1]);
+                WARN(text);
+                INFO(text);
+                if (control)
+                    CHECK(placed.lowest >= 1. - 0.003);
+            }
+        }
+    }
+    // The lows again with columns half as wide, placed as before: W1 and W2.
+    for (const ThinThree &wall : {InsideW1, InsideW2}) {
+        const TodayPrint today{today_print(wall, 0.)};
+        const InsidePrint over{build_over(wall, false)};
+        for (const bool joined : {false, true}) {
+            const double b{joined ? over.b : today.b}, t{joined ? over.t : today.t};
+            const Placed placed{read_placed(wall, joined ? over.moves : today.moves,
+                joined ? over.lap_s : today.below.lap_s, b - 5., b - 5., t + 5., 10., 0.00125)};
+            char text[200];
+            std::snprintf(text, sizeof(text), "FINER|%s|%s|lowest %.4f|at B%+.2f|", wall.name.c_str(),
+                joined ? "O" : "today", placed.lowest, placed.at - b);
+            WARN(text);
+        }
     }
 }
