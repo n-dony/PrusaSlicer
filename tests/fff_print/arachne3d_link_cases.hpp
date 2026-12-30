@@ -1,5 +1,5 @@
-#ifndef arachne3d_links_hpp_
-#define arachne3d_links_hpp_
+#ifndef arachne3d_link_cases_hpp_
+#define arachne3d_link_cases_hpp_
 
 // New join cases, step SH-02 of docs/superpowers/plans/2026-12-29-arachne3d2-plan.md: the links of a path which walks
 // finished lines, beside the joins of arachne3d_joins.hpp. Shared by Arachne 3D and Arachne3D2. The builder's types, the
@@ -1484,4 +1484,4 @@ inline Case widened(const Case &of, const double k, const std::string &name)
 
 } // namespace RouteTest::A3d::Links
 
-#endif // arachne3d_links_hpp_
+#endif // arachne3d_link_cases_hpp_

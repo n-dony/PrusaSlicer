@@ -1,4 +1,4 @@
-// Step SH-02: the links of arachne3d_links.hpp in the bead model, with the limits and result words of
+// Step SH-02: the links of arachne3d_link_cases.hpp in the bead model, with the limits and result words of
 // arachne3d_joins.hpp. The values of a case are recorded below; A3D_OUT writes the table links.tsv.
 //
 //   fff_print_tests "[Arachne3D][Links]"        what the passes bring, and the cases the report stands on
@@ -22,7 +22,7 @@
 #include <oneapi/tbb/parallel_for.h>
 #include <oneapi/tbb/task_arena.h>
 
-#include "arachne3d_links.hpp"
+#include "arachne3d_link_cases.hpp"
 
 using namespace RouteTest::A3d;
 using namespace RouteTest::A3d::Links;
