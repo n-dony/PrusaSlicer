@@ -513,75 +513,6 @@ double worst_sum(const Case &made)
     return worst;
 }
 
-// judge() of arachne3d_joins.hpp takes two of its readings over the lines along the wall only: the finer one when the
-// coarse and the fine reading differ by more than the error limit, and the older one which can save a case from "ruled
-// out". With lines across the wall the first leaves a case "not judged", and the second saves it by the wall's reading,
-// or by none at all. Both are taken over the lines across the wall here, and the result follows by judge()'s own rule
-// with its own limits. A line across which is at the bar in plan needs no saving and is not read the older way.
-void across_readings(const Case &made, Verdict &verdict)
-{
-    const Built &built{made.built};
-    const double h{built.layer};
-    if (verdict.result == Result::NotJudged) {
-        if (verdict.plan.line != 99)
-            return;
-        double finer{1e9};
-        for (const Built::Across &line : built.across)
-            finer = std::min(finer, across_fill(built, line, Readings[0], 0.00125));
-        const double e{std::max(ErrorFloor, std::abs(verdict.plan.value - finer))};
-        if (e > ErrorLimit)
-            return;
-        verdict.e = e;
-    }
-    const bool below{verdict.plan.value < Bar - verdict.e};
-    double older{1e9};
-    bool marked{false};
-    if (below && !built.reads.empty()) {
-        const Model model{model_of(built, Readings[2], Printer{}.column)};
-        older = lowest_of(made.join, built, model).value;
-        marked = model.older_marked();
-    }
-    double strict{1e9};
-    for (const Built::Across &line : built.across) {
-        const double angle{std::atan2(line.b.y - line.a.y, line.b.x - line.a.x)};
-        const Frame turned{angle, 0.};
-        const Place from{turned.to_wall(line.a)}, to{turned.to_wall(line.b)};
-        const auto read = [&](const Reading &reading, bool *turns) {
-            Model model{Printer{}, turned, {from.x - 1., to.x + 1., from.y - 1., from.y + 1.}, 0.,
-                from.y - line.width / 2.};
-            if (built.before)
-                model.prefill([&](const double s, const double n) {
-                    const Place at{built.frame.to_wall(turned.to_plan(s, n))};
-                    return built.before(at.x + built.origin, at.y);
-                });
-            for (const Pass &pass : built.passes)
-                model.lay(pass, reading);
-            if (turns != nullptr)
-                *turns = model.older_marked();
-            const Lane lane{from.y, line.width};
-            return std::min(model.fill(lane, line.from_z, line.from_z + h / 2., from.x, to.x),
-                model.fill(lane, line.from_z + h / 2., line.from_z + h, from.x, to.x));
-        };
-        strict = std::min(strict, read(Readings[1], nullptr));
-        if (!below || across_fill(built, line, Readings[0], Printer{}.column) >= Bar - verdict.e)
-            continue;
-        bool turns{false};
-        older = std::min(older, read(Readings[2], &turns));
-        marked = marked || turns;
-    }
-    verdict.strict = verdict.strict > 1e8 ? strict : std::min(verdict.strict, strict);
-    bool saved{false};
-    if (below) {
-        verdict.older = older;
-        saved = !marked && older >= OlderSaves;
-    }
-    verdict.result = below && !saved ? Result::RuledOut :
-        !verdict.broken.empty()      ? Result::Breaks :
-        below                        ? Result::Open :
-        verdict.plan.value < Bar + verdict.e ? Result::AtBar :
-                                               Result::Meets;
-}
-
 struct Judged
 {
     Verdict verdict;
@@ -593,8 +524,6 @@ std::vector<Judged> judged(const std::vector<Case> &cases, const std::string &pi
     std::vector<Judged> result(cases.size());
     side_by_side(cases.size(), [&](const std::size_t i) {
         result[i] = {judge(cases[i].join, cases[i].built), lowest_over_1mm(cases[i])};
-        if (!cases[i].built.across.empty())
-            across_readings(cases[i], result[i].verdict);
         if (!pictures.empty()) {
             std::string name{cases[i].key()};
             for (char &c : name)
