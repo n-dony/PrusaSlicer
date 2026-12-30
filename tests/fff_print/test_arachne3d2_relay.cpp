@@ -822,6 +822,73 @@ TEST_CASE("Arachne3D2 relay: the report counts the stops of the G-code, each wit
     CHECK_FALSE(tells(made, std::string{" x "} + name_of(Reason::AsToday)));
 }
 
+TEST_CASE("Arachne3D2 relay: an arc of a wall is judged along the arc, not along its chord", "[Arachne3D2][Relay]")
+{
+    const Items arcs{with(with(base, relay), {{"arc_fitting", "emit_center"}})};
+    {
+        // A thin ring round a box: it has no infill and stays at full height, far from the box. Its arcs are long.
+        TriangleMesh ringed{RouteTest::Parts::tube(15., 13., 2.)};
+        TriangleMesh inside{cube(10., 2.)};
+        inside.translate(-5.f, -5.f, 0.f);
+        ringed.merge(inside);
+        const Made made{print_of(arcs, ringed)};
+        CHECK(lowered_walls(by_layer(made.gcode).at(3)) > 0);
+        CHECK_FALSE(tells(made, name_of(Reason::LowNear)));
+    }
+    // A box 0.3 mm inside the ring: a flat of 2 mm beside the box's low laps
+    // would hit the ring's wall, which is printed first. The seam at the rear, away from the box.
+    TriangleMesh close{RouteTest::Parts::tube(15., 13., 2.)};
+    TriangleMesh box{make_cube(10., 4., 2.)};
+    box.translate(-12.7f, -2.f, 0.f);
+    close.merge(box);
+    const Made made{print_of(with(arcs, {{"nozzle_flat_diameter", "2"}, {"seam_position", "rear"}}), close)};
+    CHECK(lowered_walls(by_layer(made.gcode).at(3)) == 0);
+    CHECK(tells(made, name_of(Reason::LowNear)));
+    // With the flat of 1 mm the same box is far enough.
+    const Made narrow{print_of(with(arcs, {{"seam_position", "rear"}}), close)};
+    CHECK(lowered_walls(by_layer(narrow.gcode).at(3)) > 0);
+}
+
+TEST_CASE("Arachne3D2 relay: settings of the inner seams are named where a wall is printed in laps",
+    "[Arachne3D2][Relay]")
+{
+    const TriangleMesh box{make_cube(20., 20., 2.)}, thin{RouteTest::Parts::tube(15., 13., 2.)};
+    const auto         label = [](const char *key) { return "'" + print_config_def.get(key)->label + "'"; };
+    const std::vector<std::pair<const char *, Items>> cases{
+        {"staggered_inner_seams", {{"staggered_inner_seams", "1"}}},
+        {"internal_seam_offset", {{"internal_seam_offset", "5"}}},
+        {"scarf_seam_on_inner_perimeters",
+            {{"scarf_seam_placement", "everywhere"}, {"scarf_seam_on_inner_perimeters", "1"}}}};
+    for (const auto &[key, items] : cases) {
+        CAPTURE(key);
+        CHECK(tells(print_of(with(with(base, relay), items), box), label(key)));
+        // Not where no wall is printed in laps.
+        CHECK_FALSE(tells(print_of(with(with(base, relay), items), thin), label(key)));
+    }
+    // An offset replaces the staggering; without a scarf the inner walls have none.
+    const Made both{print_of(
+        with(with(base, relay), {{"staggered_inner_seams", "1"}, {"internal_seam_offset", "5"}}), box)};
+    CHECK_FALSE(tells(both, label("staggered_inner_seams")));
+    const Made no_scarf{print_of(with(with(base, relay), {{"scarf_seam_on_inner_perimeters", "1"}}), box)};
+    CHECK_FALSE(tells(no_scarf, label("scarf_seam_on_inner_perimeters")));
+}
+
+TEST_CASE("Arachne3D2 relay: a loop which the seam gap clips away is left out, as the normal print does",
+    "[Arachne3D2][Relay]")
+{
+    const Items gap{with(base, {{"seam_gap_distance", "5"}, {"filament_seam_gap_distance", "5"}})};
+    // The outer line of a pin hole, in a wall printed in laps; and the inner lines of a thin pin beside a box.
+    TriangleMesh pinned{make_cylinder(1.2, 2.)};
+    pinned.translate(-4.f, 5.f, 0.f);
+    pinned.merge(cube(10., 2.));
+    for (const TriangleMesh &mesh : {RouteTest::Parts::plate(20., 20., {{{10., 10.}, 0.3}}, 2.), pinned}) {
+        CHECK_NOTHROW(print_of(gap, mesh));
+        Made made;
+        CHECK_NOTHROW(made = print_of(with(gap, relay), mesh));
+        CHECK(tells(made, "are ordered"));
+    }
+}
+
 TEST_CASE("Arachne3D2 relay: a line missing from a layer's path stops the export", "[Arachne3D2][Relay]")
 {
     struct Hook

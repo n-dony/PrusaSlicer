@@ -28,6 +28,7 @@
 #include "libslic3r/GCode/RouteMaterial.hpp"
 #include "libslic3r/GCode/RouteOrder.hpp"
 #include "libslic3r/GCode/RoutePlanner.hpp"
+#include "libslic3r/GCode/SeamOffset.hpp"
 #include "libslic3r/Layer.hpp"
 #include "libslic3r/LayerRegion.hpp"
 #include "libslic3r/Model.hpp"
@@ -82,6 +83,7 @@ struct Counts
     std::map<Reason, std::pair<std::set<double>, std::size_t>> refused; // layers and islands
     double              kept{0.}; // mm of lanes
     std::map<std::string, std::set<double>> unread; // label of a setting, layers
+    std::map<std::string, std::set<double>> unread_laps; // of the inner seams, on the layers with walls in laps
     std::map<Reason, std::set<std::tuple<double, int, int>>> full; // rows at full height: z, island, ring
     std::map<Reason, std::size_t> stops;
     std::set<double>    far; // layers on which a move between two laps retracts
@@ -141,12 +143,13 @@ double margin_of(const Print &print, const PrintRegion &region)
 }
 
 // The segments of a lane, mm, as material which stands at `top_z`.
-void add_finished(std::vector<Routes::FinishedLine> &out, const ExtrusionEntity &entity, const double top_z)
+void add_finished(std::vector<Routes::FinishedLine> &out, const ExtrusionEntity &entity, const double top_z,
+    const Routes::Material material = Routes::Material::Wall)
 {
     for (const ExtrusionPath *path : paths_of(entity))
         for (std::size_t i{1}; i < path->polyline.size(); ++i)
             out.push_back({unscaled(path->polyline.points[i - 1]), unscaled(path->polyline.points[i]), path->width(),
-                top_z, Routes::Material::Wall});
+                top_z, material});
 }
 
 // The segments of a line which is laid in the lower half of its layer.
@@ -491,6 +494,7 @@ private:
     void emit_fills(const std::vector<int> &islands);
     void emit_group(const std::vector<std::size_t> &group);
     Judged judge(const Row &row);
+    void note_inner_seams(const Row &row);
 
     void push(Piece piece, Note note);
     void push_normal(std::size_t index, int island, int row, bool lap);
@@ -498,7 +502,8 @@ private:
     SmoothPath smooth_loop(const ExtrusionLoop &loop, bool reversed, const Point &start, unsigned int extruder);
     SmoothPath smooth_open(const ExtrusionEntity &entity, bool reversed);
     void clip_seam(SmoothPath &path, unsigned int extruder) const;
-    void check(const LayerPath &out) const;
+    void check(const LayerPath &out);
+    bool clipped_away(std::size_t l);
     void name_ways();
 
     const Print              &m_print;
@@ -632,12 +637,11 @@ void Planning::push(Piece piece, Note note)
     piece.way = note.copied ? piece.way : Way{};
     if (!piece.path.empty() && !note.apart) {
         m_at = last_of(piece.path);
-        if (piece.part != Routes::Part::Lower)
-            for (const GCode::SmoothPathElement &element : piece.path)
-                for (std::size_t i{1}; i < element.path.size(); ++i)
-                    m_printed.push_back({unscaled(element.path[i - 1].point), unscaled(element.path[i].point),
-                        element.path_attributes.width, m_source.print_z,
-                        piece.kind == Kind::Wall ? Routes::Material::Wall : Routes::Material::Infill});
+        // From the slicer's own lines: the end points of a fitted arc give its chord, which lies elsewhere. What is
+        // copied from the normal print belongs to an island which is not ordered; the check of the plate has it.
+        if (piece.part != Routes::Part::Lower && !note.copied)
+            add_finished(m_printed, *lane(note.lane).entity, m_source.print_z,
+                piece.kind == Kind::Wall ? Routes::Material::Wall : Routes::Material::Infill);
     }
     m_notes.push_back(note);
     m_out.pieces.push_back(std::move(piece));
@@ -647,7 +651,7 @@ void Planning::push(Piece piece, Note note)
 void Planning::push_normal(const std::size_t l, const int island, const int row, const bool lap)
 {
     const auto found{m_normal_wall.find(m_info.at[l].entity)};
-    // Where the normal print gives an empty path, so does this one; check() tells a line which is missing.
+    // Where the normal print gives no path, neither does this one; check() tells a line which is missing.
     if (found == m_normal_wall.end()) {
         return;
     }
@@ -778,6 +782,31 @@ Judged Planning::judge(const Row &row)
     return {true, std::nullopt};
 }
 
+// The laps start where their number puts them, beside the outer seam. So the settings which place inner seams are not
+// read for a row printed in laps (audit 079, FINDING-02).
+void Planning::note_inner_seams(const Row &row)
+{
+    const auto loop{std::find_if(row.inner.begin(), row.inner.end(), [this](const std::size_t l) {
+        return dynamic_cast<const ExtrusionLoop *>(lane(l).entity.get()) != nullptr;
+    })};
+    if (loop == row.inner.end())
+        return;
+    const PrintObjectConfig &object{m_info.object->config()};
+    const PrintRegionConfig &region{region_of(*loop).config()};
+    const auto tell = [this](const char *key) {
+        m_counts.unread_laps[print_config_def.get(key)->label].insert(m_source.print_z);
+    };
+    // As the seam placer: the offset, where it is on, replaces the staggering.
+    if (Seams::Offset::Settings::from_config(object).enabled)
+        tell("internal_seam_offset");
+    else if (object.staggered_inner_seams.value)
+        tell("staggered_inner_seams");
+    if (region.scarf_seam_on_inner_perimeters.value &&
+        (region.scarf_seam_placement.value == ScarfSeamPlacement::everywhere ||
+            (region.scarf_seam_placement.value == ScarfSeamPlacement::countours && row.face == Lane::Outline)))
+        tell("scarf_seam_on_inner_perimeters");
+}
+
 // The walls of one group of rows: all low laps, then what stays at full height, then the faces and all high laps.
 void Planning::emit_group(const std::vector<std::size_t> &group)
 {
@@ -785,6 +814,8 @@ void Planning::emit_group(const std::vector<std::size_t> &group)
     for (const std::size_t r : group) {
         const Judged judged{judge(m_rows[r])};
         (judged.laps ? halved : full).push_back(r);
+        if (judged.laps)
+            note_inner_seams(m_rows[r]);
         if (judged.why)
             m_counts.full[*judged.why].insert({m_source.print_z, m_rows[r].island, m_rows[r].face});
     }
@@ -1079,8 +1110,16 @@ void Planning::name_ways()
     }
 }
 
+// Whether a wall lane is a loop which the seam gap clips to nothing. The normal print leaves such a loop out.
+bool Planning::clipped_away(const std::size_t l)
+{
+    const auto *loop{dynamic_cast<const ExtrusionLoop *>(lane(l).entity.get())};
+    return loop != nullptr && !m_info.at[l].fill &&
+        smooth_loop(*loop, false, loop->first_point(), extruder_of(region_of(l), false, lane(l).role)).empty();
+}
+
 // R8: the path holds every line of each ordered island which it writes, once or as its two halves.
-void Planning::check(const LayerPath &out) const
+void Planning::check(const LayerPath &out)
 {
     std::vector<std::array<int, 3>> written(m_lanes.lanes.size(), {0, 0, 0});
     for (const Piece &piece : out.pieces) {
@@ -1097,7 +1136,8 @@ void Planning::check(const LayerPath &out) const
             for (const std::size_t l : *of) {
                 const auto &[whole, lower, upper]{written[l]};
                 if (m_empty.count(l) > 0 || (whole == 1 && lower == 0 && upper == 0) ||
-                    (whole == 0 && lower == 1 && upper == 1))
+                    (whole == 0 && lower == 1 && upper == 1) ||
+                    (whole == 0 && lower == 0 && upper == 0 && clipped_away(l)))
                     continue;
                 std::ostringstream text;
                 text << "Arachne3D\xC2\xB2: the path of " << m_info.object->model_object()->name << " on the layer at "
@@ -1225,6 +1265,16 @@ std::vector<std::string> Relay::warnings() const
                 text << " Not read where this path orders:";
                 between = " ";
                 for (const auto &[label, layers] : told.unread) {
+                    text << between << "'" << label << "' (" << layers.size() << " layers)";
+                    between = ", ";
+                }
+                text << '.';
+            }
+            if (!told.unread_laps.empty()) {
+                text << " Not read for walls printed in laps, whose inner lines start beside the seam of the outer "
+                        "line:";
+                between = " ";
+                for (const auto &[label, layers] : told.unread_laps) {
                     text << between << "'" << label << "' (" << layers.size() << " layers)";
                     between = ", ";
                 }
