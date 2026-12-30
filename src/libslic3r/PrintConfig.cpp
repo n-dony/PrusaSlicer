@@ -5279,8 +5279,9 @@ void PrintConfigDef::init_fff_params()
     def->category = L("Layers and Perimeters");
     def->tooltip = L("A wall line has another one beside it where the two are half of both widths apart, within this "
                      "much. Used where making the walls does not link the two by itself: at corners, at the ends of "
-                     "narrow parts, and between the two runs made for one perimeter on top surfaces. Only with the "
-                     "perimeter generator 'Arachne 3D'.");
+                     "narrow parts, and between the two runs made for one perimeter on top surfaces. These neighbours "
+                     "are not used for printing yet, but a modifier which sets this still becomes a region of its own, "
+                     "as with any setting. Only with the perimeter generator 'Arachne 3D'.");
     def->sidetext = L("mm");
     def->min = 0;
     def->max = 0.5;
@@ -5291,8 +5292,9 @@ void PrintConfigDef::init_fff_params()
     def->label = L("Arachne 3D: station spacing");
     def->category = L("Layers and Perimeters");
     def->tooltip = L("How far apart at most the places along a wall line are at which its neighbours and the layer "
-                     "below are noted. 0: the nozzle diameter. It changes no G-code. Only with the perimeter "
-                     "generator 'Arachne 3D'.");
+                     "below are noted. 0: the nozzle diameter. A value below 0.05 mm counts as 0.05 mm. These notes "
+                     "are not used for printing yet, but a modifier which sets this still becomes a region of its own, "
+                     "as with any setting. Only with the perimeter generator 'Arachne 3D'.");
     def->sidetext = L("mm");
     def->min = 0;
     def->max = 10;
