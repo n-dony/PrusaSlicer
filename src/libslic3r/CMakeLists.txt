@@ -34,6 +34,8 @@ set(SLIC3R_SOURCES
     AABBTreeLines.hpp
     AABBMesh.hpp
     AABBMesh.cpp
+    Arachne3D2/Lanes.cpp
+    Arachne3D2/Lanes.hpp
     Arachne3D2/Selection.cpp
     Arachne3D2/Selection.hpp
     Arachne3D2/Volume.cpp

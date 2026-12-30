@@ -11,6 +11,7 @@
 #include <vector>
 
 #include "libslic3r/ExPolygon.hpp"
+#include "libslic3r/ExtrusionEntity.hpp"
 #include "libslic3r/ExtrusionRole.hpp"
 #include "libslic3r/Polyline.hpp"
 #include "libslic3r/Surface.hpp"
@@ -47,6 +48,7 @@ struct Line
     ExtrusionRole           role{ExtrusionRole::None};
     std::optional<uint16_t> perimeter_index;
     std::optional<uint16_t> pass_index;
+    std::optional<OverhangAttributes> overhang_attributes; // how far the line leaves the layer below, where told
     int                     region{-1}; // region of the layer; -1: support
     int                     island{-1}; // index into Layer::islands; -1: support
     int                     part{-1};   // index into Layer::parts; -1: ironing, which fills no ground
@@ -63,6 +65,7 @@ struct Line
 
     double length() const; // mm
     double plastic() const { return this->mm3_per_mm * this->length(); } // mm3
+    double spacing() const; // mm: how wide the ground is which the line covers
 };
 
 struct Part

@@ -26,6 +26,14 @@ namespace Slic3r::Arachne3D2 {
 
 double Line::length() const { return unscale<double>(this->polyline.length()); }
 
+double Line::spacing() const
+{
+    // A round thread over air has no spacing of its own; a bead has its plastic divided by its height.
+    const bool round_thread{this->role.is_bridge() && std::abs(this->width - this->height) < 1e-4f};
+    return round_thread ? double(Flow::bridging_flow(this->width, 0.f).spacing()) :
+                          this->mm3_per_mm / double(this->height);
+}
+
 namespace {
 
 // What is known of a line from where it was found.
@@ -51,6 +59,7 @@ void add_path(const ExtrusionPath &path, const Found &found, std::vector<Line> &
     line.role            = path.role();
     line.perimeter_index = path.attributes().perimeter_index;
     line.pass_index      = path.attributes().pass_index;
+    line.overhang_attributes = path.attributes().overhang_attributes;
     line.region          = found.region;
     line.island          = found.island;
     line.closed          = found.closed;
@@ -169,16 +178,6 @@ std::optional<PartKind> kind_of(const Line &line)
     return std::nullopt;
 }
 
-// The ground a line covers: its spacing wide, as the slicer counts a filled area.
-Polygons footprint(const Line &line)
-{
-    // A round thread over air has no spacing of its own; a bead has its plastic divided by its height.
-    const bool   round_thread{line.role.is_bridge() && std::abs(line.width - line.height) < 1e-4f};
-    const double spacing{round_thread ? double(Flow::bridging_flow(line.width, 0.f).spacing()) :
-                                        line.mm3_per_mm / double(line.height)};
-    return offset(line.polyline, float(scale_(0.5 * spacing)));
-}
-
 bool leaves(const Polyline &polyline, const Polygons &ground, const BoundingBox &bbox)
 {
     BoundingBox around{bbox};
@@ -238,7 +237,8 @@ void make_parts(Layer &layer)
         const auto &[kind, island, height, acts]{key};
         Polygons covered;
         for (const size_t index : lines) {
-            polygons_append(covered, footprint(layer.lines[index]));
+            // The ground a line covers: its spacing wide, as the slicer counts a filled area.
+            polygons_append(covered, offset(layer.lines[index].polyline, float(scale_(0.5 * layer.lines[index].spacing()))));
             layer.lines[index].part = int(layer.parts.size());
         }
         const ExPolygons joined{union_ex(covered)};
