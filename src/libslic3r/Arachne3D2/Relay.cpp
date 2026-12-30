@@ -875,9 +875,11 @@ void Planning::emit_group(const std::vector<std::size_t> &group)
         for (const std::size_t l : row.faces)
             push_normal(l, row.island, int(r), false);
     }
-    for (const Face &face : faces)
-        for (const std::size_t l : m_rows[face.row].faces)
-            push_normal(l, m_rows[face.row].island, int(face.row), true);
+    // The outer lines go back through the rows: each of the three rounds then starts in the row where the one before
+    // ended (audit 079, FINDING-08).
+    for (auto face{faces.rbegin()}; face != faces.rend(); ++face)
+        for (const std::size_t l : m_rows[face->row].faces)
+            push_normal(l, m_rows[face->row].island, int(face->row), true);
     for (const Face &face : faces) {
         const Row &row{m_rows[face.row]};
         const int  count{int(row.inner.size())};

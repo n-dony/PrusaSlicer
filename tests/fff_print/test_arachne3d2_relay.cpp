@@ -889,6 +889,27 @@ TEST_CASE("Arachne3D2 relay: a loop which the seam gap clips away is left out, a
     }
 }
 
+TEST_CASE("Arachne3D2 relay: the outer lines of rows beside each other are printed from the last row back",
+    "[Arachne3D2][Relay]")
+{
+    // A hole 2.7 mm from the plate's edge: its wall and the outline's are one group.
+    const Made made{print_of(with(base, relay), RouteTest::Parts::plate(30., 30., {{{24.3, 15.}, 3.}}, 2.))};
+    const auto layers{by_layer(made.gcode)};
+    for (const int layer : {2, 5, 8}) {
+        CAPTURE(layer);
+        std::string order;
+        for (const Stroke &stroke : layers.at(layer))
+            if (stroke.wall()) {
+                order += stroke.size() > 20. ? 'O' : 'H';
+                order += stroke.z < top_of(layers.at(layer)) - 0.01 ? 'l' :
+                    stroke.type == "External perimeter" ? 'F' : 'h';
+                order += ' ';
+            }
+        CHECK(order == "Ol Ol Hl Hl HF OF Oh Oh Hh Hh ");
+    }
+    check_lowered_clear(made.gcode, 0.825);
+}
+
 TEST_CASE("Arachne3D2 relay: a line missing from a layer's path stops the export", "[Arachne3D2][Relay]")
 {
     struct Hook
