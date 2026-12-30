@@ -112,7 +112,7 @@ Items ring_items(const Items &more = {})
     Items items{{"perimeters", "1"}, {"perimeter_generator", "arachne_3d"}, {"continuous_route", "off"},
         {"layer_height", "0.15"}, {"first_layer_height", "0.2"}, {"enable_temperature_offsets", "0"},
         {"use_relative_e_distances", "1"}, {"layer_gcode", "G92 E0"}, {"arc_fitting", "emit_center"},
-        {"retract_length", "0.8"}, {"retract_layer_change", "1"}, {"continuous_route_link_length", "5"},
+        {"retract_length", "0.8"}, {"retract_layer_change", "1"}, {"arachne_3d_climb_length", "5"},
         {"gcode_resolution", "0.008"}, {"seam_position", "rear"}, {"external_perimeter_speed", "30"}};
     items.insert(items.end(), more.begin(), more.end());
     return items;
@@ -444,13 +444,13 @@ TEST_CASE("Join layers: layers of two heights", "[JoinedPath]")
     }
 }
 
-TEST_CASE("Join layers: where the link length changes with a height range, the change is not joined", "[JoinedPath]")
+TEST_CASE("Join layers: where the climb length changes with a height range, the change is not joined", "[JoinedPath]")
 {
-    // A climb fills what the climb below left: over 15 mm above a climb of 5 mm, up to twice the plastic fits.
+    // A climb fills what the climb below left: over 8 mm above a climb of 5 mm, up to twice the plastic fits.
     const auto longer = [](Model &model, DynamicPrintConfig &) {
         ModelConfig range;
         range.set_deserialize_strict("layer_height", "0.15");
-        range.set_deserialize_strict("continuous_route_link_length", "15");
+        range.set_deserialize_strict("arachne_3d_climb_length", "8");
         model.objects.front()->layer_config_ranges[{1., 2.}] = range;
     };
     const Sliced2 joined{sliced(ring_items(), {ring()}, 1, longer)};
@@ -465,8 +465,8 @@ TEST_CASE("Join layers: where the link length changes with a height range, the c
     }
     const std::string warning{joined_warning(joined)};
     INFO(warning);
-    CHECK(warning.find("2 x layer: range border") != std::string::npos);
-    CHECK(warning.find("'Continuous route: link length' changes") != std::string::npos);
+    CHECK(warning.find("2 x a height range or modifier changes the settings there") != std::string::npos);
+    CHECK(warning.find("'Arachne 3D: climb length' changes") != std::string::npos);
 }
 
 TEST_CASE("Join layers: a ring on a base is joined from its first layer which is a wall only", "[JoinedPath]")
@@ -476,7 +476,8 @@ TEST_CASE("Join layers: a ring on a base is joined from its first layer which is
     CHECK(breaks(joined.read, 4) == std::vector<std::string>{});
     CHECK(breaks(joined.read, 3).size() > 0);
     INFO(joined_warning(joined));
-    CHECK(joined_warning(joined).find("walls: not one closed line") != std::string::npos);
+    CHECK(joined_warning(joined).find("a wall of one line needs one like it on both layers") != std::string::npos);
+    CHECK(joined_warning(joined).find("no wall with a lower pass to climb onto") != std::string::npos);
 }
 
 TEST_CASE("Join layers: a pause ends the bead, which starts again", "[JoinedPath]")
@@ -546,7 +547,7 @@ TEST_CASE("Join layers: a skirt three layers high and support beside the ring ar
     const std::string warning{joined_warning(supported)};
     INFO(warning);
     CHECK(warning.find("something else comes first") != std::string::npos);
-    CHECK(warning.find("another part which does not touch") != std::string::npos);
+    CHECK(warning.find("the layer has several separate parts") != std::string::npos);
     // Above the bar the ring is alone again, and joined.
     const std::map<int, double> height{heights(supported.read)};
     int from{0};
@@ -561,9 +562,13 @@ TEST_CASE("Join layers: a continuous route gives way on joined walls, and this i
     const Sliced2 routed{sliced(ring_items({{"continuous_route", "half_height"}}), {ring()})};
     CHECK(breaks(routed.read, 1) == std::vector<std::string>{});
     CHECK(joined_warning(routed).find("'Continuous route' does not act") != std::string::npos);
-    const Sliced2 short_join{sliced(ring_items({{"continuous_route_link_length", "1"}}), {ring()})};
+    // A short climb of a wall of one line meets the bar in the bead model; one longer than 10 mm does not, and is
+    // told.
+    const Sliced2 short_join{sliced(ring_items({{"arachne_3d_climb_length", "1"}}), {ring()})};
     CHECK(breaks(short_join.read, 1) == std::vector<std::string>{});
-    CHECK(joined_warning(short_join).find("shorter than any the bead model judged") != std::string::npos);
+    const Sliced2 long_join{sliced(ring_items({{"arachne_3d_climb_length", "15"}}), {ring()})};
+    CHECK(breaks(long_join.read, 1).size() > 0);
+    CHECK(joined_warning(long_join).find("x outside what the bead model has judged") != std::string::npos);
 }
 
 TEST_CASE("Join layers: a temperature which is waited for is not waited for inside the bead", "[JoinedPath]")
@@ -731,7 +736,7 @@ TEST_CASE("Join layers: a join which was planned and is not written is not count
     INFO(warnings.front());
     CHECK(warnings.front().find(" " + std::to_string(planned - 2) + " of " + std::to_string(planned + 1) +
         " layer changes") != std::string::npos);
-    CHECK(warnings.front().find("2 x other") != std::string::npos);
+    CHECK(warnings.front().find("2 x planned and not made") != std::string::npos);
     CHECK(warnings.front().find("planned and not made") != std::string::npos);
 }
 
@@ -742,8 +747,8 @@ TEST_CASE("Join layers: walls of several lines are not joined, and this is told"
     const std::string warning{joined_warning(walls)};
     INFO(warning);
     CHECK(warning.find(" 0 of " + std::to_string(layers - 1) + " layer changes") != std::string::npos);
-    CHECK(warning.find(std::to_string(layers - 2) + " x walls: not one closed line") != std::string::npos);
-    CHECK(warning.find("joins only a wall of one closed line") != std::string::npos);
+    CHECK(warning.find(std::to_string(layers - 1) + " x no wall with a lower pass to climb onto") != std::string::npos);
+    CHECK(warning.find("What this build can join") != std::string::npos);
     // Switched off, nothing is told.
     CHECK(joined_warning(sliced(ring_items({{"perimeters", "3"}, {"arachne_3d_join_layers", "0"}}), {ring()}))
               .empty());

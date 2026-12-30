@@ -1,6 +1,8 @@
 #ifndef slic3r_GCode_JoinedPath_JoinShape_hpp_
 #define slic3r_GCode_JoinedPath_JoinShape_hpp_
 
+#include <optional>
+
 #include "libslic3r/GCode/SmoothPath.hpp"
 
 // The shapes of the climb of a wall of one line (plan Arachne3D2, SH-S2): W4, a climb over the climb of the layer
@@ -35,6 +37,44 @@ Shaped climb_over(const SmoothPath &lap, const SmoothPath &below, const Climb &c
 
 // After the last lap: once more over the join length at the height of the layer, its flow fading to nothing.
 SmoothPath last_end(const SmoothPath &lap, const Climb &climb);
+
+// The climb lengths of a wall of one line (W4) which the bead model has judged and found to meet the bar, mm. From
+// 15 mm on it breaks a limit.
+namespace LineRange {
+constexpr double Shortest{0.5}, Longest{10.};
+}
+
+// ---- The climb from the infill onto the first wall of a Half height (plan of the order, CL-01) ----
+
+// Of a climb which takes `length` mm, x mm from its start: the share of the rise, and the share of the bead, its extra
+// plastic `extra` included. The curve is that of the route's links (Routes::sigmoid()), of `steepness`; without one it
+// is a straight slope.
+struct ClimbAt
+{
+    double height, flow;
+};
+ClimbAt climb_at(double x, double length, const std::optional<double> &steepness, double extra);
+
+// What the bead model says of such a climb (test_arachne3d_joins: "the climb from the infill over its ranges"), and
+// the ranges for which it says anything.
+namespace ClimbRange {
+constexpr double Shortest{0.5}, Longest{30.};          // mm of climb
+constexpr double LowestLayer{0.10}, HighestLayer{0.30}; // mm
+constexpr double Narrowest{0.34}, Widest{0.68};        // mm of the line which climbs
+constexpr double Flattest{6.}, Steepest{20.};          // curve steepness
+// Up to NarrowLine the climb joins from 1.5 mm on and fills fully from 2.5 mm; a wider line needs 2.5 and 3.75.
+constexpr double NarrowLine{0.42};
+constexpr double NarrowJoins{1.5}, NarrowFull{2.5}, WideJoins{2.5}, WideFull{3.75};
+} // namespace ClimbRange
+
+enum class ClimbVerdict { Joins, TooShort, NoResult };
+struct ClimbModel
+{
+    ClimbVerdict verdict{ClimbVerdict::NoResult};
+    double shortest{0.}, full{0.}; // mm: it joins from `shortest` on and fills fully from `full` on
+};
+// `narrowest`, `widest`: of the line over the climb, mm.
+ClimbModel climb_model(double length, double layer_height, double narrowest, double widest, double steepness);
 
 } // namespace Slic3r::GCode::JoinedPath
 

@@ -21,25 +21,37 @@ class Print;
 class PrintObject;
 } // namespace Slic3r
 
-// 'Join layers' of the perimeter generator 'Arachne 3D' (plan Arachne3D2, SH-S2): which walls of a print are joined
-// over their layer changes, and the paths which do it.
+// 'Join layers' of the perimeter generator 'Arachne 3D' (plan Arachne3D2, SH-S2): which layer changes of a print are
+// joined, and, for walls of one line, the paths which do it.
 //
-// In this build: a part of a layer which is one closed line and nothing else, above one like it, moved sideways by no
-// more than 'Continuous route: largest overhang', from the second layer up, with nothing printed between the two. Its
-// bead goes on over the layer change (W4), starts from nothing (W5) and ends fading (W5). Every other layer prints as
-// it does without this option, and every other change is a stop with its reason.
+// In this build two kinds of layer change are joined, from the infill onto the wall and along a wall of one line:
+//  - the first wall of a layer with 'Continuous route: Half height' starts where the infill of the layer below ends and
+//    climbs there by half a layer (CL-01). The routes' planner shapes it (GCode/RoutePlanner); this class says of which
+//    layers it may be asked, and counts.
+//  - a part of a layer which is one closed line and nothing else, above one like it, moved sideways by no more than
+//    'Continuous route: largest overhang', from the second layer up: its bead goes on over the layer change (W4),
+//    starts from nothing (W5) and ends fading (W5).
+// Both need that nothing is printed between the two. Every other layer prints as it does without this option, and every
+// other change is a stop with its reason.
 namespace Slic3r::GCode::PrintOrder3D {
 
 // The layer changes of one object at which the option acts.
 struct Count
 {
     std::size_t joined{0};
+    std::size_t climbed{0}; // of them from the infill onto the wall
     std::map<JoinedPath::Reason, std::size_t> stops;
-    double shortest_join{0.}; // mm, the shortest join length used
-    bool route_set{false};    // a continuous route is set on a joined wall
-    bool length_differs{false}; // a change is a stop since the two layers have other join lengths
+    double shortest_join{0.}; // mm, the shortest climb length used on a wall of one line
+    bool route_set{false};    // a continuous route is set on a joined wall of one line
+    bool length_differs{false}; // a change is a stop since the two layers have other climb lengths
     std::string command;        // of the layer change G-code, where it makes changes stops
     std::size_t taken{0};       // layers whose walls a planner before this one orders
+    std::size_t corners{0};     // climbs from the infill which lie across a corner
+    // Of the changes refused only for their climb length: the length set, from which one they are joined and from which
+    // one they fill fully, mm.
+    double short_length{0.}, joins_from{0.}, fills_from{0.};
+    // Of the climbs from the infill which are slower than their line: the slowest of them and the speed of its line.
+    double climb_speed{0.}, line_speed{0.}; // mm/s
 };
 
 class Joins final : public JoinedPath::Planner
@@ -48,6 +60,15 @@ public:
     // At export, once per print. `before`: the planners which are asked before this one; walls of which one of them
     // orders a line are not joined.
     void init(const Print &print, const JoinedPath::Planners &before = {});
+    // Whether the first wall of the layer `index` of PrintObject::layers() may climb from the infill of the layer
+    // below, as far as this class can say: the routes' planner says the rest.
+    bool may_climb(const PrintObject &object, std::size_t index) const;
+    // What the routes' planner made of those layers: call it once the routes are planned. Without it no climb counts.
+    void take(const Routes::Planner &routes);
+    // The export, of a climbing path: it is written at `speed` mm/s, its line at `line_speed`; or it is not written as
+    // a climb after all, since the nozzle was not where the plan had it.
+    void climbs_at(const Layer &layer, double speed, double line_speed);
+    void not_climbed(const Layer &layer) { m_unmade.insert(&layer); }
 
     // Every wall and fill of a layer with a joined wall.
     bool orders(const ExtrusionEntity *entity) const override { return m_ordered.count(entity) > 0; }
@@ -91,6 +112,7 @@ private:
     std::unordered_map<const Layer *, Wall> m_walls;
     std::unordered_map<const ExtrusionEntity *, const Layer *> m_lines;
     std::unordered_set<const ExtrusionEntity *> m_ordered; // orders()
+    std::map<const Layer *, const PrintObject *> m_climbs; // of which a climb may be asked
     std::map<const PrintObject *, Count> m_counts;
     std::set<const Layer *> m_unmade; // planned as joined to the layer below, and not written so
     Bead m_bead;

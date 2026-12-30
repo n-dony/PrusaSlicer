@@ -960,6 +960,7 @@ bool PrintObject::invalidate_state_by_config_options(
             || opt_key == "hole_walls_order"
             || opt_key == "continuous_route"
             || opt_key == "arachne_3d_join_layers"
+            || opt_key == "arachne_3d_climb_length"
             || opt_key == "continuous_route_protection"
             || opt_key == "continuous_route_link_length"
             || opt_key == "continuous_route_overlap"

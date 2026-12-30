@@ -68,6 +68,9 @@
     /* the export */                                                                  \
     X(AsToday, "order: as the normal print has it")                                   \
     X(NotOneLine, "walls: not one closed line and nothing else")                      \
+    X(ClimbTooShort, "join: the climb length is too short")                           \
+    X(NoLowStart, "walls: no lower pass to climb onto")                               \
+    X(NoInfillBelow, "infill: none below to climb from")                              \
     X(TemperatureWait, "layer: a temperature which is waited for")                    \
     X(Other, "other")
 
