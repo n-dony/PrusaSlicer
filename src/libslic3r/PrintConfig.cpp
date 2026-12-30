@@ -480,6 +480,12 @@ static const t_config_enum_values s_keys_map_TwoPassBridgeScope {
 };
 CONFIG_OPTION_ENUM_DEFINE_STATIC_MAPS(TwoPassBridgeScope)
 
+static const t_config_enum_values s_keys_map_PrintPathType {
+    { "normal",     int(PrintPathType::Normal)     },
+    { "arachne3d2", int(PrintPathType::Arachne3D2) },
+};
+CONFIG_OPTION_ENUM_DEFINE_STATIC_MAPS(PrintPathType)
+
 static const t_config_enum_values s_keys_map_CombinePerimetersMethod {
     { "legacy_mask",   int(cpmLegacyMask)   },
     { "legacy_mask_v2", int(cpmLegacyMaskV2) },
@@ -4962,6 +4968,26 @@ void PrintConfigDef::init_fff_params()
     });
     def->mode = comAdvanced;
     def->set_default_value(new ConfigOptionEnum<TwoPassBridgeScope>(TwoPassBridgeScope::Disabled));
+
+    // No category before there is something to print: without one, no menu of the GUI offers the two options.
+    def = this->add("print_path", coEnum);
+    def->label = L("Print path");
+    def->tooltip = L("Normal prints in the slicer's own order. Arachne3D² will take the finished walls and infill of "
+                     "all layers and join them into as few paths as possible. It is not active yet: a print with it "
+                     "selected is made in the normal order.");
+    def->set_enum<PrintPathType>({
+        { "normal",     L("Normal")      },
+        { "arachne3d2", L("Arachne3D²") },
+    });
+    def->mode = comExpert;
+    def->set_default_value(new ConfigOptionEnum<PrintPathType>(PrintPathType::Normal));
+
+    def = this->add("arachne_3d2_in_range", coBool);
+    def->label = L("Arachne3D² acts here");
+    def->tooltip = L("Where 'Print path' is Arachne3D², it can be switched off for a height range, a part or a "
+                     "modifier with this option.");
+    def->mode = comExpert;
+    def->set_default_value(new ConfigOptionBool(true));
 
     def = this->add("external_perimeter_sublayers", coInt);
     def->label = L("External perimeter sub-layers");
