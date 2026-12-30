@@ -39,11 +39,14 @@ namespace {
 // What is known of a line from where it was found.
 struct Found
 {
-    int  region{-1};
-    int  island{-1};
-    bool fixed_order{false};
-    bool closed{false};
-    bool acts{true};
+    int               region{-1};
+    int               island{-1};
+    bool              fixed_order{false};
+    bool              closed{false};
+    bool              multi_path{false};
+    ExtrusionLoopRole loop_role{elrDefault};
+    int               entity{-1};
+    bool              acts{true};
 };
 
 void add_path(const ExtrusionPath &path, const Found &found, std::vector<Line> &lines)
@@ -60,6 +63,10 @@ void add_path(const ExtrusionPath &path, const Found &found, std::vector<Line> &
     line.perimeter_index = path.attributes().perimeter_index;
     line.pass_index      = path.attributes().pass_index;
     line.overhang_attributes = path.attributes().overhang_attributes;
+    line.maybe_self_crossing = path.attributes().maybe_self_crossing;
+    line.entity          = found.entity;
+    line.multi_path      = found.multi_path;
+    line.loop_role       = found.loop_role;
     line.region          = found.region;
     line.island          = found.island;
     line.closed          = found.closed;
@@ -70,23 +77,32 @@ void add_path(const ExtrusionPath &path, const Found &found, std::vector<Line> &
 }
 
 // `keeps_order`: a collection which may not be sorted prescribes the turn of its lines. This holds for fills
-// (monotonic lines, bridges). The order of the walls is that of the settings, not of one line.
-void add_entity(const ExtrusionEntity &entity, Found found, const bool keeps_order, std::vector<Line> &lines)
+// (monotonic lines, bridges). The order of the walls is that of the settings, not of one line. Every loop, multi-path
+// and path which gives a line gets the next number of the layer.
+void add_entity(const ExtrusionEntity &entity, Found found, const bool keeps_order, Layer &layer)
 {
     if (const auto *collection = dynamic_cast<const ExtrusionEntityCollection *>(&entity)) {
         found.fixed_order = found.fixed_order || (keeps_order && collection->no_sort);
         for (const ExtrusionEntity *child : collection->entities)
-            add_entity(*child, found, keeps_order, lines);
-    } else if (const auto *loop = dynamic_cast<const ExtrusionLoop *>(&entity)) {
-        found.closed = true;
-        for (const ExtrusionPath &path : loop->paths)
-            add_path(path, found, lines);
-    } else if (const auto *multi_path = dynamic_cast<const ExtrusionMultiPath *>(&entity)) {
-        for (const ExtrusionPath &path : multi_path->paths)
-            add_path(path, found, lines);
-    } else if (const auto *path = dynamic_cast<const ExtrusionPath *>(&entity)) {
-        add_path(*path, found, lines);
+            add_entity(*child, found, keeps_order, layer);
+        return;
     }
+    found.entity = layer.entities;
+    const size_t before{layer.lines.size()};
+    if (const auto *loop = dynamic_cast<const ExtrusionLoop *>(&entity)) {
+        found.closed    = true;
+        found.loop_role = loop->loop_role();
+        for (const ExtrusionPath &path : loop->paths)
+            add_path(path, found, layer.lines);
+    } else if (const auto *multi_path = dynamic_cast<const ExtrusionMultiPath *>(&entity)) {
+        found.multi_path = true;
+        for (const ExtrusionPath &path : multi_path->paths)
+            add_path(path, found, layer.lines);
+    } else if (const auto *path = dynamic_cast<const ExtrusionPath *>(&entity)) {
+        add_path(*path, found, layer.lines);
+    }
+    if (layer.lines.size() > before)
+        ++layer.entities;
 }
 
 // The island which holds `point`, or the nearest one; -1 where the layer has none.
@@ -127,7 +143,7 @@ void read_lines(const Slic3r::Layer &source, Layer &layer)
     // An entity which no island lists is put where its first point lies.
     const auto add = [&layer](const ExtrusionEntity &entity, Found found, const bool keeps_order) {
         const size_t before{layer.lines.size()};
-        add_entity(entity, found, keeps_order, layer.lines);
+        add_entity(entity, found, keeps_order, layer);
         if (found.island < 0 && layer.lines.size() > before) {
             const int island{island_at(layer.islands, layer.lines[before].polyline.first_point())};
             for (size_t index{before}; index < layer.lines.size(); ++index)
@@ -218,6 +234,13 @@ void mark_lines(const Slic3r::Layer &source, Layer &layer)
 
 void make_parts(Layer &layer)
 {
+    // All wall paths of one loop of the slicer lie in one part, of the height of its paths without bridge role: a round
+    // thread over air is as high as the nozzle, and no loop is cut at such a stretch.
+    std::vector<double> wall_height(layer.entities, 0.);
+    for (const Line &line : layer.lines)
+        if (line.role.is_perimeter() && !line.role.is_bridge() && wall_height[line.entity] == 0.)
+            wall_height[line.entity] = line.height;
+
     // By kind first: in that order the parts keep the ground.
     using Key = std::tuple<PartKind, int /* island */, long long /* height in nm */, bool /* acts */>;
     std::map<Key, std::vector<size_t>> groups;
@@ -227,8 +250,11 @@ void make_parts(Layer &layer)
         if (!kind)
             continue;
         // The passes of a face or of a bridge lie on each other and make one bead of the layer's height.
-        const double height{*kind == PartKind::Face || *kind == PartKind::Bridge ? layer.height :
-                                                                                  double(line.height)};
+        double height{line.height};
+        if (*kind == PartKind::Face || *kind == PartKind::Bridge)
+            height = layer.height;
+        else if (line.role.is_perimeter())
+            height = wall_height[line.entity] > 0. ? wall_height[line.entity] : layer.height;
         groups[{*kind, line.island, std::llround(height * 1e6), line.acts}].push_back(index);
     }
 
@@ -280,7 +306,7 @@ Layer object_layer(const PrintObject &object, const size_t index)
 void add_support(const SupportLayer &source, Layer &layer)
 {
     for (const ExtrusionEntity *entity : source.support_fills.entities)
-        add_entity(*entity, Found{}, false, layer.lines);
+        add_entity(*entity, Found{}, false, layer);
 }
 
 // The islands of the object layers next to each other which lie on one another. Which pairs: as the layers have

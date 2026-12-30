@@ -32,6 +32,7 @@
 #include <cstdlib>
 
 #include "AABBTreeLines.hpp"
+#include "Arachne3D2/Lanes.hpp"
 #include "Arachne3D2/Selection.hpp"
 #include "Arachne3D2/Volume.hpp"
 #include "ExPolygon.hpp"
@@ -1116,7 +1117,10 @@ void PrintObject::generate_arachne_3d2()
         m_arachne_3d2_volume.reset();
         if (Arachne3D2::selected(this->config())) {
             BOOST_LOG_TRIVIAL(debug) << "Arachne3D2: final volume - start";
-            m_arachne_3d2_volume = Arachne3D2::make_volume(*this, [this]() { m_print->throw_if_canceled(); });
+            const auto throw_if_canceled = [this]() { m_print->throw_if_canceled(); };
+            m_arachne_3d2_volume = Arachne3D2::make_volume(*this, throw_if_canceled);
+            const auto lanes{Arachne3D2::make_lanes(*this, *m_arachne_3d2_volume, throw_if_canceled)};
+            Arachne3D2::check_lanes(*this, *m_arachne_3d2_volume, *lanes);
             BOOST_LOG_TRIVIAL(debug) << "Arachne3D2: final volume - end";
         }
         this->set_done(posArachne3D2);

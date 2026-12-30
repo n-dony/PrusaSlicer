@@ -25,6 +25,7 @@
 #include "libslic3r/Arachne3D2/Selection.hpp"
 #include "libslic3r/Arachne3D2/Volume.hpp"
 #include "libslic3r/ClipperUtils.hpp"
+#include "libslic3r/Exception.hpp"
 #include "libslic3r/Flow.hpp"
 #include "libslic3r/Format/3mf.hpp"
 #include "libslic3r/Geometry.hpp"
@@ -273,32 +274,94 @@ std::vector<const ExtrusionPath *> paths_of(const Lane &lane)
     return out;
 }
 
-// The points of a line, and between them one every 0.1 mm.
-Points samples(const Polyline &line)
+// The slicer's loops, multi-paths and paths of one layer: what a lane is a copy of.
+void collect_entities(const ExtrusionEntity &entity, std::vector<const ExtrusionEntity *> &out)
 {
-    Points out;
-    for (std::size_t i{0}; i + 1 < line.points.size(); ++i) {
-        const Vec2d from{line.points[i].cast<double>()};
-        const Vec2d way{line.points[i + 1].cast<double>() - from};
-        const int   steps{1 + int(way.norm() / scale_(0.1))};
-        for (int k{0}; k < steps; ++k)
-            out.emplace_back((from + way * (double(k) / steps)).cast<coord_t>());
+    if (const auto *collection{dynamic_cast<const ExtrusionEntityCollection *>(&entity)}) {
+        for (const ExtrusionEntity *child : collection->entities)
+            collect_entities(*child, out);
+    } else {
+        out.push_back(&entity);
     }
-    out.push_back(line.points.back());
+}
+
+std::vector<const ExtrusionPath *> paths_of_entity(const ExtrusionEntity &entity)
+{
+    std::vector<const ExtrusionPath *> all, out;
+    collect_paths(entity, all);
+    for (const ExtrusionPath *path : all)
+        if (path->polyline.size() >= 2)
+            out.push_back(path);
     return out;
 }
 
-// The distance to the nearest of `paths`, mm, and that path.
-std::pair<double, const ExtrusionPath *> nearest(const std::vector<const ExtrusionPath *> &paths, const Point &point)
+// An entity written out: its class, its loop role, and every path with geometry with all its attributes and points.
+std::string signature(const ExtrusionEntity &entity)
 {
-    std::pair<double, const ExtrusionPath *> best{std::numeric_limits<double>::max(), nullptr};
-    for (const ExtrusionPath *path : paths)
-        for (const Line &segment : path->polyline.lines()) {
-            const double distance{unscale<double>(segment.distance_to(point))};
-            if (distance < best.first)
-                best = {distance, path};
+    std::ostringstream out;
+    out << std::setprecision(17);
+    if (const auto *loop{dynamic_cast<const ExtrusionLoop *>(&entity)})
+        out << "loop " << int(loop->loop_role()) << '\n';
+    else if (dynamic_cast<const ExtrusionMultiPath *>(&entity) != nullptr)
+        out << "multipath\n";
+    else
+        out << "path\n";
+    for (const ExtrusionPath *path : paths_of_entity(entity)) {
+        write_path(out, *path);
+        out << "crossing " << path->attributes().maybe_self_crossing << '\n';
+    }
+    return out.str();
+}
+
+// The lines of one layer of the normal print, each written out: the faces, the walls behind them with gap fill, the
+// solid infill, and all of them.
+struct NormalLines
+{
+    std::vector<std::string> face, behind, solid, all;
+};
+
+NormalLines normal_lines(const Layer &layer)
+{
+    NormalLines out;
+    const auto take = [&out](const ExtrusionEntity &top) {
+        std::vector<const ExtrusionEntity *> entities;
+        collect_entities(top, entities);
+        for (const ExtrusionEntity *entity : entities) {
+            const std::vector<const ExtrusionPath *> paths{paths_of_entity(*entity)};
+            if (paths.empty())
+                continue;
+            const std::string   text{signature(*entity)};
+            const ExtrusionRole role{paths.front()->role()};
+            out.all.push_back(text);
+            if (role.is_perimeter())
+                (paths.front()->attributes().perimeter_index == std::optional<uint16_t>{0} ? out.face : out.behind)
+                    .push_back(text);
+            else if (role == ExtrusionRole::GapFill)
+                out.behind.push_back(text);
+            else if (role == ExtrusionRole::SolidInfill)
+                out.solid.push_back(text);
         }
-    return best;
+    };
+    for (const LayerRegion *region : layer.regions()) {
+        take(region->perimeters());
+        take(region->fills());
+        for (const ExtrusionEntityCollection &sub_pass : region->external_sub_passes())
+            take(sub_pass);
+    }
+    for (std::vector<std::string> *texts : {&out.face, &out.behind, &out.solid, &out.all})
+        std::sort(texts->begin(), texts->end());
+    return out;
+}
+
+std::vector<std::string> signatures(const Arachne3D2::LayerLanes &lanes,
+    const std::function<bool(const Lane &)> &holds = [](const Lane &) { return true; })
+{
+    std::vector<std::string> out;
+    for (const Lane &lane : lanes.lanes)
+        if (holds(lane))
+            out.push_back(signature(*lane.entity));
+    std::sort(out.begin(), out.end());
+    return out;
 }
 
 // The wall paths of one layer of the normal print: the face and what lies behind it.
@@ -316,6 +379,19 @@ NormalWalls normal_walls(const Layer &layer)
     return out;
 }
 
+// The distance to the nearest of `paths`, mm, and that path.
+std::pair<double, const ExtrusionPath *> nearest(const std::vector<const ExtrusionPath *> &paths, const Point &point)
+{
+    std::pair<double, const ExtrusionPath *> best{std::numeric_limits<double>::max(), nullptr};
+    for (const ExtrusionPath *path : paths)
+        for (const Line &segment : path->polyline.lines()) {
+            const double distance{unscale<double>(segment.distance_to(point))};
+            if (distance < best.first)
+                best = {distance, path};
+        }
+    return best;
+}
+
 // The wall lanes of every layer above the first of one print, beside the walls of the normal print there.
 struct Walls
 {
@@ -323,10 +399,11 @@ struct Walls
     std::shared_ptr<const Lanes> lanes;
 
     const Volume &volume() const { return volume_of(sliced->object()); }
-    NormalWalls normal(const std::size_t index) const
+    const Layer &source(const std::size_t index) const
     {
-        return normal_walls(*sliced->object().layers()[this->volume().layers[index].object_layer]);
+        return *sliced->object().layers()[this->volume().layers[index].object_layer];
     }
+    NormalWalls normal(const std::size_t index) const { return normal_walls(this->source(index)); }
 };
 
 Walls walls_with_lanes(const Items &items, TriangleMesh mesh)
@@ -338,7 +415,7 @@ Walls walls_with_lanes(const Items &items, TriangleMesh mesh)
     return out;
 }
 
-// The face is that of the normal print point for point, and a laid lane is called after the line under it.
+// The face is that of the normal print point for point, and a lane behind it has the name of the line under it.
 void check_faces_and_names(const Items &items, TriangleMesh mesh)
 {
     const Walls walls{walls_with_lanes(items, std::move(mesh))};
@@ -352,15 +429,15 @@ void check_faces_and_names(const Items &items, TriangleMesh mesh)
         };
         for (const ExtrusionPath *path : normal.face)
             add(face_of_normal, *path);
-        std::size_t laid{0};
+        std::size_t behind{0};
         for (const Lane &lane : walls.lanes->layers[index].lanes) {
             if (lane.depth == 0) {
                 CHECK(lane.maker == Maker::Kept);
                 for (const ExtrusionPath *path : paths_of(lane))
                     add(face_of_lanes, *path);
             } else if (lane.depth > 0) {
-                CHECK(lane.maker == Maker::Laid);
-                ++laid;
+                CHECK(lane.maker == Maker::Kept);
+                ++behind;
                 const auto [distance, under]{nearest(normal.inner, paths_of(lane).front()->polyline.points.front())};
                 CHECK(lane.role == under->role());
                 CHECK(lane.perimeter_index == under->attributes().perimeter_index);
@@ -371,39 +448,42 @@ void check_faces_and_names(const Items &items, TriangleMesh mesh)
         std::sort(face_of_lanes.begin(), face_of_lanes.end());
         CHECK_FALSE(face_of_normal.empty());
         CHECK((face_of_lanes == face_of_normal));
-        CHECK(laid > 0);
+        CHECK(behind > 0);
     }
 }
 
-// The laid lanes of the wall lie on the normal inner lines, within the resolution of the G-code, with their width,
-// and no stretch of an inner line is without one.
+// Every wall lane behind a face is an inner line of the normal print, point for point and width for width, every inner
+// line of the normal print is exactly one lane, and the face is the normal face.
 void check_plain_wall(const Items &items, TriangleMesh mesh)
 {
-    const Walls  walls{walls_with_lanes(items, std::move(mesh))};
-    const double resolution{walls.sliced->print.config().gcode_resolution.value};
+    const Walls walls{walls_with_lanes(items, std::move(mesh))};
     for (std::size_t index{1}; index < walls.volume().layers.size(); ++index) {
         CAPTURE(index);
-        const NormalWalls normal{walls.normal(index)};
-        double      furthest{0.}, width_off{0.}, not_covered{0.};
-        std::vector<const ExtrusionPath *> laid;
-        for (const Lane &lane : walls.lanes->layers[index].lanes)
-            if (lane.depth > 0)
-                for (const ExtrusionPath *path : paths_of(lane)) {
-                    laid.push_back(path);
-                    for (const Point &point : samples(path->polyline)) {
-                        const auto [distance, found]{nearest(normal.inner, point)};
-                        furthest  = std::max(furthest, distance);
-                        width_off = std::max(width_off, double(std::abs(path->width() - found->width())));
-                    }
-                }
-        REQUIRE_FALSE(laid.empty());
-        for (const ExtrusionPath *path : normal.inner)
-            for (const Point &point : samples(path->polyline))
-                not_covered = std::max(not_covered, nearest(laid, point).first);
-        CAPTURE(resolution, furthest, width_off, not_covered);
-        CHECK(furthest <= resolution);
-        CHECK(width_off <= 0.001);
-        CHECK(not_covered <= resolution);
+        const NormalLines             normal{normal_lines(walls.source(index))};
+        const Arachne3D2::LayerLanes &of_layer{walls.lanes->layers[index]};
+        const auto face{signatures(of_layer, [](const Lane &lane) { return lane.depth == 0; })};
+        const auto behind{signatures(of_layer, [](const Lane &lane) { return lane.depth > 0; })};
+        CAPTURE(face.size(), normal.face.size(), behind.size(), normal.behind.size());
+        CHECK_FALSE(normal.behind.empty());
+        CHECK((face == normal.face));
+        CHECK((behind == normal.behind));
+    }
+}
+
+// Every line of the normal print, of every layer, is exactly one lane, and nothing of it is lost.
+void check_nothing_lost(const Items &items, TriangleMesh mesh)
+{
+    const Walls walls{walls_with_lanes(items, std::move(mesh))};
+    for (std::size_t index{0}; index < walls.volume().layers.size(); ++index) {
+        CAPTURE(index);
+        const NormalLines             normal{normal_lines(walls.source(index))};
+        const Arachne3D2::LayerLanes &of_layer{walls.lanes->layers[index]};
+        const auto                    lanes{signatures(of_layer)};
+        CAPTURE(lanes.size(), normal.all.size());
+        CHECK_FALSE(normal.all.empty());
+        CHECK((lanes == normal.all));
+        for (const Lane &lane : of_layer.lanes)
+            CHECK(lane.maker == Maker::Kept);
     }
 }
 
@@ -454,8 +534,10 @@ void check_kept_and_counts(const Items &items, TriangleMesh mesh)
             CAPTURE(int(part.kind), part.need, normal, plastic[p]);
             CHECK_THAT(counted.plastic, WithinAbs(plastic[p], 1e-9));
             CHECK_THAT(counted.normal, WithinAbs(normal, 1e-9));
-            if (!counted.kept)
-                continue;
+            REQUIRE(counted.kept);
+            const bool ours_to_order{part.kind == PartKind::Wall || part.kind == PartKind::Solid};
+            CHECK((*counted.kept == (ours_to_order ? Arachne3D2::KeptPart::SlicersLaying : Arachne3D2::KeptPart::ByKind) ||
+                   *counted.kept == Arachne3D2::KeptPart::OverAir));
             ++kept_parts;
             CHECK(Arachne3D2::plastic_fits(part, counted));
             for (const std::size_t line : part.lines)
@@ -469,21 +551,28 @@ void check_kept_and_counts(const Items &items, TriangleMesh mesh)
     CHECK(kept_parts > 0);
 }
 
-// Every laid part of every layer above the first has the plastic it may have.
-void check_laid_plastic(const Items &items, TriangleMesh mesh)
+// Step 01 lays nothing anew: the lanes of every part of every layer above the first have the plastic of its lines.
+void check_plastic(const Items &items, TriangleMesh mesh)
 {
     const auto    sliced{processed(items, std::move(mesh))};
     const Volume &volume{volume_of(sliced->object())};
     const auto    lanes{lanes_of(sliced->object())};
-    for (std::size_t index{1}; index < volume.layers.size(); ++index)
-        for (std::size_t p{0}; p < volume.layers[index].parts.size(); ++p) {
-            const Arachne3D2::Part      &part{volume.layers[index].parts[p]};
-            const Arachne3D2::PartLanes &counted{lanes->layers[index].parts.at(p)};
-            if (counted.kept)
-                continue;
-            CAPTURE(index, int(part.kind), part.need, counted.normal, counted.plastic);
-            CHECK(Arachne3D2::plastic_fits(part, counted));
+    REQUIRE(lanes->layers.size() == volume.layers.size());
+    std::size_t parts{0};
+    for (std::size_t index{1}; index < volume.layers.size(); ++index) {
+        const Arachne3D2::Layer   &layer{volume.layers[index]};
+        const std::vector<double> plastic{plastic_of_parts(lanes->layers[index], layer.parts.size())};
+        for (std::size_t p{0}; p < layer.parts.size(); ++p, ++parts) {
+            double lines{0.};
+            for (const std::size_t line : layer.parts[p].lines)
+                lines += layer.lines[line].plastic();
+            CAPTURE(index, int(layer.parts[p].kind), lines, plastic[p]);
+            CHECK_THAT(plastic[p], WithinAbs(lines, 1e-6));
+            CHECK(Arachne3D2::plastic_fits(layer.parts[p], lanes->layers[index].parts.at(p)));
         }
+    }
+    CHECK(parts > 0);
+    CHECK_NOTHROW(Arachne3D2::check_lanes(sliced->object(), volume, *lanes));
 }
 
 // Three islands which stand apart.
@@ -983,20 +1072,19 @@ TEST_CASE("Arachne3D2 lanes: the face of a wall is the normal face, point for po
     SECTION("cylinder") { check_faces_and_names(items, make_cylinder(10., 2.)); }
 }
 
-// Fails today: Arachne run on the band alone is not Arachne run on the island. At every corner of the band it widens the
-// bead (0.45 to 0.52 mm) and cuts the corner by 0.035 mm; on a curve its own simplification of 0.025 mm runs a
-// second time. To be decided.
-TEST_CASE("Arachne3D2 lanes: a plain wall is laid where Arachne laid it", "[Arachne3D2]")
+TEST_CASE("Arachne3D2 lanes: a plain wall is the slicer's wall, line for line", "[Arachne3D2]")
 {
-    const Items items{with(plain, arachne_3d2)};
-    SECTION("box") { check_plain_wall(items, box()); }
-    SECTION("plate with two round holes") { check_plain_wall(items, holed_plate()); }
-    SECTION("cylinder") { check_plain_wall(items, make_cylinder(10., 2.)); }
-    SECTION("their width and layer height") {
-        check_plain_wall(with(items, {{"layer_height", "0.15"}, {"first_layer_height", "0.2"}, {"extrusion_width", "0.45"},
-                             {"perimeter_extrusion_width", "0.45"}, {"external_perimeter_extrusion_width", "0.45"},
-                             {"gcode_resolution", "0.008"}}),
-            box());
+    for (const char *generator : {"arachne", "classic"}) {
+        const Items items{with(with(plain, arachne_3d2), {{"perimeter_generator", generator}})};
+        DYNAMIC_SECTION("box, " << generator) { check_plain_wall(items, box()); }
+        DYNAMIC_SECTION("plate with two round holes, " << generator) { check_plain_wall(items, holed_plate()); }
+        DYNAMIC_SECTION("cylinder, " << generator) { check_plain_wall(items, make_cylinder(10., 2.)); }
+        DYNAMIC_SECTION("their width and layer height, " << generator) {
+            check_plain_wall(with(items, {{"layer_height", "0.15"}, {"first_layer_height", "0.2"},
+                                 {"extrusion_width", "0.45"}, {"perimeter_extrusion_width", "0.45"},
+                                 {"external_perimeter_extrusion_width", "0.45"}, {"gcode_resolution", "0.008"}}),
+                box());
+        }
     }
 }
 
@@ -1047,84 +1135,126 @@ TEST_CASE("Arachne3D2 lanes: a kept part is a copy of its lines, and every part 
     }
 }
 
-// Fails today in three ways, each to be decided. Walls: the corner widening above, and Part::need
-// leaves out the corners which the volume's own joins cut off; together 0.9 % over on an island of 10 mm. Solid
-// areas: Part::area ends at the walls, the straight lines then stop short of them (39 of 61 mm3 on a box), and an
-// area narrower than a line gets none.
-TEST_CASE("Arachne3D2 lanes: every laid part has the plastic it may have", "[Arachne3D2]")
+TEST_CASE("Arachne3D2 lanes: every part has the plastic of its lines", "[Arachne3D2]")
 {
     for (const char *generator : {"classic", "arachne"}) {
         const Items items{with(with(plain, arachne_3d2), {{"perimeter_generator", generator}})};
-        DYNAMIC_SECTION("box, " << generator) { check_laid_plastic(items, box(3.)); }
-        DYNAMIC_SECTION("plate with holes, " << generator) { check_laid_plastic(items, holed_plate()); }
-        DYNAMIC_SECTION("wedge, " << generator) { check_laid_plastic(items, wedge()); }
-        DYNAMIC_SECTION("overhang, " << generator) { check_laid_plastic(items, mushroom()); }
-        DYNAMIC_SECTION("bridge, " << generator) { check_laid_plastic(items, bridge()); }
-        DYNAMIC_SECTION("three islands, " << generator) { check_laid_plastic(items, three_islands()); }
-        DYNAMIC_SECTION("thin ring, " << generator) {
-            check_laid_plastic(items, RouteTest::Parts::tube(10., 8.6, 2.));
-        }
+        DYNAMIC_SECTION("box, " << generator) { check_plastic(items, box(3.)); }
+        DYNAMIC_SECTION("plate with holes, " << generator) { check_plastic(items, holed_plate()); }
+        DYNAMIC_SECTION("wedge, " << generator) { check_plastic(items, wedge()); }
+        DYNAMIC_SECTION("overhang, " << generator) { check_plastic(items, mushroom()); }
+        DYNAMIC_SECTION("bridge, " << generator) { check_plastic(items, bridge()); }
+        DYNAMIC_SECTION("three islands, " << generator) { check_plastic(items, three_islands()); }
+        DYNAMIC_SECTION("thin ring, " << generator) { check_plastic(items, RouteTest::Parts::tube(10., 8.6, 2.)); }
         DYNAMIC_SECTION("combined infill, " << generator) {
-            check_laid_plastic(with(items, {{"infill_every_layers", "2"}}), box(3.));
+            check_plastic(with(items, {{"infill_every_layers", "2"}}), box(3.));
         }
-    }
-    SECTION("the pot's tall inner bead") {
-        check_laid_plastic(with(with(plain, arachne_3d2), {{"first_internal_perimeter_every_layers", "2"}}), box(3.));
+        DYNAMIC_SECTION("the pot's tall inner bead, " << generator) {
+            check_plastic(with(items, {{"first_internal_perimeter_every_layers", "2"}}), box(3.));
+        }
     }
 }
 
-TEST_CASE("Arachne3D2 lanes: a laid wall part with one lane removed does not fit any more", "[Arachne3D2]")
+// Takes the lanes of a print as the object step made them and changes them.
+struct LaneHook
 {
-    const auto    sliced{processed(with(plain, arachne_3d2), box(3.))};
-    const Volume &volume{volume_of(sliced->object())};
-    const auto    lanes{lanes_of(sliced->object())};
-    std::size_t   taken_away{0};
-    for (std::size_t index{1}; index < volume.layers.size(); ++index)
-        for (std::size_t p{0}; p < volume.layers[index].parts.size(); ++p) {
-            const Arachne3D2::Part      &part{volume.layers[index].parts[p]};
-            const Arachne3D2::PartLanes &counted{lanes->layers[index].parts.at(p)};
-            if (part.kind != PartKind::Wall || counted.kept || !Arachne3D2::plastic_fits(part, counted))
-                continue;
-            CAPTURE(index, part.need, counted.normal, counted.plastic);
-            for (const Lane &lane : lanes->layers[index].lanes)
-                if (lane.part == int(p)) {
-                    Arachne3D2::PartLanes fewer{counted};
-                    fewer.plastic -= lane.plastic;
-                    CHECK_FALSE(Arachne3D2::plastic_fits(part, fewer));
-                    ++taken_away;
-                }
-        }
-    CHECK(taken_away > 0);
+    explicit LaneHook(std::function<void(Arachne3D2::Lanes &)> change) { Arachne3D2::lanes_for_test = std::move(change); }
+    ~LaneHook() { Arachne3D2::lanes_for_test = nullptr; }
+};
+
+// What the object step says when it stops, empty where it does not.
+std::string error_of_step(const Items &items, TriangleMesh mesh)
+{
+    try {
+        processed(items, std::move(mesh));
+    } catch (const SlicingError &error) {
+        return error.what();
+    }
+    return {};
 }
 
-TEST_CASE("Arachne3D2 lanes: Classic walls with gap fill, and a wedge, get no lane thinner than a bead may be",
+TEST_CASE("Arachne3D2 lanes: a lane which is missing or double stops the object step, which says where", "[Arachne3D2]")
+{
+    const Items items{with(plain, arachne_3d2)};
+    const auto  is_face = [](const Lane &lane) { return lane.perimeter_index == std::optional<uint16_t>{0}; };
+    CHECK(error_of_step(items, box()).empty());
+    SECTION("one lane removed") {
+        const LaneHook hook{[&](Arachne3D2::Lanes &lanes) {
+            auto &of_layer{lanes.layers.at(3).lanes};
+            of_layer.erase(std::find_if(of_layer.begin(), of_layer.end(), is_face));
+        }};
+        const std::string error{error_of_step(items, box())};
+        CAPTURE(error);
+        CHECK(error.find("part.stl") != std::string::npos);
+        CHECK(error.find("0.8") != std::string::npos);
+        CHECK(error.find("face") != std::string::npos);
+    }
+    SECTION("one lane twice") {
+        const LaneHook hook{[&](Arachne3D2::Lanes &lanes) {
+            auto     &of_layer{lanes.layers.at(3).lanes};
+            const Lane &face{*std::find_if(of_layer.begin(), of_layer.end(), is_face)};
+            Lane copy;
+            copy.entity.reset(face.entity->clone());
+            copy.part  = face.part;
+            copy.lines = face.lines;
+            of_layer.push_back(std::move(copy));
+        }};
+        const std::string error{error_of_step(items, box())};
+        CAPTURE(error);
+        CHECK(error.find("part.stl") != std::string::npos);
+        CHECK(error.find("0.8") != std::string::npos);
+        CHECK(error.find("face") != std::string::npos);
+    }
+}
+
+TEST_CASE("Arachne3D2 lanes: Classic walls with gap fill, and a wedge: every line is one lane, nothing is laid",
     "[Arachne3D2]")
 {
     for (const char *generator : {"classic", "arachne"})
         for (const bool ring : {true, false}) {
             DYNAMIC_SECTION(generator << (ring ? ", a thin ring" : ", a wedge")) {
-                const auto sliced{processed(with(with(plain, arachne_3d2), {{"perimeter_generator", generator}}),
-                    ring ? RouteTest::Parts::tube(10., 8.6, 2.) : wedge())};
-                const auto   lanes{lanes_of(sliced->object())};
-                const double narrowest{0.01 * sliced->object().config().min_bead_width.value * 0.4};
-                std::size_t  laid{0};
-                for (std::size_t index{1}; index < lanes->layers.size(); ++index)
-                    for (const Lane &lane : lanes->layers[index].lanes)
-                        if (lane.maker == Maker::Laid && lane.depth >= 0)
-                            for (const ExtrusionPath *path : paths_of(lane)) {
-                                ++laid;
-                                CHECK(path->width() >= narrowest - 1e-4);
-                            }
-                CHECK(laid > 0);
+                const Items items{with(with(plain, arachne_3d2), {{"perimeter_generator", generator}})};
+                const auto  mesh = [ring]() { return ring ? RouteTest::Parts::tube(10., 8.6, 2.) : wedge(); };
+                check_nothing_lost(items, mesh());
+                if (ring && std::string{generator} == "classic") {
+                    const Walls walls{walls_with_lanes(items, mesh())};
+                    std::size_t gap_fills{0};
+                    for (const Arachne3D2::LayerLanes &of_layer : walls.lanes->layers)
+                        for (const Lane &lane : of_layer.lanes)
+                            gap_fills += lane.role == ExtrusionRole::GapFill;
+                    CHECK(gap_fills > 0);
+                }
             }
         }
 }
 
-TEST_CASE("Arachne3D2 lanes: solid areas are laid the way the normal lines run", "[Arachne3D2]")
+TEST_CASE("Arachne3D2 lanes: nothing of a line is lost in its lane", "[Arachne3D2]")
 {
-    const auto    sliced{processed(with(plain, arachne_3d2), box(3.))};
-    const Volume &volume{volume_of(sliced->object())};
-    const auto    lanes{lanes_of(sliced->object())};
+    const Items grid{{"fill_pattern", "grid"}};
+    for (const char *generator : {"classic", "arachne"}) {
+        const Items items{with(with(with(plain, arachne_3d2), grid), {{"perimeter_generator", generator}})};
+        DYNAMIC_SECTION("box with grid infill, " << generator) { check_nothing_lost(items, box()); }
+        DYNAMIC_SECTION("plate with holes, " << generator) { check_nothing_lost(items, holed_plate()); }
+        DYNAMIC_SECTION("ledge, " << generator) { check_nothing_lost(items, ledge()); }
+    }
+    // What is compared is there to be compared: lines the writer caps at crossings, and loops with a role.
+    const Walls walls{walls_with_lanes(with(with(with(plain, classic_3d2), grid), {}), holed_plate())};
+    std::size_t crossing{0}, with_role{0};
+    for (const Arachne3D2::LayerLanes &of_layer : walls.lanes->layers)
+        for (const Lane &lane : of_layer.lanes) {
+            for (const ExtrusionPath *path : paths_of(lane))
+                crossing += path->attributes().maybe_self_crossing;
+            if (const auto *loop{dynamic_cast<const ExtrusionLoop *>(lane.entity.get())})
+                with_role += loop->loop_role() != elrDefault;
+        }
+    CHECK(crossing > 0);
+    CHECK(with_role > 0);
+}
+
+TEST_CASE("Arachne3D2 lanes: solid areas are the normal solid lines", "[Arachne3D2]")
+{
+    const Walls walls{walls_with_lanes(with(plain, arachne_3d2), box(3.))};
+    const Volume &volume{walls.volume()};
     // The direction of the longest segment, in degrees from 0 to 180.
     const auto direction = [](const std::vector<const ExtrusionPath *> &paths) {
         Line   longest;
@@ -1139,109 +1269,117 @@ TEST_CASE("Arachne3D2 lanes: solid areas are laid the way the normal lines run",
             double(longest.b.x() - longest.a.x())))};
         return std::fmod(degrees + 360., 180.);
     };
-    std::set<long long> directions;
-    std::size_t         solid_parts{0};
-    for (std::size_t index{1}; index < volume.layers.size(); ++index)
-        for (std::size_t p{0}; p < volume.layers[index].parts.size(); ++p) {
-            const Arachne3D2::Part &part{volume.layers[index].parts[p]};
-            if (part.kind != PartKind::Solid)
-                continue;
-            CAPTURE(index);
-            std::vector<const ExtrusionPath *> normal, laid;
-            for (const LayerRegion *region : sliced->object().layers()[index]->regions()) {
-                std::vector<const ExtrusionPath *> paths;
-                collect_paths(region->fills(), paths);
-                for (const ExtrusionPath *path : paths)
-                    if (path->role() == ExtrusionRole::SolidInfill)
-                        normal.push_back(path);
+    std::map<std::size_t, long long> directions; // by layer
+    std::size_t                      solid_layers{0};
+    for (std::size_t index{1}; index < volume.layers.size(); ++index) {
+        CAPTURE(index);
+        const Arachne3D2::LayerLanes &of_layer{walls.lanes->layers[index]};
+        const auto solid = [&volume, index](const Lane &lane) {
+            return lane.part >= 0 && volume.layers[index].parts[lane.part].kind == PartKind::Solid;
+        };
+        const NormalLines normal{normal_lines(walls.source(index))};
+        const auto        lanes{signatures(of_layer, solid)};
+        CAPTURE(lanes.size(), normal.solid.size());
+        CHECK((lanes == normal.solid));
+        if (normal.solid.empty())
+            continue;
+        ++solid_layers;
+        std::vector<const ExtrusionPath *> paths;
+        for (const Lane &lane : of_layer.lanes)
+            if (solid(lane)) {
+                CHECK(lane.maker == Maker::Kept);
+                CHECK(lane.depth == -1);
+                const std::vector<const ExtrusionPath *> of_lane{paths_of(lane)};
+                paths.insert(paths.end(), of_lane.begin(), of_lane.end());
             }
-            for (const Lane &lane : lanes->layers[index].lanes)
-                if (lane.part == int(p)) {
-                    CHECK(lane.maker == Maker::Laid);
-                    CHECK(lane.role == ExtrusionRole::SolidInfill);
-                    CHECK(lane.depth == -1);
-                    for (const ExtrusionPath *path : paths_of(lane))
-                        laid.push_back(path);
-                }
-            // An area narrower than a line gets none: see the plastic of the laid parts.
-            if (laid.empty())
-                continue;
-            ++solid_parts;
-            REQUIRE_FALSE(normal.empty());
-            const double of_normal{direction(normal)}, of_laid{direction(laid)};
-            CAPTURE(of_normal, of_laid);
-            CHECK(std::min(std::abs(of_normal - of_laid), 180. - std::abs(of_normal - of_laid)) < 1.);
-            directions.insert(std::llround(of_laid));
-        }
-    CHECK(solid_parts >= 3);
-    // They alternate from layer to layer as the normal ones do.
-    CHECK(directions.size() == 2);
+        directions.emplace(index, std::llround(direction(paths)));
+    }
+    CHECK(solid_layers >= 3);
+    // They alternate from layer to layer.
+    std::size_t neighbours{0};
+    for (const auto &[index, angle] : directions) {
+        const auto below{directions.find(index - 1)};
+        if (below == directions.end())
+            continue;
+        ++neighbours;
+        CAPTURE(index, angle, below->second);
+        CHECK(angle != below->second);
+    }
+    CHECK(neighbours >= 1);
 }
 
-// Which layers have a wall part kept, and that such a part is a copy of its lines.
+// The layers on which the walls of a row are kept by R11. Such a row is whole, holds whole lines of the slicer, and the
+// wall parts of its lanes say so.
 std::set<std::size_t> kept_layers(const Items &items, TriangleMesh mesh, const bool bridging)
 {
-    const auto    sliced{processed(items, std::move(mesh))};
-    const Volume &volume{volume_of(sliced->object())};
-    const auto    lanes{lanes_of(sliced->object())};
+    const Walls          walls{walls_with_lanes(items, std::move(mesh))};
+    const Volume        &volume{walls.volume()};
     std::set<std::size_t> out;
-    for (std::size_t index{1}; index < volume.layers.size(); ++index)
-        for (std::size_t p{0}; p < volume.layers[index].parts.size(); ++p) {
-            REQUIRE(lanes->layers[index].parts.size() == volume.layers[index].parts.size());
-            const Arachne3D2::Part &part{volume.layers[index].parts[p]};
-            if (part.kind != PartKind::Wall || !lanes->layers[index].parts[p].kept)
+    for (std::size_t index{1}; index < volume.layers.size(); ++index) {
+        CAPTURE(index);
+        const Arachne3D2::Layer      &layer{volume.layers[index]};
+        const Arachne3D2::LayerLanes &of_layer{walls.lanes->layers[index]};
+        REQUIRE(of_layer.parts.size() == layer.parts.size());
+        std::set<std::pair<int, int>> rows; // island, face
+        for (const Lane &lane : of_layer.lanes)
+            if (lane.over_air)
+                rows.insert({lane.island, lane.face});
+        const NormalLines    normal{normal_lines(walls.source(index))};
+        std::set<std::size_t> parts_over_air;
+        bool                  bridge{false};
+        for (const Lane &lane : of_layer.lanes) {
+            if (lane.depth < 0) {
+                CHECK_FALSE(lane.over_air);
                 continue;
-            CAPTURE(index);
-            CHECK(*lanes->layers[index].parts[p].kept == Arachne3D2::KeptPart::OverAir);
-            out.insert(index);
-            std::vector<std::size_t> copied;
-            bool                     over_air{false};
-            for (const Lane &lane : lanes->layers[index].lanes)
-                if (lane.part == int(p)) {
-                    CHECK(lane.maker == Maker::Kept);
-                    std::size_t at{0};
-                    for (const ExtrusionPath *path : paths_of(lane)) {
-                        const Arachne3D2::Line &line{volume.layers[index].lines[lane.lines[at++]]};
-                        CHECK((path->polyline.points == line.polyline.points));
-                        CHECK(path->role() == line.role);
-                        CHECK(path->mm3_per_mm() == line.mm3_per_mm);
-                        CHECK((path->attributes().overhang_attributes == line.overhang_attributes));
-                        over_air = over_air || path->role().is_bridge();
-                    }
-                    append(copied, lane.lines);
-                }
-            std::sort(copied.begin(), copied.end());
-            CHECK((copied == part.lines));
-            CHECK(over_air == bridging);
+            }
+            CHECK(lane.over_air == (rows.count({lane.island, lane.face}) > 0));
+            if (!lane.over_air)
+                continue;
+            CHECK(lane.maker == Maker::Kept);
+            CHECK(std::binary_search(normal.all.begin(), normal.all.end(), signature(*lane.entity)));
+            if (layer.parts[lane.part].kind == PartKind::Wall) {
+                parts_over_air.insert(lane.part);
+                for (const ExtrusionPath *path : paths_of(lane))
+                    bridge = bridge || path->role().is_bridge();
+            }
         }
+        for (std::size_t p{0}; p < layer.parts.size(); ++p)
+            if (layer.parts[p].kind == PartKind::Wall) {
+                REQUIRE(of_layer.parts[p].kept);
+                CHECK(*of_layer.parts[p].kept == (parts_over_air.count(p) ? Arachne3D2::KeptPart::OverAir :
+                                                                          Arachne3D2::KeptPart::SlicersLaying));
+            }
+        if (!rows.empty()) {
+            CHECK(bridge == bridging);
+            out.insert(index);
+        }
+    }
     return out;
 }
 
-// Without thick bridges a stretch over air has the layer's height and lies in the wall part of its loop, as in their
-// projects.
-const Items flat_bridges{{"thick_bridges", "0"}};
-
+// Without thick bridges a stretch over air has the layer's height, as in their projects; with them, the default, it is
+// a round thread as high as the nozzle.
 TEST_CASE("Arachne3D2 lanes: a wall with a stretch over air keeps the slicer's lines", "[Arachne3D2]")
 {
-    const Items flat{with(with(plain, arachne_3d2), flat_bridges)};
-    const Items timed{with(flat, {{"enable_dynamic_overhang_speeds", "1"}})};
-    SECTION("a bridging stretch") {
-        CHECK(kept_layers(flat, ledge(), true) == std::set<std::size_t>{10});
-    }
-    // Radius 0.6 mm more on every layer: the inner lines leave the layer below partly, not enough to bridge.
-    SECTION("a slight overhang, with the overhang speeds") {
-        CHECK_FALSE(kept_layers(timed, RouteTest::Parts::widening(5., 11., 2.), false).empty());
-    }
-    SECTION("the same slope without the overhang speeds is laid") {
-        CHECK(kept_layers(flat, RouteTest::Parts::widening(5., 11., 2.), false).empty());
-    }
-    SECTION("with the overhang speeds, inner lines which lie fully on the layer below are laid") {
-        CHECK(kept_layers(timed, RouteTest::Parts::widening(5., 7., 2.), false).empty());
+    for (const char *thick : {"0", "1"}) {
+        const Items items{with(with(plain, arachne_3d2), {{"thick_bridges", thick}})};
+        const Items timed{with(items, {{"enable_dynamic_overhang_speeds", "1"}})};
+        DYNAMIC_SECTION("a bridging stretch, thick bridges " << thick) {
+            CHECK(kept_layers(items, ledge(), true) == std::set<std::size_t>{10});
+        }
+        // Radius 0.6 mm more on every layer: the inner lines leave the layer below partly, not enough to bridge.
+        DYNAMIC_SECTION("a slight overhang, with the overhang speeds, thick bridges " << thick) {
+            CHECK_FALSE(kept_layers(timed, RouteTest::Parts::widening(5., 11., 2.), false).empty());
+        }
+        DYNAMIC_SECTION("the same slope without the overhang speeds, thick bridges " << thick) {
+            CHECK(kept_layers(items, RouteTest::Parts::widening(5., 11., 2.), false).empty());
+        }
+        DYNAMIC_SECTION("inner lines fully on the layer below, with the overhang speeds, thick bridges " << thick) {
+            CHECK(kept_layers(timed, RouteTest::Parts::widening(5., 7., 2.), false).empty());
+        }
     }
 }
 
-// Fails today: with thick bridges, the default, a stretch over air is as high as the nozzle, so the volume puts it in a part
-// of its own; that part is kept and the rest of its band is laid round its ends. To be decided.
 TEST_CASE("Arachne3D2 lanes: with thick bridges the whole band of such a wall is kept", "[Arachne3D2]")
 {
     const auto sliced{processed(with(plain, arachne_3d2), ledge())};
@@ -1251,6 +1389,41 @@ TEST_CASE("Arachne3D2 lanes: with thick bridges the whole band of such a wall is
         if (lane.depth > 0) {
             ++walls;
             CHECK(lane.maker == Maker::Kept);
+            CHECK(lane.over_air);
         }
     CHECK(walls > 0);
+}
+
+TEST_CASE("Arachne3D2 lanes: every loop of the slicer lies in one part", "[Arachne3D2]")
+{
+    for (const char *thick : {"0", "1"})
+        for (const char *generator : {"classic", "arachne"}) {
+            CAPTURE(thick, generator);
+            const auto sliced{processed(with(with(plain, arachne_3d2),
+                {{"thick_bridges", thick}, {"perimeter_generator", generator}}), ledge())};
+            std::size_t of_two_heights{0};
+            for (const Arachne3D2::Layer &layer : volume_of(sliced->object()).layers) {
+                CAPTURE(layer.print_z);
+                std::map<int, std::set<int>>   parts;
+                std::map<int, std::set<float>> heights;
+                int                            entities{0};
+                for (std::size_t index{0}; index < layer.lines.size(); ++index) {
+                    const Arachne3D2::Line &line{layer.lines[index]};
+                    // Numbered in the order of the lines, the paths of one entity next to each other.
+                    REQUIRE((line.entity == entities || line.entity == entities - 1));
+                    entities = std::max(entities, line.entity + 1);
+                    if (line.role.is_perimeter()) {
+                        parts[line.entity].insert(line.part);
+                        heights[line.entity].insert(line.height);
+                    }
+                }
+                CHECK(layer.entities == entities);
+                for (const auto &[entity, of_entity] : parts)
+                    CHECK(of_entity.size() == 1);
+                for (const auto &[entity, of_entity] : heights)
+                    of_two_heights += of_entity.size() > 1;
+            }
+            // With thick bridges a loop over the ledge has paths of two heights.
+            CHECK((of_two_heights > 0) == (std::string{thick} == "1"));
+        }
 }

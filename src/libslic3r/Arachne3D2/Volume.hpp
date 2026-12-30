@@ -49,6 +49,12 @@ struct Line
     std::optional<uint16_t> perimeter_index;
     std::optional<uint16_t> pass_index;
     std::optional<OverhangAttributes> overhang_attributes; // how far the line leaves the layer below, where told
+    bool                    maybe_self_crossing{false}; // the writer caps the speed of such a line
+    // Which of the slicer's loops, multi-paths and paths of the layer the line is a path of: the lines of one of them
+    // follow each other and carry one number.
+    int                     entity{-1};
+    bool                    multi_path{false}; // that entity is an ExtrusionMultiPath
+    ExtrusionLoopRole       loop_role{elrDefault}; // of that loop
     int                     region{-1}; // region of the layer; -1: support
     int                     island{-1}; // index into Layer::islands; -1: support
     int                     part{-1};   // index into Layer::parts; -1: ironing, which fills no ground
@@ -102,6 +108,7 @@ struct Layer
     std::vector<Island> islands;
     std::vector<Line>   lines;
     std::vector<Part>   parts;
+    int                 entities{0}; // how many of the slicer's entities the lines are paths of
 
     // What the normal infill was given to fill, of all regions.
     Surfaces   fill_surfaces;
