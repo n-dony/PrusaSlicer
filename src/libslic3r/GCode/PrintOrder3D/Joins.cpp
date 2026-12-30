@@ -91,6 +91,55 @@ Line1 one_line(const Layer &layer)
     return result;
 }
 
+// Whether one of `planners` orders a line of the walls of this layer.
+bool orders_a_line(const JoinedPath::Planners &planners, const Layer &layer)
+{
+    if (planners.list.empty()) {
+        return false;
+    }
+    std::vector<const ExtrusionEntity *> lines;
+    for (const LayerRegion *region : layer.regions()) {
+        collect(region->perimeters(), lines);
+    }
+    return std::any_of(lines.begin(), lines.end(),
+        [&planners](const ExtrusionEntity *line) { return planners.orders(line); });
+}
+
+// The entities of a collection, the collections in it and their lines.
+void add_all(const ExtrusionEntityCollection &of, std::unordered_set<const ExtrusionEntity *> &into)
+{
+    for (const ExtrusionEntity *entity : of.entities) {
+        into.insert(entity);
+        if (const auto *collection{dynamic_cast<const ExtrusionEntityCollection *>(entity)}) {
+            add_all(*collection, into);
+        }
+    }
+}
+
+// Whether a layer has foundation passes of a two pass bridge, which are printed before everything else of it.
+bool has_foundation_pass(const Layer &layer)
+{
+    const auto foundation = [](const ExtrusionEntityCollection &of) {
+        const ExtrusionEntityCollection flat{of.flatten()};
+        return std::any_of(flat.entities.begin(), flat.entities.end(), [](const ExtrusionEntity *entity) {
+            const auto *path{dynamic_cast<const ExtrusionPath *>(entity)};
+            return path != nullptr && path->attributes().pass_index == std::optional<uint16_t>{0};
+        });
+    };
+    return std::any_of(layer.regions().begin(), layer.regions().end(), [&foundation](const LayerRegion *region) {
+        return foundation(region->perimeters()) || foundation(region->fills());
+    });
+}
+
+// Whether a region of this layer asks for a lower pass, onto which a path can climb.
+bool has_lower_pass(const Layer &layer)
+{
+    return std::any_of(layer.regions().begin(), layer.regions().end(), [](const LayerRegion *region) {
+        return (!region->slices().empty() || !region->perimeters().empty()) &&
+            prints_half_heights(region->region().config().continuous_route.value);
+    });
+}
+
 // Whether the option is on for a wall of this layer.
 bool asks(const Layer &layer)
 {
@@ -124,30 +173,30 @@ double farthest(const Points &from, const Points &to)
     return std::sqrt(result);
 }
 
-// Skirt, brim, support, a wipe tower, another object or another copy: something printed after the wall of `lower` and
-// before the wall of `upper`, of `object`.
-bool something_comes_first(const Print &print, const PrintObject &object, const std::size_t upper_index,
+// Skirt, brim, support, a wipe tower, another object or another copy: what is printed after the lines of `lower` and
+// before those of `upper`, of `object`, if anything.
+std::optional<Reason> comes_first(const Print &print, const PrintObject &object, const std::size_t upper_index,
     const Layer &lower, const Layer &upper)
 {
     if (print.has_wipe_tower() || print.extruders().size() > 1) {
-        return true;
+        return Reason::OtherFirst;
     }
     for (const SupportLayer *support : object.support_layers()) {
         if (support->print_z > lower.print_z + EPSILON && support->print_z < upper.print_z + EPSILON &&
             !support->support_fills.empty()) {
-            return true;
+            return Reason::Support;
         }
     }
     // The skirt is printed on the first layers, before the objects.
     if (print.has_skirt() && (print.has_infinite_skirt() || upper_index < std::size_t(print.config().skirt_height.value))) {
-        return true;
+        return Reason::Skirt;
     }
     // Objects printed one after the other have their layer to themselves.
     if (print.config().complete_objects) {
-        return false;
+        return std::nullopt;
     }
     if (object.instances().size() > 1) {
-        return true;
+        return Reason::OtherFirst;
     }
     const auto at_these_heights = [&](const Layer &other) {
         return other.print_z > lower.print_z - EPSILON && other.print_z < upper.print_z + EPSILON;
@@ -158,16 +207,99 @@ bool something_comes_first(const Print &print, const PrintObject &object, const 
         }
         for (const Layer *layer : other->layers()) {
             if (at_these_heights(*layer)) {
-                return true;
+                return Reason::OtherFirst;
             }
         }
         for (const SupportLayer *layer : other->support_layers()) {
             if (at_these_heights(*layer)) {
-                return true;
+                return Reason::OtherFirst;
             }
         }
     }
+    return std::nullopt;
+}
+
+// Why there is nothing to climb from in the layer `lower`: no infill, which is printed after its walls, or ironing,
+// which comes after it.
+std::optional<Reason> nothing_to_climb_from(const Print &print, const Layer &lower)
+{
+    bool infill{false}, ironed{false};
+    for (const LayerRegion *region : lower.regions()) {
+        const ExtrusionEntityCollection fills{region->fills().flatten()};
+        infill = infill || !fills.entities.empty();
+        ironed = ironed || std::any_of(fills.entities.begin(), fills.entities.end(),
+            [](const ExtrusionEntity *fill) { return fill->role() == ExtrusionRole::Ironing; });
+    }
+    if (!infill) {
+        return Reason::NoInfillBelow;
+    }
+    if (ironed) {
+        return Reason::Ironing;
+    }
+    // The walls come first on the layer below, and the climb follows its infill.
+    return print.config().infill_first ? std::optional<Reason>{Reason::OtherFirst} : std::nullopt;
+}
+
+// Whether the printer would wait for a temperature where a climb starts. The nozzle stands at the offset of the infill
+// printed last, and the wall which climbs asks for its own. Which of the infills is last and which of the inner walls
+// climbs is known at the export only: any of the two which differ.
+bool waits_at_climb(const Layer &lower, const Layer &upper, const std::size_t index, const bool topmost)
+{
+    const GCode::TemperatureSettings below{GCode::TemperatureSettings::from_config(lower.object_config())};
+    const GCode::TemperatureSettings here{GCode::TemperatureSettings::from_config(upper.object_config())};
+    if (!here.enabled || !here.wait) {
+        return false;
+    }
+    // By their place in TemperatureSettings::offset_keys.
+    const auto offset_of = [&below](const ExtrusionRole role) {
+        const std::size_t key{role == ExtrusionRole::InternalInfill ? std::size_t{4} :
+            role == ExtrusionRole::TopSolidInfill                   ? std::size_t{6} :
+            role == ExtrusionRole::BridgeInfill                     ? std::size_t{9} :
+            role == ExtrusionRole::GapFill                          ? std::size_t{11} :
+                                                                      std::size_t{5}};
+        return below.offsets[key];
+    };
+    std::set<int> stands;
+    // The first layer of an object takes no offsets.
+    if (index == 1) {
+        stands.insert(0);
+    } else {
+        for (const LayerRegion *region : lower.regions()) {
+            const ExtrusionEntityCollection fills{region->fills().flatten()};
+            for (const ExtrusionEntity *fill : fills.entities) {
+                stands.insert(offset_of(fill->role()));
+            }
+        }
+    }
+    const bool skipped{topmost && here.layers == TemperatureOffsetLayers::SkipTopmost};
+    // The first and the second internal wall and the further ones.
+    for (const std::size_t key : {1, 2, 3}) {
+        const int asked{skipped ? 0 : here.offsets[key]};
+        if (std::any_of(stands.begin(), stands.end(), [asked](const int offset) { return offset != asked; })) {
+            return true;
+        }
+    }
     return false;
+}
+
+// Whether the bead model has judged the climb of a wall of one line at this length, layer height and line width.
+bool judged_one_line(const double length, const Layer &upper, const ExtrusionLoop &below, const ExtrusionLoop &above)
+{
+    namespace Range = JoinedPath::LineRange;
+    // Widths and heights come from scaled and single precision numbers.
+    constexpr double Width{0.005}, Height{1e-4};
+    if (length < Range::Shortest - EPSILON || length > Range::Longest + EPSILON ||
+        upper.height < Range::LowestLayer - Height || upper.height > Range::HighestLayer + Height) {
+        return false;
+    }
+    for (const ExtrusionLoop *line : {&below, &above}) {
+        for (const ExtrusionPath &path : line->paths) {
+            if (path.width() < Range::Narrowest - Width || path.width() > Range::Widest + Width) {
+                return false;
+            }
+        }
+    }
+    return true;
 }
 
 // A colour change, a pause or custom G-code at the start of `upper`.
@@ -290,13 +422,43 @@ std::string number_of(const double value)
     return text;
 }
 
+// A stop in the words of the report.
+std::string in_words(const Reason why)
+{
+    switch (why) {
+    case Reason::FirstOrLast: return "the first layers stay as they are";
+    case Reason::OrderRule: return "the print path Arachne3D\xC2\xB2 orders these walls";
+    case Reason::RangeBorder: return "a height range or modifier changes the settings there";
+    case Reason::NotOneLine: return "a wall of one line needs one like it on both layers";
+    case Reason::NoLowStart: return "no wall with a lower pass to climb onto";
+    case Reason::NoInfillBelow: return "no infill below to climb from";
+    case Reason::InfillAway: return "the infill ends too far from where the wall starts";
+    case Reason::ShortLoop: return "the wall is too short for the climb";
+    case Reason::NoResultForJoin: return "outside what the bead model has judged";
+    case Reason::ClimbTooShort: return "the climb length is too short";
+    case Reason::WallMoved: return "the wall has moved sideways";
+    case Reason::OverAir: return "the wall is over air";
+    case Reason::OtherFirst: return "something else comes first";
+    case Reason::OtherPart: return "the layer has several separate parts";
+    case Reason::Ironing: return "ironing is printed in between";
+    case Reason::Support: return "support is printed in between";
+    case Reason::Skirt: return "the skirt is printed in between";
+    case Reason::CustomGcode: return "a colour change, pause or custom G-code comes first";
+    case Reason::TemperatureWait: return "a temperature which is waited for";
+    case Reason::Other: return "planned and not made";
+    default: return JoinedPath::name_of(why);
+    }
+}
+
 } // namespace
 
-void Joins::init(const Print &print)
+void Joins::init(const Print &print, const JoinedPath::Planners &before)
 {
     m_walls.clear();
     m_lines.clear();
+    m_ordered.clear();
     m_counts.clear();
+    m_climbs.clear();
     m_unmade.clear();
     m_bead = {};
     m_resolution = scaled<double>(std::max(print.config().gcode_resolution.value, 0.001));
@@ -311,6 +473,7 @@ void Joins::init(const Print &print)
     }
     const std::vector<double> &jerks{print.config().machine_max_jerk_z.values};
     const double jerk{jerks.empty() ? 0. : jerks.front()};
+    m_z_jerk = jerk;
     // The layer's G-code is written inside the bead: the bead cannot go on over a command there which moves the head
     // or makes the printer wait.
     std::optional<Stopper> in_layer_gcode{stopper_in(print.config().before_layer_gcode.value)};
@@ -327,6 +490,7 @@ void Joins::init(const Print &print)
         // Why the change into the lower of the two layers at hand was a stop: kept for its wall, which is made only
         // when the change out of it is joined.
         Reason into_lower{Reason::FirstOrLast};
+        bool below_taken{false}; // a planner before this one orders the walls of the lower layer
         for (std::size_t index = 0; index < layers.size(); ++index) {
             const Layer &upper{*layers[index]};
             const Line1 above{one_line(upper)};
@@ -334,6 +498,12 @@ void Joins::init(const Print &print)
             below = above;
             const Reason into_under{into_lower};
             into_lower = Reason::FirstOrLast;
+            const bool taken{orders_a_line(before, upper)};
+            const bool under_taken{below_taken};
+            below_taken = taken;
+            if (taken && asks(upper)) {
+                ++m_counts[object].taken;
+            }
             if (index == 0) {
                 continue;
             }
@@ -346,26 +516,84 @@ void Joins::init(const Print &print)
                 ++count.stops[why];
                 into_lower = why;
             };
-            // The first layer is printed as it is.
-            if (index == 1) {
+            const bool on{asks(upper) && asks(under)};
+            const GCode::TemperatureSettings was{GCode::TemperatureSettings::from_config(under.object_config())};
+            const GCode::TemperatureSettings is{GCode::TemperatureSettings::from_config(upper.object_config())};
+            // What stops any join between the two layers, from the G-code between them.
+            const auto in_between = [&]() -> std::optional<Reason> {
+                if (in_layer_gcode) {
+                    count.command = in_layer_gcode->command;
+                    return in_layer_gcode->why;
+                }
+                if (has_custom_gcode(print, under, upper)) {
+                    return Reason::CustomGcode;
+                }
+                // A temperature command is not waited for inside a bead.
+                const bool top_differs{is.enabled && is.layers == TemperatureOffsetLayers::SkipTopmost &&
+                    index + 1 == layers.size() &&
+                    upper.object_config().external_perimeter_temperature_offset.value != 0};
+                // A nozzle which goes back from an offset is waited for as the settings which sent it there ask.
+                if ((was != is || top_differs) && (is.wait || (was.enabled && was.wait))) {
+                    return Reason::TemperatureWait;
+                }
+                return std::nullopt;
+            };
+            // The first layer is printed as it is. A wall of one line is joined from the third one up.
+            if (above.line != nullptr && index == 1) {
                 stop(Reason::FirstOrLast);
                 continue;
             }
-            if (lower.line == nullptr || above.line == nullptr) {
-                stop(above.line == nullptr ? above.why : lower.why);
+            // Where another planner orders a wall, that order holds.
+            if (taken || under_taken) {
+                stop(Reason::OrderRule);
                 continue;
             }
-            const PrintRegionConfig &config{above.region->region().config()};
-            const bool on{asks(upper) && asks(under)};
+            if (above.line == nullptr) {
+                // From the infill onto the wall: the routes' planner says the rest (take()).
+                std::optional<Reason> why;
+                if (!on) {
+                    why = Reason::RangeBorder;
+                } else if (above.why == Reason::OverAir) {
+                    why = Reason::OverAir;
+                } else if (!has_lower_pass(upper)) {
+                    why = above.why == Reason::OtherPart ? Reason::OtherPart : Reason::NoLowStart;
+                } else if (has_foundation_pass(upper)) {
+                    why = Reason::OtherFirst;
+                } else if (why = nothing_to_climb_from(print, under); !why) {
+                    why = comes_first(print, *object, index, under, upper);
+                }
+                if (!why) {
+                    why = in_between();
+                }
+                if (!why && print.config().autoemit_temperature_commands &&
+                    waits_at_climb(under, upper, index, index + 1 == layers.size())) {
+                    why = Reason::TemperatureWait;
+                }
+                if (why) {
+                    stop(*why);
+                } else {
+                    m_climbs.emplace(&upper, object);
+                }
+                continue;
+            }
+            if (lower.line == nullptr) {
+                stop(lower.why);
+                continue;
+            }
             if (!on) {
                 stop(Reason::RangeBorder);
                 continue;
             }
+            const PrintRegionConfig &config{above.region->region().config()};
             // A climb fills what the climb below left over its own length: the two have to be the same.
-            const double length{config.continuous_route_link_length.value};
-            if (lower.region->region().config().continuous_route_link_length.value != length) {
+            const double length{config.arachne_3d_climb_length.value};
+            if (lower.region->region().config().arachne_3d_climb_length.value != length) {
                 count.length_differs = true;
                 stop(Reason::RangeBorder);
+                continue;
+            }
+            if (!judged_one_line(length, upper, *lower.line, *above.line)) {
+                stop(Reason::NoResultForJoin);
                 continue;
             }
             const Points before{lower.line->as_polyline().points}, after{above.line->as_polyline().points};
@@ -381,33 +609,16 @@ void Joins::init(const Print &print)
                 stop(Reason::ShortLoop);
                 continue;
             }
-            if (something_comes_first(print, *object, index, under, upper)) {
+            if (comes_first(print, *object, index, under, upper)) {
                 stop(Reason::OtherFirst);
                 continue;
             }
-            if (in_layer_gcode) {
-                count.command = in_layer_gcode->command;
-                stop(in_layer_gcode->why);
-                continue;
-            }
-            if (has_custom_gcode(print, under, upper)) {
-                stop(Reason::CustomGcode);
-                continue;
-            }
-            // A temperature command is not waited for inside a bead.
-            const GCode::TemperatureSettings was{GCode::TemperatureSettings::from_config(under.object_config())};
-            const GCode::TemperatureSettings is{GCode::TemperatureSettings::from_config(upper.object_config())};
-            const bool top_differs{is.enabled && is.layers == TemperatureOffsetLayers::SkipTopmost &&
-                index + 1 == layers.size() && upper.object_config().external_perimeter_temperature_offset.value != 0};
-            const bool temperature_changes{was != is || top_differs};
-            // A nozzle which goes back from an offset is waited for as the settings which sent it there ask.
-            if (temperature_changes && (is.wait || (was.enabled && was.wait))) {
-                stop(Reason::TemperatureWait);
+            if (const std::optional<Reason> why{in_between()}) {
+                stop(*why);
                 continue;
             }
 
             ++count.joined;
-            count.shortest_join = count.shortest_join > 0. ? std::min(count.shortest_join, length) : length;
             count.route_set = count.route_set || config.continuous_route.value != ContinuousRoute::Off;
             const double most{jerk > 0. ? jerk * length / upper.height : std::numeric_limits<double>::infinity()};
             const auto wall = [&](const Layer &layer, const Line1 &of) -> Wall & {
@@ -415,7 +626,7 @@ void Joins::init(const Print &print)
                 result.line = of.line;
                 m_lines[of.line] = &layer;
                 const PrintRegionConfig &region{of.region->region().config()};
-                result.length = result.length > 0. ? result.length : region.continuous_route_link_length.value;
+                result.length = result.length > 0. ? result.length : region.arachne_3d_climb_length.value;
                 result.piece = region.continuous_route_ramp_step.value;
                 return result;
             };
@@ -434,10 +645,59 @@ void Joins::init(const Print &print)
     }
     // A wall which only starts a chain climbs at the speed of its own layer height.
     for (auto &[layer, wall] : m_walls) {
+        // No route acts on a layer with a joined wall.
+        for (const LayerRegion *region : layer->regions()) {
+            add_all(region->perimeters(), m_ordered);
+            add_all(region->fills(), m_ordered);
+        }
         if (!wall.in) {
             wall.most_speed = jerk > 0. ? jerk * wall.length / layer->height : std::numeric_limits<double>::infinity();
             wall.keeps_temperature = false;
         }
+    }
+}
+
+bool Joins::may_climb(const PrintObject &object, const std::size_t index) const
+{
+    return index < object.layers().size() && m_climbs.count(object.layers()[index]) > 0;
+}
+
+void Joins::take(const Routes::Planner &routes)
+{
+    for (const auto &[layer, object] : m_climbs) {
+        Count &count{m_counts[object]};
+        const Routes::ClimbOutcome *outcome{routes.climb_of(*layer)};
+        if (outcome != nullptr && !outcome->stop) {
+            ++count.joined;
+            ++count.climbed;
+            count.corners += outcome->corner ? 1 : 0;
+            continue;
+        }
+        // No route was planned at all.
+        const Reason why{outcome != nullptr ? *outcome->stop : Reason::NoLowStart};
+        ++count.stops[why];
+        if (outcome != nullptr && outcome->joins_shorter > 0.) {
+            auto &[number, rise]{count.shorter[outcome->joins_shorter]};
+            ++number;
+            rise = std::max(rise, outcome->shorter_rise);
+        }
+        if (why == Reason::ClimbTooShort) {
+            count.short_length = outcome->length;
+            count.joins_from = std::max(count.joins_from, outcome->joins_from);
+            count.fills_from = std::max(count.fills_from, outcome->fills_from);
+        }
+    }
+}
+
+void Joins::climbs_at(const Layer &layer, const double speed, const double line_speed)
+{
+    if (speed > line_speed - EPSILON) {
+        return;
+    }
+    Count &count{m_counts[layer.object()]};
+    if (count.climb_speed == 0. || speed < count.climb_speed) {
+        count.climb_speed = speed;
+        count.line_speed = line_speed;
     }
 }
 
@@ -529,9 +789,14 @@ std::vector<std::string> Joins::warnings() const
     }
     for (const auto &[object, count] : m_counts) {
         // The joins were counted as planned: what the export did not write so is taken off.
-        const auto unmade{std::size_t(std::count_if(m_unmade.begin(), m_unmade.end(),
-            [object = object](const Layer *layer) { return layer->object() == object; }))};
-        const std::size_t joined{count.joined - unmade};
+        std::size_t unmade{0}, unclimbed{0};
+        for (const Layer *layer : m_unmade) {
+            if (layer->object() == object) {
+                ++unmade;
+                unclimbed += m_climbs.count(layer);
+            }
+        }
+        const std::size_t joined{count.joined - unmade}, climbed{count.climbed - unclimbed};
         std::map<Reason, std::size_t> stops{count.stops};
         if (unmade > 0) {
             stops[Reason::Other] += unmade;
@@ -540,18 +805,35 @@ std::vector<std::string> Joins::warnings() const
         for (const auto &[why, number] : stops) {
             changes += number;
         }
-        std::string text{"Arachne 3D, 'Join layers': " + std::to_string(joined) + " of " +
-            std::to_string(changes) + " layer changes of " + object->model_object()->name + " are joined."};
+        std::string text{"Arachne 3D, 'Join layers': " + std::to_string(joined) + " of " + std::to_string(changes) +
+            " layer changes of " + object->model_object()->name + " are joined"};
+        if (climbed > 0) {
+            text += ", " + std::to_string(climbed) + " of them from the infill onto the wall";
+        }
+        text += ".";
         if (!stops.empty()) {
             text += " Stops:";
             for (const auto &[why, number] : stops) {
-                text += " " + std::to_string(number) + " x " + JoinedPath::name_of(why) + ";";
+                text += " " + std::to_string(number) + " x " + in_words(why) + ";";
             }
             text.back() = '.';
         }
+        for (const auto &[length, found] : count.shorter) {
+            const auto &[number, rise]{found};
+            text += " " + std::to_string(number) + " of these changes would be joined at a climb length of " +
+                    number_of(length) + " mm";
+            if (m_z_jerk > 0. && rise > 0.) {
+                text += "; the Z jerk limit then allows " + number_of(std::round(m_z_jerk / rise)) +
+                        " mm/s on the climb";
+            }
+            text += ".";
+        }
+        if (stops.count(Reason::NoInfillBelow) > 0) {
+            text += " Thin walls of two or more lines without infill, such as a pot's, are not covered yet.";
+        }
         if (unmade > 0) {
-            text += " " + std::to_string(unmade) + " x other were planned and not made: the export had other walls "
-                    "there than the plan.";
+            text += " Planned and not made means that at the export the nozzle or the walls were not where the plan "
+                    "had them.";
         }
         if (!count.command.empty()) {
             text += " The before or after layer change G-code of the printer settings has " + count.command +
@@ -559,21 +841,52 @@ std::vector<std::string> Joins::warnings() const
                 "around the command does not lift the stop.";
         }
         if (count.length_differs) {
-            text += " Where 'Continuous route: link length' changes, as a height range can make it, that layer change "
-                    "is not joined.";
+            text += " Where 'Arachne 3D: climb length' changes, as a height range can make it, that layer change of a "
+                    "wall of one line is not joined.";
         }
-        if (joined == 0) {
-            text += " This build joins only a wall of one closed line with nothing else on its layer.";
-        } else {
-            text += " On the joined walls the seam settings only choose where the bead starts: it goes on where it "
-                    "ended.";
+        if (count.taken > 0) {
+            text += " 'Join layers' does not act where the print path Arachne3D\xC2\xB2 orders the walls (" +
+                std::to_string(count.taken) + " layers).";
+        }
+        if (const auto found{count.stops.find(Reason::ClimbTooShort)}; found != count.stops.end()) {
+            text += " At a climb length of " + number_of(count.short_length) +
+                " mm the bead model rules this join out: " + std::to_string(found->second) +
+                " more could be joined from " + number_of(count.joins_from) + " mm on, " +
+                number_of(count.fills_from) + " mm fills fully.";
+        }
+        if (count.stops.count(Reason::NoResultForJoin) > 0) {
+            namespace Climbed = JoinedPath::ClimbRange;
+            namespace OneLine = JoinedPath::LineRange;
+            text += " The bead model has judged a climb from the infill at climb lengths of " +
+                number_of(Climbed::Shortest) + " to " + number_of(Climbed::Longest) + " mm, layers of " +
+                number_of(Climbed::LowestLayer) + " to " + number_of(Climbed::HighestLayer) + " mm, lines " +
+                number_of(Climbed::Narrowest) + " to " + number_of(Climbed::Widest) +
+                " mm wide and a curve steepness of " + number_of(Climbed::Flattest) + " to " +
+                number_of(Climbed::Steepest) + "; a wall of one line at climb lengths of " +
+                number_of(OneLine::Shortest) + " to " + number_of(OneLine::Longest) + " mm, layers of " +
+                number_of(OneLine::LowestLayer) + " to " + number_of(OneLine::HighestLayer) + " mm and lines " +
+                number_of(OneLine::Narrowest) + " to " + number_of(OneLine::Widest) +
+                " mm wide. Outside, nothing is joined.";
+        }
+        if (count.climb_speed > 0.) {
+            text += " The climb is written at " + number_of(std::round(count.climb_speed)) +
+                    " mm/s where its line runs at " + number_of(std::round(count.line_speed)) +
+                    " mm/s: the Z jerk limit allows no more over this climb length.";
+        }
+        if (count.corners > 0) {
+            text += " " + std::to_string(count.corners) + " climbs cross a corner of more than 40 degrees, which the "
+                    "bead model does not judge.";
+        }
+        if (joined == 0 && count.taken == 0) {
+            text += " What this build can join: the first wall of a layer with 'Continuous route: Half height' and "
+                    "three or more perimeters, printed right after the infill of the layer below; and a layer which is "
+                    "one closed line and nothing else above one like it.";
+        }
+        if (joined > climbed) {
+            text += " On the joined walls of one line the seam settings only choose where the bead starts: it goes on "
+                    "where it ended.";
             if (count.route_set) {
-                text += " 'Continuous route' does not act on the joined walls.";
-            }
-            // The join was judged in the bead model from 3 to 10 mm.
-            if (count.shortest_join < 3.) {
-                text += " The join length ('Continuous route: link length') of " + number_of(count.shortest_join) +
-                    " mm is shorter than any the bead model judged (3 to 10 mm).";
+                text += " 'Continuous route' does not act on the joined walls of one line.";
             }
         }
         result.emplace_back(std::move(text));

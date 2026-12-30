@@ -10,6 +10,7 @@
 #include "libslic3r/AABBTreeLines.hpp"
 #include "libslic3r/Flow.hpp"
 #include "libslic3r/GCode/ExtrusionOrder.hpp"
+#include "libslic3r/GCode/JoinedPath/JoinShape.hpp"
 #include "libslic3r/GCode/RouteClearance.hpp"
 #include "libslic3r/GCode/RouteDefaults.hpp"
 #include "libslic3r/Line.hpp"
@@ -910,9 +911,18 @@ struct ShortStart
     // a lap where the link leaves over the start.
     std::vector<std::pair<double, double>> leaving{};
     double link_step{LinkStep}; // Tuning
+    // The start rises in height too, from the top of the layer below (Request::climb), on the climb's curve. `link` and
+    // `reserve` are then the climb's length and its extra plastic.
+    std::optional<Climbing> climb{};
+
+    // How far the start has risen x mm from it, 0 to 1.
+    double risen(const double x) const
+    {
+        return climb ? JoinedPath::climb_at(x, link, climb->steepness, 0.).height : sigmoid(x / link, steepness);
+    }
 
     // Of the lower half, as a share of its half bead: rising from the start.
-    double rise(const double x) const { return (1. + reserve) * sigmoid(x / link, steepness); }
+    double rise(const double x) const { return (1. + reserve) * risen(x); }
 
     bool leaves_at(const double way) const
     {
@@ -923,7 +933,7 @@ struct ShortStart
     double lower(const double way) const
     {
         if (way < link)
-            return sigmoid(way / link, steepness);
+            return risen(way);
         if (leaving.empty() || way < leaving.front().first)
             return 1.;
         if (way > leaving.back().first)
@@ -986,6 +996,7 @@ void follow_short(
 
     const double z{bead_of(upper ? Level::Upper : Level::Lower).z};
     const double half{bead_of(upper ? Level::Upper : Level::Lower).height};
+    const bool climbing{start.climb && !upper};
     // The sample which ends at way `to`, inside the stretch between the cuts `i` - 1 and `i`. `inside`: a way on the
     // piece which ends there. The flow of the start holds from cut to cut, what the line is does not: that stretch is
     // the whole rest of the lap, along which the width of the line can change.
@@ -995,9 +1006,14 @@ void follow_short(
         const std::size_t segment{ring.segment(from + inside)};
         const bool changes{value != 1. && value != 2.};
         const double height{upper ? std::min(1., half * value) : half};
-        points.add({ring.point(from + to), distance > 0. ? t0 + (t1 - t0) * to / distance : t1,
-                       value * half * ring.attributes(from + inside).mm3_per_mm, z, loop, segment, height},
-            {changes, ring.at_sharp_vertex(from + to) || at_cut ? Keep::Corner : Keep::No});
+        Sample sample{ring.point(from + to), distance > 0. ? t0 + (t1 - t0) * to / distance : t1,
+            value * half * ring.attributes(from + inside).mm3_per_mm, z, loop, segment, height};
+        // A climb rises as its plastic does; the height at the end of the piece.
+        if (climbing) {
+            sample.z = z * start.risen(x0 + to);
+            sample.climb = true;
+        }
+        points.add(std::move(sample), {changes, ring.at_sharp_vertex(from + to) || at_cut ? Keep::Corner : Keep::No});
     };
     if (points.samples.empty()) {
         // The first point of the path: no segment ends here, it takes the values of the one that starts.
@@ -2516,14 +2532,17 @@ std::optional<Built> build(
     };
 
     if (plan.lands) {
-        // STEP-06: along the first loop from the start, the flow rising over one link length.
-        const double rise{on_external(shape.link, length, lengths.empty() ? rings[loop].length() : lengths[loop],
+        // STEP-06: along the first loop from the start, the flow rising over one link length, or over the climb
+        // (Request::climb), which has its own extra plastic.
+        const std::optional<Climbing> &climb{plan.climb};
+        const double over{climb ? climb->length : shape.link};
+        const double rise{on_external(over, length, lengths.empty() ? rings[loop].length() : lengths[loop],
             lengths.empty() ? rings[loop].length() : lengths[loop])};
-        short_start = ShortStart{from, rings[loop].length(), shape.link, shape.steepness, rule.reserve, rule.over_start,
-            {}, shape.tuning.link_step};
-        follow_short(points, rings[loop], loop, from, shape.link, t, t + rise, *short_start, false, 0.);
-        from = rings[loop].wrap(from + shape.link);
-        ahead = shape.link;
+        short_start = ShortStart{from, rings[loop].length(), over, shape.steepness,
+            climb ? climb->extra : rule.reserve, rule.over_start, {}, shape.tuning.link_step, climb};
+        follow_short(points, rings[loop], loop, from, over, t, t + rise, *short_start, false, 0.);
+        from = rings[loop].wrap(from + over);
+        ahead = over;
         t += rise;
     }
 
@@ -2766,8 +2785,9 @@ std::optional<Built> build(
                 loops[sample.loop].attributes[sample.segment].height;
     for (std::size_t i = 1; i < built.samples.size(); ++i) {
         const double run{(built.samples[i].point - built.samples[i - 1].point).norm()};
+        double &steepest{built.samples[i].climb ? built.steepest_climb : built.steepest_rise};
         if (run > 0.)
-            built.steepest_rise = std::max(built.steepest_rise, (built.samples[i].z - built.samples[i - 1].z) / run);
+            steepest = std::max(steepest, (built.samples[i].z - built.samples[i - 1].z) / run);
     }
     return built;
 }
@@ -2794,7 +2814,7 @@ SmoothPath to_smooth_path(
         };
         const Sample &previous{samples[i - 1]};
         const Limit limit{sample.bend, sample.z > previous.z + ClimbTolerance, sample.pickup, sample.loop,
-            sample.between};
+            sample.between, sample.climb};
         if (path.empty() || sample.loop != loop || attributes.width != path.back().path_attributes.width ||
             attributes.height != path.back().path_attributes.height ||
             !(attributes.overhang_attributes == path.back().path_attributes.overhang_attributes) ||

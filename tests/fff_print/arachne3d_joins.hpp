@@ -76,7 +76,14 @@ struct Wall
 struct Form
 {
     bool lags{false}, s_curve{false};
+    double steepness{Routes::DefaultSigmoidSteepness}; // of the S-curve
     char letter() const { return s_curve ? 'c' : lags ? 'b' : 'a'; }
+    // The steepest part of the curve against its average: 3.0148 at a steepness of 12.
+    double slope() const
+    {
+        const double half{1. / (1. + std::exp(steepness / 2.))};
+        return s_curve ? steepness / 4. / (1. - 2. * half) : 1.;
+    }
 };
 constexpr Form Straight{false, false}, Lagged{true, false}, Today{true, true};
 
@@ -131,6 +138,10 @@ struct Join
         }
         if (radius > 0.) {
             std::snprintf(text, sizeof(text), ", circle %g", radius);
+            result += text;
+        }
+        if (form.steepness != Routes::DefaultSigmoidSteepness) {
+            std::snprintf(text, sizeof(text), ", steepness %g", form.steepness);
             result += text;
         }
         return result;
@@ -205,7 +216,7 @@ inline double sigmoid(const double u, const double steepness)
 
 inline double curve(const Form &form, const double u)
 {
-    return form.s_curve ? sigmoid(share(u), Routes::DefaultSigmoidSteepness) : share(u);
+    return form.s_curve ? sigmoid(share(u), form.steepness) : share(u);
 }
 
 // lag_share() and behind() of RouteGeometry.cpp: the u the place has reached when the plastic has reached u.
@@ -668,8 +679,10 @@ inline Model model_of(const Built &built, const Reading &reading, const double c
     return model;
 }
 
-// The lowest share of a line which runs across the wall, read along itself in a model turned with it.
-inline double across_fill(const Built &built, const Built::Across &line, const Reading &reading, const double column)
+// The lowest share of a line which runs across the wall, read along itself in a model turned with it. `marked`: set
+// where that model found a turn too sharp for the older reading, left as it is else.
+inline double across_fill(const Built &built, const Built::Across &line, const Reading &reading, const double column,
+    bool *marked = nullptr)
 {
     const double angle{std::atan2(line.b.y - line.a.y, line.b.x - line.a.x)};
     const Frame turned{angle, 0.};
@@ -684,6 +697,8 @@ inline double across_fill(const Built &built, const Built::Across &line, const R
         });
     for (const Pass &pass : built.passes)
         model.lay(pass, reading);
+    if (marked != nullptr && model.older_marked())
+        *marked = true;
     const Lane lane{from.y, line.width};
     const double h{built.layer};
     return std::min(model.fill(lane, line.from_z, line.from_z + h / 2., from.x, to.x),
@@ -830,8 +845,11 @@ inline Verdict judge(const Join &join, const Built &built)
     double coarse{lowest_of(join, built, model_of(built, Readings[0], 0.005)).value};
     const Model model{model_of(built, Readings[0], Printer{}.column)};
     verdict.plan = lowest_of(join, built, model);
+    // Every reading is of the lines along the wall and of those across it.
+    std::vector<double> across; // each line across in kind plan
     for (const Built::Across &line : built.across) {
         const double value{across_fill(built, line, Readings[0], Printer{}.column)};
+        across.push_back(value);
         coarse = std::min(coarse, across_fill(built, line, Readings[0], 0.005));
         verdict.across = std::min(verdict.across, value);
         if (value < verdict.plan.value)
@@ -840,18 +858,33 @@ inline Verdict judge(const Join &join, const Built &built)
     verdict.e = std::max(ErrorFloor, std::abs(verdict.plan.value - coarse));
     bool judged{true};
     if (verdict.e > ErrorLimit) {
-        const double finer{lowest_of(join, built, model_of(built, Readings[0], 0.00125)).value};
+        double finer{lowest_of(join, built, model_of(built, Readings[0], 0.00125)).value};
+        for (const Built::Across &line : built.across)
+            finer = std::min(finer, across_fill(built, line, Readings[0], 0.00125));
         verdict.e = std::max(ErrorFloor, std::abs(verdict.plan.value - finer));
         judged = verdict.e <= ErrorLimit;
     }
     verdict.strict = lowest_of(join, built, model_of(built, Readings[1], Printer{}.column)).value;
+    for (const Built::Across &line : built.across)
+        verdict.strict = std::min(verdict.strict, across_fill(built, line, Readings[1], Printer{}.column));
     const bool below{verdict.plan.value < Bar - verdict.e};
     bool saved{false};
     if (below) {
-        const Model older{model_of(built, Readings[2], Printer{}.column)};
-        verdict.older = lowest_of(join, built, older).value;
+        // Of the lines across, those below the bar in plan: one which is at it needs no saving.
+        double lowest{1e9};
+        bool marked{false};
+        if (!built.reads.empty()) {
+            const Model older{model_of(built, Readings[2], Printer{}.column)};
+            lowest = lowest_of(join, built, older).value;
+            marked = older.older_marked();
+        }
+        for (std::size_t i = 0; i < built.across.size(); ++i)
+            if (across[i] < Bar - verdict.e)
+                lowest = std::min(lowest,
+                    across_fill(built, built.across[i], Readings[2], Printer{}.column, &marked));
+        verdict.older = lowest;
         // Where a pass turns too sharply there is no older reading, and then it saves nothing.
-        saved = !older.older_marked() && verdict.older >= OlderSaves;
+        saved = !marked && verdict.older >= OlderSaves;
     }
 
     for (const Built::Face &face : built.faces) {
@@ -1250,7 +1283,7 @@ inline Built build_infill(const Join &join, const Infill kind, const double angl
         const Place ends{0., along ? stop.y : edge};
         if (thinned)
             built.across = {{{ends.x + back * (start.x - ends.x), ends.y + back * (start.y - ends.y)}, ends, width, 0.}};
-        built.climb_slope = join.form.s_curve ? rise / d * 3.0148 : rise / d;
+        built.climb_slope = rise / d * join.form.slope();
         break;
     }
     case Infill::SolidAtHole: {

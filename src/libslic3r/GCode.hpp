@@ -336,9 +336,17 @@ private:
         unsigned                    acceleration;     // 0: none is sent
         ExtrusionRole               temperature_role; // whose temperature offset it has
     };
-    // `slowed`: the bends of its links (D27) or its ramp (Z jerk) lowered the speed somewhere.
+    // `slowed`: the bends of its links (D27) or its ramp (Z jerk) lowered the speed somewhere. `on_climb`: of a climb
+    // from the layer below which the Z jerk slows, its speed and that of its line, mm/s.
     // One for each element of the path.
-    std::vector<RouteMotion> route_motion(const GCode::Routes::Route &route, bool &slowed) const;
+    std::vector<RouteMotion> route_motion(const GCode::Routes::Route &route, bool &slowed,
+        std::optional<std::pair<double, double>> &on_climb) const;
+    // Whether the nozzle stands at the height of the layer below, where what was printed last there is `last`, so near
+    // `start` that it can go there without retraction, and nothing is printed before the first path of the layer (a
+    // climb, CL-01).
+    bool climb_can_start(const Point &start, GCode::Routes::PrintedLast last,
+        const std::vector<GCode::ExtrusionOrder::ExtruderExtrusions> &extrusions,
+        const std::vector<GCode::InstanceToPrint> &instances_to_print) const;
 
     std::string extrude_smooth_path(
         const GCode::SmoothPath &smooth_path,
@@ -439,6 +447,12 @@ private:
     GCode::HoleWalls::Report            m_hole_walls;
     // 'Join layers' of Arachne 3D.
     GCode::PrintOrder3D::Joins          m_joins;
+    // The first path of this layer climbs from the infill of the layer below, and is not yet written.
+    bool                                m_climb_pending{false};
+    // The planners of the print (GCode/JoinedPath/PathExport.hpp), and the continuous routes as the export asks for
+    // them: none for what a planner orders.
+    GCode::JoinedPath::Planners         m_planners;
+    GCode::JoinedPath::RoutesView       m_routes_view{m_routes, m_planners};
 
     /* Origin of print coordinates expressed in unscaled G-code coordinates.
        This affects the input arguments supplied to the extrude*() and travel_to()

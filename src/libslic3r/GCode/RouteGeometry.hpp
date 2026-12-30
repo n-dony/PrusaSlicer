@@ -51,6 +51,8 @@ struct Sample
     std::optional<OverhangAttributes> overhang{};
     // The two loops of the link or pick-up step the segment ending here belongs to; not set: it is on its loop.
     std::optional<std::pair<std::size_t, std::size_t>> between{};
+    // The segment ending here is on the climb from the layer below (Request::climb).
+    bool climb{false};
 };
 
 // What limits the speed of one element of the path of a route besides the speed of its line (STEP-35).
@@ -64,9 +66,12 @@ struct Limit
     std::size_t loop{0};
     // As Sample::between: the element is no faster than either line.
     std::optional<std::pair<std::size_t, std::size_t>> between{};
+    // As Sample::climb: its rise is not the ramp's and has its own speed (Built::steepest_climb).
+    bool climb{false};
     bool operator==(const Limit &other) const
     {
-        return bend == other.bend && climbs == other.climbs && pickup == other.pickup && between == other.between;
+        return bend == other.bend && climbs == other.climbs && pickup == other.pickup && between == other.between &&
+            climb == other.climb;
     }
 };
 
@@ -76,6 +81,8 @@ struct Built
     double tightest_bend; // mm
     // The steepest climb of the path, in layer heights per mm of path; 0: it stays at one height.
     double steepest_rise{0.};
+    // The same of its climb from the layer below (Request::climb), which is not counted in steepest_rise.
+    double steepest_climb{0.};
     // Where the nozzle goes on to from the last sample, without plastic, at the layer's height (RouteDefaults,
     // FaceEndRetreat). Empty: the path does not end on a face.
     std::vector<Vec2d> retreat{};

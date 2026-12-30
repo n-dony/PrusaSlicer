@@ -18,6 +18,7 @@
 #include "libslic3r/GCode/RouteClearance.hpp"
 #include "libslic3r/GCode/ExtrusionOrder.hpp"
 #include "libslic3r/GCode/HoleWalls.hpp"
+#include "libslic3r/GCode/JoinedPath/Reasons.hpp"
 #include "libslic3r/GCode/RouteDefaults.hpp"
 #include "libslic3r/GCode/RouteFallback.hpp"
 #include "libslic3r/GCode/RouteGeometry.hpp"
@@ -57,6 +58,29 @@ struct Route
     Points retreat{};
     // Where the path has its seam: the point of its outer line, mm.
     std::optional<Vec2d> seam{};
+    // 'Join layers' of Arachne 3D (plan of the order, CL-01): it starts at the height of the layer below, where the
+    // infill of that layer ends, and climbs; it is the first thing printed on its layer. The steepest rise of that
+    // climb, mm of Z per mm of path, which steepest_rise does not count.
+    bool climbs{false};
+    double steepest_climb{0.};
+    PrintedLast climbs_after{PrintedLast::Infill}; // what it climbs from
+};
+
+// 'Join layers' of Arachne 3D: whether the first path of the layer `index` of PrintObject::layers() may climb from the
+// layer below (plan of the order, CL-01). The climb is that of the settings of its wall's region.
+using ClimbAsks = std::function<bool(const PrintObject &object, std::size_t index)>;
+
+// What became of such a layer.
+struct ClimbOutcome
+{
+    std::optional<JoinedPath::Reason> stop{}; // nothing: the first path climbs
+    bool corner{false}; // of a climb: it crosses a corner of more than ClimbCorner
+    // Of ClimbTooShort: the climb length set, the one from which this one would be joined, and the one from which it
+    // fills fully, mm.
+    double joins_from{0.}, fills_from{0.}, length{0.};
+    // Of InfillAway and ShortLoop: the climb length at which this one would be joined, where the length set keeps it
+    // away, mm, and the rise of that climb, mm per mm. 0: it would not.
+    double joins_shorter{0.}, shorter_rise{0.};
 };
 
 // Why a seam on a layer without infill is not that of the layer below.
@@ -109,6 +133,9 @@ enum class ArrivalUnknown {
     Areas,       // several areas of walls whose order is not known, or which are printed as one
     Before,      // what is printed just before ends at no known place
 };
+
+// Why the first path of a layer cannot climb where it is not known where the nozzle comes from.
+JoinedPath::Reason join_reason(ArrivalUnknown unknown);
 
 // What the planner and the export counted in one object, of the islands which take one route (STEP-50). The
 // warnings of STEP-18 (RouteWarnings) read it; Planner fills it.
@@ -269,8 +296,11 @@ public:
         const Print &print,
         const Seams::Placer &seam_placer,
         const PrintConfig &config,
-        const std::function<void()> &throw_if_canceled
+        const std::function<void()> &throw_if_canceled,
+        const ClimbAsks &climbs = {}
     );
+    // Of a layer of which a climb was asked, what became of it; nullptr: none was asked, or no route was planned.
+    const ClimbOutcome *climb_of(const Layer &layer) const;
     const Route *find(const ExtrusionEntity *entity) const; // nullptr: not part of a route
     // The hole sets of this island which wait for its infill; nullptr: none. Its order holds the other lines.
     // Where an outer line which is printed on its own starts, so that its seam is that of the layer below; nullptr:
@@ -314,6 +344,7 @@ public:
 private:
     std::vector<Route> m_routes;
     std::unordered_map<const ExtrusionEntity *, std::size_t> m_table; // loop -> its route in m_routes
+    std::unordered_map<const Layer *, ClimbOutcome> m_climbs;
     // Of both Half heights: the islands whose lines are printed in another order, or the fills of an area without
     // perimeters which wait for one, the lines in halves, and those which take no scarf.
     std::unordered_map<const ExtrusionEntityCollection *, std::shared_ptr<const std::vector<PrintedLine>>> m_orders;

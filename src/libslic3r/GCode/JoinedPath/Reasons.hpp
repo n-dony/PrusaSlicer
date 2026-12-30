@@ -18,6 +18,7 @@
     X(NoInner, "walls: no unbroken I2 from P to Q")                                   \
     X(PQClose, "walls: P and Q closer than one join")                                 \
     X(StartsAtHole, "walls: layer starts at a hole")                                  \
+    X(HalfTooThin, "walls: half a layer is thinner than the lowest layer")            \
     /* holes */                                                                       \
     X(HoleNotReached, "holes: not reached")                                           \
     X(HoleGrazed, "holes: passed too near")                                           \
@@ -67,6 +68,9 @@
     /* the export */                                                                  \
     X(AsToday, "order: as the normal print has it")                                   \
     X(NotOneLine, "walls: not one closed line and nothing else")                      \
+    X(ClimbTooShort, "join: the climb length is too short")                           \
+    X(NoLowStart, "walls: no lower pass to climb onto")                               \
+    X(NoInfillBelow, "infill: none below to climb from")                              \
     X(TemperatureWait, "layer: a temperature which is waited for")                    \
     X(Other, "other")
 

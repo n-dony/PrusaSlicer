@@ -3826,8 +3826,7 @@ void PrintConfigDef::init_fff_params()
                      "which are printed slower; the rest of the route keeps its speed. At least 1 mm. From 3 mm on, "
                      "One crossing and both Half heights correct the flow beside their joints; with shorter links that "
                      "correction is off, and small gaps and bulges stay there. A wall without room for its links is "
-                     "printed normally. In a height range, add it there to change it. Arachne 3D's 'Join layers' "
-                     "climbs from one layer to the next over this length.");
+                     "printed normally. In a height range, add it there to change it.");
     def->sidetext = L("mm");
     def->min = 1;
     def->mode = comAdvanced;
@@ -5307,14 +5306,33 @@ void PrintConfigDef::init_fff_params()
     def = this->add("arachne_3d_join_layers", coBool);
     def->label = L("Arachne 3D: join layers");
     def->category = L("Layers and Perimeters");
-    def->tooltip = L("Where a part of a layer is one closed line and nothing else, above one like it, the bead goes on "
-                     "over the layer change: it climbs over the length of 'Continuous route: link length', starts "
-                     "from nothing where a chain of such layers begins and fades out where it ends. The wall may move "
-                     "sideways by 'Continuous route: largest overhang' at most, and nothing may be printed between "
-                     "the two layers. All other layers print as without this option, and the export tells which layer "
-                     "changes are not joined and why. Only with the perimeter generator 'Arachne 3D'.");
+    def->tooltip = L("Layer changes without retraction. With 'Continuous route: Half height' the first wall of a layer "
+                     "starts where the infill of the layer below ends and climbs there by half a layer, over 'Arachne 3D: "
+                     "climb length', while its bead grows from nothing: no retraction, no lift, no pause. The move from "
+                     "the infill to the start, without plastic, is at most 'Minimum travel after retraction'. Also, where "
+                     "a part of a layer is one closed line and nothing else, above one like it, the bead goes on over the "
+                     "layer change over the same length; it starts from nothing where a chain of such layers begins and "
+                     "fades out where it ends, and may move sideways by 'Continuous route: largest overhang' at most. Thin "
+                     "walls of two or more lines without infill, such as a pot's, are not covered yet. All other layers "
+                     "print as without this option, and the export tells how many layer changes are joined "
+                     "and why the others are not. Only with the perimeter generator 'Arachne 3D'.");
     def->mode = comExpert;
     def->set_default_value(new ConfigOptionBool(true));
+
+    def = this->add("arachne_3d_climb_length", coFloat);
+    def->label = L("Arachne 3D: climb length");
+    def->category = L("Layers and Perimeters");
+    def->tooltip = L("Length of wall over which the bead climbs where 'Arachne 3D: join layers' joins two layers. A "
+                     "longer climb is flatter and can be printed faster. In a bead model (not yet a print) a climb "
+                     "fills from 1.5 mm on where the line is up to 0.42 mm wide, fully from 2.5 mm, and from 2.5 mm on "
+                     "where it is wider; a shorter one is not joined, and the export says so. A wall of one line is "
+                     "joined at every length of this setting, at layers of 0.1 to 0.3 mm and lines 0.34 to 0.68 mm "
+                     "wide. The length is never changed by the slicer.");
+    def->sidetext = L("mm");
+    def->min = 0.5;
+    def->max = 30;
+    def->mode = comExpert;
+    def->set_default_value(new ConfigOptionFloat(10.));
 
     def = this->add("arachne_3d_neighbour_tolerance", coFloat);
     def->label = L("Arachne 3D: neighbour tolerance");

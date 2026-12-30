@@ -46,6 +46,19 @@ struct CrossingSpan
 // Why a thin wall which asks for the crossing order is printed with the hole last.
 enum class CrossingUnfit { NotOneInternal, ShortLink, ShortHole, NoPlace, Corner, HangsOut, Blocked, TooLow, NoPath };
 
+// What is printed last before a climb: the path climbs from where that ends.
+enum class PrintedLast { Infill, Wall };
+
+// 'Join layers' of Arachne 3D (plan of the order, CL-01): a short start which climbs from the top of the layer below to
+// the lower half, over `length` mm of the innermost line in place of one link length.
+struct Climbing
+{
+    double length;
+    std::optional<double> steepness; // of its S-shaped curve, that of the links; none: a straight slope
+    double extra;                    // more plastic on it, a share
+    PrintedLast after{PrintedLast::Infill};
+};
+
 struct Plan
 {
     double start, end;      // wall coordinate; end >= start
@@ -56,6 +69,8 @@ struct Plan
     // STEP-06, half_height(): the path starts on its first loop at `start` without a narrowed bead, the flow rising
     // over one link length (Request::lands).
     bool lands{false};
+    // With it, set: that start climbs (Request::climb).
+    std::optional<Climbing> climb{};
     // Set: the crossing order of a thin wall, three loops and one internal.
     std::optional<CrossingSpan> crossing{};
 };
@@ -95,6 +110,8 @@ struct Request
     // STEP-06: the wall coordinate at which the path of half_height() is wanted to start, as far as landing_of()
     // allows. Not set: the plain form.
     std::optional<double> lands{};
+    // With `lands`: the short start climbs from the layer below.
+    std::optional<Climbing> climb{};
     double move(const std::size_t inner) const { return inner < moves.size() ? moves[inner] : 0.; }
 };
 

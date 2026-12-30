@@ -21,6 +21,7 @@
 #include "libslic3r/AABBTreeLines.hpp"
 #include "libslic3r/BoundingBox.hpp"
 #include "libslic3r/Flow.hpp"
+#include "libslic3r/GCode/JoinedPath/JoinShape.hpp"
 #include "libslic3r/GCode/RouteChoice.hpp"
 #include "libslic3r/GCode/RouteClearance.hpp"
 #include "libslic3r/GCode/RouteDefaults.hpp"
@@ -90,6 +91,9 @@ struct WallJoin
     // mm: the search for its place stops when the tip is this close to where it is meant to be.
     double aim{JoinAim};
     double min_gain{JoinGain}; // as JoinWall::min_gain
+    // 'Join layers' of Arachne 3D: the path of this wall is the first of its layer and climbs from where the nozzle
+    // comes from, mm in the object. With this alone no seam moves and no order changes.
+    std::optional<Vec2d> climb{};
 };
 
 // Why an island has no join.
@@ -123,6 +127,8 @@ struct LayerJoins
     // The seams which are held on this layer, without infill in their islands, and those which are not.
     HeldSeams held{};
     std::vector<HoldFailed> failed{};
+    // Where a climb is asked of the layer and the choice already tells why there is none.
+    std::optional<ClimbOutcome> climb{};
 };
 
 // A hole set which may wait on a layer, and the walls of islands which have such sets.
@@ -160,6 +166,8 @@ struct WallRecord
     bool thin;      // with two visible sides
     bool all_lines; // the wall is all the lines of its island
     bool arrives;   // on a layer without infill its seam goes where the nozzle arrives
+    // Its setting asks for the join at the infill start, so its seam may move. Else it is recorded for a climb alone.
+    bool joins{true};
 };
 
 // What plan_wall() notes of a route; it counts once the route is kept.
@@ -257,6 +265,11 @@ struct LayerResult
     // Where the infill of these islands is to start, by their perimeters.
     std::vector<std::pair<const ExtrusionEntityCollection *, ExtrusionOrder::InfillStart>> starts;
     std::map<ContinuousRoute, Findings> findings; // by the route of the islands
+    // 'Join layers' of Arachne 3D: what is asked of this layer, what became of it, and, on the second layer, where
+    // the walls and infill of the first one end, which no plan of routes tells.
+    bool ask{false};
+    std::optional<ClimbOutcome> climb{};
+    std::optional<Vec2d> below_end{};
     // For the choice of the joins, of a plan without them: whether it is recorded, the walls which ask for one, and
     // the carriers of the paths after which no path of their island runs beside them with the nozzle lowered.
     bool recording{false};
@@ -502,6 +515,8 @@ struct LoweredChecks
     const bool switches_extruders;
     // STEP-47: UnjoinedLinesPrinted.
     const UnjoinedLines unjoined;
+    // 'Join layers' of Arachne 3D: which layers may climb.
+    ClimbAsks climbs{};
 };
 
 // The fills which are printed after the perimeters of `island` as part of the same island of the layer,
@@ -1730,6 +1745,26 @@ Path offset_path(
     return path;
 }
 
+// Whether the climb of a path turns by more than ClimbCorner within ClimbCornerWithin of its way.
+bool climbs_a_corner(const Built &built)
+{
+    std::vector<std::pair<double, Vec2d>> headings; // of the pieces, at the way from the start at which they end
+    double way{0.};
+    for (std::size_t i = 1; i < built.samples.size() && built.samples[i].climb; ++i) {
+        const Vec2d step{built.samples[i].point - built.samples[i - 1].point};
+        const double length{step.norm()};
+        if (!(length > 0.))
+            continue;
+        for (auto before{headings.rbegin()};
+             before != headings.rend() && way - before->first <= ClimbCornerWithin; ++before)
+            if (std::acos(std::clamp(step.dot(before->second) / length, -1., 1.)) > ClimbCorner * PI / 180.)
+                return true;
+        way += length;
+        headings.emplace_back(way, step / length);
+    }
+    return false;
+}
+
 Outcome plan_wall(
     Wall wall, // lines may be left out of it, from the inside (STEP-44)
     const Island &of,
@@ -2039,12 +2074,120 @@ Outcome plan_wall(
             }
         }
     }
+    // 'Join layers' of Arachne 3D (plan of the order, CL-01): the path climbs from the top of the layer below, starting
+    // where the nozzle comes from. Only its first millimetres change. Else the wall keeps what it has.
+    const auto climb_from = [&](const Vec2d &from) -> ClimbOutcome {
+        using JoinedPath::Reason;
+        namespace Model = JoinedPath::ClimbRange;
+        if (!region.config().arachne_3d_join_layers.value)
+            return {Reason::RangeBorder};
+        const double length{region.config().arachne_3d_climb_length.value};
+        // The longest way to the start without plastic and without retraction.
+        const double reach{lowered->config.retract_before_travel.get_at(
+            std::max(region.config().perimeter_extruder.value, 1) - 1)};
+        // A length, a layer height or a steepness of which the bead model says nothing.
+        if (JoinedPath::climb_model(length, layer.height, Model::NarrowLine, Model::NarrowLine, shape.steepness)
+                .verdict == JoinedPath::ClimbVerdict::NoResult)
+            return {Reason::NoResultForJoin};
+        if (menu != ContinuousRoute::HalfHeight || found->wall.two_externals || found->no_offset || !found->path.built ||
+            !found->path.planned.plan || !landing_of(*found->path.planned.plan, found->request))
+            return {Reason::NoLowStart};
+        Request request{found->request};
+        request.lands = nearest_on(found->lines.back(), nearest_on(found->lines.front(), from).first).second -
+            found->seam_arc;
+        struct Climbed
+        {
+            Plan plan;
+            Built built;
+            Request request;
+        };
+        // The path with a climb of `over` mm; nothing: there is no room for it before the first step inwards.
+        const auto climbed = [&](const double over) -> std::optional<Climbed> {
+            Request with{request};
+            with.climb = Climbing{over, shape.steepness, shape.tuning.joint_extra};
+            Plan plan{*found->path.planned.plan};
+            plan.lands = false;
+            land(plan, with);
+            if (!plan.lands)
+                return std::nullopt;
+            Refusal refusal{};
+            std::optional<Built> built{build(found->lines, plan, with.shape, found->seam_arc, &refusal, with.lengths)};
+            if (!built)
+                return std::nullopt;
+            return Climbed{std::move(plan), std::move(*built), std::move(with)};
+        };
+        const auto near = [&from, reach](const Climbed &of) {
+            return (of.built.samples.front().point - from).norm() < reach;
+        };
+        // What the model says of a climb of `over` mm: by the widths of the line over it.
+        const auto judged = [&](const double over, const Built &built) {
+            double narrowest{std::numeric_limits<double>::infinity()}, widest{0.};
+            for (const Sample &sample : built.samples)
+                if (sample.climb) {
+                    const double width{found->lines[sample.loop].attributes[sample.segment].width};
+                    narrowest = std::min(narrowest, width);
+                    widest = std::max(widest, width);
+                }
+            return JoinedPath::climb_model(over, layer.height, narrowest, widest, shape.steepness);
+        };
+        // The climb length set may be what keeps the start from the infill or leaves the wall no room: whether the
+        // shortest one which the model joins would be made here, so that the report can name it.
+        const auto not_made = [&](const Reason why) {
+            ClimbOutcome result{why};
+            double over{JoinedPath::climb_model(
+                length, layer.height, Model::NarrowLine, Model::NarrowLine, shape.steepness).shortest};
+            // Twice at most: the line over a climb, which says what is shortest, is known once it is laid.
+            while (over < length - EPSILON) {
+                const std::optional<Climbed> probe{climbed(over)};
+                if (!probe || !near(*probe))
+                    break;
+                const JoinedPath::ClimbModel model{judged(over, probe->built)};
+                if (model.verdict == JoinedPath::ClimbVerdict::TooShort) {
+                    over = model.shortest;
+                    continue;
+                }
+                if (model.verdict == JoinedPath::ClimbVerdict::Joins) {
+                    result.joins_shorter = over;
+                    result.shorter_rise = probe->built.steepest_climb * layer.height;
+                }
+                break;
+            }
+            return result;
+        };
+        std::optional<Climbed> made{climbed(length)};
+        if (!made)
+            return not_made(Reason::ShortLoop);
+        if (!near(*made))
+            return not_made(Reason::InfillAway);
+        const JoinedPath::ClimbModel model{judged(length, made->built)};
+        if (model.verdict == JoinedPath::ClimbVerdict::NoResult)
+            return {Reason::NoResultForJoin};
+        if (model.verdict == JoinedPath::ClimbVerdict::TooShort) {
+            // Whether a climb which is long enough would be made here.
+            const std::optional<Climbed> longer{climbed(model.shortest)};
+            if (!longer)
+                return {Reason::ShortLoop};
+            if (!near(*longer))
+                return {Reason::InfillAway};
+            return {Reason::ClimbTooShort, false, model.shortest, model.full, length};
+        }
+        const ClimbOutcome joined{std::nullopt, climbs_a_corner(made->built)};
+        found->path.built = std::move(made->built);
+        found->path.planned.plan = std::move(made->plan);
+        found->request = std::move(made->request);
+        return joined;
+    };
+    bool climbs{false};
+    if (join != nullptr && join->climb && halves) {
+        result.climb = climb_from(*join->climb);
+        climbs = !result.climb->stop;
+    }
     if (result.recording && !found->lines.empty() && result.hole_externals.count(wall.loops.back()) != 0) {
         result.hole_records.push_back({wall.loops.back(), found->lines.back(), menu});
     }
     const bool arrives{choice.seam_without_infill == RouteSeamWithoutInfill::NozzleArrival};
     findings.join_arrival = findings.join_arrival || (halves && choice.join_at_infill && arrives);
-    if (result.recording && halves && choice.join_at_infill && !found->lines.empty()) {
+    if (result.recording && halves && (choice.join_at_infill || result.ask) && !found->lines.empty()) {
         const double ahead{shape.link}, behind{shape.ramp + shape.link};
         const LoopLine &external{found->lines.back()};
         // A held seam counts as the one of the setting: the join does not move it.
@@ -2053,7 +2196,7 @@ Outcome plan_wall(
                 is_held ? found->seam_arc : nearest_on(external, seam.point).second, behind, ahead},
             menu, choice.limits.seam, found->seam_arc,
             seam.painted || (found->request.thin && found->request.thin->painted), wall.two_externals,
-            wall.loops.size() == island.entities.size(), arrives};
+            wall.loops.size() == island.entities.size(), arrives && choice.join_at_infill, choice.join_at_infill};
         // As far behind the seam as paint would stop the path; the joint of the crossing order reaches further.
         const double closed{found->path.built && found->path.planned.plan && found->path.planned.plan->crossing ?
             std::max(behind, crossing_reach(found->request, *found->path.planned.plan->crossing)) : behind};
@@ -2115,6 +2258,10 @@ Outcome plan_wall(
     const bool strict_unmet{strict && most_joined_loops(*planned.plan, request) >= lines.size()};
     Route route{wall.loops, nullptr, {}, 0., built->tightest_bend};
     route.steepest_rise = built->steepest_rise * layer.height;
+    route.climbs = climbs;
+    if (climbs)
+        route.climbs_after = planned.plan->climb->after;
+    route.steepest_climb = built->steepest_climb * layer.height;
     route.all_round = std::min(wall.all_round, wall.loops.size());
     route.moved = moves.moved;
     route.mode = menu;
@@ -2319,6 +2466,29 @@ Vec2d after_infill(const Layer &layer, const LayerIsland &island, const Vec2d &f
     return run ? unscaled(run->last) : from;
 }
 
+// The nozzle's place after the first layer of an object, which no plan of routes tells: behind the outer line of its
+// part, then its infill. Nothing where it has several parts.
+std::optional<Vec2d> end_of_first_layer(
+    const PrintObject &object, const Seams::Placer &seam_placer, const bool prefer_clockwise_movements)
+{
+    const Layer &layer{*object.layers().front()};
+    if (layer.lslices_ex.size() != 1 || layer.lslices_ex.front().islands.size() != 1)
+        return std::nullopt;
+    const LayerIsland &island{layer.lslices_ex.front().islands.front()};
+    const LayerRegion &holder{*layer.regions()[island.perimeters.region()]};
+    const ExtrusionLoop *external{nullptr};
+    for (const std::uint32_t index : island.perimeters)
+        if (const auto *lines{dynamic_cast<const ExtrusionEntityCollection *>(holder.perimeters().entities[index])})
+            for (const ExtrusionEntity *line : lines->entities)
+                if (const auto *loop{dynamic_cast<const ExtrusionLoop *>(line)};
+                    loop != nullptr && loop->role().is_external_perimeter())
+                    external = loop;
+    if (external == nullptr)
+        return std::nullopt;
+    return after_infill(layer, island,
+        seam_start(layer, holder.region(), *external, seam_placer, prefer_clockwise_movements).point);
+}
+
 // Chooses the join of one island, where the nozzle comes from `position`, and says where it leaves the island:
 // nothing where that is not known. `unknown`: why `position` is not known, where it is not.
 std::optional<Vec2d> join_island(
@@ -2328,11 +2498,21 @@ std::optional<Vec2d> join_island(
     const std::optional<Vec2d> &position,
     const ArrivalUnknown unknown,
     LayerJoins &joins,
-    const HeldSeams &held // the seams which are held on the layer
+    const HeldSeams &held, // the seams which are held on the layer
+    const LayerResult &plan,
+    const bool first_island // of the layer, in the order it is printed
 )
 {
-    if (of.lines == nullptr)
+    // 'Join layers' of Arachne 3D: why the first path of the layer cannot climb from the layer below.
+    const bool asked{plan.ask && first_island};
+    const auto no_climb = [&joins, asked](const JoinedPath::Reason why) {
+        if (asked)
+            joins.climb = ClimbOutcome{why};
+    };
+    if (of.lines == nullptr) {
+        no_climb(JoinedPath::Reason::NoLowStart);
         return std::nullopt;
+    }
     const bool infill_first{print.config().infill_first.value};
     std::optional<Vec2d> arrival{position};
     if (arrival && infill_first)
@@ -2359,14 +2539,16 @@ std::optional<Vec2d> join_island(
         record = &copy;
     }
     // A single wall without a path may get one with its seam moved.
-    if (paths.empty() && records.size() == 1 && records.front()->all_lines) {
+    if (paths.empty() && records.size() == 1 && records.front()->all_lines && records.front()->joins) {
         const WallRecord &record{*records.front()};
         paths.push_back({&record, record.external, tip_of(record, record.wall.seam - record.wall.ahead),
             tip_of(record, record.wall.seam + record.wall.behind), true, true});
         first_is_path = ends_with_path = true;
     }
-    if (paths.empty())
+    if (paths.empty()) {
+        no_climb(JoinedPath::Reason::NoLowStart);
         return std::nullopt;
+    }
 
     // Lines which are printed first are where the walls arrive from: no start is chosen for them.
     std::vector<ExtrusionOrder::InfillStart> starts;
@@ -2375,8 +2557,10 @@ std::optional<Vec2d> join_island(
             layer, *of.island, Point::new_scale(paths.back().last.x(), paths.back().last.y()));
     const bool infill{!starts.empty()};
     // A wall which has a path only with its seam moved has none without infill, unless it asks for that.
-    if (!infill && of.paths.empty() && !paths.front().record->arrives)
+    if (!infill && of.paths.empty() && !paths.front().record->arrives) {
+        no_climb(JoinedPath::Reason::NoLowStart);
         return std::nullopt;
+    }
 
     // The order of the paths with path `last` at their end, where it can go there, and path `first` in front.
     const auto order_of = [&paths, &ends_with_path](
@@ -2414,7 +2598,7 @@ std::optional<Vec2d> join_island(
         std::optional<First> result;
         for (std::size_t f = 0; f < paths.size(); ++f) {
             const WallRecord *record{paths[f].record};
-            if (record == nullptr || record->thin || !record->wall.short_start || !before_paths ||
+            if (record == nullptr || !record->joins || record->thin || !record->wall.short_start || !before_paths ||
                 (paths.size() > 1 && (last == f || (f != 0 && !paths[f].may_come_first))))
                 continue;
             const Way way{way_to(record->wall, record->wall.seam, *before_paths)};
@@ -2469,7 +2653,7 @@ std::optional<Vec2d> join_island(
         const WallRecord *record{paths[k].record};
         // Without infill a seam moves only where the wall asks for it. With infill a thin wall keeps its seam, as it
         // shows on both sides.
-        if (record == nullptr || (infill ? record->thin : !record->arrives))
+        if (record == nullptr || !record->joins || (infill ? record->thin : !record->arrives))
             continue;
         if (infill && record->painted) {
             painted = true;
@@ -2511,6 +2695,34 @@ std::optional<Vec2d> join_island(
         }
         walls.push_back(std::move(wall));
     }
+    // 'Join layers': the path which is printed first climbs, if nothing else is printed before it. It takes the join
+    // of its wall, or one of its own which moves no seam and changes no order.
+    const auto climb_on = [&](const std::size_t front) {
+        if (!asked)
+            return;
+        const WallRecord *record{paths[front].record};
+        // On the second layer no plan of routes tells where the first one ends. That end is not the place of the
+        // nozzle where the order of the islands is known at the export only.
+        const std::optional<Vec2d> from{
+            position ? position : unknown == ArrivalUnknown::Before ? plan.below_end : std::nullopt};
+        if (record == nullptr || record->thin || !record->wall.short_start) {
+            no_climb(JoinedPath::Reason::NoLowStart);
+        } else if (infill_first || !first_is_path) {
+            no_climb(JoinedPath::Reason::OtherFirst);
+        } else if (of.shared) {
+            no_climb(JoinedPath::Reason::OtherPart);
+        } else if (!from) {
+            no_climb(join_reason(unknown));
+        } else {
+            auto found{std::find_if(joins.walls.begin(), joins.walls.end(),
+                [record](const WallJoin &join) { return join.external == record->external; })};
+            if (found == joins.walls.end()) {
+                joins.walls.push_back({of.lines, record->external, record->route, {}});
+                found = std::prev(joins.walls.end());
+            }
+            found->climb = *from;
+        }
+    };
     Points points;
     for (const ExtrusionOrder::InfillStart &start : starts)
         points.push_back(start.at);
@@ -2534,8 +2746,10 @@ std::optional<Vec2d> join_island(
             joins.none.push_back({route, 0., true});
         else if (walls.empty() && apart)
             joins.none.push_back({route, 0., false, false, true});
-        const std::size_t last{
-            order_of(std::nullopt, first ? std::optional<std::size_t>{first->path} : std::nullopt).back()};
+        const std::vector<std::size_t> order{
+            order_of(std::nullopt, first ? std::optional<std::size_t>{first->path} : std::nullopt)};
+        const std::size_t last{order.back()};
+        climb_on(order.front());
         // Without infill, a wall which has a path only with its seam moved is printed as lines, whose end is not
         // known.
         return left_at(ends_with_path && (infill || !of.paths.empty()) ?
@@ -2570,6 +2784,7 @@ std::optional<Vec2d> join_island(
             start ? unscaled(start->at) : *chosen.arrival, other.beside});
     }
     joins.walls.push_back(std::move(join));
+    climb_on(order.front());
 
     if (best.start)
         if (const auto run{ExtrusionOrder::infill_run(layer, *of.island, starts[*best.start])})
@@ -2617,6 +2832,7 @@ LayerJoins choose_on_layer(
     })};
     // The slices are printed one after another, the islands of one slice in an order which is only known at
     // the export.
+    bool first_island{true};
     for (const std::size_t slice : layer.print_order()) {
         const bool several{layer.lslices_ex[slice].islands.size() != 1};
         for (const LayerIsland &island : layer.lslices_ex[slice].islands) {
@@ -2625,7 +2841,8 @@ LayerJoins choose_on_layer(
                 position.reset();
                 unknown = hidden.value_or(ArrivalUnknown::Areas);
             }
-            position = join_island(print, layer, printed, position, unknown, result, held);
+            position = join_island(print, layer, printed, position, unknown, result, held, plan, first_island);
+            first_island = false;
             unknown = several || printed.shared ? ArrivalUnknown::Areas :
                 ironed                          ? ArrivalUnknown::Ironing :
                                                   ArrivalUnknown::Before;
@@ -3035,6 +3252,10 @@ LayerResult plan_layer_with(
     const Layer &layer{*object.layers()[layer_index]};
     LayerResult result;
     result.recording = record;
+    if (lowered != nullptr && lowered->climbs)
+        result.ask = lowered->climbs(object, layer_index);
+    if (result.ask && layer_index == 1)
+        result.below_end = end_of_first_layer(object, seam_placer, prefer_clockwise_movements);
     if (split != nullptr)
         for (const HoleIsland &island : *split)
             for (const HoleCandidate &candidate : island.sets)
@@ -3354,8 +3575,29 @@ std::size_t routed_lines(const LayerResult &result, const ExtrusionEntityCollect
 }
 
 // Whether the plan with a join prints the island in the order for which the join was chosen.
+// A join which is there for its climb alone: no seam and no order follow from it.
+bool climb_only(const WallJoin &join)
+{
+    return join.climb && join.tries.empty() && !join.arrival && !join.first && !join.last && !join.visit;
+}
+
+// Whether the path of the wall `external` is the first thing which is printed of its island.
+bool printed_first(const LayerResult &result, const WallJoin &join)
+{
+    const auto route{std::find_if(result.routes.begin(), result.routes.end(),
+        [&join](const Route &of) { return of.members.back() == join.external; })};
+    if (route == result.routes.end())
+        return true;
+    for (const auto &[collections, order] : result.orders)
+        if (std::find(collections.begin(), collections.end(), join.lines) != collections.end())
+            return !order.empty() && order.front().part == Part::Whole && order.front().entity == route->carrier;
+    return true;
+}
+
 bool holds(const LayerResult &result, const WallJoin &join)
 {
+    if (climb_only(join))
+        return true;
     const auto route{std::find_if(result.routes.begin(), result.routes.end(),
         [&join](const Route &of) { return of.members.back() == join.external; })};
     if (route == result.routes.end())
@@ -3500,9 +3742,31 @@ LayerResult plan_layer(
         if (held.empty())
             plain = without;
     }
+    // What the last plan with a climb said of it, where it was none.
+    std::optional<ClimbOutcome> refused_climb;
     while (!walls.empty()) {
         result = plan_layer_with(object, layer_index, seam_placer, prefer_clockwise_movements, lowered, walls, false,
             split, held_seams());
+        if (result.climb && result.climb->stop)
+            refused_climb = result.climb;
+        // A climb is the first thing of its layer: one which would not be is taken back.
+        bool unclimbed{false};
+        for (auto join{walls.begin()}; join != walls.end();) {
+            if (!join->climb || printed_first(result, *join)) {
+                ++join;
+                continue;
+            }
+            refused_climb = ClimbOutcome{JoinedPath::Reason::OtherFirst};
+            unclimbed = true;
+            if (climb_only(*join)) {
+                join = walls.erase(join);
+            } else {
+                join->climb.reset();
+                ++join;
+            }
+        }
+        if (unclimbed)
+            continue;
         // No line which the island has in a path without the join is left out with it. Nor is a seam moved for an
         // order which the island does not have.
         std::set<const ExtrusionEntityCollection *> dropped;
@@ -3521,7 +3785,9 @@ LayerResult plan_layer(
             return as_set && joined && *joined > *as_set - (join.tries.empty() ? 0. : join.min_gain);
         };
         for (const WallJoin &join : walls)
-            if (routed_lines(result, join.lines) < routed_lines(plain, join.lines)) {
+            if (climb_only(join)) {
+                continue; // it changes no line and no order: it is never dropped
+            } else if (routed_lines(result, join.lines) < routed_lines(plain, join.lines)) {
                 dropped.insert(join.lines);
                 if (!join.tries.empty() && !join.visit)
                     unfit.insert(join.route);
@@ -3537,6 +3803,8 @@ LayerResult plan_layer(
         // A line which another island loses is taken to be lost by the joins beside it.
         if (dropped.empty() && routed_lines(result) < routed_lines(plain)) {
             for (const WallJoin &join : walls) {
+                if (climb_only(join))
+                    continue;
                 dropped.insert(join.lines);
                 if (!join.tries.empty())
                     unfit.insert(join.route);
@@ -3544,12 +3812,21 @@ LayerResult plan_layer(
         }
         if (dropped.empty())
             break;
+        // What a climb asks does not go with the join: it stays, on its own.
+        for (WallJoin &join : walls)
+            if (dropped.count(join.lines) != 0 && join.climb && !climb_only(join))
+                join = WallJoin{join.lines, join.external, join.route, {}, {}, {}, false, false, false, {}, {},
+                    join.aim, join.min_gain, join.climb};
         walls.erase(std::remove_if(walls.begin(), walls.end(),
-                        [&dropped](const WallJoin &join) { return dropped.count(join.lines) != 0; }),
+                        [&dropped](const WallJoin &join) {
+                            return dropped.count(join.lines) != 0 && !climb_only(join);
+                        }),
             walls.end());
     }
     if (walls.empty())
         result = std::move(plain);
+    if (!result.climb)
+        result.climb = joins.climb ? joins.climb : refused_climb;
     if (kept != nullptr)
         *kept = walls;
     for (const ContinuousRoute route : unfit)
@@ -4321,13 +4598,31 @@ void add_layer(Report &report, const Findings &found, const Layer &layer, const 
 
 } // namespace
 
+JoinedPath::Reason join_reason(const ArrivalUnknown unknown)
+{
+    using JoinedPath::Reason;
+    switch (unknown) {
+    case ArrivalUnknown::Objects:
+    case ArrivalUnknown::Extruders:
+    case ArrivalUnknown::Before: return Reason::OtherFirst;
+    case ArrivalUnknown::Support: return Reason::Support;
+    case ArrivalUnknown::Skirt: return Reason::Skirt;
+    case ArrivalUnknown::Ironing: return Reason::Ironing;
+    case ArrivalUnknown::CustomGcode: return Reason::CustomGcode;
+    case ArrivalUnknown::Areas: return Reason::OtherPart;
+    }
+    return Reason::Other;
+}
+
 void Planner::init(
     const Print &print,
     const Seams::Placer &seam_placer,
     const PrintConfig &config,
-    const std::function<void()> &throw_if_canceled
+    const std::function<void()> &throw_if_canceled,
+    const ClimbAsks &climbs
 )
 {
+    m_climbs.clear();
     m_routes.clear();
     m_table.clear();
     m_orders.clear();
@@ -4350,7 +4645,7 @@ void Planner::init(
         const auto &gcodes{print.model().custom_gcode_per_print_z().gcodes};
         const bool switches{std::any_of(gcodes.begin(), gcodes.end(),
             [](const CustomGCode::Item &item) { return item.type == CustomGCode::ToolChange; })};
-        lowered.emplace(LoweredChecks{config, FinishedMaterial{print}, switches, unjoined_lines});
+        lowered.emplace(LoweredChecks{config, FinishedMaterial{print}, switches, unjoined_lines, climbs});
     }
 
     for (const PrintObject *object : print.objects()) {
@@ -4363,7 +4658,7 @@ void Planner::init(
             continue;
         // The joins at the infill start are chosen from what the layers print without them, then from the layer
         // below up, as each one starts where the one below it ended.
-        const bool joining{lowered && any_join(*object)};
+        const bool joining{lowered && (any_join(*object) || climbs)};
         const bool holding{joining && any_held_seam(*object)};
         std::vector<LayerResult> results(layers.size());
         tbb::parallel_for(tbb::blocked_range<std::size_t>(1, layers.size()),
@@ -4415,6 +4710,17 @@ void Planner::init(
         }
 
         for (std::size_t i = 1; i < results.size(); ++i) {
+            if (results[i].ask) {
+                // Climbing paths say so themselves; of the others the plan tells the reason, if it has one.
+                const bool climbs_one{std::any_of(results[i].routes.begin(), results[i].routes.end(),
+                    [](const Route &route) { return route.climbs; })};
+                ClimbOutcome outcome{results[i].climb.value_or(ClimbOutcome{JoinedPath::Reason::NoLowStart})};
+                if (climbs_one)
+                    outcome.stop.reset();
+                else if (!outcome.stop)
+                    outcome.stop = JoinedPath::Reason::NoLowStart;
+                m_climbs.emplace(layers[i], outcome);
+            }
             for (const auto &[route, findings] : results[i].findings) {
                 add_layer(m_reports[object][route], findings, *layers[i], i);
                 if (findings.routed && config.autoemit_temperature_commands.value &&
@@ -4453,6 +4759,12 @@ void Planner::init(
         for (const std::vector<const ExtrusionLoop *> *loops : {&m_routes[i].members, &m_routes[i].joined})
             for (const ExtrusionLoop *loop : *loops)
                 m_table.emplace(loop, i);
+}
+
+const ClimbOutcome *Planner::climb_of(const Layer &layer) const
+{
+    const auto found{m_climbs.find(&layer)};
+    return found == m_climbs.end() ? nullptr : &found->second;
 }
 
 const Route *Planner::find(const ExtrusionEntity *entity) const

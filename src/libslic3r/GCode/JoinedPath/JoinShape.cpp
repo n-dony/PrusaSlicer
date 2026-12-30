@@ -8,6 +8,7 @@
 #include <vector>
 
 #include "libslic3r/Geometry/ArcWelder.hpp"
+#include "libslic3r/GCode/RouteGeometry.hpp"
 #include "libslic3r/libslic3r.h"
 
 namespace Slic3r::GCode::JoinedPath {
@@ -231,6 +232,31 @@ SmoothPath last_end(const SmoothPath &lap, const Climb &climb)
     return shaped(lap, climb, [](double, const Point &point) { return point; },
         [](double) { return 1.; },
         [&climb](const double s, double) { return 1. - share(s, climb); }).stretch;
+}
+
+ClimbAt climb_at(const double x, const double length, const std::optional<double> &steepness, const double extra)
+{
+    const double risen{steepness ? Routes::sigmoid(x / length, *steepness) : std::clamp(x / length, 0., 1.)};
+    return {risen, (1. + extra) * risen};
+}
+
+ClimbModel climb_model(const double length, const double layer_height, const double narrowest, const double widest,
+    const double steepness)
+{
+    using namespace ClimbRange;
+    // Widths and heights come from scaled and single precision numbers.
+    constexpr double Width{0.005}, Height{1e-4};
+    ClimbModel result;
+    const bool narrow{widest <= NarrowLine + Width};
+    result.shortest = narrow ? NarrowJoins : WideJoins;
+    result.full = narrow ? NarrowFull : WideFull;
+    if (length < Shortest - EPSILON || length > Longest + EPSILON || layer_height < LowestLayer - Height ||
+        layer_height > HighestLayer + Height || narrowest < Narrowest - Width || widest > Widest + Width ||
+        steepness < Flattest - EPSILON || steepness > Steepest + EPSILON)
+        result.verdict = ClimbVerdict::NoResult;
+    else
+        result.verdict = length < result.shortest - EPSILON ? ClimbVerdict::TooShort : ClimbVerdict::Joins;
+    return result;
 }
 
 } // namespace Slic3r::GCode::JoinedPath
