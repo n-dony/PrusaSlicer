@@ -187,8 +187,14 @@ TEST_CASE("Arachne 3D: a modifier with the option off adds no line and cuts no w
         CHECK(wall_paths(is).size() == wall_paths(was).size());
         CHECK_THAT(wall_length(is), WithinAbs(wall_length(was), 1e-3));
     }
-    // And with the same modifier Arachne makes the very same lines: the option itself changes none.
-    CHECK(walls_of(with_modifier->print) == walls_of(processed(with(plain, arachne), box(), modifier)->print));
+    // And with the same regions Arachne makes the very same lines: the option itself changes none. With Arachne the
+    // option makes no region, so the fill angle, which changes no wall and no area, makes the same one there.
+    const Change split{[](ModelObject &object) {
+        add_modifier(object, {{"arachne_3d_in_range", "0"}, {"fill_angle", "0"}});
+    }};
+    const auto of_arachne{processed(with(plain, arachne), box(), split)};
+    REQUIRE(of_arachne->object().num_printing_regions() == with_modifier->object().num_printing_regions());
+    CHECK(walls_of(with_modifier->print) == walls_of(of_arachne->print));
 }
 
 TEST_CASE("Arachne 3D: external perimeter sub-layers are refused, and the text names Arachne 3D", "[Arachne3D]")
@@ -288,6 +294,60 @@ TEST_CASE("Arachne 3D: a change after slicing gives what a fresh slice gives", "
     }
 }
 
+
+TEST_CASE("Arachne 3D: with another generator its settings make no region of their own", "[Arachne3D]")
+{
+    // A height range or a modifier becomes a region of its own for every region setting it changes, and combined infill
+    // ends at its border. With Arachne or Classic the settings of Arachne 3D do nothing and must not make one.
+    const Items items{with(plain, {{"fill_density", "20%"}, {"infill_every_layers", "3"}})};
+    const auto  ranged = [](const Items &in_range) {
+        return Change{[in_range](ModelObject &object) { set_range(object, 1.4, 2.4, in_range); }};
+    };
+    const auto modified = [](const Items &in_modifier) {
+        return Change{[in_modifier](ModelObject &object) { add_modifier(object, in_modifier); }};
+    };
+    const auto regions = [](const Sliced &sliced) { return sliced.object().num_printing_regions(); };
+    const auto text = [](Sliced &sliced) { return body_of_gcode(Test::gcode(sliced.print)); };
+
+    SECTION("a height range and a modifier") {
+        const std::vector<std::pair<const char *, std::function<Change(const Items &)>>> places{
+            {"height range", ranged}, {"modifier", modified}};
+        const std::vector<Items> settings{{{"arachne_3d_in_range", "0"}}, {{"arachne_3d_neighbour_tolerance", "0.2"}},
+            {{"arachne_3d_station_spacing", "1"}}};
+        for (const Items &generator : {arachne, classic})
+            for (const auto &[place, with_settings] : places) {
+                const auto without{processed(with(items, generator), box(4.), with_settings({}))};
+                const std::string expected{text(*without)};
+                for (const Items &setting : settings) {
+                    CAPTURE(generator.front().second, place, setting.front().first);
+                    const auto sliced{processed(with(items, generator), box(4.), with_settings(setting))};
+                    CHECK(regions(*sliced) == 1);
+                    CHECK(text(*sliced) == expected);
+                }
+            }
+    }
+    SECTION("the generator of the object counts, not that of the print") {
+        const auto sliced{processed(with(items, arachne), box(4.), [&ranged](ModelObject &object) {
+            object.config.set_deserialize_strict("perimeter_generator", "arachne_3d");
+            ranged({{"arachne_3d_in_range", "0"}})(object);
+        })};
+        CHECK(regions(*sliced) == 2);
+    }
+    SECTION("there and back on a sliced print") {
+        const Change range{ranged({{"arachne_3d_in_range", "0"}})};
+        auto         sliced{processed(with(items, arachne_3d), box(4.), range)};
+        REQUIRE(regions(*sliced) == 2);
+        for (const char *generator : {"arachne", "arachne_3d"}) {
+            CAPTURE(generator);
+            sliced->config.set_deserialize_strict("perimeter_generator", generator);
+            sliced->print.apply(sliced->model, sliced->config);
+            sliced->print.process();
+            const auto fresh{processed(with(items, {{"perimeter_generator", generator}}), box(4.), range)};
+            CHECK(regions(*sliced) == regions(*fresh));
+            CHECK(text(*sliced) == text(*fresh));
+        }
+    }
+}
 
 // STEP-08: the infill of Arachne on every layer, and inner walls on every layer.
 

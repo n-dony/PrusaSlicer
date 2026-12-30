@@ -17,4 +17,14 @@ bool acts(const PrintObject &object, const PrintRegionConfig &region)
 
 bool infill_on_every_layer(const PrintObject &object, const PrintRegionConfig &region) { return acts(object, region); }
 
+void ignore_unused_settings(const PrintObjectConfig &object, PrintRegionConfig &region)
+{
+    if (selected(object))
+        return;
+    const PrintRegionConfig &defaults{PrintRegionConfig::defaults()};
+    region.arachne_3d_in_range            = defaults.arachne_3d_in_range;
+    region.arachne_3d_neighbour_tolerance = defaults.arachne_3d_neighbour_tolerance;
+    region.arachne_3d_station_spacing     = defaults.arachne_3d_station_spacing;
+}
+
 } // namespace Slic3r::Arachne3D

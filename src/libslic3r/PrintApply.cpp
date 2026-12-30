@@ -20,6 +20,7 @@
 #include "Model.hpp"
 #include "Print.hpp"
 #include "admesh/stl.h"
+#include "libslic3r/Arachne3D/Selection.hpp"
 #include "libslic3r/Config.hpp"
 #include "libslic3r/CustomGCode.hpp"
 #include "libslic3r/Geometry.hpp"
@@ -684,6 +685,22 @@ PrintRegionConfig region_config_from_model_volume(const PrintRegionConfig  &defa
                                                   const VirtualExtruders      &virtual_extruders,
                                                   std::optional<unsigned int> *out_source_virtual_extruder_id = nullptr);
 
+// The settings of a region of an object which has the settings `object`.
+static PrintRegionConfig region_config_of_object(
+    const PrintObjectConfig     &object,
+    const PrintRegionConfig     &default_or_parent_region_config,
+    const DynamicPrintConfig    *layer_range_config,
+    const ModelVolume           &volume,
+    const size_t                 num_physical_extruders,
+    const VirtualExtruders      &virtual_extruders,
+    std::optional<unsigned int> *out_source_virtual_extruder_id = nullptr)
+{
+    PrintRegionConfig config{region_config_from_model_volume(default_or_parent_region_config, layer_range_config, volume,
+        num_physical_extruders, virtual_extruders, out_source_virtual_extruder_id)};
+    Arachne3D::ignore_unused_settings(object, config);
+    return config;
+}
+
 void print_region_ref_inc(PrintRegion &r) { ++ r.m_ref_cnt; }
 void print_region_ref_reset(PrintRegion &r) { r.m_ref_cnt = 0; }
 int  print_region_ref_cnt(const PrintRegion &r) { return r.m_ref_cnt; }
@@ -693,6 +710,7 @@ int  print_region_ref_cnt(const PrintRegion &r) { return r.m_ref_cnt; }
 // Returns false if this object needs to be resliced because regions were merged or split.
 bool verify_update_print_object_regions(
     ModelVolumePtrs                     model_volumes,
+    const PrintObjectConfig            &object_config,
     const PrintRegionConfig            &default_region_config,
     unsigned int                        num_physical_extruders,
     const VirtualExtruders             &virtual_extruders,
@@ -742,7 +760,7 @@ bool verify_update_print_object_regions(
                             } else if (PrintObjectRegions::BoundingBox parent_bbox = find_modifier_volume_extents(layer_range, parent_region_id); parent_bbox.intersects(*bbox))
                                 // Such parent region does not exist. If it is needed, then we need to reslice.
                                 // Only create new region for a modifier, which actually modifies config of it's parent.
-                                if (PrintRegionConfig config = region_config_from_model_volume(parent_region.region->config(), nullptr, **it_model_volume, num_physical_extruders, virtual_extruders);
+                                if (PrintRegionConfig config = region_config_of_object(object_config, parent_region.region->config(), nullptr, **it_model_volume, num_physical_extruders, virtual_extruders);
                                     config != parent_region.region->config())
                                     // This modifier newly overrides a region, which it did not before. We need to reslice.
                                     return false;
@@ -751,8 +769,8 @@ bool verify_update_print_object_regions(
                 }
                 std::optional<unsigned int> new_source_virtual;
                 PrintRegionConfig cfg = region.parent == -1 ?
-                    region_config_from_model_volume(default_region_config, layer_range.config, **it_model_volume, num_physical_extruders, virtual_extruders, &new_source_virtual) :
-                    region_config_from_model_volume(layer_range.volume_regions[region.parent].region->config(), nullptr, **it_model_volume, num_physical_extruders, virtual_extruders, &new_source_virtual);
+                    region_config_of_object(object_config, default_region_config, layer_range.config, **it_model_volume, num_physical_extruders, virtual_extruders, &new_source_virtual) :
+                    region_config_of_object(object_config, layer_range.volume_regions[region.parent].region->config(), nullptr, **it_model_volume, num_physical_extruders, virtual_extruders, &new_source_virtual);
                 if (new_source_virtual != region.region->source_virtual_extruder_id()) {
                     return false;
                 }
@@ -921,6 +939,7 @@ static PrintObjectRegions* generate_print_object_regions(
     PrintObjectRegions                          *print_object_regions_old,
     const ModelVolumePtrs                       &model_volumes,
     const LayerRanges                           &model_layer_ranges,
+    const PrintObjectConfig                     &object_config,
     const PrintRegionConfig                     &default_region_config,
     const Transform3d                           &trafo,
     unsigned int                                 num_physical_extruders,
@@ -995,8 +1014,8 @@ static PrintObjectRegions* generate_print_object_regions(
                     if (volume.is_model_part()) {
                         // Add a model volume, assign an existing region or generate a new one.
                         std::optional<unsigned int> source_virtual;
-                        PrintRegionConfig region_config = region_config_from_model_volume(
-                            default_region_config, layer_range.config, volume,
+                        PrintRegionConfig region_config = region_config_of_object(
+                            object_config, default_region_config, layer_range.config, volume,
                             num_physical_extruders, virtual_extruders, &source_virtual);
                         PrintRegion *region = get_create_region(std::move(region_config), source_virtual);
                         layer_range.volume_regions.push_back({ &volume, -1, region, bbox, nullptr });
@@ -1015,8 +1034,8 @@ static PrintObjectRegions* generate_print_object_regions(
                                 if (PrintObjectRegions::BoundingBox parent_bbox = find_modifier_volume_extents(layer_range, parent_region_id); parent_bbox.intersects(*bbox)) {
                                     // Only create new region for a modifier, which actually modifies config of it's parent.
                                     std::optional<unsigned int> source_virtual;
-                                    if (PrintRegionConfig config = region_config_from_model_volume(
-                                            parent_region.region->config(), nullptr, volume,
+                                    if (PrintRegionConfig config = region_config_of_object(
+                                            object_config, parent_region.region->config(), nullptr, volume,
                                             num_physical_extruders, virtual_extruders, &source_virtual);
                                         config != parent_region.region->config()) {
                                         added = true;
@@ -1657,6 +1676,7 @@ Print::ApplyStatus Print::apply(const Model &model, DynamicPrintConfig new_full_
             } else if (print_object_regions &&
                 verify_update_print_object_regions(
                     print_object.model_object()->volumes,
+                    print_object.config(),
                     m_default_region_config,
                     num_physical_extruders,
                     virtual_extruders,
@@ -1682,6 +1702,7 @@ Print::ApplyStatus Print::apply(const Model &model, DynamicPrintConfig new_full_
                 print_object_regions,
                 print_object.model_object()->volumes,
                 LayerRanges(print_object.model_object()->layer_config_ranges),
+                print_object.config(),
                 m_default_region_config,
                 model_object_status.print_instances.front().trafo,
                 num_physical_extruders,
