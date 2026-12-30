@@ -267,7 +267,7 @@ TEST_CASE("Arachne3D2: the step makes a volume where the path is selected, and o
 
 TEST_CASE("Arachne3D2: until a path is printed the G-code is the normal one, and the export says so", "[Arachne3D2]")
 {
-    for (const char *generator : {"classic", "arachne"}) {
+    for (const char *generator : {"classic", "arachne", "arachne_3d"}) {
         CAPTURE(generator);
         const Items items{with(plain, {{"perimeter_generator", generator}})};
         const auto  normal{placed(with(items, path_normal), holed_plate())};
@@ -431,7 +431,7 @@ TEST_CASE("Arachne3D2: no menu offers the options before there is something to p
 
 TEST_CASE("Arachne3D2: the volume holds the plastic and the ground of the normal lines", "[Arachne3D2]")
 {
-    for (const char *generator : {"classic", "arachne"}) {
+    for (const char *generator : {"classic", "arachne", "arachne_3d"}) {
         const Items items{with(with(plain, path_3d2), {{"perimeter_generator", generator}})};
         CAPTURE(generator);
         SECTION(std::string{"box, "} + generator) {
@@ -638,7 +638,7 @@ TEST_CASE("Arachne3D2: a part keeps its need when its lines are taken away", "[A
 
 TEST_CASE("Arachne3D2: every inner and solid line lies in its part", "[Arachne3D2]")
 {
-    for (const char *generator : {"classic", "arachne"}) {
+    for (const char *generator : {"classic", "arachne", "arachne_3d"}) {
         CAPTURE(generator);
         const auto sliced{processed(with(with(plain, path_3d2), {{"perimeter_generator", generator}}), holed_plate())};
         double least_of_a_layer{1.};

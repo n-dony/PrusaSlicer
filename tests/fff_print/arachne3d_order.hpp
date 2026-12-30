@@ -16,6 +16,7 @@
 #include <cstddef>
 #include <limits>
 #include <map>
+#include <memory>
 #include <optional>
 #include <set>
 #include <string>
@@ -34,6 +35,8 @@
 #include "libslic3r/Point.hpp"
 #include "libslic3r/Polyline.hpp"
 
+#include "path_account.hpp"
+
 namespace RouteTest::Order3d {
 
 using namespace Slic3r;
@@ -41,61 +44,9 @@ namespace HoleWalls = Slic3r::GCode::HoleWalls;
 namespace Routes = Slic3r::GCode::Routes;
 using FillLine = Slic3r::GCode::ExtrusionOrder::FillLine;
 
-enum class Reason {
-    // walls
-    OneLineBesideTop, LaidOnce, OverAir, WallMoved, NoInner, PQClose, StartsAtHole,
-    // holes
-    HoleNotReached, HoleGrazed, HoleSmall, HoleNoRamp, HoleSolid,
-    // infill
-    SparsePiece, SolidPiece, TopLine, Monotonic, InfillAway,
-    // layer
-    Island, Support, Skirt, Brim, Ironing, GapFill, RangeBorder, HeightChange, UnequalFloors, FirstOrLast, CustomGcode,
-    // join
-    RuledOut, Breaks, Open,
-    // a lowered move
-    LowNear,
-    Other
-};
-
-inline const char *name_of(const Reason reason)
-{
-    switch (reason) {
-    case Reason::OneLineBesideTop: return "walls: one line beside a top surface";
-    case Reason::LaidOnce: return "walls: line laid once";
-    case Reason::OverAir: return "walls: over air";
-    case Reason::WallMoved: return "walls: wall moved";
-    case Reason::NoInner: return "walls: no unbroken I2 from P to Q";
-    case Reason::PQClose: return "walls: P and Q closer than one join";
-    case Reason::StartsAtHole: return "walls: layer starts at a hole";
-    case Reason::HoleNotReached: return "holes: not reached";
-    case Reason::HoleGrazed: return "holes: passed too near";
-    case Reason::HoleSmall: return "holes: too small";
-    case Reason::HoleNoRamp: return "holes: no room for the ramp";
-    case Reason::HoleSolid: return "holes: solid layer";
-    case Reason::SparsePiece: return "infill: sparse piece";
-    case Reason::SolidPiece: return "infill: bottom or inner solid piece";
-    case Reason::TopLine: return "infill: line of a top layer";
-    case Reason::Monotonic: return "infill: start fixed by a monotonic pattern";
-    case Reason::InfillAway: return "infill: ends away from the wall above";
-    case Reason::Island: return "layer: island";
-    case Reason::Support: return "layer: support";
-    case Reason::Skirt: return "layer: skirt";
-    case Reason::Brim: return "layer: brim";
-    case Reason::Ironing: return "layer: ironing";
-    case Reason::GapFill: return "layer: gap fill";
-    case Reason::RangeBorder: return "layer: range border";
-    case Reason::HeightChange: return "layer: layer height changes";
-    case Reason::UnequalFloors: return "layer: two unequal floors";
-    case Reason::FirstOrLast: return "layer: first or last layer";
-    case Reason::CustomGcode: return "layer: colour change, pause or custom G-code";
-    case Reason::RuledOut: return "join: ruled out";
-    case Reason::Breaks: return "join: breaks a limit";
-    case Reason::Open: return "join: open";
-    case Reason::LowNear: return "walls: a lowered start beside something finished";
-    case Reason::Other: break;
-    }
-    return "other";
-}
+// The reasons and their names are one list for both features (path_account.hpp).
+using RouteTest::Account::Reason;
+using RouteTest::Account::name_of;
 
 // ---- What the order works on, from a print (extraction) or made by hand (tests).
 
@@ -108,6 +59,11 @@ struct Island
     std::vector<FillLine> fills;                             // lines of infill as the export would print them
     std::vector<FillLine> gaps, ironing;
     bool monotonic_top{false}; // the top infill keeps its order
+    // STEP-05B, for links chosen again: where the sparse infill lies, and how long a link may be.
+    ExPolygons sparse_area{};
+    double link_cap{0.};       // mm, infill_anchor_max
+    // The closed rounds of infill which links chosen again made: entered anywhere.
+    std::set<const ExtrusionEntity *> rounds;
 };
 
 // A line outside the islands, with the shift of its copy.
@@ -144,6 +100,15 @@ struct Settings
     bool own_stretch{false};
     // For tests: a way which would get this reason gets none.
     std::optional<Reason> forget;
+
+    // STEP-05B. All off: the order of STEP-05.
+    bool one_visit{false};    // one visit per wall row
+    bool keep_upper{false};   // with it: the first row keeps its upper laps for the end, the infill starts there
+    bool climb_longer{false}; // a part of walls only ends its layer on a row long enough for the climb
+    bool branches{false};     // L14 taken as joining: a row which touches an inner line already laid costs no stop
+    bool lap_entry{false};    // S3: from one piece of infill to the next along the last inner lap, both beside it
+    bool combined{false};     // S2: two kinds of layer where nothing solid lies below: walls only out, with tall infill in
+    bool hole_full{false};    // S5: a hole refused is laid at full height where the infill arrives on it
 };
 
 // ---- The finished order.
@@ -167,6 +132,7 @@ struct Item
     double lowered_end{0.}; // mm at its end on which an infill line runs below the layer's height, down to a hole's wall
     double loop{0.};        // mm, of a wall's whole line
     double widest{0.45};    // mm, the widest line of its wall
+    int row{-1};            // of walls: the lines of one row which one path takes one after the other
 
     double length() const
     {
@@ -191,6 +157,11 @@ struct LayerOut
     std::vector<Item> items;
     std::vector<Way> ways; // ways[i] leads to items[i]
     bool top{false}, solid{false};
+    int layer{0};          // counted from 1, the first layer of the print
+    // Rows which in, out, in would halve; of these those which one visit per row lays at full height, and of those the
+    // ones whose lines are all too short for a join, the others standing near something finished.
+    std::size_t rows_halvable{0}, rows_full{0}, rows_short{0};
+    std::vector<std::shared_ptr<const ExtrusionEntity>> owned; // lines the order had to make
 };
 
 // What a way between two layers depends on, beside the two ends.
@@ -254,8 +225,9 @@ inline std::optional<std::string> join_case(
         // The lower lap of the innermost line runs from P to Q only and has to hold a join.
         if (a.part == Part::Low && a.inner && a.length() < settings.link)
             return std::nullopt;
+        // The face join is on low, off high: from an upper half the path steps onto no line laid in full or low.
         if (a.part != b.part)
-            return allowed("F1");
+            return a.part == Part::High ? std::nullopt : allowed("F1");
         // Between two lines on one half floor: from I2 as F3 has it, else a step at half height.
         if (a.part == Part::Low && a.inner)
             return allowed("F3");
@@ -543,31 +515,60 @@ inline void by_nearest(const std::vector<Wall> &walls, std::vector<std::vector<s
     }
 }
 
+inline bool is_round(const Points &points) { return points.size() > 3 && points.front() == points.back(); }
+
+// A round begun at the place nearest to `entry`.
+inline Points begun_at(const Points &points, const Point &entry)
+{
+    const Near near{nearest(points, entry)};
+    double length{0.};
+    for (std::size_t i = 1; i < points.size(); ++i)
+        length += distance_of(points[i - 1], points[i]);
+    Points result{piece(points, near.at, length)};
+    const Points head{piece(points, 0., near.at)};
+    result.insert(result.end(), head.begin() + 1, head.end());
+    result.back() = result.front();
+    return result;
+}
+
 // The lines of infill as printed, one after the other from the first end named, each next the one which ends nearest.
+// A round (`round`) is entered where it is nearest and left there.
 struct Run
 {
     std::vector<std::pair<std::size_t, bool>> order; // line, from its other end
+    std::vector<Point> entry;                        // of a round, else not used
     std::size_t breaks{0};
     double end_to_wall{std::numeric_limits<double>::infinity()};
 };
 
-inline Run run_from(const std::vector<Points> &lines, const std::vector<double> &widths, const std::size_t first,
-    const bool reversed, const double extra)
+inline Run run_from(const std::vector<Points> &lines, const std::vector<double> &widths,
+    const std::vector<bool> &round, const std::size_t first, const bool reversed, const double extra,
+    const Point &first_entry = Point{0, 0})
 {
     Run run;
     std::vector<bool> used(lines.size(), false);
     std::size_t at{first};
     bool turned{reversed};
+    Point entry{first_entry};
     for (std::size_t n = 0; n < lines.size(); ++n) {
         used[at] = true;
         run.order.push_back({at, turned});
-        const Point end{turned ? lines[at].front() : lines[at].back()};
+        run.entry.push_back(entry);
+        const Point end{round[at] ? entry : turned ? lines[at].front() : lines[at].back()};
         double best{std::numeric_limits<double>::infinity()};
         std::size_t next{lines.size()};
         bool other{false};
+        Point where{end};
         for (std::size_t i = 0; i < lines.size(); ++i) {
             if (used[i])
                 continue;
+            if (round[i]) {
+                const Near near{nearest(lines[i], end)};
+                const double squared{(near.point - end).cast<double>().squaredNorm()};
+                if (squared < best)
+                    best = squared, next = i, other = false, where = near.point;
+                continue;
+            }
             const double front{(lines[i].front() - end).cast<double>().squaredNorm()};
             const double back{(lines[i].back() - end).cast<double>().squaredNorm()};
             if (front < best)
@@ -579,7 +580,7 @@ inline Run run_from(const std::vector<Points> &lines, const std::vector<double> 
             break;
         if (unscaled(std::sqrt(best)) > (widths[at] + widths[next]) / 2. + extra)
             ++run.breaks;
-        at = next, turned = other;
+        at = next, turned = other, entry = where;
     }
     return run;
 }
@@ -619,19 +620,50 @@ public:
     explicit Ordering(const Settings &settings) : settings{settings} {}
 
     LayerOut add(const LayerIn &layer);
+    // Two layers as one (S4): each group of parts which stand near each other is printed on the lower layer and at once
+    // on the upper one. The blocks in the order of printing.
+    std::vector<LayerOut> add_pair(const LayerIn &low, const LayerIn &high);
 
 private:
     using Wall = detail::Wall;
 
     // Puts an item behind the last: by a join where one reaches it, else with `why`.
     void put(LayerOut &out, Item item, const Reason why);
+    // A line of a row, as the order takes it.
+    struct Laid
+    {
+        std::size_t line;
+        int count;      // of its row
+        bool innermost; // of its row
+        double widest;  // of its row, mm
+        int row;
+    };
+    std::vector<Laid> laid_of(const std::vector<Wall> &lines, const std::vector<std::size_t> &row);
+    void lay(LayerOut &out, const Island &island, const std::vector<Wall> &lines, const Laid &laid, Points path, Part part,
+        bool hole, Reason &reason);
+    // In, out, in over `lower` and `faces`; without its upper laps where `kept`.
+    void halves(LayerOut &out, const Island &island, const std::vector<Wall> &lines, const std::vector<Laid> &lower,
+        const std::vector<Laid> &faces, const Point &q, bool hole, Reason &reason, bool keep);
+    void upper(LayerOut &out, const Island &island, const std::vector<Wall> &lines, const std::vector<Laid> &lower,
+        const Point &q, bool hole, Reason &reason);
+    // Every row once at full height, in the order given: outwards (face last), inwards, or from the face inwards where
+    // the path arrives on it.
+    enum class Direction { AsArrived, Outwards, Inwards };
+    void full_rows(LayerOut &out, const Island &island, const std::vector<Wall> &lines,
+        const std::vector<std::vector<std::size_t>> &rows, const Point &q, bool over_air, bool hole, Reason why, Direction way);
+    // One visit per row, the rows in the order given.
+    void walls_by_row(LayerOut &out, const Island &island, const std::vector<Wall> &lines,
+        std::vector<std::vector<std::size_t>> rows, Point q, bool over_air, bool hole, Reason why);
     // `group`: the rows of lines which a lowered nozzle cannot pass one by one. `q` is taken by value: it may be the
     // end of the last line, which changes while the group is laid.
     void walls(LayerOut &out, const Island &island, const std::vector<Wall> &lines,
         const std::vector<std::vector<std::size_t>> &group, Point q, bool infill, bool over_air, bool hole, Reason why);
     void island_of(LayerOut &out, const LayerIn &layer, const Island &island);
+    std::vector<const Island *> in_turn(const LayerIn &layer) const;
     void outside(LayerOut &out, const LayerIn &layer);
     Item item_of(const Island &island, const Wall &wall, Points path, Part part, bool inner, int lines, bool hole) const;
+    // Whether both places lie beside one and the same inner line already laid (S3).
+    bool on_one_lap(const LayerOut &out, int island, const Point &a, const Point &b) const;
     Item fill_item(const Island &island, const FillLine &line, const bool flipped) const;
 
     const Settings &settings;
@@ -641,6 +673,12 @@ private:
     double previous_height{0.};
     std::vector<int> turn; // of the islands on the layer before
     bool started{false};
+    int rows{0};                      // numbered
+    // L14: rows laid as detours from a line of another, by that line; a join which holds whatever join_case says.
+    std::map<std::size_t, std::vector<std::vector<std::size_t>>> detours;
+    std::optional<std::string> forced;
+    int layers{1};                    // so far, the first one counted
+    std::map<int, bool> solid_before; // by island: whether the layer before had solid or top infill
 };
 
 inline void Ordering::put(LayerOut &out, Item item, const Reason why)
@@ -648,6 +686,15 @@ inline void Ordering::put(LayerOut &out, Item item, const Reason why)
     Way way;
     Change now{change};
     now.first = !last;
+    if (forced) {
+        way.join = *forced;
+        forced.reset();
+        up = false;
+        last = item;
+        out.ways.push_back(std::move(way));
+        out.items.push_back(std::move(item));
+        return;
+    }
     if (last)
         way.join = join_case(*last, item, up, now, settings);
     // The one join which lays a wall's line low from its start: it may not go by another part's finished wall.
@@ -655,6 +702,10 @@ inline void Ordering::put(LayerOut &out, Item item, const Reason why)
         !detail::face_begins_clear(out, item, settings)};
     if (face_near)
         way.join.reset();
+    if (!way.join && last && !up && last->island == item.island && settings.lap_entry && item.what == What::Infill &&
+        (last->what == What::Infill || last->what == What::Wall) &&
+        on_one_lap(out, item.island, last->path.back(), item.path.front()))
+        way.join = "L17";
     if (!way.join) {
         way.length = last && !last->path.empty() && !item.path.empty() ?
             distance_of(last->path.back(), item.path.front()) :
@@ -761,107 +812,360 @@ inline Item Ordering::fill_item(const Island &island, const FillLine &line, cons
     return item;
 }
 
+inline void Ordering::full_rows(LayerOut &out, const Island &island, const std::vector<Wall> &lines,
+    const std::vector<std::vector<std::size_t>> &rows_given, const Point &q, const bool over_air, const bool hole,
+    const Reason why, const Direction way)
+{
+    const auto at = [this, &q]() { return last && !last->path.empty() ? last->path.back() : q; };
+    Reason reason{why};
+    for (const std::vector<std::size_t> &row : rows_given) {
+        const std::vector<Laid> laid{laid_of(lines, row)};
+        // A wall with a face at each end has no 'out' and no 'in': it is walked from the face the path is on.
+        const bool two_faces{row.size() > 1 && lines[row.front()].face && lines[row.back()].face};
+        if (way == Direction::AsArrived || two_faces) {
+            const Wall &outer{lines[row.back()]};
+            const bool in{!over_air && detail::nearest(outer.points, at()).distance <= outer.width / 2. + 0.01};
+            for (std::size_t i = 0; i < laid.size(); ++i) {
+                const Laid &next{laid[in ? laid.size() - 1 - i : i]};
+                lay(out, island, lines, next, detail::lap(lines[next.line], at()), Part::Full, hole, reason);
+            }
+            continue;
+        }
+        const bool inwards{way == Direction::Inwards};
+        for (const bool face : {inwards, !inwards})
+            for (std::size_t i = 0; i < laid.size(); ++i) {
+                const Laid &next{laid[inwards ? laid.size() - 1 - i : i]};
+                if (lines[next.line].face == face)
+                    lay(out, island, lines, next, detail::lap(lines[next.line], at()), Part::Full, hole, reason);
+            }
+    }
+}
+
+inline bool Ordering::on_one_lap(const LayerOut &out, const int island, const Point &a, const Point &b) const
+{
+    for (const Item &other : out.items) {
+        if (other.what != What::Wall || other.island != island || other.face || !other.inner)
+            continue;
+        const double reach{(other.width + 0.45) / 2. + settings.reach_extra};
+        if (detail::nearest(other.path, a).distance <= reach && detail::nearest(other.path, b).distance <= reach)
+            return true;
+    }
+    return false;
+}
+
+inline std::vector<Ordering::Laid> Ordering::laid_of(
+    const std::vector<Wall> &lines, const std::vector<std::size_t> &row)
+{
+    double widest{0.};
+    for (const std::size_t line : row)
+        widest = std::max(widest, lines[line].width);
+    const int id{rows++};
+    std::vector<Laid> result;
+    for (std::size_t i = 0; i < row.size(); ++i)
+        result.push_back({row[i], int(row.size()), i == 0, widest, id});
+    return result;
+}
+
+inline void Ordering::lay(LayerOut &out, const Island &island, const std::vector<Wall> &lines, const Laid &laid,
+    Points path, const Part part, const bool hole, Reason &reason)
+{
+    const auto put_piece = [&](Points points) {
+        Item item{item_of(island, lines[laid.line], std::move(points), part, laid.innermost, laid.count, hole)};
+        item.widest = laid.widest;
+        item.row = laid.row;
+        put(out, std::move(item), reason);
+        // The reason of the first way into the wall is the caller's; between its own lines it is the line laid once.
+        reason = Reason::LaidOnce;
+    };
+    // L14: the last lap of a line is left where a branch lies, the branch laid, and the lap taken up again.
+    const auto found{part == Part::Low ? detours.end() : detours.find(laid.line)};
+    if (found == detours.end()) {
+        put_piece(std::move(path));
+        return;
+    }
+    const std::vector<std::vector<std::size_t>> branches{std::move(found->second)};
+    detours.erase(found);
+    double total{0.};
+    for (std::size_t i = 1; i < path.size(); ++i)
+        total += distance_of(path[i - 1], path[i]);
+    std::vector<std::pair<double, std::size_t>> leaves;
+    for (std::size_t b = 0; b < branches.size(); ++b) {
+        detail::Near nearest;
+        for (const std::size_t line : branches[b])
+            for (const Point &point : lines[line].points)
+                if (const detail::Near near{detail::nearest(path, point)}; near.distance < nearest.distance)
+                    nearest = near;
+        leaves.push_back({nearest.at, b});
+    }
+    std::sort(leaves.begin(), leaves.end());
+    double from{0.};
+    // Back from a branch the lap goes on; a hop of less than a line and a half is part of the join.
+    bool back{false};
+    const auto go_on = [&](const double to) {
+        if (to - from <= 0.05)
+            return;
+        Points points{detail::piece(path, from, to)};
+        if (back && last && distance_of(last->path.back(), points.front()) <= 1.)
+            forced = "L14";
+        put_piece(std::move(points));
+        back = false;
+    };
+    for (const auto &[at, b] : leaves) {
+        go_on(at);
+        from = at;
+        const std::vector<Laid> branch{laid_of(lines, branches[b])};
+        forced = "L14";
+        Reason within{Reason::LaidOnce};
+        for (const bool face : {false, true})
+            for (const Laid &one : branch)
+                if (lines[one.line].face == face)
+                    lay(out, island, lines, one, detail::lap(lines[one.line], last->path.back()), Part::Full, hole, within);
+        back = true;
+    }
+    go_on(total);
+}
+
+inline void Ordering::upper(LayerOut &out, const Island &island, const std::vector<Wall> &lines,
+    const std::vector<Laid> &lower, const Point &q, const bool hole, Reason &reason)
+{
+    const auto at = [this, &q]() { return last && !last->path.empty() ? last->path.back() : q; };
+    for (std::size_t i = lower.size(); i-- > 1;)
+        lay(out, island, lines, lower[i], detail::lap(lines[lower[i].line], at()), Part::High, hole, reason);
+    // The last lap ends at Q: it starts there.
+    lay(out, island, lines, lower.front(), detail::lap(lines[lower.front().line], q), Part::High, hole, reason);
+}
+
+// In, out, in: the lower halves of all lines which are no face, then the faces, then the upper halves, so that no
+// lowered pass goes by what stands higher. The first line's lower lap runs from P, where the path arrives, to Q.
+inline void Ordering::halves(LayerOut &out, const Island &island, const std::vector<Wall> &lines,
+    const std::vector<Laid> &lower, const std::vector<Laid> &faces, const Point &q, const bool hole, Reason &reason,
+    const bool keep)
+{
+    const auto at = [this, &q]() { return last && !last->path.empty() ? last->path.back() : q; };
+    const Wall &inner{lines[lower.front().line]};
+    const Point here{!hole && last && !last->path.empty() ? last->path.back() : q};
+    detail::Near p{detail::nearest(inner.points, here)};
+    const detail::Near stop{detail::nearest(inner.points, q)};
+    // After a travel the path is free to choose P: the nearest place of the line, one join length or more from Q.
+    const bool arrives{last && p.distance <= inner.width + settings.reach_extra};
+    if (!hole && !arrives && inner.closed && inner.length > 2. * settings.link) {
+        const double ahead{std::fmod(stop.at - p.at + inner.length, inner.length)};
+        if (std::min(ahead, inner.length - ahead) < settings.link) {
+            const double before{std::fmod(stop.at - settings.link + inner.length, inner.length)};
+            const double after{std::fmod(stop.at + settings.link, inner.length)};
+            const Point from{last && !last->path.empty() ? last->path.back() : q};
+            p.at = distance_of(detail::point_at(inner.points, before), from) <=
+                    distance_of(detail::point_at(inner.points, after), from) ?
+                before :
+                after;
+        }
+    }
+    Points low;
+    if ((hole || !last) && inner.closed)
+        low = detail::lap(inner, here); // a whole lap: at a hole, and where nothing is printed before
+    else if (inner.closed) {
+        // From P to Q the shorter way round.
+        const double ahead{std::fmod(stop.at - p.at + inner.length, inner.length)};
+        Points doubled{inner.points};
+        doubled.insert(doubled.end(), inner.points.begin() + 1, inner.points.end());
+        if (ahead <= inner.length - ahead)
+            low = detail::piece(doubled, p.at, p.at + ahead);
+        else {
+            low = detail::piece(doubled, stop.at, stop.at + inner.length - ahead);
+            std::reverse(low.begin(), low.end());
+        }
+    } else {
+        low = detail::piece(inner.points, std::min(p.at, stop.at), std::max(p.at, stop.at));
+        if (p.at > stop.at)
+            std::reverse(low.begin(), low.end());
+    }
+    lay(out, island, lines, lower.front(), std::move(low), Part::Low, hole, reason);
+    // Where the lap is too short for a join the count says so at the next way.
+    if (out.items.back().length() < settings.link)
+        reason = Reason::PQClose;
+    for (std::size_t i = 1; i < lower.size(); ++i)
+        lay(out, island, lines, lower[i], detail::lap(lines[lower[i].line], at()), Part::Low, hole, reason);
+    for (const Laid &face : faces)
+        lay(out, island, lines, face, detail::lap(lines[face.line], at()), Part::Full, hole, reason);
+    if (!keep)
+        upper(out, island, lines, lower, q, hole, reason);
+}
+
 // The lines of one group, its rows running from the innermost line to the face. `q`: where the infill starts.
 inline void Ordering::walls(LayerOut &out, const Island &island, const std::vector<Wall> &lines,
     const std::vector<std::vector<std::size_t>> &group, const Point q, const bool infill, const bool over_air,
     const bool hole, const Reason why)
 {
-    struct Laid
-    {
-        std::size_t line;
-        int count;      // of its row
-        bool innermost; // of its row
-        double widest;  // of its row, mm
-    };
-    const auto widest_of = [&lines](const std::vector<std::size_t> &row) {
-        double result{0.};
-        for (const std::size_t line : row)
-            result = std::max(result, lines[line].width);
-        return result;
-    };
-    std::vector<std::vector<std::size_t>> rows{group};
-    detail::by_nearest(lines, rows, 1, detail::nearest_of(lines, rows.front(), q).point);
+    std::vector<std::vector<std::size_t>> sorted{group};
+    detail::by_nearest(lines, sorted, 1, detail::nearest_of(lines, sorted.front(), q).point);
     std::vector<Laid> lower, faces;
     std::size_t lines_of_group{0};
-    for (const std::vector<std::size_t> &row : rows)
-        for (std::size_t i = 0; i < row.size(); ++i, ++lines_of_group)
-            (lines[row[i]].face ? faces : lower).push_back({row[i], int(row.size()), i == 0, widest_of(row)});
+    for (const std::vector<std::size_t> &row : sorted)
+        for (const Laid &laid : laid_of(lines, row)) {
+            (lines[laid.line].face ? faces : lower).push_back(laid);
+            ++lines_of_group;
+        }
 
     // A hole's wall is entered where the infill arrives on it, the contour's where the path is.
     const auto at = [this, &q]() { return last && !last->path.empty() ? last->path.back() : q; };
-    // The reason of the first way into the wall is the caller's; between its own lines it is the line laid once.
     Reason reason{why};
-    const auto add = [&](const Laid &laid, Points path, const Part part) {
-        Item item{item_of(island, lines[laid.line], std::move(path), part, laid.innermost, laid.count, hole)};
-        item.widest = laid.widest;
-        put(out, std::move(item), reason);
-        reason = Reason::LaidOnce;
-    };
     if (infill && !over_air && lines_of_group > 1 && !lower.empty()) {
-        // In, out, in: the lower halves of all lines which are no face, then the faces, then the upper halves, so that
-        // no lowered pass goes by what stands higher. The first line's lower lap runs from P, where the path arrives,
-        // to Q.
-        const Wall &inner{lines[lower.front().line]};
-        const Point here{!hole && last && !last->path.empty() ? last->path.back() : q};
-        detail::Near p{detail::nearest(inner.points, here)};
-        const detail::Near stop{detail::nearest(inner.points, q)};
-        // After a travel the path is free to choose P: the nearest place of the line, one join length or more from Q.
-        const bool arrives{last && p.distance <= inner.width + settings.reach_extra};
-        if (!hole && !arrives && inner.closed && inner.length > 2. * settings.link) {
-            const double ahead{std::fmod(stop.at - p.at + inner.length, inner.length)};
-            if (std::min(ahead, inner.length - ahead) < settings.link) {
-                const double before{std::fmod(stop.at - settings.link + inner.length, inner.length)};
-                const double after{std::fmod(stop.at + settings.link, inner.length)};
-                const Point from{last && !last->path.empty() ? last->path.back() : q};
-                p.at = distance_of(detail::point_at(inner.points, before), from) <=
-                        distance_of(detail::point_at(inner.points, after), from) ?
-                    before :
-                    after;
-            }
-        }
-        Points low;
-        if ((hole || !last) && inner.closed)
-            low = detail::lap(inner, here); // a whole lap: at a hole, and where nothing is printed before
-        else if (inner.closed) {
-            // From P to Q the shorter way round.
-            const double ahead{std::fmod(stop.at - p.at + inner.length, inner.length)};
-            Points doubled{inner.points};
-            doubled.insert(doubled.end(), inner.points.begin() + 1, inner.points.end());
-            if (ahead <= inner.length - ahead)
-                low = detail::piece(doubled, p.at, p.at + ahead);
-            else {
-                low = detail::piece(doubled, stop.at, stop.at + inner.length - ahead);
-                std::reverse(low.begin(), low.end());
-            }
-        } else {
-            low = detail::piece(inner.points, std::min(p.at, stop.at), std::max(p.at, stop.at));
-            if (p.at > stop.at)
-                std::reverse(low.begin(), low.end());
-        }
-        add(lower.front(), std::move(low), Part::Low);
-        // Where the lap is too short for a join the count says so at the next way.
-        if (out.items.back().length() < settings.link)
-            reason = Reason::PQClose;
-        for (std::size_t i = 1; i < lower.size(); ++i)
-            add(lower[i], detail::lap(lines[lower[i].line], at()), Part::Low);
-        for (const Laid &face : faces)
-            add(face, detail::lap(lines[face.line], at()), Part::Full);
-        for (std::size_t i = lower.size(); i-- > 1;)
-            add(lower[i], detail::lap(lines[lower[i].line], at()), Part::High);
-        // The last lap ends at Q: it starts there.
-        add(lower.front(), detail::lap(inner, q), Part::High);
+        for (const std::vector<std::size_t> &row : sorted)
+            out.rows_halvable += std::any_of(
+                row.begin(), row.end(), [&lines](const std::size_t line) { return !lines[line].face; });
+        halves(out, island, lines, lower, faces, q, hole, reason, false);
         return;
     }
     // All lines at full height: from the face inwards where the path arrives on it, else outwards.
-    detail::by_nearest(lines, rows, 0, at());
-    for (const std::vector<std::size_t> &row : rows) {
+    detail::by_nearest(lines, sorted, 0, at());
+    for (const std::vector<std::size_t> &row : sorted) {
         const Wall &outer{lines[row.back()]};
         const bool in{!over_air && detail::nearest(outer.points, at()).distance <= outer.width / 2. + 0.01};
-        for (std::size_t i = 0; i < row.size(); ++i) {
-            const std::size_t k{in ? row.size() - 1 - i : i};
-            add({row[k], int(row.size()), k == 0, widest_of(row)}, detail::lap(lines[row[k]], at()), Part::Full);
+        const std::vector<Laid> laid{laid_of(lines, row)};
+        for (std::size_t i = 0; i < laid.size(); ++i) {
+            const Laid &next{laid[in ? laid.size() - 1 - i : i]};
+            lay(out, island, lines, next, detail::lap(lines[next.line], at()), Part::Full, hole, reason);
         }
     }
+}
+
+// One row is finished before the next is begun. A row which a lowered nozzle can pass is laid in, out, in; one within
+// reach of what is finished at full height, its inner lines first and its face last. Lines too short for a join are laid
+// once at full height.
+inline void Ordering::walls_by_row(LayerOut &out, const Island &island, const std::vector<Wall> &lines,
+    std::vector<std::vector<std::size_t>> sorted, const Point q, const bool over_air, const bool hole, const Reason why)
+{
+    const auto at = [this, &q]() { return last && !last->path.empty() ? last->path.back() : q; };
+    std::size_t lines_of_wall{0};
+    for (const std::vector<std::size_t> &row : sorted)
+        lines_of_wall += row.size();
+    std::vector<Routes::FinishedLine> standing{detail::standing_of(out.items, out.z)};
+    std::size_t stands{out.items.size()};
+    std::vector<Laid> kept;
+    Reason reason{why};
+
+    // L14: a row which touches an inner line of a longer one and comes back to where it began is laid from that line.
+    // The shorter rows are looked at first: the branch is the smaller of the two, never the main wall.
+    detours.clear();
+    std::vector<bool> branch(sorted.size(), false), host(sorted.size(), false);
+    std::vector<std::pair<double, std::size_t>> by_length;
+    for (std::size_t r = 0; r < sorted.size(); ++r) {
+        double length{0.};
+        for (const std::size_t line : sorted[r])
+            length += lines[line].length;
+        by_length.push_back({length, r});
+    }
+    std::sort(by_length.begin(), by_length.end());
+    for (std::size_t k = 0; settings.branches && k < by_length.size(); ++k) {
+        const std::size_t r{by_length[k].second};
+        // The last row is where the infill starts.
+        const bool returns{sorted[r].size() > 1 || lines[sorted[r].front()].closed};
+        if (r + 1 == sorted.size() || !returns || host[r] || (settings.keep_upper && r == 0))
+            continue;
+        for (std::size_t n = 0; n < sorted.size() && !branch[r]; ++n) {
+            const std::size_t h{sorted.size() - 1 - n}; // the last row first: the infill starts from it
+            const auto at{std::find_if(by_length.begin(), by_length.end(),
+                [h](const std::pair<double, std::size_t> &one) { return one.second == h; })};
+            if (h == r || branch[h] || at->first < by_length[k].first)
+                continue;
+            for (const std::size_t line : sorted[h]) {
+                if (lines[line].face || branch[r])
+                    continue;
+                for (const std::size_t own : sorted[r])
+                    if (!branch[r] && (detail::neighbours(lines[own], lines[line], settings.reach_extra) ||
+                                          detail::neighbours(lines[line], lines[own], settings.reach_extra))) {
+                        detours[line].push_back(sorted[r]);
+                        branch[r] = true, host[h] = true;
+                    }
+            }
+        }
+    }
+
+    for (std::size_t r = 0; r < sorted.size(); ++r) {
+        if (branch[r]) {
+            // Laid at full height where its host lays it.
+            bool inner_lines{false}, long_enough{false};
+            for (const std::size_t line : sorted[r]) {
+                inner_lines = inner_lines || !lines[line].face;
+                long_enough = long_enough || (!lines[line].face && lines[line].length >= 2. * settings.link);
+            }
+            if (!over_air && lines_of_wall > 1 && inner_lines) {
+                ++out.rows_halvable;
+                ++out.rows_full;
+                out.rows_short += !long_enough;
+            }
+            continue;
+        }
+        const std::vector<Laid> laid{laid_of(lines, sorted[r])};
+        std::vector<Laid> lower, full;
+        bool inner_lines{false};
+        for (const Laid &one : laid) {
+            const Wall &wall{lines[one.line]};
+            inner_lines = inner_lines || !wall.face;
+            if (!wall.face && wall.length >= 2. * settings.link)
+                lower.push_back(one);
+        }
+        for (const bool face : {false, true})
+            for (const Laid &one : laid)
+                if (lines[one.line].face == face && (face || lines[one.line].length < 2. * settings.link))
+                    full.push_back(one);
+        const bool halvable{!over_air && lines_of_wall > 1 && inner_lines};
+        bool low{halvable && !lower.empty()};
+        out.rows_short += halvable && lower.empty();
+        if (low) {
+            if (out.items.size() > stands) {
+                const std::vector<Item> added(out.items.begin() + std::ptrdiff_t(stands), out.items.end());
+                const std::vector<Routes::FinishedLine> more{detail::standing_of(added, out.z)};
+                standing.insert(standing.end(), more.begin(), more.end());
+                stands = out.items.size();
+            }
+            std::vector<Routes::LoweredSegment> lowered;
+            for (const Laid &one : lower) {
+                const Points &points{lines[one.line].points};
+                for (std::size_t i = 1; i < points.size(); ++i)
+                    lowered.push_back({unscaled(points[i - 1]), unscaled(points[i]), out.z - out.height / 2.});
+            }
+            low = Routes::stays_clear(lowered, standing, settings.flat);
+        }
+        if (halvable) {
+            ++out.rows_halvable;
+            out.rows_full += !low;
+        }
+        if (low) {
+            // The upper laps end towards the next row, the last row's where the infill starts.
+            Point end{q};
+            std::size_t follows{r + 1};
+            while (follows < sorted.size() && branch[follows])
+                ++follows;
+            if (follows < sorted.size()) {
+                const Wall &inner{lines[lower.front().line]};
+                const Point next{detail::nearest_of(lines, sorted[follows], detail::nearest(inner.points, at()).point).point};
+                end = detail::nearest(inner.points, next).point;
+            }
+            const bool keep{settings.keep_upper && r == 0 && sorted.size() > 1 && !hole};
+            halves(out, island, lines, lower, full, end, hole, reason, keep);
+            if (keep)
+                kept = lower;
+        } else if (halvable) {
+            // Inner lines first, face last.
+            for (const bool face : {false, true})
+                for (const Laid &one : laid)
+                    if (lines[one.line].face == face)
+                        lay(out, island, lines, one, detail::lap(lines[one.line], at()), Part::Full, hole, reason);
+        } else {
+            const Wall &outer{lines[sorted[r].back()]};
+            const bool in{!over_air && detail::nearest(outer.points, at()).distance <= outer.width / 2. + 0.01};
+            for (std::size_t i = 0; i < laid.size(); ++i) {
+                const Laid &next{laid[in ? laid.size() - 1 - i : i]};
+                lay(out, island, lines, next, detail::lap(lines[next.line], at()), Part::Full, hole, reason);
+            }
+        }
+    }
+    if (!kept.empty()) {
+        reason = Reason::RowVisitedAgain;
+        upper(out, island, lines, kept, q, hole, reason);
+    }
+    detours.clear();
 }
 
 inline void Ordering::island_of(LayerOut &out, const LayerIn &layer, const Island &island)
@@ -874,18 +1178,22 @@ inline void Ordering::island_of(LayerOut &out, const LayerIn &layer, const Islan
     // The lines of infill in the frame of the print.
     std::vector<Points> fill_points;
     std::vector<double> fill_widths;
-    std::vector<const FillLine *> fill_lines;
-    bool top{false}, solid{false}, sparse{false};
+    std::vector<FillLine> fill_lines;
+    std::vector<bool> round;
+    bool top{false}, solid{false}, sparse{false}, tall{false};
     for (const FillLine &line : island.fills) {
         const Item item{fill_item(island, line, line.flipped)};
         if (item.path.size() < 2)
             continue;
         fill_points.push_back(item.path);
         fill_widths.push_back(item.width);
-        fill_lines.push_back(&line);
+        fill_lines.push_back(line);
+        round.push_back(island.rounds.count(line.entity) != 0 && detail::is_round(item.path));
         top = top || is_top(item.role);
         solid = solid || is_solid(item.role);
         sparse = sparse || !is_solid(item.role);
+        for (const ExtrusionPath *path : Routes::paths_of(*line.entity))
+            tall = tall || (path->role() == ExtrusionRole::InternalInfill && path->height() > layer.height + 0.01);
     }
     out.top = out.top || top;
     out.solid = out.solid || solid;
@@ -931,11 +1239,61 @@ inline void Ordering::island_of(LayerOut &out, const LayerIn &layer, const Islan
         over_air = over_air || wall.over_air > 0.5;
     const std::vector<std::vector<std::size_t>> chains{detail::chains(contour, here, settings.reach_extra)};
 
+    // S2: on a layer with nothing solid in it or below, walls alone go out, and with tall infill in.
+    enum class Kind { Usual, WallsOut, WallsIn };
+    Kind kind{Kind::Usual};
+    if (settings.combined && !over_air && !solid && !solid_before[island.id])
+        kind = !infill ? Kind::WallsOut : tall ? Kind::WallsIn : Kind::Usual;
+    solid_before[island.id] = solid;
+
+    // One visit per row: the rows from where the path is, the infill started beside the last of them, or with the
+    // first row's upper laps kept, beside the first.
+    const bool by_row{settings.one_visit && infill && kind == Kind::Usual};
+    std::vector<std::vector<std::size_t>> rows_sorted{chains};
+    if (by_row || (kind != Kind::Usual) || (settings.climb_longer && !infill))
+        detail::by_nearest(contour, rows_sorted, 0, here);
+    const auto beside_infill = [&](const std::size_t line) {
+        for (std::size_t i = 0; i < fill_points.size(); ++i) {
+            const double reach{(contour[line].width + fill_widths[i]) / 2. + settings.reach_extra};
+            for (const Point &end : {fill_points[i].front(), fill_points[i].back()})
+                if (detail::nearest(contour[line].points, end).distance <= reach)
+                    return true;
+        }
+        return false;
+    };
+    const Wall *start_wall{chains.empty() ? nullptr : &contour[chains.front().front()]};
+    if (by_row && !rows_sorted.empty()) {
+        // Any line of a row: a row may begin with the wall of a pocket, away from the infill.
+        if (!settings.keep_upper)
+            for (std::size_t r = rows_sorted.size(); r-- > 0;)
+                if (std::any_of(rows_sorted[r].begin(), rows_sorted[r].end(), beside_infill)) {
+                    std::rotate(rows_sorted.begin() + std::ptrdiff_t(r), rows_sorted.begin() + std::ptrdiff_t(r) + 1,
+                        rows_sorted.end());
+                    break;
+                }
+        const std::vector<std::size_t> &row{settings.keep_upper ? rows_sorted.front() : rows_sorted.back()};
+        const auto found{std::find_if(row.begin(), row.end(), beside_infill)};
+        start_wall = &contour[found != row.end() ? *found : row.front()];
+    }
+    // A part of walls only ends its layer, and begins the next, on a row long enough for the climb.
+    if (settings.climb_longer && !infill && rows_sorted.size() > 1) {
+        const auto long_enough = [&](const std::vector<std::size_t> &row) {
+            return contour[row.back()].length >= 2. * double(row.size()) * settings.link;
+        };
+        if (!long_enough(rows_sorted.back()))
+            for (std::size_t r = rows_sorted.size() - 1; r-- > 0;)
+                if (long_enough(rows_sorted[r])) {
+                    std::rotate(rows_sorted.begin() + std::ptrdiff_t(r), rows_sorted.begin() + std::ptrdiff_t(r) + 1,
+                        rows_sorted.end());
+                    break;
+                }
+    }
+
     // Where the infill starts and in which order it runs: from an end beside the innermost line, with the fewest
     // breaks, ending beside that line where the pieces allow it.
     detail::Run run;
     if (infill) {
-        const Wall *inner{chains.empty() ? nullptr : &contour[chains.front().front()]};
+        const Wall *inner{start_wall};
         const bool fixed{island.monotonic_top && top};
         if (fixed) {
             for (std::size_t i = 0; i < fill_points.size(); ++i) {
@@ -946,37 +1304,66 @@ inline void Ordering::island_of(LayerOut &out, const LayerIn &layer, const Islan
                     ++run.breaks;
             }
         } else {
-            // The ends to start from: those beside the innermost line, spread over them; else the nearest to here.
-            std::vector<std::pair<std::size_t, bool>> starts;
-            for (std::size_t i = 0; i < fill_points.size() && inner != nullptr; ++i)
+            // The ends to start from: those beside the innermost line, spread over them; else the nearest to here. A
+            // round may be entered anywhere.
+            struct From
+            {
+                std::size_t line;
+                bool turned;
+                Point entry;
+            };
+            std::vector<From> starts;
+            for (std::size_t i = 0; i < fill_points.size() && inner != nullptr; ++i) {
+                const double reach{(inner->width + fill_widths[i]) / 2. + settings.reach_extra};
+                if (round[i]) {
+                    From best{i, false, fill_points[i].front()};
+                    double distance{std::numeric_limits<double>::infinity()};
+                    for (const Point &point : fill_points[i])
+                        if (const double own{detail::nearest(inner->points, point).distance}; own < distance)
+                            distance = own, best.entry = point;
+                    if (distance <= reach)
+                        starts.push_back(best);
+                    continue;
+                }
                 for (const bool turned : {false, true}) {
                     const Point &end{turned ? fill_points[i].back() : fill_points[i].front()};
-                    if (detail::nearest(inner->points, end).distance <=
-                        (inner->width + fill_widths[i]) / 2. + settings.reach_extra)
-                        starts.push_back({i, turned});
+                    if (detail::nearest(inner->points, end).distance <= reach)
+                        starts.push_back({i, turned, end});
                 }
+            }
             if (starts.empty()) {
-                std::pair<std::size_t, bool> best{0, false};
+                From best{0, false, fill_points[0].front()};
                 double distance{std::numeric_limits<double>::infinity()};
-                for (std::size_t i = 0; i < fill_points.size(); ++i)
-                    for (const bool turned : {false, true}) {
-                        const double own{distance_of(turned ? fill_points[i].back() : fill_points[i].front(), here)};
-                        if (own < distance)
-                            distance = own, best = {i, turned};
+                for (std::size_t i = 0; i < fill_points.size(); ++i) {
+                    if (round[i]) {
+                        const detail::Near near{detail::nearest(fill_points[i], here)};
+                        if (near.distance < distance)
+                            distance = near.distance, best = {i, false, near.point};
+                        continue;
                     }
+                    for (const bool turned : {false, true}) {
+                        const Point &end{turned ? fill_points[i].back() : fill_points[i].front()};
+                        if (const double own{distance_of(end, here)}; own < distance)
+                            distance = own, best = {i, turned, end};
+                    }
+                }
                 starts.push_back(best);
             }
             constexpr std::size_t Tried{12};
             const std::size_t step{std::max<std::size_t>(1, starts.size() / Tried)};
             double best_score{std::numeric_limits<double>::infinity()};
             for (std::size_t i = 0; i < starts.size(); i += step) {
-                detail::Run tried{detail::run_from(
-                    fill_points, fill_widths, starts[i].first, starts[i].second, settings.reach_extra)};
+                detail::Run tried{detail::run_from(fill_points, fill_widths, round, starts[i].line, starts[i].turned,
+                    settings.reach_extra, starts[i].entry)};
                 const auto [line, turned]{tried.order.back()};
-                const Point end{turned ? fill_points[line].front() : fill_points[line].back()};
+                const Point end{round[line] ? tried.entry.back() :
+                        turned              ? fill_points[line].front() :
+                                              fill_points[line].back()};
                 tried.end_to_wall = inner != nullptr ? detail::nearest(inner->points, end).distance : 0.;
                 const auto [first, back]{tried.order.front()};
-                const Point start{back ? fill_points[first].back() : fill_points[first].front()};
+                const Point start{round[first] ? tried.entry.front() :
+                        back                   ? fill_points[first].back() :
+                                                 fill_points[first].front()};
                 double p_to_q{inner != nullptr ?
                         std::abs(detail::nearest(inner->points, start).at - detail::nearest(inner->points, here).at) :
                         0.};
@@ -990,6 +1377,20 @@ inline void Ordering::island_of(LayerOut &out, const LayerIn &layer, const Islan
                     best_score = score, run = std::move(tried);
             }
         }
+    }
+    // Each round is begun where it is entered: a line of its own for the order.
+    for (std::size_t n = 0; n < run.order.size() && n < run.entry.size(); ++n) {
+        const std::size_t line{run.order[n].first};
+        if (!round[line])
+            continue;
+        fill_points[line] = detail::begun_at(fill_points[line], run.entry[n]);
+        const std::vector<const ExtrusionPath *> paths{Routes::paths_of(*fill_lines[line].entity)};
+        auto made{std::make_shared<ExtrusionPath>(paths.front()->attributes())};
+        for (const Point &point : fill_points[line])
+            made->polyline.points.push_back(point - island.shift);
+        fill_lines[line] = {made.get(), false, nullptr, made->first_point(), made->last_point()};
+        out.owned.push_back(made);
+        run.order[n].second = false;
     }
     Point q{here};
     if (!run.order.empty()) {
@@ -1005,7 +1406,16 @@ inline void Ordering::island_of(LayerOut &out, const LayerIn &layer, const Islan
             last->what == What::Infill         ? Reason::InfillAway :
             last->hole                         ? Reason::StartsAtHole :
                                                  Reason::WallMoved};
-    auto together{detail::groups(contour, chains, settings.flat)};
+    if (by_row)
+        walls_by_row(out, island, contour, rows_sorted, q, over_air, false, into);
+    else if (kind != Kind::Usual)
+        full_rows(out, island, contour, rows_sorted, q, over_air, false, into,
+            kind == Kind::WallsOut ? Direction::Outwards : Direction::Inwards);
+    else if (settings.climb_longer && !infill)
+        full_rows(out, island, contour, rows_sorted, q, over_air, false, into, Direction::AsArrived);
+    auto together{by_row || kind != Kind::Usual || (settings.climb_longer && !infill) ?
+            std::vector<std::vector<std::vector<std::size_t>>>{} :
+            detail::groups(contour, chains, settings.flat)};
     // The groups by nearest; the one with the line the infill starts beside comes last.
     std::vector<std::vector<std::vector<std::size_t>>> ordered;
     Point from{here};
@@ -1034,18 +1444,30 @@ inline void Ordering::island_of(LayerOut &out, const LayerIn &layer, const Islan
         std::size_t line; // of the run
         double at;        // mm along it
         double lowered;   // mm before it, where the line goes down
+        bool full;        // S5: laid at full height
     };
     std::vector<FillLine> printed;
     for (const auto &[line, turned] : run.order) {
-        FillLine fill{*fill_lines[line]};
-        fill.flipped = fill_lines[line]->flipped != turned;
+        FillLine fill{fill_lines[line]};
+        fill.flipped = fill_lines[line].flipped != turned;
         const Item item{fill_item(island, fill, fill.flipped)};
         fill.from = item.path.front() - island.shift;
         fill.to = item.path.back() - island.shift;
         printed.push_back(fill);
     }
-    const auto hole_walls = [&](const std::size_t set, const Point from, const Reason why) {
-        const auto found{detail::groups(sets[set], detail::chains(sets[set], from, settings.reach_extra), settings.flat)};
+    const auto hole_walls = [&](const std::size_t set, const Point from, const Reason why, const bool full = false) {
+        const auto rows_of_set{detail::chains(sets[set], from, settings.reach_extra)};
+        if (full) {
+            full_rows(out, island, sets[set], rows_of_set, from, false, true, why, Direction::Outwards);
+            return;
+        }
+        if (settings.one_visit && infill && kind == Kind::Usual) {
+            std::vector<std::vector<std::size_t>> in_turn{rows_of_set};
+            detail::by_nearest(sets[set], in_turn, 0, from);
+            walls_by_row(out, island, sets[set], in_turn, from, false, true, why);
+            return;
+        }
+        const auto found{detail::groups(sets[set], rows_of_set, settings.flat)};
         for (std::size_t i = 0; i < found.size(); ++i)
             walls(out, island, sets[set], found[i], from, infill, false, true, i == 0 ? why : Reason::LaidOnce);
     };
@@ -1053,6 +1475,7 @@ inline void Ordering::island_of(LayerOut &out, const LayerIn &layer, const Islan
     {
         std::size_t set, line;
         double entry, at; // mm along the line: where it comes within reach, and the stop
+        bool full;        // S5
     };
     std::vector<Candidate> candidates;
     std::vector<std::pair<std::size_t, Reason>> before;
@@ -1063,9 +1486,14 @@ inline void Ordering::island_of(LayerOut &out, const LayerIn &layer, const Islan
             before.push_back({s, Reason::HoleNotReached});
             continue;
         }
+        // S5: what would be refused is laid at full height where the infill arrives on it.
+        bool full{false};
         if (solid && !sparse) {
-            before.push_back({s, Reason::HoleSolid});
-            continue;
+            if (!settings.hole_full) {
+                before.push_back({s, Reason::HoleSolid});
+                continue;
+            }
+            full = true;
         }
         double wall_width{0.}, shortest{std::numeric_limits<double>::infinity()};
         HoleWalls::WallSet set;
@@ -1081,8 +1509,11 @@ inline void Ordering::island_of(LayerOut &out, const LayerIn &layer, const Islan
             continue;
         }
         if (shortest < settings.hole_smallest) {
-            before.push_back({s, Reason::HoleSmall});
-            continue;
+            if (!settings.hole_full) {
+                before.push_back({s, Reason::HoleSmall});
+                continue;
+            }
+            full = true;
         }
         const std::size_t line{arrival.stop->line};
         const Item arriving{fill_item(island, printed[line], printed[line].flipped)};
@@ -1101,10 +1532,13 @@ inline void Ordering::island_of(LayerOut &out, const LayerIn &layer, const Islan
             hits = direction(at - 1.5, at - 0.5).dot(direction(at + 0.5, at + 1.5)) < std::cos(M_PI / 6.);
         }
         if (!hits) {
-            before.push_back({s, Reason::HoleGrazed});
-            continue;
+            if (!settings.hole_full) {
+                before.push_back({s, Reason::HoleGrazed});
+                continue;
+            }
+            full = true;
         }
-        candidates.push_back({s, line, arrival.stop->at, at});
+        candidates.push_back({s, line, arrival.stop->at, at, full});
     }
     std::sort(candidates.begin(), candidates.end(), [](const Candidate &a, const Candidate &b) {
         return a.line != b.line ? a.line < b.line : a.at < b.at;
@@ -1131,7 +1565,7 @@ inline void Ordering::island_of(LayerOut &out, const LayerIn &layer, const Islan
             add_walls(standing, set);
         std::size_t infilled{0};
         for (std::size_t c = 0; c < candidates.size() && !again; ++c) {
-            const auto [s, line, entry, at]{candidates[c]};
+            const auto [s, line, entry, at, full]{candidates[c]};
             const auto refuse = [&before, &candidates, &again, c, s = s](const Reason why) {
                 before.push_back({s, why});
                 candidates.erase(candidates.begin() + std::ptrdiff_t(c));
@@ -1145,6 +1579,11 @@ inline void Ordering::island_of(LayerOut &out, const LayerIn &layer, const Islan
             for (Point &point : local)
                 point -= island.shift;
             const bool at_start{at < HoleWalls::StartSnap};
+            if (full) {
+                visits.push_back({s, line, at_start ? 0. : at, 0., true});
+                add_walls(standing, s);
+                continue;
+            }
             std::optional<HoleWalls::Ramp> ramp;
             if (!at_start) {
                 ramp = HoleWalls::ramp_at(local, entry, at, layer.z, layer.height / 2., settings.ramp, 0.,
@@ -1160,6 +1599,11 @@ inline void Ordering::island_of(LayerOut &out, const LayerIn &layer, const Islan
                     },
                     settings.shape);
                 if (!ramp) {
+                    if (settings.hole_full) {
+                        visits.push_back({s, line, at, 0., true});
+                        add_walls(standing, s);
+                        continue;
+                    }
                     refuse(Reason::HoleNoRamp);
                     continue;
                 }
@@ -1175,12 +1619,17 @@ inline void Ordering::island_of(LayerOut &out, const LayerIn &layer, const Islan
                 if (ramp)
                     add_standing(all, detail::piece(arriving.path, 0., std::max(0., ramp->from)), arriving.width);
                 if (!Routes::stays_clear(lanes, all, settings.flat)) {
+                    if (settings.hole_full) {
+                        visits.push_back({s, line, at_start ? 0. : at, 0., true});
+                        add_walls(standing, s);
+                        continue;
+                    }
                     refuse(Reason::HoleGrazed);
                     continue;
                 }
             }
             // The nozzle is below the layer's height from where the flow has begun to fall by `lead`.
-            visits.push_back({s, line, at_start ? 0. : at, ramp ? at - ramp->from - settings.shape.lead : 0.});
+            visits.push_back({s, line, at_start ? 0. : at, ramp ? at - ramp->from - settings.shape.lead : 0., false});
             add_walls(standing, s);
         }
     }
@@ -1202,7 +1651,8 @@ inline void Ordering::island_of(LayerOut &out, const LayerIn &layer, const Islan
     }
     // The infill, with the walls of holes where it arrives on them.
     const auto infill_reason = [&](const Item &item) {
-        return island.monotonic_top && is_top(item.role) ? Reason::Monotonic :
+        return item.role.is_bridge()                     ? Reason::Bridge :
+            island.monotonic_top && is_top(item.role)    ? Reason::Monotonic :
             is_top(item.role)                            ? Reason::TopLine :
             is_solid(item.role)                          ? Reason::SolidPiece :
                                                            Reason::SparsePiece;
@@ -1223,7 +1673,8 @@ inline void Ordering::island_of(LayerOut &out, const LayerIn &layer, const Islan
                 put(out, std::move(part), why);
             }
             // Before a line: the way to its start is the one it has anyway.
-            hole_walls(visit.set, detail::point_at(whole.path, visit.at), visit.at > 0. ? Reason::HoleNoRamp : why);
+            hole_walls(visit.set, detail::point_at(whole.path, visit.at), visit.at > 0. ? Reason::HoleNoRamp : why,
+                visit.full);
             from = visit.at;
             why = Reason::HoleNoRamp;
         }
@@ -1248,6 +1699,7 @@ inline LayerOut Ordering::add(const LayerIn &layer)
 {
     LayerOut out;
     out.z = layer.z, out.height = layer.height;
+    out.layer = ++layers;
     up = true;
     change.height = started && std::abs(layer.height - previous_height) > 1e-4;
     change.range = layer.range_border;
@@ -1256,7 +1708,19 @@ inline LayerOut Ordering::add(const LayerIn &layer)
     previous_height = layer.height;
     started = true;
 
-    // The islands in turn: the one which ended the layer before first, then the others in their order, round.
+    const std::vector<const Island *> islands{in_turn(layer)};
+    turn.clear();
+    for (const Island *island : islands) {
+        turn.push_back(island->id);
+        island_of(out, layer, *island);
+    }
+    outside(out, layer);
+    return out;
+}
+
+// The islands in turn: the one which ended the layer before first, then the others in their order, round.
+inline std::vector<const Island *> Ordering::in_turn(const LayerIn &layer) const
+{
     std::vector<const Island *> islands;
     for (const int id : turn)
         for (const Island &island : layer.islands)
@@ -1267,13 +1731,103 @@ inline LayerOut Ordering::add(const LayerIn &layer)
     for (const Island &island : layer.islands)
         if (std::find(islands.begin(), islands.end(), &island) == islands.end())
             islands.push_back(&island);
+    return islands;
+}
+
+// S4. Parts stand near each other where the nozzle of 45 degrees cannot print one a layer ahead of the other: lines of
+// theirs closer than the flat's clearance plus the layer's height (the study, FACT-07).
+inline std::vector<LayerOut> Ordering::add_pair(const LayerIn &low, const LayerIn &high)
+{
+    std::map<int, std::vector<detail::Wall>> walls_of;
+    std::vector<int> ids;
+    for (const LayerIn *layer : {&low, &high})
+        for (const Island &island : layer->islands) {
+            if (walls_of.count(island.id) == 0)
+                ids.push_back(island.id);
+            std::vector<detail::Wall> &walls{walls_of[island.id]};
+            for (const ExtrusionEntity *entity : island.walls)
+                if (detail::Wall wall{detail::wall_of(*entity, island.shift)}; wall.points.size() > 1)
+                    walls.push_back(std::move(wall));
+        }
+    const double apart{Routes::clearance(settings.flat, 0.45) + std::max(low.height, high.height)};
+    const auto near = [&walls_of, apart](const int a, const int b) {
+        for (const detail::Wall &of_a : walls_of[a])
+            for (const detail::Wall &of_b : walls_of[b]) {
+                BoundingBox box(of_a.points);
+                box.offset(scaled(apart));
+                if (!box.overlap(BoundingBox(of_b.points)))
+                    continue;
+                for (double at = 0.; at <= of_a.length; at += 0.5)
+                    if (detail::nearest(of_b.points, detail::point_at(of_a.points, at)).distance <= apart)
+                        return true;
+            }
+        return false;
+    };
+    std::map<int, int> group;
+    for (const int id : ids)
+        group[id] = id;
+    for (std::size_t i = 0; i < ids.size(); ++i)
+        for (std::size_t j = i + 1; j < ids.size(); ++j)
+            if (group[ids[i]] != group[ids[j]] && near(ids[i], ids[j])) {
+                const int from{group[ids[j]]}, to{group[ids[i]]};
+                for (auto &[id, own] : group)
+                    if (own == from)
+                        own = to;
+            }
+
+    const auto change_of = [this](const LayerIn &layer) {
+        Change next;
+        next.height = started && std::abs(layer.height - previous_height) > 1e-4;
+        next.range = layer.range_border;
+        next.custom = layer.custom_gcode;
+        next.unequal = layer.height > 0.21 - 1e-4 && layer.height < 0.27 + 1e-4;
+        previous_height = layer.height;
+        started = true;
+        return next;
+    };
+    const Change of_low{change_of(low)}, of_high{change_of(high)};
+    const std::vector<const Island *> of_first{in_turn(low)}, of_second{in_turn(high)};
+    std::vector<int> order_of_groups;
+    const auto note = [&order_of_groups, &group](const int id) {
+        if (std::find(order_of_groups.begin(), order_of_groups.end(), group[id]) == order_of_groups.end())
+            order_of_groups.push_back(group[id]);
+    };
+    for (const Island *island : of_first)
+        note(island->id);
+    for (const Island &island : high.islands)
+        note(island.id);
+
+    const int low_layer{++layers}, high_layer{++layers};
+    std::vector<LayerOut> blocks;
+    bool first_low{true}, first_high{true};
     turn.clear();
-    for (const Island *island : islands) {
-        turn.push_back(island->id);
-        island_of(out, layer, *island);
-    }
-    outside(out, layer);
-    return out;
+    for (const int which : order_of_groups)
+        for (const bool upper_layer : {false, true}) {
+            const LayerIn &layer{upper_layer ? high : low};
+            std::vector<const Island *> islands;
+            for (const Island *island : upper_layer ? of_second : of_first)
+                if (group[island->id] == which)
+                    islands.push_back(island);
+            if (islands.empty())
+                continue;
+            LayerOut out;
+            out.z = layer.z, out.height = layer.height;
+            out.layer = upper_layer ? high_layer : low_layer;
+            // A climb is possible where the block before lies on the layer below.
+            up = blocks.empty() ? true : blocks.back().layer == out.layer - 1;
+            change = upper_layer ? of_high : of_low;
+            for (const Island *island : islands)
+                island_of(out, layer, *island);
+            bool &first{upper_layer ? first_high : first_low};
+            if (first)
+                outside(out, layer);
+            first = false;
+            if (upper_layer)
+                for (const Island *island : islands)
+                    turn.push_back(island->id);
+            blocks.push_back(std::move(out));
+        }
+    return blocks;
 }
 
 // Skirt and support, which are never part of the path: inside the layer, after walls, at the first stop which is there

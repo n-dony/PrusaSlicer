@@ -54,6 +54,7 @@
 #include <boost/format.hpp>
 #include <boost/log/trivial.hpp>
 #include <boost/regex.hpp>
+#include "libslic3r/Arachne3D/Selection.hpp"
 
 namespace Slic3r {
 
@@ -548,6 +549,9 @@ std::string Print::validate(std::vector<std::string>* warnings) const
         if (object->any_config([](const PrintObjectConfig &config) { return config.external_perimeter_sublayers.value > 1; })) {
             if (m_config.spiral_vase)
                 return _u8L("External perimeter sub-layers greater than 1 cannot be used in Spiral Vase mode.");
+            if (Arachne3D::selected(object->config()))
+                return _u8L("External perimeter sub-layers greater than 1 do not work with the Arachne 3D perimeter "
+                            "generator yet. Choose Arachne, or set them to 1.");
             if (object->config().perimeter_generator.value != PerimeterGeneratorType::Arachne)
                 return _u8L("External perimeter sub-layers greater than 1 requires the Arachne perimeter generator.");
             // The lower levels cannot host a tool change or a wipe tower purge (MVP).

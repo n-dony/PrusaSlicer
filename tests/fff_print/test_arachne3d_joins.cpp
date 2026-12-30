@@ -7,6 +7,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <map>
+#include <set>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -581,7 +582,8 @@ std::vector<InfillCase> infill_core()
     for (const Wall *wall : {&Three, &Pot})
         for (const double d : {2.5, 5.})
             for (const Form form : {Straight, Lagged, Today})
-                for (const double angle : {90., 45.}) {
+                // 10 and 170 degrees: an infill line which ends in its anchor, with or against the way of the lap.
+                for (const double angle : {90., 45., 10., 170.}) {
                     InfillCase whole{infill_case("F4 (i)", Infill::ClimbWhole, *wall, {2}, form, d)};
                     InfillCase thinned{infill_case("F4 (ii)", Infill::ClimbThinned, *wall, {2}, form, d)};
                     whole.angle = thinned.angle = angle;
@@ -780,54 +782,102 @@ const std::vector<Recorded> RecordedInfill{
     {"F3 pot 210, layout 1, R 5a", Result::Open, 0.9646},
     {"F3 pot 210, layout 1, R 5b", Result::Meets, 1.0000},
     {"F3 pot 210, layout 1, R 5c", Result::Meets, 0.9997},
-    {"F4 (i) 3x.42 2, layout 1, R 2.5a", Result::RuledOut, 0.9679},
-    {"F4 (ii) 3x.42 2, layout 1, R 2.5a", Result::RuledOut, 0.9033},
-    {"F4 (i) 3x.42 2, layout 1, R 2.5a, line at 45 deg", Result::RuledOut, 0.9681},
-    {"F4 (ii) 3x.42 2, layout 1, R 2.5a, line at 45 deg", Result::RuledOut, 0.9681},
-    {"F4 (i) 3x.42 2, layout 1, R 2.5b", Result::RuledOut, 0.9796},
-    {"F4 (ii) 3x.42 2, layout 1, R 2.5b", Result::RuledOut, 0.9033},
-    {"F4 (i) 3x.42 2, layout 1, R 2.5b, line at 45 deg", Result::RuledOut, 0.9795},
+    {"F4 (i) 3x.42 2, layout 1, R 2.5a", Result::AtBar, 0.9881},
+    {"F4 (ii) 3x.42 2, layout 1, R 2.5a", Result::RuledOut, 0.9060},
+    {"F4 (i) 3x.42 2, layout 1, R 2.5a, line at 45 deg", Result::AtBar, 0.9881},
+    {"F4 (ii) 3x.42 2, layout 1, R 2.5a, line at 45 deg", Result::NotJudged, 0.9685},
+    {"F4 (i) 3x.42 2, layout 1, R 2.5a, line at 10 deg", Result::AtBar, 0.9881},
+    {"F4 (ii) 3x.42 2, layout 1, R 2.5a, line at 10 deg", Result::RuledOut, 0.7946},
+    {"F4 (i) 3x.42 2, layout 1, R 2.5a, line at 170 deg", Result::AtBar, 0.9881},
+    {"F4 (ii) 3x.42 2, layout 1, R 2.5a, line at 170 deg", Result::RuledOut, 0.7947},
+    {"F4 (i) 3x.42 2, layout 1, R 2.5b", Result::Meets, 0.9952},
+    {"F4 (ii) 3x.42 2, layout 1, R 2.5b", Result::RuledOut, 0.9061},
+    {"F4 (i) 3x.42 2, layout 1, R 2.5b, line at 45 deg", Result::Meets, 0.9953},
     {"F4 (ii) 3x.42 2, layout 1, R 2.5b, line at 45 deg", Result::NotJudged, 0.9685},
-    {"F4 (i) 3x.42 2, layout 1, R 2.5c", Result::RuledOut, 0.9674},
-    {"F4 (ii) 3x.42 2, layout 1, R 2.5c", Result::RuledOut, 0.9063},
-    {"F4 (i) 3x.42 2, layout 1, R 2.5c, line at 45 deg", Result::RuledOut, 0.9706},
-    {"F4 (ii) 3x.42 2, layout 1, R 2.5c, line at 45 deg", Result::RuledOut, 0.9690},
-    {"F4 (i) 3x.42 2, layout 1, R 5a", Result::RuledOut, 0.9830},
-    {"F4 (ii) 3x.42 2, layout 1, R 5a", Result::RuledOut, 0.9044},
-    {"F4 (i) 3x.42 2, layout 1, R 5a, line at 45 deg", Result::RuledOut, 0.9830},
+    {"F4 (i) 3x.42 2, layout 1, R 2.5b, line at 10 deg", Result::Meets, 0.9952},
+    {"F4 (ii) 3x.42 2, layout 1, R 2.5b, line at 10 deg", Result::RuledOut, 0.7946},
+    {"F4 (i) 3x.42 2, layout 1, R 2.5b, line at 170 deg", Result::Meets, 0.9952},
+    {"F4 (ii) 3x.42 2, layout 1, R 2.5b, line at 170 deg", Result::RuledOut, 0.7947},
+    {"F4 (i) 3x.42 2, layout 1, R 2.5c", Result::Meets, 1.0000},
+    {"F4 (ii) 3x.42 2, layout 1, R 2.5c", Result::RuledOut, 0.9075},
+    {"F4 (i) 3x.42 2, layout 1, R 2.5c, line at 45 deg", Result::Meets, 1.0000},
+    {"F4 (ii) 3x.42 2, layout 1, R 2.5c, line at 45 deg", Result::NotJudged, 0.9690},
+    {"F4 (i) 3x.42 2, layout 1, R 2.5c, line at 10 deg", Result::Meets, 1.0000},
+    {"F4 (ii) 3x.42 2, layout 1, R 2.5c, line at 10 deg", Result::RuledOut, 0.7946},
+    {"F4 (i) 3x.42 2, layout 1, R 2.5c, line at 170 deg", Result::Meets, 1.0000},
+    {"F4 (ii) 3x.42 2, layout 1, R 2.5c, line at 170 deg", Result::RuledOut, 0.7947},
+    {"F4 (i) 3x.42 2, layout 1, R 5a", Result::Meets, 0.9937},
+    {"F4 (ii) 3x.42 2, layout 1, R 5a", Result::RuledOut, 0.9063},
+    {"F4 (i) 3x.42 2, layout 1, R 5a, line at 45 deg", Result::Meets, 0.9937},
     {"F4 (ii) 3x.42 2, layout 1, R 5a, line at 45 deg", Result::NotJudged, 0.9687},
-    {"F4 (i) 3x.42 2, layout 1, R 5b", Result::Meets, 0.9953},
-    {"F4 (ii) 3x.42 2, layout 1, R 5b", Result::RuledOut, 0.9044},
-    {"F4 (i) 3x.42 2, layout 1, R 5b, line at 45 deg", Result::Meets, 0.9962},
+    {"F4 (i) 3x.42 2, layout 1, R 5a, line at 10 deg", Result::Meets, 0.9940},
+    {"F4 (ii) 3x.42 2, layout 1, R 5a, line at 10 deg", Result::RuledOut, 0.7946},
+    {"F4 (i) 3x.42 2, layout 1, R 5a, line at 170 deg", Result::Meets, 0.9940},
+    {"F4 (ii) 3x.42 2, layout 1, R 5a, line at 170 deg", Result::RuledOut, 0.7947},
+    {"F4 (i) 3x.42 2, layout 1, R 5b", Result::Meets, 1.0000},
+    {"F4 (ii) 3x.42 2, layout 1, R 5b", Result::RuledOut, 0.9064},
+    {"F4 (i) 3x.42 2, layout 1, R 5b, line at 45 deg", Result::Meets, 1.0000},
     {"F4 (ii) 3x.42 2, layout 1, R 5b, line at 45 deg", Result::NotJudged, 0.9687},
+    {"F4 (i) 3x.42 2, layout 1, R 5b, line at 10 deg", Result::Meets, 1.0000},
+    {"F4 (ii) 3x.42 2, layout 1, R 5b, line at 10 deg", Result::RuledOut, 0.7946},
+    {"F4 (i) 3x.42 2, layout 1, R 5b, line at 170 deg", Result::Meets, 1.0000},
+    {"F4 (ii) 3x.42 2, layout 1, R 5b, line at 170 deg", Result::RuledOut, 0.7947},
     {"F4 (i) 3x.42 2, layout 1, R 5c", Result::Meets, 1.0000},
-    {"F4 (ii) 3x.42 2, layout 1, R 5c", Result::RuledOut, 0.9064},
+    {"F4 (ii) 3x.42 2, layout 1, R 5c", Result::RuledOut, 0.9075},
     {"F4 (i) 3x.42 2, layout 1, R 5c, line at 45 deg", Result::Meets, 1.0000},
     {"F4 (ii) 3x.42 2, layout 1, R 5c, line at 45 deg", Result::NotJudged, 0.9690},
-    {"F4 (i) pot 2, layout 1, R 2.5a", Result::RuledOut, 0.9679},
-    {"F4 (ii) pot 2, layout 1, R 2.5a", Result::RuledOut, 0.9033},
-    {"F4 (i) pot 2, layout 1, R 2.5a, line at 45 deg", Result::RuledOut, 0.9681},
-    {"F4 (ii) pot 2, layout 1, R 2.5a, line at 45 deg", Result::RuledOut, 0.9665},
-    {"F4 (i) pot 2, layout 1, R 2.5b", Result::RuledOut, 0.9796},
-    {"F4 (ii) pot 2, layout 1, R 2.5b", Result::RuledOut, 0.9033},
-    {"F4 (i) pot 2, layout 1, R 2.5b, line at 45 deg", Result::RuledOut, 0.9795},
-    {"F4 (ii) pot 2, layout 1, R 2.5b, line at 45 deg", Result::RuledOut, 0.9665},
-    {"F4 (i) pot 2, layout 1, R 2.5c", Result::RuledOut, 0.9674},
-    {"F4 (ii) pot 2, layout 1, R 2.5c", Result::RuledOut, 0.9063},
-    {"F4 (i) pot 2, layout 1, R 2.5c, line at 45 deg", Result::RuledOut, 0.9706},
-    {"F4 (ii) pot 2, layout 1, R 2.5c, line at 45 deg", Result::RuledOut, 0.9670},
-    {"F4 (i) pot 2, layout 1, R 5a", Result::RuledOut, 0.9830},
-    {"F4 (ii) pot 2, layout 1, R 5a", Result::RuledOut, 0.9044},
-    {"F4 (i) pot 2, layout 1, R 5a, line at 45 deg", Result::RuledOut, 0.9830},
-    {"F4 (ii) pot 2, layout 1, R 5a, line at 45 deg", Result::RuledOut, 0.9667},
-    {"F4 (i) pot 2, layout 1, R 5b", Result::Meets, 0.9953},
-    {"F4 (ii) pot 2, layout 1, R 5b", Result::RuledOut, 0.9044},
-    {"F4 (i) pot 2, layout 1, R 5b, line at 45 deg", Result::Meets, 0.9962},
-    {"F4 (ii) pot 2, layout 1, R 5b, line at 45 deg", Result::RuledOut, 0.9667},
+    {"F4 (i) 3x.42 2, layout 1, R 5c, line at 10 deg", Result::Meets, 1.0000},
+    {"F4 (ii) 3x.42 2, layout 1, R 5c, line at 10 deg", Result::RuledOut, 0.7946},
+    {"F4 (i) 3x.42 2, layout 1, R 5c, line at 170 deg", Result::Meets, 1.0000},
+    {"F4 (ii) 3x.42 2, layout 1, R 5c, line at 170 deg", Result::RuledOut, 0.7947},
+    {"F4 (i) pot 2, layout 1, R 2.5a", Result::AtBar, 0.9881},
+    {"F4 (ii) pot 2, layout 1, R 2.5a", Result::RuledOut, 0.9068},
+    {"F4 (i) pot 2, layout 1, R 2.5a, line at 45 deg", Result::AtBar, 0.9881},
+    {"F4 (ii) pot 2, layout 1, R 2.5a, line at 45 deg", Result::RuledOut, 0.9669},
+    {"F4 (i) pot 2, layout 1, R 2.5a, line at 10 deg", Result::AtBar, 0.9881},
+    {"F4 (ii) pot 2, layout 1, R 2.5a, line at 10 deg", Result::RuledOut, 0.7949},
+    {"F4 (i) pot 2, layout 1, R 2.5a, line at 170 deg", Result::AtBar, 0.9881},
+    {"F4 (ii) pot 2, layout 1, R 2.5a, line at 170 deg", Result::RuledOut, 0.7949},
+    {"F4 (i) pot 2, layout 1, R 2.5b", Result::Meets, 0.9952},
+    {"F4 (ii) pot 2, layout 1, R 2.5b", Result::RuledOut, 0.9070},
+    {"F4 (i) pot 2, layout 1, R 2.5b, line at 45 deg", Result::Meets, 0.9953},
+    {"F4 (ii) pot 2, layout 1, R 2.5b, line at 45 deg", Result::RuledOut, 0.9669},
+    {"F4 (i) pot 2, layout 1, R 2.5b, line at 10 deg", Result::Meets, 0.9952},
+    {"F4 (ii) pot 2, layout 1, R 2.5b, line at 10 deg", Result::RuledOut, 0.7949},
+    {"F4 (i) pot 2, layout 1, R 2.5b, line at 170 deg", Result::Meets, 0.9952},
+    {"F4 (ii) pot 2, layout 1, R 2.5b, line at 170 deg", Result::RuledOut, 0.7949},
+    {"F4 (i) pot 2, layout 1, R 2.5c", Result::Meets, 1.0000},
+    {"F4 (ii) pot 2, layout 1, R 2.5c", Result::RuledOut, 0.9082},
+    {"F4 (i) pot 2, layout 1, R 2.5c, line at 45 deg", Result::Meets, 1.0000},
+    {"F4 (ii) pot 2, layout 1, R 2.5c, line at 45 deg", Result::RuledOut, 0.9673},
+    {"F4 (i) pot 2, layout 1, R 2.5c, line at 10 deg", Result::Meets, 1.0000},
+    {"F4 (ii) pot 2, layout 1, R 2.5c, line at 10 deg", Result::RuledOut, 0.7949},
+    {"F4 (i) pot 2, layout 1, R 2.5c, line at 170 deg", Result::Meets, 1.0000},
+    {"F4 (ii) pot 2, layout 1, R 2.5c, line at 170 deg", Result::RuledOut, 0.7949},
+    {"F4 (i) pot 2, layout 1, R 5a", Result::Meets, 0.9937},
+    {"F4 (ii) pot 2, layout 1, R 5a", Result::RuledOut, 0.9070},
+    {"F4 (i) pot 2, layout 1, R 5a, line at 45 deg", Result::Meets, 0.9937},
+    {"F4 (ii) pot 2, layout 1, R 5a, line at 45 deg", Result::RuledOut, 0.9670},
+    {"F4 (i) pot 2, layout 1, R 5a, line at 10 deg", Result::Meets, 0.9940},
+    {"F4 (ii) pot 2, layout 1, R 5a, line at 10 deg", Result::RuledOut, 0.7949},
+    {"F4 (i) pot 2, layout 1, R 5a, line at 170 deg", Result::Meets, 0.9940},
+    {"F4 (ii) pot 2, layout 1, R 5a, line at 170 deg", Result::RuledOut, 0.7949},
+    {"F4 (i) pot 2, layout 1, R 5b", Result::Meets, 1.0000},
+    {"F4 (ii) pot 2, layout 1, R 5b", Result::RuledOut, 0.9073},
+    {"F4 (i) pot 2, layout 1, R 5b, line at 45 deg", Result::Meets, 1.0000},
+    {"F4 (ii) pot 2, layout 1, R 5b, line at 45 deg", Result::RuledOut, 0.9670},
+    {"F4 (i) pot 2, layout 1, R 5b, line at 10 deg", Result::Meets, 1.0000},
+    {"F4 (ii) pot 2, layout 1, R 5b, line at 10 deg", Result::RuledOut, 0.7949},
+    {"F4 (i) pot 2, layout 1, R 5b, line at 170 deg", Result::Meets, 1.0000},
+    {"F4 (ii) pot 2, layout 1, R 5b, line at 170 deg", Result::RuledOut, 0.7949},
     {"F4 (i) pot 2, layout 1, R 5c", Result::Meets, 1.0000},
-    {"F4 (ii) pot 2, layout 1, R 5c", Result::RuledOut, 0.9064},
+    {"F4 (ii) pot 2, layout 1, R 5c", Result::RuledOut, 0.9083},
     {"F4 (i) pot 2, layout 1, R 5c, line at 45 deg", Result::Meets, 1.0000},
-    {"F4 (ii) pot 2, layout 1, R 5c, line at 45 deg", Result::RuledOut, 0.9670},
+    {"F4 (ii) pot 2, layout 1, R 5c, line at 45 deg", Result::RuledOut, 0.9673},
+    {"F4 (i) pot 2, layout 1, R 5c, line at 10 deg", Result::Meets, 1.0000},
+    {"F4 (ii) pot 2, layout 1, R 5c, line at 10 deg", Result::RuledOut, 0.7949},
+    {"F4 (i) pot 2, layout 1, R 5c, line at 170 deg", Result::Meets, 1.0000},
+    {"F4 (ii) pot 2, layout 1, R 5c, line at 170 deg", Result::RuledOut, 0.7949},
     {"F6 2x.42 10, layout 1, R 0.75b, hole 3", Result::RuledOut, 0.9060},
     {"F6 2x.42 10, layout 5, R 0.75b, part 0.5 tail 0.25, hole 3", Result::RuledOut, 0.9589},
     {"F6 2x.42 10, layout 7, R 0.75c, hole 3", Result::RuledOut, 0.8985},
@@ -942,6 +992,29 @@ TEST_CASE("Arachne 3D joins: with infill, core set", "[Arachne3D][Joins]")
         INFO(join);
         CHECK(found);
     }
+}
+
+// Audit 064, finding 07: the lower pass of I2 runs from P to Q only. Behind P its lower floor stays empty, and the upper
+// lap, which comes last, lays the whole height there.
+TEST_CASE("Arachne 3D joins: the climb from the infill is the join the order counts", "[Arachne3D][Joins]")
+{
+    const InfillCase made{infill_case("F4 (i)", Infill::ClimbWhole, Three, {2}, Lagged, 5.)};
+    const Built built{build_infill(made.join, made.kind, made.angle)};
+    double behind{0.}; // mm3 meant for I2 of layer n+1 over the millimetre behind P
+    for (const Built::Amount &amount : built.amounts)
+        if (amount.line == 2 && amount.layer == 1 && (amount.from + amount.to) / 2. > -1.5 &&
+            (amount.from + amount.to) / 2. < -0.5)
+            behind += amount.volume;
+    CHECK(behind == Approx(Three.widths[2] * built.layer * 1.).epsilon(0.02));
+    REQUIRE(built.reads.size() == 1);
+    CHECK(built.reads.front().halves == 3);
+    // An infill line ends in its anchor, almost along the wall: the core set has it from both sides.
+    std::set<double> angles;
+    for (const InfillCase &other : infill_core())
+        if (other.join.id == "F4 (i)")
+            angles.insert(other.angle);
+    CHECK(angles.count(10.) == 1);
+    CHECK(angles.count(170.) == 1);
 }
 
 void write_infill(const std::vector<std::string> &keys, const std::vector<Verdict> &verdicts, const std::string &file)

@@ -1,0 +1,583 @@
+// Arachne 3D, stage 1: the third perimeter generator (docs: plan 2026-12-29-arachne-3d-plan.md, STEP-07 to
+// STEP-13). In this stage it makes the walls of Arachne and keeps beside them which line lies beside which.
+
+#include <algorithm>
+#include <cstddef>
+#include <memory>
+#include <string>
+#include <vector>
+
+#include <boost/filesystem.hpp>
+#include <catch2/catch_test_macros.hpp>
+#include <catch2/matchers/catch_matchers_floating_point.hpp>
+
+#include "arachne3d_fixtures.hpp"
+#include "libslic3r/Arachne3D/Selection.hpp"
+#include "libslic3r/Format/3mf.hpp"
+#include "route_fixtures.hpp"
+
+using namespace Slic3r;
+using namespace Arachne3DTest;
+using Catch::Matchers::WithinAbs;
+
+namespace {
+
+const Items arachne{{"perimeter_generator", "arachne"}};
+const Items arachne_3d{{"perimeter_generator", "arachne_3d"}};
+const Items classic{{"perimeter_generator", "classic"}};
+
+const Items plain{{"layer_height", "0.2"}, {"first_layer_height", "0.2"}, {"perimeters", "4"}, {"skirts", "0"}};
+
+// A wall of 1.3 mm: Arachne fills it with lines of its own widths, Classic with loops and gap fill.
+TriangleMesh ring() { return RouteTest::Parts::tube(10., 8.7, 1.2); }
+
+// A box of 20 x 20 mm and `height`.
+TriangleMesh box(const double height = 1.2) { return make_cube(20., 20., height); }
+
+// The box of two parts side by side, the second of which has `items`.
+void split_in_two_parts(ModelObject &object, const Items &items)
+{
+    TriangleMesh half{make_cube(10., 20., 1.2)};
+    half.translate(10.f, 0.f, 0.f);
+    ModelVolume *volume{object.add_volume(std::move(half))};
+    for (const auto &[key, value] : items)
+        volume->config.set_deserialize_strict(key, value);
+}
+
+// A modifier over the right half of a box of 20 x 20 mm.
+void add_modifier(ModelObject &object, const Items &items)
+{
+    TriangleMesh mesh{make_cube(10., 22., 3.)};
+    mesh.translate(10.f, -1.f, -1.f);
+    ModelVolume *volume{object.add_volume(std::move(mesh), ModelVolumeType::PARAMETER_MODIFIER)};
+    for (const auto &[key, value] : items)
+        volume->config.set_deserialize_strict(key, value);
+}
+
+void set_range(ModelObject &object, const double from, const double to, const Items &items)
+{
+    ModelConfig &range{object.layer_config_ranges[{from, to}]};
+    range.set_deserialize_strict("layer_height", "0.2");
+    for (const auto &[key, value] : items)
+        range.set_deserialize_strict(key, value);
+}
+
+std::size_t regions_with_slices(const Layer &layer)
+{
+    return std::count_if(layer.regions().begin(), layer.regions().end(),
+        [](const LayerRegion *region) { return !region->slices().empty(); });
+}
+
+} // namespace
+
+TEST_CASE("Arachne 3D: a ring has the lines of Arachne, not those of Classic", "[Arachne3D]")
+{
+    const auto made = [](const Items &generator, TriangleMesh mesh) {
+        return walls_of(processed(with(plain, generator), std::move(mesh))->print);
+    };
+    const std::vector<std::string> of_arachne{made(arachne, ring())};
+    const std::vector<std::string> of_classic{made(classic, ring())};
+    const std::vector<std::string> of_3d{made(arachne_3d, ring())};
+    REQUIRE(of_arachne.size() == 6);
+    // Without this the test would prove nothing: the two generators differ on this ring.
+    REQUIRE(of_arachne != of_classic);
+    CHECK(of_3d == of_arachne);
+    CHECK(of_3d != of_classic);
+
+    CHECK(made(arachne_3d, box()) == made(arachne, box()));
+}
+
+TEST_CASE("Arachne 3D: the G-code of a print with a route is that of Arachne", "[Arachne3D]")
+{
+    const Items items{with(plain, {{"continuous_route", "half_height"}, {"fill_density", "15%"}, {"perimeters", "2"}})};
+    for (const bool ringed : {true, false}) {
+        CAPTURE(ringed);
+        const auto was{placed(with(items, arachne), ringed ? ring() : box())};
+        const auto is{placed(with(items, arachne_3d), ringed ? ring() : box())};
+        CHECK(body_of_gcode(Test::gcode(is->print)) == body_of_gcode(Test::gcode(was->print)));
+    }
+}
+
+TEST_CASE("Arachne 3D: the range option per object, height range, part and modifier", "[Arachne3D]")
+{
+    const Items items{with(plain, arachne_3d)};
+    const auto on = [](const LayerRegion &region) {
+        return Arachne3D::acts(*region.layer()->object(), region.region().config());
+    };
+
+    SECTION("on by default") {
+        const auto sliced{processed(items, box())};
+        for (const Layer *layer : sliced->object().layers())
+            for (const LayerRegion *region : layer->regions()) {
+                CHECK(region->region().config().arachne_3d_in_range.value);
+                CHECK(on(*region));
+            }
+    }
+    SECTION("not with another generator") {
+        const auto sliced{processed(with(plain, arachne), box())};
+        for (const Layer *layer : sliced->object().layers())
+            for (const LayerRegion *region : layer->regions())
+                CHECK_FALSE(on(*region));
+    }
+    SECTION("per object") {
+        const auto sliced{processed(items, box(), [](ModelObject &object) {
+            object.config.set_deserialize_strict("arachne_3d_in_range", "0");
+        })};
+        for (const Layer *layer : sliced->object().layers())
+            for (const LayerRegion *region : layer->regions())
+                CHECK_FALSE(on(*region));
+    }
+    SECTION("per height range") {
+        const auto sliced{processed(items, box(), [](ModelObject &object) {
+            set_range(object, 0.4, 0.8, {{"arachne_3d_in_range", "0"}});
+        })};
+        std::size_t off{0};
+        for (const Layer *layer : sliced->object().layers())
+            for (const LayerRegion *region : layer->regions())
+                if (!region->slices().empty()) {
+                    CAPTURE(layer->slice_z);
+                    const bool inside{layer->slice_z > 0.4 && layer->slice_z < 0.8};
+                    CHECK(on(*region) != inside);
+                    off += inside;
+                }
+        CHECK(off == 2);
+    }
+    SECTION("per part") {
+        const auto sliced{processed(items, make_cube(10., 20., 1.2),
+            [](ModelObject &object) { split_in_two_parts(object, {{"arachne_3d_in_range", "0"}}); })};
+        for (const Layer *layer : sliced->object().layers()) {
+            std::vector<std::pair<coord_t, bool>> parts;
+            for (const LayerRegion *region : layer->regions())
+                if (!region->slices().empty())
+                    parts.emplace_back(get_extents(to_expolygons(region->slices().surfaces)).center().x(), on(*region));
+            std::sort(parts.begin(), parts.end());
+            REQUIRE(parts.size() == 2);
+            CHECK(parts.front().second);
+            CHECK_FALSE(parts.back().second);
+        }
+    }
+    SECTION("per modifier") {
+        const auto sliced{processed(items, box(),
+            [](ModelObject &object) { add_modifier(object, {{"arachne_3d_in_range", "0"}}); })};
+        for (const Layer *layer : sliced->object().layers()) {
+            REQUIRE(regions_with_slices(*layer) == 2);
+            CHECK(std::count_if(layer->regions().begin(), layer->regions().end(), [&on](const LayerRegion *region) {
+                return !region->slices().empty() && on(*region);
+            }) == 1);
+        }
+    }
+}
+
+TEST_CASE("Arachne 3D: a modifier with the option off adds no line and cuts no wall", "[Arachne3D]")
+{
+    const Change modifier{[](ModelObject &object) { add_modifier(object, {{"arachne_3d_in_range", "0"}}); }};
+    const auto   with_modifier{processed(with(plain, arachne_3d), box(), modifier)};
+    const auto   without{processed(with(plain, arachne_3d), box())};
+    REQUIRE(with_modifier->object().layers().size() == without->object().layers().size());
+    for (std::size_t i = 0; i < without->object().layers().size(); ++i) {
+        CAPTURE(i);
+        const Layer &is{*with_modifier->object().layers()[i]};
+        const Layer &was{*without->object().layers()[i]};
+        CHECK(wall_paths(is).size() == wall_paths(was).size());
+        CHECK_THAT(wall_length(is), WithinAbs(wall_length(was), 1e-3));
+    }
+    // And with the same modifier Arachne makes the very same lines: the option itself changes none.
+    CHECK(walls_of(with_modifier->print) == walls_of(processed(with(plain, arachne), box(), modifier)->print));
+}
+
+TEST_CASE("Arachne 3D: external perimeter sub-layers are refused, and the text names Arachne 3D", "[Arachne3D]")
+{
+    const std::string classic_text{"External perimeter sub-layers greater than 1 requires the Arachne perimeter generator."};
+    const auto        refusal = [](const Items &items, const Change &change = {}) {
+        return placed(with(plain, items), box(), change)->print.validate();
+    };
+    const Items sublayers{{"external_perimeter_sublayers", "2"}};
+    const Change in_range{[](ModelObject &object) {
+        set_range(object, 0.4, 0.8, {{"external_perimeter_sublayers", "2"}});
+    }};
+
+    CHECK(refusal(with(arachne_3d, sublayers)).find("Arachne 3D") != std::string::npos);
+    CHECK(refusal(arachne_3d, in_range).find("Arachne 3D") != std::string::npos);
+    CHECK(refusal(with(classic, sublayers)) == classic_text);
+    CHECK(refusal(classic, in_range) == classic_text);
+    CHECK(refusal(with(arachne, sublayers)).empty());
+    CHECK(refusal(arachne_3d).empty());
+}
+
+TEST_CASE("Arachne 3D: in a spiral vase the wall is the vase's own, as with Arachne", "[Arachne3D]")
+{
+    const Items vase{with(plain, {{"spiral_vase", "1"}, {"perimeters", "1"}, {"top_solid_layers", "0"},
+        {"fill_density", "0"}, {"bottom_solid_layers", "3"}})};
+    const auto  made = [&vase](const Items &generator) {
+        return walls_of(processed(with(vase, generator), make_cylinder(10., 2.))->print);
+    };
+    const std::vector<std::string> of_arachne{made(arachne)};
+    REQUIRE(of_arachne.size() == 10);
+    CHECK(made(arachne_3d) == of_arachne);
+    // The vase's wall is the one of Classic, above the base.
+    CHECK(made(classic).back() == of_arachne.back());
+}
+
+TEST_CASE("Arachne 3D: the choice and the range option survive saving a project", "[Arachne3D]")
+{
+    DynamicPrintConfig config{config_of(with(arachne_3d, {{"arachne_3d_in_range", "0"}}))};
+    Model              model;
+    ModelObject       *object{model.add_object()};
+    object->name = "part.stl";
+    object->add_volume(box());
+    object->add_instance();
+    object->config.set_deserialize_strict("arachne_3d_in_range", "0");
+    set_range(*object, 0.4, 0.8, {{"arachne_3d_in_range", "1"}});
+    add_modifier(*object, {{"arachne_3d_in_range", "1"}});
+
+    const boost::filesystem::path file{
+        boost::filesystem::temp_directory_path() / boost::filesystem::unique_path("a3d-%%%%-%%%%.3mf")};
+    REQUIRE(store_3mf(file.string().c_str(), &model, &config, false));
+    DynamicPrintConfig        loaded_config;
+    Model                     loaded;
+    ConfigSubstitutionContext context{ForwardCompatibilitySubstitutionRule::Disable};
+    boost::optional<Semver>   version;
+    const bool                ok{load_3mf(file.string().c_str(), loaded_config, context, &loaded, false, version)};
+    boost::filesystem::remove(file);
+    REQUIRE(ok);
+
+    CHECK(loaded_config.opt_serialize("perimeter_generator") == "arachne_3d");
+    CHECK(loaded_config.opt_serialize("arachne_3d_in_range") == "0");
+    REQUIRE(loaded.objects.size() == 1);
+    const ModelObject &back{*loaded.objects.front()};
+    CHECK(back.config.opt_serialize("arachne_3d_in_range") == "0");
+    REQUIRE(back.layer_config_ranges.size() == 1);
+    CHECK(back.layer_config_ranges.begin()->second.opt_serialize("arachne_3d_in_range") == "1");
+    REQUIRE(back.volumes.size() == 2);
+    CHECK(back.volumes[1]->config.opt_serialize("arachne_3d_in_range") == "1");
+}
+
+TEST_CASE("Arachne 3D: a change after slicing gives what a fresh slice gives", "[Arachne3D]")
+{
+    SECTION("the range option") {
+        auto sliced{processed(with(plain, arachne_3d), box())};
+        sliced->config.set_deserialize_strict("arachne_3d_in_range", "0");
+        sliced->print.apply(sliced->model, sliced->config);
+        const PrintObject &object{sliced->object()};
+        // The walls again, not the slices.
+        CHECK(object.is_step_done(posSlice));
+        CHECK_FALSE(object.is_step_done(posPerimeters));
+        CHECK_FALSE(object.is_step_done(posPrepareInfill));
+        sliced->print.process();
+        const auto fresh{processed(with(plain, with(arachne_3d, {{"arachne_3d_in_range", "0"}})), box())};
+        CHECK(walls_of(sliced->print) == walls_of(fresh->print));
+        for (const Layer *layer : sliced->object().layers())
+            for (const LayerRegion *region : layer->regions())
+                CHECK_FALSE(Arachne3D::acts(sliced->object(), region->region().config()));
+    }
+    SECTION("the generator, there and back") {
+        auto sliced{processed(with(plain, arachne), ring())};
+        const std::vector<std::string> before{walls_of(sliced->print)};
+        for (const char *generator : {"arachne_3d", "arachne"}) {
+            sliced->config.set_deserialize_strict("perimeter_generator", generator);
+            sliced->print.apply(sliced->model, sliced->config);
+            sliced->print.process();
+            CHECK(walls_of(sliced->print) == before);
+        }
+    }
+}
+
+
+// STEP-08: the infill of Arachne on every layer, and inner walls on every layer.
+
+namespace {
+
+// Each of the settings which combine, alone, and what has to be on beside it so that it combines something.
+const std::vector<std::pair<const char *, Items>> combining{
+    {"automatic_infill_combination", {{"automatic_infill_combination", "1"}}},
+    {"infill_every_layers", {{"infill_every_layers", "3"}}},
+    {"first_internal_perimeter_every_layers", {{"first_internal_perimeter_every_layers", "2"}}},
+    {"second_internal_perimeter_every_layers", {{"second_internal_perimeter_every_layers", "2"}}},
+    {"automatic_internal_perimeters_combination",
+        {{"automatic_internal_perimeters_combination", "1"}, {"second_internal_perimeter_every_layers", "3"}}},
+};
+
+const Items filled{{"layer_height", "0.15"}, {"first_layer_height", "0.2"}, {"perimeters", "4"}, {"skirts", "0"},
+    {"fill_density", "20%"}};
+
+// Walls or infill moved up: what was not printed on its own layer.
+struct Moved
+{
+    std::size_t walls{0};
+    std::size_t infill{0};
+};
+
+Moved moved_up(const Print &print)
+{
+    Moved moved;
+    for (const Layer *layer : print.objects().front()->layers())
+        for (const LayerRegion *region : layer->regions()) {
+            moved.walls += region->perimeters_moved_to_upper_layer();
+            moved.infill += region->infill_moved_to_upper_layer();
+            if (!region->perimeters_moved_to_upper_layer() && !region->infill_moved_to_upper_layer())
+                CHECK(region->combine_sub_mask() == 0);
+        }
+    return moved;
+}
+
+} // namespace
+
+TEST_CASE("Arachne 3D: no infill and no inner wall is combined, and the settings stay", "[Arachne3D]")
+{
+    const auto expected{processed(with(filled, arachne), box(3.))};
+    for (const auto &[key, items] : combining) {
+        CAPTURE(key);
+        // The setting does something with Arachne, else this would prove nothing.
+        const auto combined{processed(with(with(filled, arachne), items), box(3.))};
+        const Moved by_arachne{moved_up(combined->print)};
+        REQUIRE(by_arachne.walls + by_arachne.infill > 0);
+
+        const auto made{processed(with(with(filled, arachne_3d), items), box(3.))};
+        CHECK(walls_of(made->print) == walls_of(expected->print));
+        CHECK(fills_of(made->print) == fills_of(expected->print));
+        const Moved moved{moved_up(made->print)};
+        CHECK(moved.walls == 0);
+        CHECK(moved.infill == 0);
+        for (const auto &[item, value] : items) {
+            CHECK(made->object().printing_region(0).config().opt_serialize(item) == value);
+            CHECK(made->config.opt_serialize(item) == value);
+        }
+    }
+}
+
+TEST_CASE("Arachne 3D: in a height range with the option off, walls and infill are combined as with Arachne",
+          "[Arachne3D]")
+{
+    const Items keys{{"infill_every_layers", "3"}, {"second_internal_perimeter_every_layers", "2"}};
+    const Change off{[](ModelObject &object) { set_range(object, 2., 4., {{"arachne_3d_in_range", "0"}}); }};
+    const Change keys_there{[&keys](ModelObject &object) { set_range(object, 2., 4., keys); }};
+    const auto made{processed(with(with(filled, arachne_3d), keys), box(6.), off)};
+    const auto expected{processed(with(filled, arachne), box(6.), keys_there)};
+    CHECK(fills_of(made->print) == fills_of(expected->print));
+
+    const auto       layers{made->object().layers()};
+    std::size_t      walls{0}, infill{0};
+    const auto inside = [](const Layer &layer) { return layer.slice_z > 2. && layer.slice_z < 4.; };
+    for (std::size_t i = 0; i < layers.size(); ++i)
+        for (const LayerRegion *region : layers[i]->regions()) {
+            if (!region->perimeters_moved_to_upper_layer() && !region->infill_moved_to_upper_layer())
+                continue;
+            CAPTURE(i, layers[i]->slice_z);
+            // A sub-layer of a group, and the layer above it in its group: both inside the range.
+            CHECK(inside(*layers[i]));
+            REQUIRE(i + 1 < layers.size());
+            CHECK(inside(*layers[i + 1]));
+            walls += region->perimeters_moved_to_upper_layer();
+            infill += region->infill_moved_to_upper_layer();
+        }
+    CHECK(walls > 0);
+    CHECK(infill > 0);
+}
+
+TEST_CASE("Arachne 3D: a modifier with the option off combines its infill, not the wall it shares", "[Arachne3D]")
+{
+    const Items keys{{"infill_every_layers", "3"}, {"second_internal_perimeter_every_layers", "2"}};
+    const auto  made{processed(with(with(filled, arachne_3d), keys), box(3.),
+        [](ModelObject &object) { add_modifier(object, {{"arachne_3d_in_range", "0"}}); })};
+    const Moved moved{moved_up(made->print)};
+    CHECK(moved.walls == 0);
+    CHECK(moved.infill > 0);
+    for (const Layer *layer : made->object().layers())
+        for (const LayerRegion *region : layer->regions()) {
+            if (region->infill_moved_to_upper_layer())
+                CHECK_FALSE(Arachne3D::acts(made->object(), region->region().config()));
+            // The region which holds the shared wall knows that a part of it is Arachne 3D's.
+            CHECK(region->arachne_3d_walls() == !region->perimeters().empty());
+        }
+}
+
+TEST_CASE("Arachne 3D: concentric infill is that of Arachne", "[Arachne3D]")
+{
+    const Items concentric{{"fill_pattern", "concentric"}, {"top_fill_pattern", "concentric"},
+        {"bottom_fill_pattern", "concentric"}};
+    const Items items{with(filled, concentric)};
+    // A box: it has sparse, bottom and top infill, all concentric.
+    const auto made{processed(with(items, arachne_3d), box(3.))};
+    const auto expected{processed(with(items, arachne), box(3.))};
+    CHECK(walls_of(made->print) == walls_of(expected->print));
+    CHECK(fills_of(made->print) == fills_of(expected->print));
+}
+
+TEST_CASE("Arachne 3D: solid infill every so many layers still acts", "[Arachne3D]")
+{
+    const Items every{{"solid_infill_every_layers", "4"}};
+    const auto  made{processed(with(with(filled, arachne_3d), every), box(3.))};
+    const auto  expected{processed(with(with(filled, arachne), every), box(3.))};
+    CHECK(fills_of(made->print) == fills_of(expected->print));
+    CHECK(fills_of(made->print) != fills_of(processed(with(filled, arachne_3d), box(3.))->print));
+}
+
+TEST_CASE("Arachne 3D: no combining flag is left over after a change", "[Arachne3D]")
+{
+    const Items keys{{"infill_every_layers", "3"}, {"second_internal_perimeter_every_layers", "2"}};
+    auto        sliced{processed(with(with(filled, arachne), keys), box(3.))};
+    const std::vector<std::string> combined_walls{walls_of(sliced->print)}, combined_fills{fills_of(sliced->print)};
+    REQUIRE(moved_up(sliced->print).walls > 0);
+    REQUIRE(moved_up(sliced->print).infill > 0);
+    const auto set = [&sliced](const char *key, const char *value) {
+        sliced->config.set_deserialize_strict(key, value);
+        sliced->print.apply(sliced->model, sliced->config);
+        sliced->print.process();
+    };
+    set("perimeter_generator", "arachne_3d");
+    CHECK(moved_up(sliced->print).walls == 0);
+    CHECK(moved_up(sliced->print).infill == 0);
+    // The walls are made again, the slices stay: the flags of the layers have to be reset.
+    set("arachne_3d_in_range", "0");
+    CHECK(walls_of(sliced->print) == combined_walls);
+    CHECK(fills_of(sliced->print) == combined_fills);
+    set("arachne_3d_in_range", "1");
+    CHECK(moved_up(sliced->print).walls == 0);
+    CHECK(moved_up(sliced->print).infill == 0);
+    set("perimeter_generator", "arachne");
+    CHECK(walls_of(sliced->print) == combined_walls);
+    CHECK(fills_of(sliced->print) == combined_fills);
+}
+
+
+// STEP-09: a route acts on the walls of Arachne 3D as on those of Arachne, and what is not applied is told.
+
+namespace {
+
+const Items routed{{"layer_height", "0.2"}, {"first_layer_height", "0.2"}, {"perimeters", "2"}, {"skirts", "0"},
+    {"fill_density", "15%"}};
+
+const std::vector<Items> wall_combining{
+    {{"second_internal_perimeter_every_layers", "2"}},
+    {{"automatic_internal_perimeters_combination", "1"}, {"first_internal_perimeter_every_layers", "3"}},
+};
+
+std::vector<std::string> warnings_of(Print &print)
+{
+    std::vector<std::string> out;
+    for (const auto &warning : print.step_state_with_warnings(psGCodeExport).warnings)
+        out.push_back(warning.message);
+    return out;
+}
+
+std::size_t count_of(const std::vector<std::string> &warnings, const std::string &part)
+{
+    return std::count_if(warnings.begin(), warnings.end(),
+        [&part](const std::string &warning) { return warning.find(part) != std::string::npos; });
+}
+
+// The body of the G-code of a ring with two walls and infill.
+std::pair<std::string, std::vector<std::string>> exported(const Items &items, const Change &change = {})
+{
+    const auto        sliced{placed(items, RouteTest::Parts::tube(10., 6., 2.), change)};
+    const std::string gcode{Test::gcode(sliced->print)};
+    return {body_of_gcode(gcode), warnings_of(sliced->print)};
+}
+
+const std::string refused_text{"Perimeters are combined over layers"};
+const std::string not_applied{"Arachne 3D prints every layer"};
+
+} // namespace
+
+TEST_CASE("Arachne 3D: a route acts though the combining of inner walls is set", "[Arachne3D]")
+{
+    for (const char *route : {"half_loops", "one_crossing", "half_height", "half_height_half_loops"}) {
+        const Items items{with(routed, {{"continuous_route", route}})};
+        const auto  was{exported(with(items, arachne))};
+        REQUIRE(count_of(was.second, refused_text) == 0);
+        for (const Items &keys : wall_combining) {
+            CAPTURE(route, keys.front().first);
+            const auto is{exported(with(with(items, arachne_3d), keys))};
+            CHECK(is.first == was.first);
+            CHECK(count_of(is.second, refused_text) == 0);
+            // Arachne itself does combine, and the route refuses those walls, as before.
+            const auto combined{exported(with(with(items, arachne), keys))};
+            CHECK(combined.first != was.first);
+            CHECK(count_of(combined.second, refused_text) == 1);
+            CHECK(count_of(combined.second, not_applied) == 0);
+        }
+    }
+}
+
+TEST_CASE("Arachne 3D: where the range option is off the route is refused for combined walls as before",
+          "[Arachne3D]")
+{
+    const Items items{with(with(routed, arachne_3d),
+        {{"continuous_route", "half_height"}, {"second_internal_perimeter_every_layers", "2"}})};
+    const auto off{exported(items, [](ModelObject &object) { set_range(object, 0.6, 1.4, {{"arachne_3d_in_range", "0"}}); })};
+    // The layers of the range: 0.6 to 1.4 mm in steps of 0.2 mm.
+    REQUIRE(count_of(off.second, refused_text) == 1);
+    CHECK(count_of(off.second, "on 4 layer(s), first at height 0.8 mm") == 1);
+}
+
+TEST_CASE("Arachne 3D: two objects with a route, one of them of Arachne 3D", "[Arachne3D]")
+{
+    const Items items{with(routed, {{"continuous_route", "half_height"}, {"second_internal_perimeter_every_layers", "2"},
+        {"perimeter_generator", "arachne"}})};
+    const auto plate = [&items](const Items &second) {
+        auto sliced{std::make_unique<Arachne3DTest::Sliced>()};
+        sliced->config = config_of(items);
+        Test::init_print(std::vector<TriangleMesh>{RouteTest::Parts::tube(10., 6., 2.), RouteTest::Parts::tube(10., 6., 2.)},
+            sliced->print, sliced->model, sliced->config);
+        for (const auto &[key, value] : second)
+            sliced->model.objects.back()->config.set_deserialize_strict(key, value);
+        sliced->print.apply(sliced->model, sliced->config);
+        return body_of_gcode(Test::gcode(sliced->print));
+    };
+    CHECK(plate({{"perimeter_generator", "arachne_3d"}}) == plate({{"second_internal_perimeter_every_layers", "1"}}));
+}
+
+TEST_CASE("Arachne 3D: every setting which is not applied is told, and only then", "[Arachne3D]")
+{
+    // 'Join layers', on by default, tells for its own where it joins nothing (test_joined_layers.cpp).
+    const Items items{with(filled, {{"continuous_route", "off"}, {"arachne_3d_join_layers", "0"}})};
+    const auto  warnings = [&items](const Items &more, const Change &change = {}) {
+        const auto sliced{placed(with(items, more), box(3.), change)};
+        Test::gcode(sliced->print);
+        return warnings_of(sliced->print);
+    };
+    const std::vector<std::pair<std::string, Items>> labelled{
+        {"'Automatic infill combination'", {{"automatic_infill_combination", "1"}}},
+        {"'Combine infill every'", {{"infill_every_layers", "3"}}},
+        {"'Combine first internal perimeter every'", {{"first_internal_perimeter_every_layers", "2"}}},
+        {"'Combine 2nd and deeper perimeters every'", {{"second_internal_perimeter_every_layers", "2"}}},
+        {"'Automatic internal perimeters combination'", {{"automatic_internal_perimeters_combination", "1"}}},
+    };
+    CHECK(count_of(warnings(arachne_3d), "Arachne 3D") == 0);
+    for (const auto &[label, keys] : labelled) {
+        CAPTURE(label);
+        const std::vector<std::string> told{warnings(with(arachne_3d, keys))};
+        CHECK(count_of(told, not_applied) == 1);
+        CHECK(count_of(told, label) == 1);
+        CHECK(count_of(told, "The setting is unchanged") == 1);
+        CHECK(count_of(warnings(with(arachne, keys)), "Arachne 3D") == 0);
+        CHECK(count_of(warnings(with(arachne_3d, with(keys, {{"arachne_3d_in_range", "0"}}))), "Arachne 3D") == 0);
+    }
+    // One line for each cause, with the layers and the first height.
+    const std::vector<std::string> told{warnings(with(arachne_3d, {{"infill_every_layers", "2"}}))};
+    CHECK(count_of(told, "on 19 layer(s), first at height 0.35 mm") == 1);
+    // Sparse infill of no density is not combined anyway.
+    CHECK(count_of(warnings(with(arachne_3d, {{"infill_every_layers", "2"}, {"fill_density", "0"}})), "Arachne 3D") == 0);
+
+    // A modifier with the option off which shares a wall.
+    const Change      modifier{[](ModelObject &object) { add_modifier(object, {{"arachne_3d_in_range", "0"}}); }};
+    const std::string shared{"inner walls are not combined there"};
+    CHECK(count_of(warnings(with(arachne_3d, {{"second_internal_perimeter_every_layers", "2"}}), modifier), shared) == 1);
+    CHECK(count_of(warnings(arachne_3d, modifier), shared) == 0);
+    CHECK(count_of(warnings(with(arachne_3d, {{"infill_every_layers", "2"}}), modifier), shared) == 0);
+    CHECK(count_of(warnings(with(arachne, {{"second_internal_perimeter_every_layers", "2"}}), modifier), shared) == 0);
+}
+
+TEST_CASE("Arachne 3D: a spiral vase is told whose wall it is", "[Arachne3D]")
+{
+    const Items vase{{"layer_height", "0.2"}, {"first_layer_height", "0.2"}, {"skirts", "0"}, {"spiral_vase", "1"},
+        {"perimeters", "1"}, {"top_solid_layers", "0"}, {"fill_density", "0"}, {"bottom_solid_layers", "3"}};
+    const auto warnings = [&vase](const Items &generator) {
+        const auto sliced{placed(with(vase, generator), make_cylinder(10., 2.))};
+        Test::gcode(sliced->print);
+        return warnings_of(sliced->print);
+    };
+    CHECK(count_of(warnings(arachne_3d), "the wall above the base is the spiral vase's") == 1);
+    CHECK(count_of(warnings(arachne_3d), "on 7 layer(s), first at height 0.80 mm") == 1);
+    CHECK(count_of(warnings(arachne), "Arachne 3D") == 0);
+}

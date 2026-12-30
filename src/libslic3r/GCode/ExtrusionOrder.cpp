@@ -8,6 +8,8 @@
 #include <unordered_set>
 
 #include "libslic3r/GCode/HoleWalls.hpp"
+#include "libslic3r/GCode/JoinedPath/PathExport.hpp"
+#include "libslic3r/GCode/PrintOrder3D/Joins.hpp"
 #include "libslic3r/GCode/RouteChoice.hpp"
 #include "libslic3r/GCode/RouteOrder.hpp"
 #include "libslic3r/GCode/SeamPlacer.hpp"
@@ -1256,7 +1258,8 @@ std::vector<NormalExtrusions> get_normal_extrusions(
     const PathSmoothingFunction &smooth_path,
     std::optional<Point> &previous_position,
     const Routes::Planner *routes,
-    const HoleWalls::Export *holes
+    const HoleWalls::Export *holes,
+    PrintOrder3D::Joins *joins
 ) {
     std::vector<NormalExtrusions> result;
 
@@ -1299,9 +1302,13 @@ std::vector<NormalExtrusions> get_normal_extrusions(
                 offset,
                 extruder_id,
                 previous_position,
-                routes,
+                // A continuous route gives way on a joined wall.
+                joins != nullptr && joins->joined(*layer) ? nullptr : routes,
                 holes
             );
+            // A path planned for this copy takes the place of its walls and infill.
+            JoinedPath::take_plan(*layer, instance.instance_id, offset, result.back().slices_extrusions,
+                previous_position, joins);
         }
     }
     return result;
@@ -1405,7 +1412,8 @@ std::vector<ExtruderExtrusions> get_extrusions(
     bool get_brim,
     std::optional<Point> previous_position,
     const Routes::Planner *routes,
-    const HoleWalls::Export *holes
+    const HoleWalls::Export *holes,
+    PrintOrder3D::Joins *joins
 ) {
     unsigned toolchange_number{0};
     // Walls printed for wiping do not wait.
@@ -1481,7 +1489,7 @@ std::vector<ExtruderExtrusions> get_extrusions(
         using GCode::ExtrusionOrder::get_normal_extrusions;
         extruder_extrusions.normal_extrusions = get_normal_extrusions(
             print, layers, layer_tools, instances_to_print, extruder_id, smooth_path,
-            previous_position, routes, holes
+            previous_position, routes, holes, joins
         );
 
         extrusions.push_back(std::move(extruder_extrusions));
@@ -1512,6 +1520,7 @@ std::optional<FirstPoint> get_first_point(const std::vector<Perimeter> &perimete
         if (auto result = get_first_point(perimeter.smooth_path)) {
             result->perimeter = perimeter.extrusion_entity;
             result->part = perimeter.part;
+            result->joined = perimeter.joined.get();
             return result;
         }
     }

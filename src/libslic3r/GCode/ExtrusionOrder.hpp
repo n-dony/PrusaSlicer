@@ -6,6 +6,7 @@
 #include <functional>
 #include <limits>
 #include <map>
+#include <memory>
 #include <optional>
 #include <utility>
 
@@ -81,6 +82,10 @@ namespace Slic3r::GCode::HoleWalls {
 struct Export;
 }
 
+namespace Slic3r::GCode::PrintOrder3D {
+class Joins;
+}
+
 namespace Slic3r::GCode::ExtrusionOrder {
 
 // Where the infill of an island is to start, as a continuous route tells it. Both points are local to the object.
@@ -116,6 +121,27 @@ struct FillLine
 std::vector<FillLine> printed_fills(const Layer &layer, const LayerIsland &island, const std::optional<Point> &near,
     const InfillStart *start = nullptr);
 
+// What the export needs of an element of an infill item which the ramp of a hole set makes, or of a wall with a climb:
+// the plastic per mm of its whole line, for automatic and volumetric speeds, and the speed it is not printed faster
+// than, mm/s.
+struct RampElement
+{
+    double line_mm3_per_mm;
+    double most_speed{std::numeric_limits<double>::infinity()};
+    // No temperature command before it: a thread between the infill and the walls of a hole, at whose start the head
+    // would stand and wait on a wall; or a bead which goes on over a layer change. The element after it has the command.
+    bool keeps_temperature{false};
+};
+
+// A wall of one line which 'Join layers' of Arachne 3D joins over a layer change (GCode/PrintOrder3D).
+struct JoinedWall
+{
+    std::vector<RampElement> ramp; // one for each element of its path
+    bool goes_on{false};           // the bead of the layer below goes on: no travel, no move of Z
+    bool starts_low{false};        // the chain starts here: the nozzle is taken down to its start
+    GCode::SmoothPath wipe;        // what a retraction behind it wipes along
+};
+
 struct Perimeter {
     GCode::SmoothPath smooth_path;
     bool reversed;
@@ -125,6 +151,8 @@ struct Perimeter {
     Routes::Part part{Routes::Part::Whole};
     // Its region, where that is not certain to be the one of the IslandExtrusions which hold it; else nullptr.
     const PrintRegion *region{nullptr};
+    // With a climb over its layer change.
+    std::shared_ptr<const JoinedWall> joined{};
 };
 
 // The walls of a hole set, printed between two parts of the infill: before items[before] of its InfillRange.
@@ -137,17 +165,6 @@ struct WallVisit
     bool arrives_low{false};
     // A thread leads from the end of the walls back to the infill: the head does not move off them first.
     bool leaves_with_thread{false};
-};
-
-// What the export needs of an element of an infill item which the ramp of a hole set makes: the plastic per mm of
-// its whole line, for automatic and volumetric speeds, and the speed it is not printed faster than, mm/s.
-struct RampElement
-{
-    double line_mm3_per_mm;
-    double most_speed{std::numeric_limits<double>::infinity()};
-    // No temperature command before it: a thread between the infill and the walls of a hole, at whose start the head
-    // would stand and wait on a wall. The element after it has the command.
-    bool keeps_temperature{false};
 };
 
 struct InfillRange {
@@ -256,7 +273,8 @@ std::vector<ExtruderExtrusions> get_extrusions(
     bool get_brim,
     std::optional<Point> previous_position,
     const Routes::Planner *routes = nullptr, // the order of its islands
-    const HoleWalls::Export *holes = nullptr  // 'Hole walls'; nullptr: all walls are printed before the infill
+    const HoleWalls::Export *holes = nullptr, // 'Hole walls'; nullptr: all walls are printed before the infill
+    PrintOrder3D::Joins *joins = nullptr      // 'Join layers'; nullptr: each layer by itself
 );
 
 // The first point of the extrusions.
@@ -265,6 +283,7 @@ struct FirstPoint
     Geometry::ArcWelder::Segment segment;
     const ExtrusionEntity *perimeter{nullptr}; // where the point is that of a perimeter
     Routes::Part part{Routes::Part::Whole};    // of that perimeter
+    const JoinedWall *joined{nullptr};         // of that perimeter
 };
 
 std::optional<FirstPoint> get_first_point(const std::vector<ExtruderExtrusions> &extrusions);

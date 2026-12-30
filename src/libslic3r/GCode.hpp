@@ -29,6 +29,7 @@
 #include "libslic3r/GCode/CoolingBuffer.hpp"
 #include "libslic3r/GCode/FindReplace.hpp"
 #include "libslic3r/GCode/HoleWalls.hpp"
+#include "libslic3r/GCode/PrintOrder3D/Joins.hpp"
 #include "libslic3r/GCode/GCodeWriter.hpp"
 #include "libslic3r/GCode/LabelObjects.hpp"
 #include "libslic3r/GCode/PressureEqualizer.hpp"
@@ -325,7 +326,8 @@ private:
         coordf_t print_z,
         bool vase_mode,
         const Point &first_point,
-        const bool first_layer
+        const bool first_layer,
+        const bool joined = false // the bead goes on over this change: no retraction, no move of Z
     );
     // How an element of the path of a continuous route is printed: as its line is without a route. On a link the
     // lower values of its two lines, and the temperature of the external if that is one of them.
@@ -348,7 +350,8 @@ private:
         const bool lower_half_start = false, // the head is taken down at its start
         const bool half = false,             // one of the two halves of a line
         const std::vector<GCode::ExtrusionOrder::RampElement> &ramp = {}, // of a ramp's item, one for each element
-        const bool arrives_low = false       // the head is down at its start already
+        const bool arrives_low = false,      // the head is down at its start already
+        const bool starts_low = false        // the head is taken down to the start of its climb
     );
     std::string extrude_skirt(
         GCode::SmoothPath smooth_path, const ExtrusionFlow &extrusion_flow_override
@@ -434,6 +437,8 @@ private:
     GCode::Routes::Planner              m_routes;
     // 'Hole walls': the holes which waited for the infill, and why the others did not.
     GCode::HoleWalls::Report            m_hole_walls;
+    // 'Join layers' of Arachne 3D.
+    GCode::PrintOrder3D::Joins          m_joins;
 
     /* Origin of print coordinates expressed in unscaled G-code coordinates.
        This affects the input arguments supplied to the extrude*() and travel_to()
@@ -652,6 +657,8 @@ private:
         std::optional<GCode::ExtrusionOrder::RampElement> ramp{};
         // The first element of the walls of a hole after the ramp of the infill: the head is down at its start.
         bool arrives_low{false};
+        // The first element of a climb which starts a chain of joined walls: as lower_half_start.
+        bool starts_low{false};
     };
 
     // The speed of an extrusion of this role for which the caller gives none, mm/s; 0: automatic.

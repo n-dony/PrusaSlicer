@@ -358,7 +358,8 @@ CONFIG_OPTION_ENUM_DEFINE_STATIC_MAPS(ForwardCompatibilitySubstitutionRule)
 
 static t_config_enum_values s_keys_map_PerimeterGeneratorType {
     { "classic", int(PerimeterGeneratorType::Classic) },
-    { "arachne", int(PerimeterGeneratorType::Arachne) }
+    { "arachne", int(PerimeterGeneratorType::Arachne) },
+    { "arachne_3d", int(PerimeterGeneratorType::Arachne3D) }
 };
 CONFIG_OPTION_ENUM_DEFINE_STATIC_MAPS(PerimeterGeneratorType)
 
@@ -3740,7 +3741,8 @@ void PrintConfigDef::init_fff_params()
                      "overhang speeds. Above it the wall is printed normally. Where the outer line hangs out by more "
                      "than half, the inner lines must rest fully on the layer below; one which does not and is not "
                      "in the path is printed whole, after the paths. Bridges are always printed normally. Both Half "
-                     "heights only: in Half loops and One crossing it is 50 %.");
+                     "heights only: in Half loops and One crossing it is 50 %. It is also how far a wall may move "
+                     "sideways between two layers which Arachne 3D joins.");
     def->sidetext = L("%");
     def->min = GCode::Routes::MinMaxOverhangPercent;
     def->max = 100;
@@ -3824,7 +3826,8 @@ void PrintConfigDef::init_fff_params()
                      "which are printed slower; the rest of the route keeps its speed. At least 1 mm. From 3 mm on, "
                      "One crossing and both Half heights correct the flow beside their joints; with shorter links that "
                      "correction is off, and small gaps and bulges stay there. A wall without room for its links is "
-                     "printed normally. In a height range, add it there to change it.");
+                     "printed normally. In a height range, add it there to change it. Arachne 3D's 'Join layers' "
+                     "climbs from one layer to the next over this length.");
     def->sidetext = L("mm");
     def->min = 1;
     def->mode = comAdvanced;
@@ -4041,7 +4044,8 @@ void PrintConfigDef::init_fff_params()
     add_tuning("continuous_route_ramp_step", L("Continuous route: ramp piece length"),
         new ConfigOptionFloat(GCode::Routes::RampStep), 0.1, 1, L("mm"),
         L("Both Half heights: the longest move on the ramp and on its fade. Longer pieces fill the line "
-          "beside the ramp less: 88 % at 1 mm against 99 % at 0.2 mm in a model."));
+          "beside the ramp less: 88 % at 1 mm against 99 % at 0.2 mm in a model. Also the longest move on "
+          "the climb of Arachne 3D's joined layers."));
     add_tuning("continuous_route_link_step", L("Continuous route: link piece length"),
         new ConfigOptionFloat(GCode::Routes::LinkStep), 0.15, 1, L("mm"),
         L("The length of the moves in a link. Shorter follows the curve and its flow more closely; some "
@@ -5277,13 +5281,40 @@ void PrintConfigDef::init_fff_params()
     def->tooltip = L("Classic perimeter generator produces perimeters with constant extrusion width and for "
                       "very thin areas is used gap-fill. "
                       "Arachne engine produces perimeters with variable extrusion width. "
+                      "Arachne 3D is in development: it makes the walls of Arachne, and a print is the one of "
+                      "Arachne except that neither infill nor inner walls are combined, so a print which combined "
+                      "them takes longer. With 'Join layers' a wall of one line runs as one bead over its layer changes; "
+                      "it gains nothing else yet. 'Continuous route' and 'Hole walls' act on its other walls "
+                      "as on Arachne's. 'Thin walls' and 'External perimeter sub-layers' cannot be used with it. "
                       "This setting also affects the Concentric infill.");
     def->set_enum<PerimeterGeneratorType>({
         { "classic", L("Classic") },
-        { "arachne", L("Arachne") }
+        { "arachne", L("Arachne") },
+        { "arachne_3d", L("Arachne 3D") }
     });
     def->mode = comAdvanced;
     def->set_default_value(new ConfigOptionEnum<PerimeterGeneratorType>(PerimeterGeneratorType::Arachne));
+
+    def = this->add("arachne_3d_in_range", coBool);
+    def->label = L("Arachne 3D acts here");
+    def->category = L("Layers and Perimeters");
+    def->tooltip = L("Off: plain Arachne here. Inner walls shared with a part where it is on are still printed on "
+                     "every layer. Only with the perimeter generator 'Arachne 3D'. It can be set for an object, a "
+                     "height range, a part or a modifier.");
+    def->mode = comExpert;
+    def->set_default_value(new ConfigOptionBool(true));
+
+    def = this->add("arachne_3d_join_layers", coBool);
+    def->label = L("Arachne 3D: join layers");
+    def->category = L("Layers and Perimeters");
+    def->tooltip = L("Where a part of a layer is one closed line and nothing else, above one like it, the bead goes on "
+                     "over the layer change: it climbs over the length of 'Continuous route: link length', starts "
+                     "from nothing where a chain of such layers begins and fades out where it ends. The wall may move "
+                     "sideways by 'Continuous route: largest overhang' at most, and nothing may be printed between "
+                     "the two layers. All other layers print as without this option, and the export tells which layer "
+                     "changes are not joined and why. Only with the perimeter generator 'Arachne 3D'.");
+    def->mode = comExpert;
+    def->set_default_value(new ConfigOptionBool(true));
 
     def = this->add("wall_transition_length", coFloatOrPercent);
     def->label = L("Perimeter transition length");

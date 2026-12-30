@@ -1448,6 +1448,7 @@ void GCodeGenerator::_do_export(Print& print, GCodeOutputStream &file, Thumbnail
     const Seams::Params params{Seams::Placer::get_params(print.full_print_config())};
     m_seam_placer.init(print.objects(), params, throw_if_canceled_func);
     m_routes.init(print, m_seam_placer, print.config(), throw_if_canceled_func);
+    m_joins.init(print);
     // 'Hole walls': what the planner of the routes did not let wait is told with what the export does not.
     m_hole_walls = m_routes.hole_walls_report();
     // A route prints the loops of its wall as one path: they have no seams of their own to warn about.
@@ -1605,6 +1606,11 @@ void GCodeGenerator::_do_export(Print& print, GCodeOutputStream &file, Thumbnail
     // Which walls of the continuous routes print normally and why. Only now are the layers counted whose
     // speed the export lowered.
     for (const std::string &warning : GCode::Routes::route_warnings(print, m_routes)) {
+        BOOST_LOG_TRIVIAL(warning) << warning;
+        print.active_step_add_warning(PrintStateBase::WarningLevel::NON_CRITICAL, warning);
+    }
+    // Where 'Join layers' of Arachne 3D joins, and where not and why.
+    for (const std::string &warning : m_joins.warnings()) {
         BOOST_LOG_TRIVIAL(warning) << warning;
         print.active_step_add_warning(PrintStateBase::WarningLevel::NON_CRITICAL, warning);
     }
@@ -2683,6 +2689,7 @@ struct SmoothPathGenerator
     const PrintConfig &config;
     bool enable_loop_clipping;
     const GCode::Routes::Planner &routes;
+    const GCode::PrintOrder3D::Joins &joins;
 
     GCode::ExtrusionOrder::PathSmoothingResult operator()(
         const Layer *layer,
@@ -2701,7 +2708,9 @@ struct SmoothPathGenerator
         // A continuous route is one path for a whole wall, printed with its first loop; the other
         // loops give nothing. It starts and ends where planned: no seam and no clipping here.
         // A line printed in halves (STEP-41) takes no scarf seam: it has a height of its own.
-        if (const GCode::Routes::Route *route{routes.find(extrusion_entity)}) {
+        // A wall which 'Join layers' joins takes no route, no scarf and no clipping at its seam: its bead goes on.
+        const bool joined{joins.joined(extrusion_entity)};
+        if (const GCode::Routes::Route *route{joined ? nullptr : routes.find(extrusion_entity)}) {
             if (extrusion_entity == route->carrier)
                 result = route->path;
         } else if (auto loop = dynamic_cast<const ExtrusionLoop *>(extrusion_entity)) {
@@ -2716,7 +2725,8 @@ struct SmoothPathGenerator
 
             // Walls of a hole which wait for the infill start where told, as does a line whose seam is held from the
             // layer below: no seam rule and no scarf.
-            const Point *told{start_at != nullptr ? start_at : routes.held_start(loop)};
+            const Point *told{start_at != nullptr ? start_at :
+                joined ? joins.start_of(extrusion_entity) : routes.held_start(loop)};
             if (told != nullptr) {
                 result = smooth_path_cache.resolve_or_fit_split_with_seam(
                     *loop, extrusion_reference.flipped(), scaled_resolution, *told,
@@ -2728,7 +2738,7 @@ struct SmoothPathGenerator
                         .place_seam(layer, region, *loop, extrusion_reference.flipped(), previous_point, sub_pass)};
                 // As a route does: the point where the scarf reaches the full height is a plain seam.
                 if (const Seams::Scarf::Scarf *scarf{boost::get<Seams::Scarf::Scarf>(&seam)};
-                    scarf != nullptr && routes.takes_no_scarf(loop)) {
+                    scarf != nullptr && (joined || routes.takes_no_scarf(loop))) {
                     const Point end{scarf->end_point};
                     seam = end;
                 }
@@ -2746,13 +2756,14 @@ struct SmoothPathGenerator
             // Clip the path to avoid the extruder to get exactly on the first point of the
             // loop; if polyline was shorter than the clipping distance we'd get a null
             // polyline, so we discard it in that case.
-            if (const double extrusion_clipping = get_seam_gap_distance_value(config, extruder_id); enable_loop_clipping && extrusion_clipping > 0.) {
+            const bool clips{enable_loop_clipping && !joined};
+            if (const double extrusion_clipping = get_seam_gap_distance_value(config, extruder_id); clips && extrusion_clipping > 0.) {
                 clip_end(
                     result,
                     scaled<double>(extrusion_clipping),
                     scaled<double>(GCode::ExtrusionOrder::min_gcode_segment_length)
                 );
-            } else if (enable_loop_clipping && extrusion_clipping < 0.) {
+            } else if (clips && extrusion_clipping < 0.) {
                 // Extend the extrusion slightly after the seam.
                 const double      smooth_path_extension_length     = -1. * scaled<double>(extrusion_clipping);
                 const double      smooth_path_extension_cut_length = length(result) - smooth_path_extension_length;
@@ -2762,7 +2773,7 @@ struct SmoothPathGenerator
                 Slic3r::append(result, smooth_path_extension);
             }
 
-            assert(validate_smooth_path(result, !enable_loop_clipping));
+            assert(validate_smooth_path(result, !clips));
         } else if (auto multipath = dynamic_cast<const ExtrusionMultiPath *>(extrusion_entity)) {
             result =
                 smooth_path_caches.layer_local()
@@ -2806,7 +2817,8 @@ std::vector<GCode::ExtrusionOrder::ExtruderExtrusions> GCodeGenerator::get_sorte
         m_scaled_resolution,
         m_config,
         m_enable_loop_clipping,
-        m_routes
+        m_routes,
+        m_joins
     };
 
     using GCode::ExtrusionOrder::ExtruderExtrusions;
@@ -2830,7 +2842,8 @@ std::vector<GCode::ExtrusionOrder::ExtruderExtrusions> GCodeGenerator::get_sorte
             !this->m_brim_done,
             previous_position,
             &m_routes,
-            &holes
+            &holes,
+            &m_joins
         )
     };
     this->m_brim_done = true;
@@ -3022,7 +3035,7 @@ LayerResult GCodeGenerator::process_sub_level(
         std::vector<std::vector<SubPassExtrusions>> per_instance;
     };
     const SmoothPathGenerator smooth_path{
-        m_seam_placer, smooth_path_caches, m_scaled_resolution, m_config, m_enable_loop_clipping, m_routes
+        m_seam_placer, smooth_path_caches, m_scaled_resolution, m_config, m_enable_loop_clipping, m_routes, m_joins
     };
     std::optional<Point> previous_position{
         this->last_position ? std::optional{scaled(this->point_to_gcode(*this->last_position))} : std::nullopt};
@@ -3308,7 +3321,9 @@ LayerResult GCodeGenerator::process_layer(
     }
     // A route or the lower half of a line is travelled to at the height of its layer: _extrude() takes the
     // nozzle down, after what may wait or run custom G-code before its first move.
-    const bool lowered_first{first->perimeter != nullptr &&
+    // 'Join layers': the bead of the layer below goes on; or a chain of joined walls starts, low.
+    const bool goes_on{first->joined != nullptr && first->joined->goes_on};
+    const bool lowered_first{first->joined != nullptr ? first->joined->starts_low : first->perimeter != nullptr &&
         (m_routes.find(first->perimeter) != nullptr || first->part == GCode::Routes::Part::Lower)};
     const double first_depth{lowered_first ? 0. : (first->segment.height_fraction - 1.0) * height};
     const Vec3crd first_point{to_3d(first->segment.point, scaled(print_z + first_depth))};
@@ -3366,7 +3381,7 @@ LayerResult GCodeGenerator::process_layer(
         }
     }
 
-    gcode += this->change_layer(previous_layer_z, print_z, result.spiral_vase_enable, first_point.head<2>(), first_layer); // this will increase m_layer_index
+    gcode += this->change_layer(previous_layer_z, print_z, result.spiral_vase_enable, first_point.head<2>(), first_layer, goes_on); // this will increase m_layer_index
     m_layer = &layer;
     m_bridge_pass_z_offset = 0.; // discard bridge-pass Z offset from previous layer
     if (this->line_distancer_is_required(layer_tools.extruders) && this->m_layer != nullptr && this->m_layer->lower_layer != nullptr)
@@ -3453,7 +3468,11 @@ LayerResult GCodeGenerator::process_layer(
             this->m_label_objects.update(nullptr);
         }
 
-        if (!this->m_moved_to_first_layer_point) {
+        if (!this->m_moved_to_first_layer_point && goes_on) {
+            // No travel: the nozzle is where the bead goes on, at the height of the layer below.
+            gcode += m_label_objects.maybe_change_instance(m_writer);
+            this->m_moved_to_first_layer_point = true;
+        } else if (!this->m_moved_to_first_layer_point) {
             const Point shift{first_instance->shift};
             this->set_origin(unscale(shift));
 
@@ -3781,7 +3800,8 @@ std::string GCodeGenerator::change_layer(
     coordf_t print_z,
     bool vase_mode,
     const Point &first_point,
-    const bool first_layer
+    const bool first_layer,
+    const bool joined
 ) {
     std::string gcode;
     if (m_layer_count > 0)
@@ -3795,6 +3815,7 @@ std::string GCodeGenerator::change_layer(
     const unsigned extruder_id{m_writer.extruder()->id()};
     const bool do_ramping_layer_change = (
         this->last_position
+        && !joined
         && !vase_mode
         && print_z > previous_layer_z
         && this->m_config.travel_ramping_lift.get_at(extruder_id)
@@ -3803,7 +3824,9 @@ std::string GCodeGenerator::change_layer(
     );
 
     const Vec3d to{to_3d(unscaled(first_point), print_z)};
-    if (this->last_position && print_z > previous_layer_z && !EXTRUDER_CONFIG(retract_layer_change)) {
+    if (joined) {
+        // 'Join layers': the bead goes on. The first moves of the climb take the nozzle up.
+    } else if (this->last_position && print_z > previous_layer_z && !EXTRUDER_CONFIG(retract_layer_change)) {
         const Vec3d from{to_3d(this->point_to_gcode(*this->last_position), previous_layer_z)};
         const Polyline xy_path{this->get_layer_change_xy_path(from, to)};
 
@@ -3822,7 +3845,7 @@ std::string GCodeGenerator::change_layer(
 
         this->writer().update_position(to);
         this->last_position = this->gcode_to_point(unscaled(first_point));
-    } else {
+    } else if (!joined) {
         if (!first_layer) {
             gcode += this->writer().travel_to_z_force(print_z, "simple layer change");
         } else {
@@ -3848,7 +3871,8 @@ std::string GCodeGenerator::extrude_smooth_path(
     const bool lower_half_start,
     const bool half,
     const std::vector<GCode::ExtrusionOrder::RampElement> &ramp,
-    const bool arrives_low
+    const bool arrives_low,
+    const bool starts_low
 ) {
     std::string gcode;
 
@@ -3883,6 +3907,7 @@ std::string GCodeGenerator::extrude_smooth_path(
         emit_modifiers.route_start = !route.empty() && el_it == smooth_path.begin();
         emit_modifiers.lower_half_start = lower_half_start && el_it == smooth_path.begin();
         emit_modifiers.arrives_low = arrives_low && el_it == smooth_path.begin();
+        emit_modifiers.starts_low = starts_low && el_it == smooth_path.begin();
         if (!ramp.empty())
             emit_modifiers.ramp = ramp[std::size_t(el_it - smooth_path.begin())];
         if (!route.empty())
@@ -3996,6 +4021,20 @@ std::string GCodeGenerator::extrude_perimeters(
                 && perimeter.smooth_path.front().path_attributes.pass_index.has_value()
                 && *perimeter.smooth_path.front().path_attributes.pass_index == 0)
             continue;
+        // A wall with a climb over its layer change: no loop, no move inwards. What a retraction behind it wipes
+        // along is planned with it.
+        if (perimeter.joined) {
+            const GCode::ExtrusionOrder::JoinedWall &joined{*perimeter.joined};
+            const double speed{perimeter.extrusion_entity->length() <= SMALL_PERIMETER_LENGTH ?
+                m_config.small_perimeter_speed.get_abs_value(m_config.perimeter_speed) : -1.};
+            gcode += this->extrude_smooth_path(perimeter.smooth_path, false, comment_perimeter, speed, 0, {}, false,
+                                               false, joined.ramp, false, joined.starts_low);
+            m_wipe.set_path(GCode::SmoothPath{joined.wipe});
+            this->m_travel_obstacle_tracker.mark_extruded(
+                perimeter.extrusion_entity, print_instance.object_layer_to_print_id, print_instance.instance_id
+            );
+            continue;
+        }
         // The path of a continuous route stands for all loops of its wall. It is no loop, and it gets
         // no move inwards.
         if (const GCode::Routes::Route *route{m_routes.find(perimeter.extrusion_entity)}) {
@@ -4437,8 +4476,8 @@ std::string GCodeGenerator::_extrude(
         const Vec3crd from{to_3d(*this->last_position, scaled(travel_z))};
         // A route or the lower half of a line is travelled to at the height of its layer and goes down only
         // when it is there (below): a travel that ends lower may get there on a slant.
-        const double height_fraction{
-            emit_modifiers.route || emit_modifiers.lower_half_start ? 1. : path.front().height_fraction};
+        const double height_fraction{emit_modifiers.route || emit_modifiers.lower_half_start ||
+            emit_modifiers.starts_low ? 1. : path.front().height_fraction};
         const Vec3crd to{to_3d(path.front().point, scaled(travel_z + (height_fraction - 1.0) * path_attr.height))};
         const std::string travel_gcode{this->travel_to(from, to, path_attr.role, comment, [this](){
             return m_writer.multiple_extruders ? "" : m_label_objects.maybe_change_instance(m_writer);
@@ -4450,12 +4489,14 @@ std::string GCodeGenerator::_extrude(
     // way the head got here (travel, ramped layer change, unknown position after a tool change or custom
     // G-code), it goes to that height, straight down, and not while extruding. A lowered start goes down only
     // after the custom G-code and the temperature wait below, which run at the height of the layer.
-    const bool may_start_low{emit_modifiers.route_start || emit_modifiers.lower_half_start};
+    const bool may_start_low{
+        emit_modifiers.route_start || emit_modifiers.lower_half_start || emit_modifiers.starts_low};
     // After the ramp of the infill the head is down at the start of the path already. It goes up only to insert
     // custom G-code or to wait for a temperature, and down again on the same spot.
     bool down_already{emit_modifiers.arrives_low};
     const bool lowered_start{may_start_low && path.front().height_fraction < 1.f};
-    const std::string start_comment{emit_modifiers.lower_half_start ?
+    const std::string start_comment{emit_modifiers.starts_low ? "move to the start height of the climb" :
+        emit_modifiers.lower_half_start ?
         "move to the height of the lower half" : "move to the start height of the route"};
     if (may_start_low && !down_already)
         gcode += m_writer.travel_to_z(m_last_layer_z, start_comment);

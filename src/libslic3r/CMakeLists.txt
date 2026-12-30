@@ -282,6 +282,14 @@ set(SLIC3R_SOURCES
     GCode/ExtrusionOrder.hpp
     GCode/HoleWalls.cpp
     GCode/HoleWalls.hpp
+    GCode/JoinedPath/JoinShape.cpp
+    GCode/JoinedPath/JoinShape.hpp
+    GCode/JoinedPath/PathExport.cpp
+    GCode/JoinedPath/PathExport.hpp
+    GCode/JoinedPath/PathPlan.hpp
+    GCode/JoinedPath/Reasons.hpp
+    GCode/PrintOrder3D/Joins.cpp
+    GCode/PrintOrder3D/Joins.hpp
     GCode.cpp
     GCode.hpp
     GCodeReader.cpp
@@ -552,6 +560,14 @@ set(SLIC3R_SOURCES
     BranchingTree/BranchingTree.hpp
     BranchingTree/PointCloud.cpp
     BranchingTree/PointCloud.hpp
+    Arachne3D/Generator.cpp
+    Arachne3D/Generator.hpp
+    Arachne3D/Selection.cpp
+    Arachne3D/Selection.hpp
+    Arachne3D/Skeleton.cpp
+    Arachne3D/Skeleton.hpp
+    Arachne3D/WallLines.cpp
+    Arachne3D/WallLines.hpp
     Arachne/BeadingStrategy/BeadingStrategy.hpp
     Arachne/BeadingStrategy/BeadingStrategy.cpp
     Arachne/BeadingStrategy/BeadingStrategyFactory.hpp

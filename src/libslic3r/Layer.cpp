@@ -36,6 +36,7 @@
 #include "libslic3r/SurfaceCollection.hpp"
 #include "libslic3r/Utils.hpp"
 #include "libslic3r/libslic3r.h"
+#include "Arachne3D/Selection.hpp"
 
 namespace Slic3r {
 
@@ -701,7 +702,8 @@ inline bool has_compatible_dynamic_overhang_speed(const PrintRegionConfig &confi
 // If there is any incompatibility, separate LayerRegions have to be created.
 // The continuous_route keys are not listed on purpose: a different route must not cut a wall, and a modifier
 // which covers a part of it would add perimeters through the part. Routes::choice_of() decides which region's
-// values a wall takes.
+// values a wall takes. arachne_3d_in_range is not listed for the same reason: a wall shared by regions takes the
+// value of the region which holds it.
 inline bool has_compatible_layer_regions(const PrintRegionConfig &config, const PrintRegionConfig &other_config)
 {
     return config.perimeter_extruder                                    == other_config.perimeter_extruder &&
@@ -758,6 +760,8 @@ void Layer::make_perimeters()
         layerm.m_fill_expolygons_bboxes.clear();
         layerm.m_fill_expolygons_composite.clear();
         layerm.m_fill_expolygons_composite_bboxes.clear();
+        layerm.m_arachne_3d_walls = false;
+        layerm.m_arachne_3d_shares_walls = false;
     };
 
     // Remove layer islands, remove references to perimeters and fills from these layer islands to LayerRegion ExtrusionEntities.
@@ -813,7 +817,15 @@ void Layer::make_perimeters()
             }
         }
 
+        const auto arachne_3d_acts = [this](const uint32_t region_id) {
+            return Arachne3D::acts(*this->object(), m_regions[region_id]->region().config());
+        };
+        const bool arachne_3d_walls{std::any_of(layer_region_ids.begin(), layer_region_ids.end(), arachne_3d_acts)};
+        const bool arachne_3d_shares_walls{arachne_3d_walls &&
+            !std::all_of(layer_region_ids.begin(), layer_region_ids.end(), arachne_3d_acts)};
+
         if (layer_region_ids.size() == 1) { // Optimization.
+            curr_region.m_arachne_3d_walls = arachne_3d_walls;
             curr_region.make_perimeters(curr_region.slices(), perimeter_regions, perimeter_and_gapfill_ranges, fill_expolygons, fill_expolygons_ranges);
             this->sort_perimeters_into_islands(curr_region.slices(), curr_region_id, perimeter_and_gapfill_ranges, std::move(fill_expolygons), fill_expolygons_ranges, layer_region_ids);
         } else {
@@ -858,6 +870,8 @@ void Layer::make_perimeters()
             }
 
             // Make perimeters.
+            layerm_config->m_arachne_3d_walls        = arachne_3d_walls;
+            layerm_config->m_arachne_3d_shares_walls = arachne_3d_shares_walls;
             layerm_config->make_perimeters(new_slices, perimeter_regions, perimeter_and_gapfill_ranges, fill_expolygons, fill_expolygons_ranges);
             this->sort_perimeters_into_islands(new_slices, region_id_config, perimeter_and_gapfill_ranges, std::move(fill_expolygons), fill_expolygons_ranges, layer_region_ids);
         }
