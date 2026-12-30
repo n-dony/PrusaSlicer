@@ -785,7 +785,7 @@ const std::vector<Recorded> RecordedInfill{
     {"F4 (i) 3x.42 2, layout 1, R 2.5a", Result::AtBar, 0.9881},
     {"F4 (ii) 3x.42 2, layout 1, R 2.5a", Result::RuledOut, 0.9060},
     {"F4 (i) 3x.42 2, layout 1, R 2.5a, line at 45 deg", Result::AtBar, 0.9881},
-    {"F4 (ii) 3x.42 2, layout 1, R 2.5a, line at 45 deg", Result::NotJudged, 0.9685},
+    {"F4 (ii) 3x.42 2, layout 1, R 2.5a, line at 45 deg", Result::RuledOut, 0.9685},
     {"F4 (i) 3x.42 2, layout 1, R 2.5a, line at 10 deg", Result::AtBar, 0.9881},
     {"F4 (ii) 3x.42 2, layout 1, R 2.5a, line at 10 deg", Result::RuledOut, 0.7946},
     {"F4 (i) 3x.42 2, layout 1, R 2.5a, line at 170 deg", Result::AtBar, 0.9881},
@@ -793,7 +793,7 @@ const std::vector<Recorded> RecordedInfill{
     {"F4 (i) 3x.42 2, layout 1, R 2.5b", Result::Meets, 0.9952},
     {"F4 (ii) 3x.42 2, layout 1, R 2.5b", Result::RuledOut, 0.9061},
     {"F4 (i) 3x.42 2, layout 1, R 2.5b, line at 45 deg", Result::Meets, 0.9953},
-    {"F4 (ii) 3x.42 2, layout 1, R 2.5b, line at 45 deg", Result::NotJudged, 0.9685},
+    {"F4 (ii) 3x.42 2, layout 1, R 2.5b, line at 45 deg", Result::RuledOut, 0.9685},
     {"F4 (i) 3x.42 2, layout 1, R 2.5b, line at 10 deg", Result::Meets, 0.9952},
     {"F4 (ii) 3x.42 2, layout 1, R 2.5b, line at 10 deg", Result::RuledOut, 0.7946},
     {"F4 (i) 3x.42 2, layout 1, R 2.5b, line at 170 deg", Result::Meets, 0.9952},
@@ -801,7 +801,7 @@ const std::vector<Recorded> RecordedInfill{
     {"F4 (i) 3x.42 2, layout 1, R 2.5c", Result::Meets, 1.0000},
     {"F4 (ii) 3x.42 2, layout 1, R 2.5c", Result::RuledOut, 0.9075},
     {"F4 (i) 3x.42 2, layout 1, R 2.5c, line at 45 deg", Result::Meets, 1.0000},
-    {"F4 (ii) 3x.42 2, layout 1, R 2.5c, line at 45 deg", Result::NotJudged, 0.9690},
+    {"F4 (ii) 3x.42 2, layout 1, R 2.5c, line at 45 deg", Result::RuledOut, 0.9690},
     {"F4 (i) 3x.42 2, layout 1, R 2.5c, line at 10 deg", Result::Meets, 1.0000},
     {"F4 (ii) 3x.42 2, layout 1, R 2.5c, line at 10 deg", Result::RuledOut, 0.7946},
     {"F4 (i) 3x.42 2, layout 1, R 2.5c, line at 170 deg", Result::Meets, 1.0000},
@@ -809,7 +809,7 @@ const std::vector<Recorded> RecordedInfill{
     {"F4 (i) 3x.42 2, layout 1, R 5a", Result::Meets, 0.9937},
     {"F4 (ii) 3x.42 2, layout 1, R 5a", Result::RuledOut, 0.9063},
     {"F4 (i) 3x.42 2, layout 1, R 5a, line at 45 deg", Result::Meets, 0.9937},
-    {"F4 (ii) 3x.42 2, layout 1, R 5a, line at 45 deg", Result::NotJudged, 0.9687},
+    {"F4 (ii) 3x.42 2, layout 1, R 5a, line at 45 deg", Result::RuledOut, 0.9687},
     {"F4 (i) 3x.42 2, layout 1, R 5a, line at 10 deg", Result::Meets, 0.9940},
     {"F4 (ii) 3x.42 2, layout 1, R 5a, line at 10 deg", Result::RuledOut, 0.7946},
     {"F4 (i) 3x.42 2, layout 1, R 5a, line at 170 deg", Result::Meets, 0.9940},
@@ -817,7 +817,7 @@ const std::vector<Recorded> RecordedInfill{
     {"F4 (i) 3x.42 2, layout 1, R 5b", Result::Meets, 1.0000},
     {"F4 (ii) 3x.42 2, layout 1, R 5b", Result::RuledOut, 0.9064},
     {"F4 (i) 3x.42 2, layout 1, R 5b, line at 45 deg", Result::Meets, 1.0000},
-    {"F4 (ii) 3x.42 2, layout 1, R 5b, line at 45 deg", Result::NotJudged, 0.9687},
+    {"F4 (ii) 3x.42 2, layout 1, R 5b, line at 45 deg", Result::RuledOut, 0.9687},
     {"F4 (i) 3x.42 2, layout 1, R 5b, line at 10 deg", Result::Meets, 1.0000},
     {"F4 (ii) 3x.42 2, layout 1, R 5b, line at 10 deg", Result::RuledOut, 0.7946},
     {"F4 (i) 3x.42 2, layout 1, R 5b, line at 170 deg", Result::Meets, 1.0000},
@@ -825,7 +825,7 @@ const std::vector<Recorded> RecordedInfill{
     {"F4 (i) 3x.42 2, layout 1, R 5c", Result::Meets, 1.0000},
     {"F4 (ii) 3x.42 2, layout 1, R 5c", Result::RuledOut, 0.9075},
     {"F4 (i) 3x.42 2, layout 1, R 5c, line at 45 deg", Result::Meets, 1.0000},
-    {"F4 (ii) 3x.42 2, layout 1, R 5c, line at 45 deg", Result::NotJudged, 0.9690},
+    {"F4 (ii) 3x.42 2, layout 1, R 5c, line at 45 deg", Result::RuledOut, 0.9690},
     {"F4 (i) 3x.42 2, layout 1, R 5c, line at 10 deg", Result::Meets, 1.0000},
     {"F4 (ii) 3x.42 2, layout 1, R 5c, line at 10 deg", Result::RuledOut, 0.7946},
     {"F4 (i) 3x.42 2, layout 1, R 5c, line at 170 deg", Result::Meets, 1.0000},
@@ -1015,6 +1015,62 @@ TEST_CASE("Arachne 3D joins: the climb from the infill is the join the order cou
             angles.insert(other.angle);
     CHECK(angles.count(10.) == 1);
     CHECK(angles.count(170.) == 1);
+}
+
+namespace {
+
+// A wall of one line, read over 3 mm, and beside it, clear of it, a line across the wall which brings `share` of its
+// plastic. Both passes start 3 mm before what is read.
+Built line_across(const double share)
+{
+    constexpr double H{0.15}, W{0.42};
+    Built built;
+    built.layer = H;
+    built.align = -W / 2.;
+    built.region = {-5., 3.5, -1., 8.5};
+    built.line_extra.assign(1, 0.);
+    built.passes.push_back({{{-4.5, 0., H, W * H}, {3., 0., H, W * H}}, H});
+    built.passes.push_back({{{0., 8., H, share * W * H}, {0., 0.7, H, share * W * H}}, H});
+    built.uncounted.insert(2);
+    built.reads = {{0, 0, -1.5, 1.5}};
+    built.across = {{{0., 5.}, {0., 2.}, W, 0.}};
+    return built;
+}
+
+} // namespace
+
+TEST_CASE("Arachne 3D joins: a line across the wall is read like a line along it", "[Arachne3D][Joins]")
+{
+    const Join join{"across", Kind::Steps, OneWall, {0}};
+
+    // 2 % short: below the bar, and the older reading, which is of this line too, saves it.
+    const Verdict little{judge(join, line_across(0.98))};
+    CHECK(little.plan.line == 99);
+    CHECK(little.older == Approx(0.98).margin(0.005));
+    CHECK(little.strict == Approx(0.98).margin(0.005));
+    CHECK(std::string{name_of(little.result)} == name_of(Result::Open));
+
+    // 10 % short: ruled out, whole though the line along the wall is.
+    const Verdict much{judge(join, line_across(0.90))};
+    CHECK(much.older == Approx(0.90).margin(0.005));
+    CHECK(std::string{name_of(much.result)} == name_of(Result::RuledOut));
+
+    // The same with no line along the wall which could be read.
+    Built alone{line_across(0.90)};
+    alone.reads.clear();
+    const Verdict only{judge(join, alone)};
+    CHECK(only.older == Approx(0.90).margin(0.005));
+    CHECK(std::string{name_of(only.result)} == name_of(Result::RuledOut));
+
+    // A case of the core set whose line across reads differently with coarse and fine columns: the finer reading which
+    // then settles it has to be of that line too.
+    InfillCase thinned{infill_case("F4 (ii)", Infill::ClimbThinned, Three, {2}, Straight, 2.5)};
+    thinned.angle = 45.;
+    const Verdict climb{judge(thinned.join, build_infill(thinned.join, thinned.kind, thinned.angle))};
+    INFO(Verdict::head() << " = " << climb.row());
+    CHECK(climb.plan.line == 99);
+    CHECK(climb.e <= ErrorLimit);
+    CHECK(std::string{name_of(climb.result)} != name_of(Result::NotJudged));
 }
 
 void write_infill(const std::vector<std::string> &keys, const std::vector<Verdict> &verdicts, const std::string &file)

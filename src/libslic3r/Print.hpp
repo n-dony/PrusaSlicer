@@ -742,6 +742,12 @@ public:
     // Make sure the background processing has no access to this model_object during this call!
     void                auto_assign_extruders(ModelObject* model_object) const;
 
+    // Nothing in a slice reads the tables of Arachne 3D yet, which say what lies beside the walls (a later stage will):
+    // the layer regions fill theirs only if this was asked for before their walls were made. See
+    // LayerRegion::lane_table().
+    void                ask_for_lane_tables() { m_lane_tables_asked_for = true; }
+    bool                lane_tables_asked_for() const { return m_lane_tables_asked_for; }
+
     const PrintConfig&          config() const { return m_config; }
     const PrintObjectConfig&    default_object_config() const { return m_default_object_config; }
     const PrintRegionConfig&    default_region_config() const { return m_default_region_config; }
@@ -821,6 +827,7 @@ private:
     PrintRegionConfig                       m_default_region_config;
     PrintObjectPtrs                         m_objects;
     PrintRegionPtrs                         m_print_regions;
+    bool                                    m_lane_tables_asked_for { false };
     FullSpectrum::VirtualExtruders          m_virtual_extruders;
 
     // Ordered collections of extrusion paths to build skirt loops and brim.

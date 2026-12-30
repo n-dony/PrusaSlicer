@@ -2,8 +2,6 @@
 
 #include <utility>
 
-#include "libslic3r/GCode/PrintOrder3D/Joins.hpp"
-
 namespace Slic3r::GCode::JoinedPath {
 
 namespace {
@@ -226,13 +224,16 @@ std::vector<SliceExtrusions> to_slices(const LayerPath &path)
 }
 
 void take_plan(const Layer &layer, const std::size_t instance, const Point &offset,
-    std::vector<SliceExtrusions> &normal, std::optional<Point> &position, PrintOrder3D::Joins *joins)
+    std::vector<SliceExtrusions> &normal, std::optional<Point> &position, const Planners &planners)
 {
-    if (!plan_for_test && joins == nullptr) {
-        return;
+    std::optional<LayerPath> plan;
+    if (plan_for_test) {
+        plan = plan_for_test(layer, instance, normal);
+    } else {
+        for (auto planner{planners.list.begin()}; !plan && planner != planners.list.end(); ++planner) {
+            plan = (*planner)->plan(layer, instance, normal);
+        }
     }
-    const std::optional<LayerPath> plan{
-        plan_for_test ? plan_for_test(layer, instance, normal) : joins->plan(layer, instance, normal)};
     if (!plan) {
         return;
     }

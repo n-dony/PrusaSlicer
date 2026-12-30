@@ -9,7 +9,6 @@
 
 #include "libslic3r/GCode/HoleWalls.hpp"
 #include "libslic3r/GCode/JoinedPath/PathExport.hpp"
-#include "libslic3r/GCode/PrintOrder3D/Joins.hpp"
 #include "libslic3r/GCode/RouteChoice.hpp"
 #include "libslic3r/GCode/RouteOrder.hpp"
 #include "libslic3r/GCode/SeamPlacer.hpp"
@@ -152,7 +151,7 @@ std::vector<Perimeter> extract_perimeter_extrusions(
     const Point &offset,
     std::optional<Point> &previous_position,
     const PathSmoothingFunction &smooth_path,
-    const Routes::Planner *routes,
+    const JoinedPath::RoutesView *routes,
     PrintedOrders &printed,
     // Lines which are printed later, in the middle of the infill.
     const std::unordered_set<const ExtrusionEntity *> &left_out
@@ -175,8 +174,11 @@ std::vector<Perimeter> extract_perimeter_extrusions(
             return;
         }
         for (const Routes::PrintedLine &line : order) {
-            add(line.entity, line.part,
-                line.region == nullptr ? region : print.get_print_region(line.region->print_region_id()));
+            // The lines of an island which a planner orders are printed with their own island.
+            if (!routes->gives_way(line.entity)) {
+                add(line.entity, line.part,
+                    line.region == nullptr ? region : print.get_print_region(line.region->print_region_id()));
+            }
         }
     };
 
@@ -476,7 +478,7 @@ std::vector<Waiting> waiting_sets(
     const LayerIsland &island,
     const ExtractEntityPredicate &should_pick_extrusion,
     const ExtractEntityPredicate &should_pick_infill,
-    const Routes::Planner *routes,
+    const JoinedPath::RoutesView *routes,
     const HoleWalls::Export *holes
 ) {
     std::vector<Waiting> result;
@@ -562,7 +564,7 @@ std::vector<Waiting> planned_visits(
     const Layer &layer,
     const LayerIsland &island,
     const ExtractEntityPredicate &should_pick_extrusion,
-    const Routes::Planner *routes
+    const JoinedPath::RoutesView *routes
 ) {
     std::vector<Waiting> result;
     if (routes == nullptr) {
@@ -900,7 +902,7 @@ std::vector<IslandExtrusions> extract_island_extrusions(
     const Point &offset,
     const unsigned extruder_id,
     std::optional<Point> &previous_position,
-    const Routes::Planner *routes,
+    const JoinedPath::RoutesView *routes,
     const HoleWalls::Export *holes,
     PrintedOrders &printed
 ) {
@@ -1101,7 +1103,7 @@ std::vector<SliceExtrusions> get_slices_extrusions(
     const Point &offset,
     const unsigned extruder_id,
     std::optional<Point> &previous_position,
-    const Routes::Planner *routes,
+    const JoinedPath::RoutesView *routes,
     const HoleWalls::Export *holes
 ) {
     // Note: ironing.
@@ -1215,7 +1217,7 @@ std::vector<OverridenExtrusions> get_overriden_extrusions(
     const unsigned int extruder_id,
     const PathSmoothingFunction &smooth_path,
     std::optional<Point> &previous_position,
-    const Routes::Planner *routes,
+    const JoinedPath::RoutesView *routes,
     const HoleWalls::Export *holes
 ) {
     std::vector<OverridenExtrusions> result;
@@ -1257,9 +1259,9 @@ std::vector<NormalExtrusions> get_normal_extrusions(
     const unsigned int extruder_id,
     const PathSmoothingFunction &smooth_path,
     std::optional<Point> &previous_position,
-    const Routes::Planner *routes,
+    const JoinedPath::RoutesView *routes,
     const HoleWalls::Export *holes,
-    PrintOrder3D::Joins *joins
+    const JoinedPath::Planners *planners
 ) {
     std::vector<NormalExtrusions> result;
 
@@ -1302,13 +1304,14 @@ std::vector<NormalExtrusions> get_normal_extrusions(
                 offset,
                 extruder_id,
                 previous_position,
-                // A continuous route gives way on a joined wall.
-                joins != nullptr && joins->joined(*layer) ? nullptr : routes,
+                routes,
                 holes
             );
             // A path planned for this copy takes the place of its walls and infill.
-            JoinedPath::take_plan(*layer, instance.instance_id, offset, result.back().slices_extrusions,
-                previous_position, joins);
+            if (planners != nullptr) {
+                JoinedPath::take_plan(*layer, instance.instance_id, offset, result.back().slices_extrusions,
+                    previous_position, *planners);
+            }
         }
     }
     return result;
@@ -1411,9 +1414,9 @@ std::vector<ExtruderExtrusions> get_extrusions(
     const PathSmoothingFunction &smooth_path,
     bool get_brim,
     std::optional<Point> previous_position,
-    const Routes::Planner *routes,
+    const JoinedPath::RoutesView *routes,
     const HoleWalls::Export *holes,
-    PrintOrder3D::Joins *joins
+    const JoinedPath::Planners *planners
 ) {
     unsigned toolchange_number{0};
     // Walls printed for wiping do not wait.
@@ -1489,7 +1492,7 @@ std::vector<ExtruderExtrusions> get_extrusions(
         using GCode::ExtrusionOrder::get_normal_extrusions;
         extruder_extrusions.normal_extrusions = get_normal_extrusions(
             print, layers, layer_tools, instances_to_print, extruder_id, smooth_path,
-            previous_position, routes, holes, joins
+            previous_position, routes, holes, planners
         );
 
         extrusions.push_back(std::move(extruder_extrusions));

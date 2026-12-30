@@ -19,6 +19,7 @@
 #include "libslic3r/Polygon.hpp"
 #include "libslic3r/Polyline.hpp"
 #include "libslic3r/Surface.hpp"
+#include "Arachne3D/LaneTable.hpp"
 
 
 namespace Slic3r {
@@ -165,6 +166,10 @@ public:
     bool    perimeters_moved_to_upper_layer() const { return m_perimeters_moved_to_upper_layer; }
     int     perimeter_entity_count_pre_combine() const { return m_perimeter_entity_count_pre_combine; }
 
+    // Arachne 3D: what lies beside what in the walls which this region holds. Empty where it does not act, and unless
+    // Print::ask_for_lane_tables() was called.
+    const Arachne3D::LaneTable &lane_table() const { return m_lane_table; }
+
     // Set on the region which holds a wall if Arachne 3D acts in one of the regions which share it: that wall is
     // not combined over layers.
     bool    arachne_3d_walls() const { return m_arachne_3d_walls; }
@@ -272,6 +277,9 @@ private:
     // every layer of a combine group, not the hollowed post-combine inventory.
     // -1 = this region is not part of a perimeter combine group.
     int     m_perimeter_entity_count_pre_combine { -1 };
+
+    // Filled with the perimeters, see lane_table().
+    Arachne3D::LaneTable m_lane_table;
 
     // Set by Layer::make_perimeters(), see arachne_3d_walls().
     bool    m_arachne_3d_walls { false };

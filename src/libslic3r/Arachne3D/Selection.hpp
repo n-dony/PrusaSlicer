@@ -20,6 +20,9 @@ bool acts(const PrintObject &object, const PrintRegionConfig &region);
 // Whether the infill of a region of `object` is printed on every layer, whatever 'Combine infill every' and
 // 'Automatic infill combination' say: where Arachne 3D acts.
 bool infill_on_every_layer(const PrintObject &object, const PrintRegionConfig &region);
+// With another generator the settings which only Arachne 3D reads are put back to their defaults in the settings of a
+// region: a height range or a modifier which sets one of them does not become a region of its own there.
+void ignore_unused_settings(const PrintObjectConfig &object, PrintRegionConfig &region);
 
 } // namespace Slic3r::Arachne3D
 

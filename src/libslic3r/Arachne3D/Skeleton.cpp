@@ -81,6 +81,9 @@ void link_across_contour(std::vector<Piece> &pieces, const coord_t tolerance)
 void link_by_geometry(std::vector<Piece> &pieces, const coord_t tolerance)
 {
     std::vector<Line>        lines;
+    // What the tree searches. It takes doubles: the boxes of a tree of int32 coordinates overflow in a squared
+    // distance, and every search then visits every line.
+    std::vector<Linef>       searched;
     std::vector<std::size_t> piece_of;
     coord_t                  widest{0};
     for (std::size_t i = 0; i < pieces.size(); ++i) {
@@ -88,15 +91,16 @@ void link_by_geometry(std::vector<Piece> &pieces, const coord_t tolerance)
         if (piece.is_contour() || piece.no_quad || piece.from == piece.to)
             continue;
         lines.emplace_back(piece.from, piece.to);
+        searched.emplace_back(piece.from.cast<double>(), piece.to.cast<double>());
         piece_of.push_back(i);
         widest = std::max({widest, piece.from_width, piece.to_width});
     }
-    const AABBTreeLines::LinesDistancer<Line> tree{lines};
+    const AABBTreeLines::LinesDistancer<Linef> tree{std::move(searched)};
 
     // Whether another line runs between the points `a` and `b`.
     const auto crossed = [&lines, &tree](const Point &a, const Point &b, const std::size_t one, const std::size_t two) {
         const Line between{a, b};
-        for (const std::size_t k : tree.all_lines_in_radius(a, between.length() + SCALED_EPSILON)) {
+        for (const std::size_t k : tree.all_lines_in_radius(a.cast<double>(), between.length() + SCALED_EPSILON)) {
             Point at;
             if (k != one && k != two && lines[k].intersection(between, &at) &&
                 (at - a).cast<double>().norm() > scaled<double>(0.02) && (at - b).cast<double>().norm() > scaled<double>(0.02))
@@ -110,7 +114,7 @@ void link_by_geometry(std::vector<Piece> &pieces, const coord_t tolerance)
         const Point       middle{(lines[one].a + lines[one].b) / 2};
         const Vec2d       along{(lines[one].b - lines[one].a).cast<double>().normalized()};
         const double      width{0.5 * (pieces[i].from_width + pieces[i].to_width)};
-        for (const std::size_t two : tree.all_lines_in_radius(middle, double(std::max(coord_t(width), widest) + tolerance))) {
+        for (const std::size_t two : tree.all_lines_in_radius(middle.cast<double>(), double(std::max(coord_t(width), widest) + tolerance))) {
             const std::size_t j{piece_of[two]};
             const Vec2d       other{(lines[two].b - lines[two].a).cast<double>()};
             if (j == i || std::abs(along.dot(other.normalized())) < parallel_cos)

@@ -18,6 +18,7 @@
     X(NoInner, "walls: no unbroken I2 from P to Q")                                   \
     X(PQClose, "walls: P and Q closer than one join")                                 \
     X(StartsAtHole, "walls: layer starts at a hole")                                  \
+    X(HalfTooThin, "walls: half a layer is thinner than the lowest layer")            \
     /* holes */                                                                       \
     X(HoleNotReached, "holes: not reached")                                           \
     X(HoleGrazed, "holes: passed too near")                                           \

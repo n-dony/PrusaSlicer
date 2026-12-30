@@ -1448,11 +1448,16 @@ void GCodeGenerator::_do_export(Print& print, GCodeOutputStream &file, Thumbnail
     const Seams::Params params{Seams::Placer::get_params(print.full_print_config())};
     m_seam_placer.init(print.objects(), params, throw_if_canceled_func);
     m_routes.init(print, m_seam_placer, print.config(), throw_if_canceled_func);
-    m_joins.init(print);
+    // The planners in the order in which they are asked. 'Join layers' leaves the walls of those before it.
+    m_planners.list.clear();
+    if (GCode::JoinedPath::planner_for_test != nullptr)
+        m_planners.list.push_back(GCode::JoinedPath::planner_for_test);
+    m_joins.init(print, m_planners);
+    m_planners.list.push_back(&m_joins);
     // 'Hole walls': what the planner of the routes did not let wait is told with what the export does not.
     m_hole_walls = m_routes.hole_walls_report();
     // A route prints the loops of its wall as one path: they have no seams of their own to warn about.
-    const auto in_route = [this](const ExtrusionLoop *loop) { return m_routes.find(loop) != nullptr; };
+    const auto in_route = [this](const ExtrusionLoop *loop) { return m_routes_view.find(loop) != nullptr; };
     for (const auto &[print_object, report] : m_seam_placer.offset_reports(in_route)) {
         const std::string warning{seam_offset_warning(*print_object, report)};
         if (!warning.empty()) {
@@ -2688,7 +2693,7 @@ struct SmoothPathGenerator
     double scaled_resolution;
     const PrintConfig &config;
     bool enable_loop_clipping;
-    const GCode::Routes::Planner &routes;
+    const GCode::JoinedPath::RoutesView &routes;
     const GCode::PrintOrder3D::Joins &joins;
 
     GCode::ExtrusionOrder::PathSmoothingResult operator()(
@@ -2817,7 +2822,7 @@ std::vector<GCode::ExtrusionOrder::ExtruderExtrusions> GCodeGenerator::get_sorte
         m_scaled_resolution,
         m_config,
         m_enable_loop_clipping,
-        m_routes,
+        m_routes_view,
         m_joins
     };
 
@@ -2841,9 +2846,9 @@ std::vector<GCode::ExtrusionOrder::ExtruderExtrusions> GCodeGenerator::get_sorte
             smooth_path,
             !this->m_brim_done,
             previous_position,
-            &m_routes,
+            &m_routes_view,
             &holes,
-            &m_joins
+            &m_planners
         )
     };
     this->m_brim_done = true;
@@ -3035,7 +3040,8 @@ LayerResult GCodeGenerator::process_sub_level(
         std::vector<std::vector<SubPassExtrusions>> per_instance;
     };
     const SmoothPathGenerator smooth_path{
-        m_seam_placer, smooth_path_caches, m_scaled_resolution, m_config, m_enable_loop_clipping, m_routes, m_joins
+        m_seam_placer, smooth_path_caches, m_scaled_resolution, m_config, m_enable_loop_clipping, m_routes_view,
+        m_joins
     };
     std::optional<Point> previous_position{
         this->last_position ? std::optional{scaled(this->point_to_gcode(*this->last_position))} : std::nullopt};
@@ -3324,7 +3330,7 @@ LayerResult GCodeGenerator::process_layer(
     // 'Join layers': the bead of the layer below goes on; or a chain of joined walls starts, low.
     const bool goes_on{first->joined != nullptr && first->joined->goes_on};
     const bool lowered_first{first->joined != nullptr ? first->joined->starts_low : first->perimeter != nullptr &&
-        (m_routes.find(first->perimeter) != nullptr || first->part == GCode::Routes::Part::Lower)};
+        (m_routes_view.find(first->perimeter) != nullptr || first->part == GCode::Routes::Part::Lower)};
     const double first_depth{lowered_first ? 0. : (first->segment.height_fraction - 1.0) * height};
     const Vec3crd first_point{to_3d(first->segment.point, scaled(print_z + first_depth))};
     const PrintInstance* first_instance{get_first_instance(extrusions, instances_to_print)};
@@ -4037,7 +4043,7 @@ std::string GCodeGenerator::extrude_perimeters(
         }
         // The path of a continuous route stands for all loops of its wall. It is no loop, and it gets
         // no move inwards.
-        if (const GCode::Routes::Route *route{m_routes.find(perimeter.extrusion_entity)}) {
+        if (const GCode::Routes::Route *route{m_routes_view.find(perimeter.extrusion_entity)}) {
             bool slowed{false};
             const std::vector<RouteMotion> motion{this->route_motion(*route, slowed)};
             if (slowed)

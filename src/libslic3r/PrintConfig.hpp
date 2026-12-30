@@ -902,6 +902,8 @@ PRINT_CONFIG_CLASS_DEFINE(
     ((ConfigOptionBool,                 arachne_3d_in_range))
     // Arachne 3D: a wall of one line runs as one bead over its layer changes (GCode/PrintOrder3D).
     ((ConfigOptionBool,                 arachne_3d_join_layers))
+    ((ConfigOptionFloat,                arachne_3d_neighbour_tolerance))
+    ((ConfigOptionFloat,                arachne_3d_station_spacing))
     ((ConfigOptionBool,                 automatic_infill_combination))
     ((ConfigOptionFloatOrPercent,       automatic_infill_combination_max_layer_height))
     ((ConfigOptionFloat,                bridge_angle))

@@ -7,9 +7,10 @@
 #include <set>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
-#include "libslic3r/GCode/JoinedPath/PathPlan.hpp"
+#include "libslic3r/GCode/JoinedPath/PathExport.hpp"
 #include "libslic3r/Point.hpp"
 
 namespace Slic3r {
@@ -38,25 +39,29 @@ struct Count
     bool route_set{false};    // a continuous route is set on a joined wall
     bool length_differs{false}; // a change is a stop since the two layers have other join lengths
     std::string command;        // of the layer change G-code, where it makes changes stops
+    std::size_t taken{0};       // layers whose walls a planner before this one orders
 };
 
-class Joins
+class Joins final : public JoinedPath::Planner
 {
 public:
-    // At export, once per print.
-    void init(const Print &print);
+    // At export, once per print. `before`: the planners which are asked before this one; walls of which one of them
+    // orders a line are not joined.
+    void init(const Print &print, const JoinedPath::Planners &before = {});
+
+    // Every wall and fill of a layer with a joined wall.
+    bool orders(const ExtrusionEntity *entity) const override { return m_ordered.count(entity) > 0; }
 
     // A wall which is joined over one of its layer changes: it is not clipped at its seam, takes no scarf and no
     // continuous route.
     bool joined(const ExtrusionEntity *line) const;
-    bool joined(const Layer &layer) const { return m_walls.count(&layer) > 0; }
     // Where such a wall starts: where the bead of the layer below ended, if it goes on from there. Nullptr: where the
     // seam settings put it. Local to the object.
     const Point *start_of(const ExtrusionEntity *line) const;
 
     // The path of one copy of a layer in place of what `normal` writes; nothing: printed as today.
     std::optional<JoinedPath::LayerPath> plan(const Layer &layer, std::size_t instance,
-        const std::vector<ExtrusionOrder::SliceExtrusions> &normal);
+        const std::vector<ExtrusionOrder::SliceExtrusions> &normal) override;
 
     const std::map<const PrintObject *, Count> &counts() const { return m_counts; }
     // What the export tells, one text for each object with the option on, also where no layer change is joined: a
@@ -85,6 +90,7 @@ private:
 
     std::unordered_map<const Layer *, Wall> m_walls;
     std::unordered_map<const ExtrusionEntity *, const Layer *> m_lines;
+    std::unordered_set<const ExtrusionEntity *> m_ordered; // orders()
     std::map<const PrintObject *, Count> m_counts;
     std::set<const Layer *> m_unmade; // planned as joined to the layer below, and not written so
     Bead m_bead;

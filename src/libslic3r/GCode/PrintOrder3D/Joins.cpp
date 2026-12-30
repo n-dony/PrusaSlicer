@@ -91,6 +91,31 @@ Line1 one_line(const Layer &layer)
     return result;
 }
 
+// Whether one of `planners` orders a line of the walls of this layer.
+bool orders_a_line(const JoinedPath::Planners &planners, const Layer &layer)
+{
+    if (planners.list.empty()) {
+        return false;
+    }
+    std::vector<const ExtrusionEntity *> lines;
+    for (const LayerRegion *region : layer.regions()) {
+        collect(region->perimeters(), lines);
+    }
+    return std::any_of(lines.begin(), lines.end(),
+        [&planners](const ExtrusionEntity *line) { return planners.orders(line); });
+}
+
+// The entities of a collection, the collections in it and their lines.
+void add_all(const ExtrusionEntityCollection &of, std::unordered_set<const ExtrusionEntity *> &into)
+{
+    for (const ExtrusionEntity *entity : of.entities) {
+        into.insert(entity);
+        if (const auto *collection{dynamic_cast<const ExtrusionEntityCollection *>(entity)}) {
+            add_all(*collection, into);
+        }
+    }
+}
+
 // Whether the option is on for a wall of this layer.
 bool asks(const Layer &layer)
 {
@@ -292,10 +317,11 @@ std::string number_of(const double value)
 
 } // namespace
 
-void Joins::init(const Print &print)
+void Joins::init(const Print &print, const JoinedPath::Planners &before)
 {
     m_walls.clear();
     m_lines.clear();
+    m_ordered.clear();
     m_counts.clear();
     m_unmade.clear();
     m_bead = {};
@@ -327,6 +353,7 @@ void Joins::init(const Print &print)
         // Why the change into the lower of the two layers at hand was a stop: kept for its wall, which is made only
         // when the change out of it is joined.
         Reason into_lower{Reason::FirstOrLast};
+        bool below_taken{false}; // a planner before this one orders the walls of the lower layer
         for (std::size_t index = 0; index < layers.size(); ++index) {
             const Layer &upper{*layers[index]};
             const Line1 above{one_line(upper)};
@@ -334,6 +361,12 @@ void Joins::init(const Print &print)
             below = above;
             const Reason into_under{into_lower};
             into_lower = Reason::FirstOrLast;
+            const bool taken{orders_a_line(before, upper)};
+            const bool under_taken{below_taken};
+            below_taken = taken;
+            if (taken && asks(upper)) {
+                ++m_counts[object].taken;
+            }
             if (index == 0) {
                 continue;
             }
@@ -349,6 +382,11 @@ void Joins::init(const Print &print)
             // The first layer is printed as it is.
             if (index == 1) {
                 stop(Reason::FirstOrLast);
+                continue;
+            }
+            // Where another planner orders a wall, that order holds.
+            if (taken || under_taken) {
+                stop(Reason::OrderRule);
                 continue;
             }
             if (lower.line == nullptr || above.line == nullptr) {
@@ -434,6 +472,11 @@ void Joins::init(const Print &print)
     }
     // A wall which only starts a chain climbs at the speed of its own layer height.
     for (auto &[layer, wall] : m_walls) {
+        // No route acts on a layer with a joined wall.
+        for (const LayerRegion *region : layer->regions()) {
+            add_all(region->perimeters(), m_ordered);
+            add_all(region->fills(), m_ordered);
+        }
         if (!wall.in) {
             wall.most_speed = jerk > 0. ? jerk * wall.length / layer->height : std::numeric_limits<double>::infinity();
             wall.keeps_temperature = false;
@@ -562,9 +605,13 @@ std::vector<std::string> Joins::warnings() const
             text += " Where 'Continuous route: link length' changes, as a height range can make it, that layer change "
                     "is not joined.";
         }
-        if (joined == 0) {
+        if (count.taken > 0) {
+            text += " 'Join layers' does not act where the print path Arachne3D\xC2\xB2 orders the walls (" +
+                std::to_string(count.taken) + " layers).";
+        }
+        if (joined == 0 && count.taken == 0) {
             text += " This build joins only a wall of one closed line with nothing else on its layer.";
-        } else {
+        } else if (joined > 0) {
             text += " On the joined walls the seam settings only choose where the bead starts: it goes on where it "
                     "ended.";
             if (count.route_set) {
