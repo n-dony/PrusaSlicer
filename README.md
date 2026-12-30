@@ -243,7 +243,10 @@ What it does not do: seam settings and scarf seam are not followed on such a hol
 
 Its options are in group **Advanced** (Expert):
 
-* `arachne_3d_join_layers` ("Arachne 3D: join layers", on by default). Where a part of a layer is **one closed line and nothing else**, above one like it, the bead goes on over the layer change: it climbs over "Continuous route: link length", starts from nothing at the bottom of a chain and fades out at its end.
+* `arachne_3d_join_layers` ("Arachne 3D: join layers", on by default): layer changes without retraction, lift or pause. Two cases are covered:
+  * With "Continuous route: Half height", on layers with infill below: the first wall starts where the infill of the layer below ends and climbs by half a layer while its bead grows from nothing.
+  * A part of a layer which is **one closed line and nothing else**, above one like it: the bead goes on over the layer change. It starts from nothing at the bottom of a chain and fades out at its end.
+* `arachne_3d_climb_length` ("Arachne 3D: climb length", 10 mm by default, 0.5 to 30): how long the climb is. A longer climb is flatter and faster; a shorter one finds room on more layers but prints slowly.
 * `arachne_3d_in_range` ("Arachne 3D acts here"): switch it off for an object, a height range, a part or a modifier, which then get plain Arachne.
 * `arachne_3d_neighbour_tolerance` and `arachne_3d_station_spacing`: notes about neighbouring wall lines. They are collected but **not used for printing yet**.
 
@@ -253,7 +256,7 @@ Its options are in group **Advanced** (Expert):
 
 What "Join layers" does not do:
 
-* A layer with more than one perimeter, infill, a top or bottom surface or a second part is printed as usual. So is the first layer.
+* Thin walls of two or more lines without infill, such as a pot's, are not covered yet. Other layers are printed as usual, and so is the first layer.
 * No join while other objects or copies are printed layer by layer beside it, with several extruders or a wipe tower, support or skirt at that height, spiral vase, a colour change, pause or custom G-code there which moves the head or waits, a temperature which is waited for, a wall which moves sideways further than "Continuous route: largest overhang", or a loop shorter than twice the link length.
 * The export says how many layer changes were joined and why the others were not.
 
