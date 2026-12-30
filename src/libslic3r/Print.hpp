@@ -59,6 +59,7 @@ class SupportLayer;
 
 namespace Arachne3D2 {
     struct Volume;
+    struct Lanes;
 }; // namespace Arachne3D2
 
 namespace FillAdaptive {
@@ -304,6 +305,8 @@ public:
     auto                         layers() const         { return SpanOfConstPtrs<Layer>(const_cast<const Layer* const* const>(m_layers.data()), m_layers.size()); }
     // Arachne3D²: the final volume, made by the step posArachne3D2; null where the print path is another.
     const Arachne3D2::Volume*    arachne_3d2_volume() const { return m_arachne_3d2_volume.get(); }
+    // Arachne3D²: the lines of that volume as they can be printed, made with it.
+    const Arachne3D2::Lanes*     arachne_3d2_lanes() const { return m_arachne_3d2_lanes.get(); }
     auto                         support_layers() const { return SpanOfConstPtrs<SupportLayer>(const_cast<const SupportLayer* const* const>(m_support_layers.data()), m_support_layers.size()); }
     const Transform3d&           trafo() const          { return m_trafo; }
     // Trafo with the center_offset() applied after the transformation, to center the object in XY before slicing.
@@ -517,6 +520,7 @@ private:
     SupportLayerPtrs                        m_support_layers;
     // Arachne3D²: the final volume of this object; only where that print path is selected.
     std::shared_ptr<const Arachne3D2::Volume> m_arachne_3d2_volume;
+    std::shared_ptr<const Arachne3D2::Lanes>  m_arachne_3d2_lanes;
 
     // this is set to true when LayerRegion->slices is split in top/internal/bottom
     // so that next call to make_perimeters() performs a union() before computing loops

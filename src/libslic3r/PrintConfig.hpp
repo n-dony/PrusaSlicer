@@ -348,6 +348,11 @@ enum class PrintPathType : uint8_t {
     Arachne3D2,
 };
 
+// Arachne3D²: where the outer line of a wall starts. One choice until "Where the path needs it" is built.
+enum class Arachne3D2FaceStart : uint8_t {
+    SeamSettings,
+};
+
 enum class TwoPassBridgeScope : uint8_t {
     Disabled,
     BridgeInfillOnly,
@@ -414,6 +419,7 @@ CONFIG_OPTION_ENUM_DECLARE_STATIC_MAPS(CombinedLayersCooling)
 CONFIG_OPTION_ENUM_DECLARE_STATIC_MAPS(ToolChangeOrderingType)
 CONFIG_OPTION_ENUM_DECLARE_STATIC_MAPS(TwoPassBridgeScope)
 CONFIG_OPTION_ENUM_DECLARE_STATIC_MAPS(PrintPathType)
+CONFIG_OPTION_ENUM_DECLARE_STATIC_MAPS(Arachne3D2FaceStart)
 CONFIG_OPTION_ENUM_DECLARE_STATIC_MAPS(CombinePerimetersMethod)
 
 #undef CONFIG_OPTION_ENUM_DECLARE_STATIC_MAPS
@@ -865,6 +871,8 @@ PRINT_CONFIG_CLASS_DEFINE(
     ((ConfigOptionBool,                thick_bridges))
     ((ConfigOptionEnum<TwoPassBridgeScope>, two_pass_bridge_scope))
     ((ConfigOptionEnum<PrintPathType>, print_path))
+    ((ConfigOptionEnum<Arachne3D2FaceStart>, arachne_3d2_face_start))
+    ((ConfigOptionFloat,               arachne_3d2_start_offset))
     ((ConfigOptionInt,                 external_perimeter_sublayers))
     ((ConfigOptionEnum<CombinedLayersCooling>, combined_layers_cooling))
     ((ConfigOptionBool,                enable_temperature_offsets))

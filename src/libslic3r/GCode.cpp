@@ -1452,8 +1452,12 @@ void GCodeGenerator::_do_export(Print& print, GCodeOutputStream &file, Thumbnail
     m_planners.list.clear();
     if (GCode::JoinedPath::planner_for_test != nullptr)
         m_planners.list.push_back(GCode::JoinedPath::planner_for_test);
+    m_relay.init(print, m_routes, interpolation_parameters(print.config()));
+    m_planners.list.push_back(&m_relay);
     m_joins.init(print, m_planners);
     m_planners.list.push_back(&m_joins);
+    // What a planner orders is printed by it: the reports of the routes and of 'Hole walls' tell only of the rest.
+    m_routes.recount([this](const Layer &layer) { return planned(layer); });
     // 'Hole walls': what the planner of the routes did not let wait is told with what the export does not.
     m_hole_walls = m_routes.hole_walls_report();
     // A route prints the loops of its wall as one path: they have no seams of their own to warn about.
@@ -1611,6 +1615,11 @@ void GCodeGenerator::_do_export(Print& print, GCodeOutputStream &file, Thumbnail
     // Which walls of the continuous routes print normally and why. Only now are the layers counted whose
     // speed the export lowered.
     for (const std::string &warning : GCode::Routes::route_warnings(print, m_routes)) {
+        BOOST_LOG_TRIVIAL(warning) << warning;
+        print.active_step_add_warning(PrintStateBase::WarningLevel::NON_CRITICAL, warning);
+    }
+    // What the print path Arachne3D2 ordered and what not, and why.
+    for (const std::string &warning : m_relay.warnings()) {
         BOOST_LOG_TRIVIAL(warning) << warning;
         print.active_step_add_warning(PrintStateBase::WarningLevel::NON_CRITICAL, warning);
     }
@@ -2800,6 +2809,18 @@ struct SmoothPathGenerator
     }
 };
 
+bool GCodeGenerator::planned(const Layer &layer) const
+{
+    bool any{false};
+    for (const LayerRegion *region : layer.regions())
+        for (const ExtrusionEntity *walls : region->perimeters().entities) {
+            if (!m_planners.orders(walls))
+                return false;
+            any = true;
+        }
+    return any;
+}
+
 std::vector<GCode::ExtrusionOrder::ExtruderExtrusions> GCodeGenerator::get_sorted_extrusions(
     const Print &print,
     const ObjectsLayerToPrint &layers,
@@ -2832,7 +2853,12 @@ std::vector<GCode::ExtrusionOrder::ExtruderExtrusions> GCodeGenerator::get_sorte
     const std::optional<Point> previous_position{
         this->last_position ? std::optional{scaled(this->point_to_gcode(*this->last_position))} :
                               std::nullopt};
-    const GCode::HoleWalls::Export holes{m_seam_placer, m_hole_walls};
+    // 'Hole walls' of layers which a planner orders are not printed as told there, so they are not counted.
+    GCode::HoleWalls::Report of_planned;
+    const bool all_planned{std::all_of(layers.begin(), layers.end(), [this](const ObjectLayerToPrint &layer) {
+        return layer.object_layer == nullptr || planned(*layer.object_layer);
+    })};
+    const GCode::HoleWalls::Export holes{m_seam_placer, all_planned ? of_planned : m_hole_walls};
     std::vector<ExtruderExtrusions> extrusions{
         get_extrusions(
             print,

@@ -53,6 +53,10 @@ std::optional<Reason> wall_refusal(const Wall &wall, const Layer &layer, const W
 
 // STEP-13. Whether this outer line hangs out by more than half: its centre line is outside the layer below for more
 // than `longest` mm (Tuning::max_overhang_length) in one stretch.
+// For more than `longest` mm in one stretch the centre line of a line, closed or open, is farther outside the layer
+// below than `allowed` times the width of its path there; below 0: it is less far inside than that.
+bool leaves_layer_below(const ExtrusionEntity &line, const Layer &layer, double allowed, double longest);
+
 bool hangs_past_half(const ExtrusionEntity &line, const Layer &layer, double longest = MaxOverhangLength);
 // STEP-13. Whether this inner line, closed or open, rests fully on the layer below, but for stretches of up to
 // `longest` mm: what the inner lines of a wall with such an outer line have to do.

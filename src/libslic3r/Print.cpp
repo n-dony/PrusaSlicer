@@ -538,6 +538,20 @@ std::string Print::validate(std::vector<std::string>* warnings) const
     for (const PrintObject *object : m_objects)
         if (std::string error{GCode::Routes::route_error(*this, *object)}; !error.empty())
             return error;
+    // The print path Arachne3D² lowers lines beside standing ones: the flat of the nozzle keeps it clear of them.
+    for (const PrintObject *object : m_objects)
+        if (Arachne3D2::selected(object->config()))
+            for (const PrintRegion &region : object->all_regions()) {
+                const int    extruder{std::max(region.config().perimeter_extruder.value, 1) - 1};
+                const double flat{m_config.nozzle_flat_diameter.get_at(extruder)};
+                const double nozzle{m_config.nozzle_diameter.get_at(extruder)};
+                if (!(flat > nozzle + EPSILON))
+                    return Slic3r::format(_u8L("'Nozzle flat diameter' of extruder %1% is %2% mm, not above its "
+                                               "nozzle diameter of %3% mm. The print path Arachne3D² needs the "
+                                               "diameter of the flat at the tip of the nozzle, which is larger than "
+                                               "the nozzle diameter. Measure it."),
+                        extruder + 1, flat, nozzle);
+            }
 
     // The spiral vase rises all the way round; the path of Arachne3D² is made of the finished layers.
     if (m_config.spiral_vase &&

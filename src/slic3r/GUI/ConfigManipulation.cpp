@@ -16,6 +16,7 @@
 #include <string>
 #include <wx/msgdlg.h>
 #include "libslic3r/Arachne3D/Selection.hpp"
+#include "libslic3r/Arachne3D2/Selection.hpp"
 
 namespace Slic3r {
 namespace GUI {
@@ -499,6 +500,10 @@ void ConfigManipulation::toggle_print_fff_options(DynamicPrintConfig* config)
     toggle_field("arachne_3d_join_layers", have_arachne_3d);
     toggle_field("arachne_3d_neighbour_tolerance", have_arachne_3d);
     toggle_field("arachne_3d_station_spacing", have_arachne_3d);
+    const bool have_arachne_3d2 = Arachne3D2::selected(config->opt_enum<PrintPathType>("print_path"));
+    toggle_field("arachne_3d2_face_start", have_arachne_3d2);
+    toggle_field("arachne_3d2_start_offset", have_arachne_3d2);
+    toggle_field("arachne_3d2_in_range", have_arachne_3d2);
     toggle_field("wall_transition_length", have_arachne);
     toggle_field("wall_transition_filter_deviation", have_arachne);
     toggle_field("wall_transition_angle", have_arachne);

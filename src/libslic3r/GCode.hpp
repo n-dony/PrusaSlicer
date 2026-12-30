@@ -34,6 +34,7 @@
 #include "libslic3r/GCode/LabelObjects.hpp"
 #include "libslic3r/GCode/PressureEqualizer.hpp"
 #include "libslic3r/GCode/RoutePlanner.hpp"
+#include "libslic3r/Arachne3D2/Relay.hpp"
 #include "libslic3r/GCode/RetractWhenCrossingPerimeters.hpp"
 #include "libslic3r/GCode/SmoothPath.hpp"
 #include "libslic3r/GCode/SpiralVase.hpp"
@@ -439,9 +440,13 @@ private:
     GCode::HoleWalls::Report            m_hole_walls;
     // 'Join layers' of Arachne 3D.
     GCode::PrintOrder3D::Joins          m_joins;
+    // The print path Arachne3D²: the order of the objects which have it selected.
+    Arachne3D2::Relay                   m_relay;
     // The planners of the print (GCode/JoinedPath/PathExport.hpp), and the continuous routes as the export asks for
     // them: none for what a planner orders.
     GCode::JoinedPath::Planners         m_planners;
+    // Whether the planners order all walls of this layer.
+    bool planned(const Layer &layer) const;
     GCode::JoinedPath::RoutesView       m_routes_view{m_routes, m_planners};
 
     /* Origin of print coordinates expressed in unscaled G-code coordinates.

@@ -292,6 +292,9 @@ public:
     // a wall which gave up its path, and any line whose scarf would run beside a finished path or line in halves.
     bool takes_no_scarf(const ExtrusionEntity *entity) const { return in_halves(entity) || m_unscarfed.count(entity) > 0; }
     const std::map<const PrintObject *, Reports> &reports() const { return m_reports; }
+    // Counts the reports again without the layers all of whose walls something else orders (a planner of the export):
+    // the reports tell of what the routes print. After init(), before anything reads them.
+    void recount(const std::function<bool(const Layer &)> &printed_elsewhere);
     // Counts the layer of the route of `entity` in slowed_layers of its object and route (D27): each layer
     // once, however often it is called. Thread-safe against other calls of itself; reports() is to be read
     // when the export is done.
@@ -323,6 +326,8 @@ private:
     std::unordered_map<const ExtrusionEntity *, Point> m_held_starts;
     std::unordered_map<const ExtrusionEntityCollection *, std::vector<HoleVisit>> m_visits;
     HoleWalls::Report m_hole_walls;
+    // Of each planned layer, what it adds to the reports.
+    std::vector<std::pair<const Layer *, std::function<void()>>> m_counts;
     // By the island of perimeters.
     std::unordered_map<const ExtrusionEntityCollection *, ExtrusionOrder::InfillStart> m_infill_starts;
     // Object and layer index of each route of m_routes.

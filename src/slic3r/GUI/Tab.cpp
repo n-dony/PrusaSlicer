@@ -1573,6 +1573,10 @@ void TabPrint::build()
         optgroup->append_single_option_line("arachne_3d_join_layers");
         optgroup->append_single_option_line("arachne_3d_neighbour_tolerance");
         optgroup->append_single_option_line("arachne_3d_station_spacing");
+        optgroup->append_single_option_line("print_path");
+        optgroup->append_single_option_line("arachne_3d2_face_start");
+        optgroup->append_single_option_line("arachne_3d2_start_offset");
+        optgroup->append_single_option_line("arachne_3d2_in_range");
 
         optgroup = page->new_optgroup(L("Fuzzy skin (experimental)"));
         category_path = "fuzzy-skin_246186/#";

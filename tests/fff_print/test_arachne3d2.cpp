@@ -617,7 +617,8 @@ TEST_CASE("Arachne3D2: the step makes a volume where the path is selected, and o
     CHECK_FALSE(Arachne3D2::selected(unsaid->object().config()));
 }
 
-TEST_CASE("Arachne3D2: until a path is printed the G-code is the normal one, and the export says so", "[Arachne3D2]")
+// Updated for STEP-01 Part B: the path orders the walls and infill, so its G-code is no longer the normal one.
+TEST_CASE("Arachne3D2: selected, the print has its order and the export says what it did", "[Arachne3D2]")
 {
     for (const char *generator : {"classic", "arachne", "arachne_3d"}) {
         CAPTURE(generator);
@@ -626,9 +627,9 @@ TEST_CASE("Arachne3D2: until a path is printed the G-code is the normal one, and
         const auto  selected{placed(with(items, path_3d2), holed_plate())};
         const std::string of_normal{Test::gcode(normal->print)};
         const std::string of_selected{Test::gcode(selected->print)};
-        CHECK(body_of_gcode(of_selected) == body_of_gcode(of_normal));
-        CHECK(count_with(warnings_of(selected->print), "not active yet") == 1);
-        CHECK(count_with(warnings_of(selected->print), "printed in the normal order") == 1);
+        CHECK(body_of_gcode(of_selected) != body_of_gcode(of_normal));
+        CHECK(count_with(warnings_of(selected->print), "not active yet") == 0);
+        CHECK(count_with(warnings_of(selected->print), "are ordered") == 1);
         CHECK(count_with(warnings_of(normal->print), "Arachne3D") == 0);
     }
 }
@@ -771,14 +772,15 @@ TEST_CASE("Arachne3D2: with a spiral vase it is refused, and the text names both
     CHECK(normal->print.validate().empty());
 }
 
-TEST_CASE("Arachne3D2: no menu offers the options before there is something to print", "[Arachne3D2]")
+// Updated for STEP-01 Part B: there is something to print, so the menus offer the options.
+TEST_CASE("Arachne3D2: the options are Expert settings of 'Layers and perimeters'", "[Arachne3D2]")
 {
-    // The GUI leaves a setting without a category out of every menu of object, part and height range settings.
-    for (const char *key : {"print_path", "arachne_3d2_in_range"}) {
+    for (const char *key : {"print_path", "arachne_3d2_in_range", "arachne_3d2_face_start", "arachne_3d2_start_offset"}) {
         CAPTURE(key);
-        CHECK(print_config_def.get(key)->category.empty());
+        CHECK(print_config_def.get(key)->category == "Layers and Perimeters");
         CHECK(print_config_def.get(key)->mode == comExpert);
     }
+    CHECK(print_config_def.get("arachne_3d2_start_offset")->default_value->getFloat() == 1.);
 }
 
 // STEP-07

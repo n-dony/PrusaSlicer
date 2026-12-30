@@ -67,49 +67,6 @@ bool has_fuzzy_skin(const std::vector<const ExtrusionLoop *> &externals, const L
     return false;
 }
 
-// D13: for more than `longest` mm in one stretch the centre line of a line, closed or open, is farther outside
-// the layer below than `allowed` times the width of its path there; below 0: it is less far inside than that.
-bool leaves_layer_below(const ExtrusionEntity &line, const Layer &layer, const double allowed, const double longest)
-{
-    const std::vector<const ExtrusionPath *> paths{paths_of(line)};
-    if (layer.lower_layer == nullptr || paths.empty())
-        return false;
-    // Only the islands of the layer below that reach the line, or are near enough beside it: a plate can have
-    // very many.
-    float widest{0.f};
-    BoundingBox box;
-    double length{0.};
-    for (const ExtrusionPath *path : paths) {
-        widest = std::max(widest, path->width());
-        box.merge(get_extents(path->polyline.points));
-        length += unscaled(path->length());
-    }
-    box.offset(scaled<double>(std::max(allowed, 0.) * widest));
-    ExPolygons near;
-    for (std::size_t i = 0; i < layer.lower_layer->lslices.size(); ++i)
-        if (layer.lower_layer->lslices_ex[i].bbox.overlap(box))
-            near.push_back(layer.lower_layer->lslices[i]);
-    if (near.empty())
-        return length > longest;
-    const AABBTreeLines::LinesDistancer<Linef> below{to_unscaled_linesf(near)};
-    std::vector<std::pair<double, bool>> pieces;
-    for (const ExtrusionPath *path : paths) {
-        const double farthest{allowed * path->width() + EPSILON};
-        for (const Line &segment : path->polyline.lines()) {
-            const Vec2d from{unscaled(segment.a)};
-            const Vec2d along{unscaled(segment.b) - from};
-            const int steps{std::max(1, int(std::ceil(along.norm() / SupportSampleStep)))};
-            for (int step = 0; step < steps; ++step)
-                // Negative is inside.
-                pieces.emplace_back(along.norm() / steps,
-                    below.distance_from_lines<true>(Vec2d{from + along * ((step + .5) / steps)}) > farthest);
-        }
-    }
-    // The end of an open line does not go on at its start.
-    if (paths.front()->first_point() != paths.back()->last_point())
-        pieces.emplace_back(0., false);
-    return longest_marked_stretch(pieces) > longest;
-}
 
 // The lines of a wall with a visible face: the reference external and, in a thin wall, the hole's.
 std::vector<const ExtrusionLoop *> externals_of(const Wall &wall)
@@ -295,6 +252,50 @@ std::optional<Reason> wall_refusal(const Wall &wall, const Layer &layer, const W
             [&](const ExtrusionLoop *loop) { return rests_fully(*loop, layer, longest); }))
         return Reason::Overhang;
     return std::nullopt;
+}
+
+// D13: for more than `longest` mm in one stretch the centre line of a line, closed or open, is farther outside
+// the layer below than `allowed` times the width of its path there; below 0: it is less far inside than that.
+bool leaves_layer_below(const ExtrusionEntity &line, const Layer &layer, const double allowed, const double longest)
+{
+    const std::vector<const ExtrusionPath *> paths{paths_of(line)};
+    if (layer.lower_layer == nullptr || paths.empty())
+        return false;
+    // Only the islands of the layer below that reach the line, or are near enough beside it: a plate can have
+    // very many.
+    float widest{0.f};
+    BoundingBox box;
+    double length{0.};
+    for (const ExtrusionPath *path : paths) {
+        widest = std::max(widest, path->width());
+        box.merge(get_extents(path->polyline.points));
+        length += unscaled(path->length());
+    }
+    box.offset(scaled<double>(std::max(allowed, 0.) * widest));
+    ExPolygons near;
+    for (std::size_t i = 0; i < layer.lower_layer->lslices.size(); ++i)
+        if (layer.lower_layer->lslices_ex[i].bbox.overlap(box))
+            near.push_back(layer.lower_layer->lslices[i]);
+    if (near.empty())
+        return length > longest;
+    const AABBTreeLines::LinesDistancer<Linef> below{to_unscaled_linesf(near)};
+    std::vector<std::pair<double, bool>> pieces;
+    for (const ExtrusionPath *path : paths) {
+        const double farthest{allowed * path->width() + EPSILON};
+        for (const Line &segment : path->polyline.lines()) {
+            const Vec2d from{unscaled(segment.a)};
+            const Vec2d along{unscaled(segment.b) - from};
+            const int steps{std::max(1, int(std::ceil(along.norm() / SupportSampleStep)))};
+            for (int step = 0; step < steps; ++step)
+                // Negative is inside.
+                pieces.emplace_back(along.norm() / steps,
+                    below.distance_from_lines<true>(Vec2d{from + along * ((step + .5) / steps)}) > farthest);
+        }
+    }
+    // The end of an open line does not go on at its start.
+    if (paths.front()->first_point() != paths.back()->last_point())
+        pieces.emplace_back(0., false);
+    return longest_marked_stretch(pieces) > longest;
 }
 
 bool hangs_past_half(const ExtrusionEntity &line, const Layer &layer, const double longest)

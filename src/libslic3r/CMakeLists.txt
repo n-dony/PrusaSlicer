@@ -36,6 +36,8 @@ set(SLIC3R_SOURCES
     AABBMesh.cpp
     Arachne3D2/Lanes.cpp
     Arachne3D2/Lanes.hpp
+    Arachne3D2/Relay.cpp
+    Arachne3D2/Relay.hpp
     Arachne3D2/Selection.cpp
     Arachne3D2/Selection.hpp
     Arachne3D2/Volume.cpp

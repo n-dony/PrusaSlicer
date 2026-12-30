@@ -1,0 +1,798 @@
+// Arachne3D², STEP-01 Part B: the order of the walls and infill of an object with the print path selected (plan
+// 2026-12-30-arachne3d2-relay-plan.md). What is printed is read from the G-code.
+
+#include <algorithm>
+#include <cmath>
+#include <cstddef>
+#include <map>
+#include <memory>
+#include <set>
+#include <sstream>
+#include <string>
+#include <vector>
+
+#include <catch2/catch_test_macros.hpp>
+
+#include "arachne3d_fixtures.hpp"
+#include "bead_model_3d.hpp"
+#include "libslic3r/Arachne3D2/Relay.hpp"
+#include "libslic3r/GCode/JoinedPath/Reasons.hpp"
+#include "libslic3r/Geometry.hpp"
+#include "path_account.hpp"
+#include "route_fixtures.hpp"
+
+using namespace Slic3r;
+using namespace Arachne3DTest;
+using RouteTest::GcodeLine;
+using RouteTest::MoveKind;
+using Slic3r::GCode::JoinedPath::name_of;
+using Slic3r::GCode::JoinedPath::Reason;
+
+namespace {
+
+const Items base{{"layer_height", "0.2"}, {"first_layer_height", "0.2"}, {"perimeters", "3"}, {"skirts", "0"},
+    {"fill_density", "15%"}, {"fill_pattern", "grid"}, {"perimeter_generator", "arachne"},
+    {"top_one_perimeter_type", "none"}};
+const Items relay{{"print_path", "arachne3d2"}};
+const Items half_height{{"continuous_route", "half_height"}};
+
+struct Made
+{
+    std::string              gcode;
+    std::vector<std::string> warnings;
+    std::size_t              layers{0};
+};
+
+Made exported(Sliced &sliced)
+{
+    Made made;
+    made.gcode = Test::gcode(sliced.print);
+    made.layers = sliced.object().layers().size();
+    for (const auto &warning : sliced.print.step_state_with_warnings(psGCodeExport).warnings)
+        made.warnings.push_back(warning.message);
+    return made;
+}
+
+Made print_of(const Items &items, const TriangleMesh &mesh, const Change &change = {})
+{
+    auto sliced{processed(items, mesh, change)};
+    return exported(*sliced);
+}
+
+// The warnings of the print path.
+std::string told(const Made &made)
+{
+    std::string out;
+    for (const std::string &warning : made.warnings)
+        if (warning.rfind("Arachne3D", 0) == 0)
+            out += warning + '\n';
+    return out;
+}
+
+bool tells(const Made &made, const std::string &part) { return told(made).find(part) != std::string::npos; }
+
+// How many of the warnings hold `part`.
+std::size_t count_with(const std::vector<std::string> &warnings, const std::string &part)
+{
+    return std::count_if(warnings.begin(), warnings.end(),
+        [&part](const std::string &warning) { return warning.find(part) != std::string::npos; });
+}
+
+// One stretch of extrusion without a travel.
+struct Stroke
+{
+    int                layer{0};
+    std::string        type;
+    double             z{0.}, e{0.}, length{0.}, f{0.};
+    std::vector<Vec2d> points;
+    bool               retracted_before{false};
+
+    bool wall() const { return type.find("erimeter") != std::string::npos; }
+    bool infill() const { return type.find("nfill") != std::string::npos; }
+    // The larger side of the box around it.
+    double size() const
+    {
+        Vec2d low{points.front()}, high{points.front()};
+        for (const Vec2d &point : points) {
+            low  = low.cwiseMin(point);
+            high = high.cwiseMax(point);
+        }
+        return (high - low).maxCoeff();
+    }
+    Vec2d middle() const
+    {
+        Vec2d low{points.front()}, high{points.front()};
+        for (const Vec2d &point : points) {
+            low  = low.cwiseMin(point);
+            high = high.cwiseMax(point);
+        }
+        return 0.5 * (low + high);
+    }
+};
+
+std::vector<Stroke> strokes_of(const std::string &gcode)
+{
+    std::vector<Stroke> out;
+    Vec2d               at{0., 0.};
+    bool                open{false}, retracted{false};
+    for (const GcodeLine &line : RouteTest::parse(gcode)) {
+        const Vec2d to{line.x, line.y};
+        if (line.kind == MoveKind::Extrusion) {
+            if (!open || out.back().type != line.type || std::abs(out.back().z - line.z) > 1e-6 ||
+                out.back().layer != line.layer) {
+                out.push_back({line.layer, line.type, line.z, 0., 0., line.f, {at}, retracted});
+                open      = true;
+                retracted = false;
+            }
+            out.back().points.push_back(to);
+            out.back().e += line.e;
+            out.back().length += (to - at).norm();
+        } else if (line.kind == MoveKind::Travel) {
+            open      = open && (to - at).norm() < 1e-6;
+            retracted = retracted || line.e < 0.;
+        } else if (line.kind == MoveKind::Retraction) {
+            open      = false;
+            retracted = retracted || line.e <= 0.;
+        }
+        at = to;
+    }
+    return out;
+}
+
+std::map<int, std::vector<Stroke>> by_layer(const std::string &gcode)
+{
+    std::map<int, std::vector<Stroke>> out;
+    for (Stroke &stroke : strokes_of(gcode))
+        out[stroke.layer].push_back(std::move(stroke));
+    return out;
+}
+
+// The height of a layer: that of its highest stroke.
+double top_of(const std::vector<Stroke> &strokes)
+{
+    double z{0.};
+    for (const Stroke &stroke : strokes)
+        z = std::max(z, stroke.z);
+    return z;
+}
+
+std::size_t lowered_walls(const std::vector<Stroke> &strokes)
+{
+    const double z{top_of(strokes)};
+    return std::count_if(strokes.begin(), strokes.end(),
+        [z](const Stroke &stroke) { return stroke.wall() && stroke.z < z - 0.01; });
+}
+
+double distance_to(const Vec2d &point, const std::vector<Vec2d> &line)
+{
+    double best{std::numeric_limits<double>::max()};
+    for (std::size_t i{1}; i < line.size(); ++i) {
+        const Vec2d  way{line[i] - line[i - 1]};
+        const double length{way.squaredNorm()};
+        const double share{length > 0. ? std::clamp((point - line[i - 1]).dot(way) / length, 0., 1.) : 0.};
+        best = std::min(best, (line[i - 1] + share * way - point).norm());
+    }
+    return best;
+}
+
+// No lowered move runs closer than `clearance` to a line of its layer which is already at the full height.
+void check_lowered_clear(const std::string &gcode, const double clearance)
+{
+    for (const auto &[layer, strokes] : by_layer(gcode)) {
+        const double                z{top_of(strokes)};
+        std::vector<const Stroke *> high;
+        for (const Stroke &stroke : strokes) {
+            if (stroke.z > z - 0.01) {
+                high.push_back(&stroke);
+                continue;
+            }
+            double nearest{std::numeric_limits<double>::max()};
+            for (std::size_t i{1}; i < stroke.points.size(); ++i)
+                for (const double share : {0., 0.5, 1.}) {
+                    const Vec2d point{stroke.points[i - 1] + share * (stroke.points[i] - stroke.points[i - 1])};
+                    for (const Stroke *other : high)
+                        nearest = std::min(nearest, distance_to(point, other->points));
+                }
+            CAPTURE(layer, stroke.z, nearest);
+            CHECK(nearest >= clearance - 0.02);
+        }
+    }
+}
+
+double wrapped(double angle)
+{
+    while (angle > PI)
+        angle -= 2. * PI;
+    while (angle < -PI)
+        angle += 2. * PI;
+    return angle;
+}
+
+TriangleMesh cube(const double side, const double height)
+{
+    return make_cube(side, side, height);
+}
+
+// Two cubes of 10 x 10 x 2 mm, `gap` mm apart, in one object.
+TriangleMesh two_cubes(const float gap)
+{
+    TriangleMesh out{cube(10., 2.)};
+    TriangleMesh other{cube(10., 2.)};
+    other.translate(10.f + gap, 0.f, 0.f);
+    out.merge(other);
+    return out;
+}
+
+// A modifier over the right one of two_cubes(), with the path switched off.
+Change right_off(const float gap)
+{
+    return [gap](ModelObject &object) {
+        TriangleMesh over{make_cube(11., 12., 4.)};
+        over.translate(10.f + gap - 0.1f, -1.f, -1.f);
+        ModelVolume *modifier{object.add_volume(std::move(over))};
+        modifier->set_type(ModelVolumeType::PARAMETER_MODIFIER);
+        modifier->config.set_deserialize_strict("arachne_3d2_in_range", "0");
+    };
+}
+
+TriangleMesh ledge()
+{
+    TriangleMesh stem{cube(10., 2.)};
+    TriangleMesh cap{make_cube(16., 10., 1.)};
+    cap.translate(0.f, 0.f, 2.f);
+    stem.merge(cap);
+    return stem;
+}
+
+TriangleMesh mushroom()
+{
+    TriangleMesh stem{cube(10., 2.)};
+    stem.translate(5.f, 5.f, 0.f);
+    TriangleMesh cap{make_cube(20., 20., 1.)};
+    cap.translate(0.f, 0.f, 2.f);
+    stem.merge(cap);
+    return stem;
+}
+
+// The strokes of a layer as a sorted list of what each one is, whatever their order and their starts.
+std::vector<std::string> wall_prints(const std::vector<Stroke> &strokes)
+{
+    std::vector<std::string> out;
+    for (const Stroke &stroke : strokes)
+        if (stroke.wall()) {
+            char text[120];
+            std::snprintf(text, sizeof(text), "%s %.3f %.1f %.2f %.0f", stroke.type.c_str(), stroke.z, stroke.length,
+                stroke.e, stroke.f);
+            out.emplace_back(text);
+        }
+    std::sort(out.begin(), out.end());
+    return out;
+}
+
+// The strokes of the right or the left part of the plate, written out.
+std::vector<std::string> part_of(const std::string &gcode, const double middle, const bool right)
+{
+    std::vector<std::string> out;
+    for (const Stroke &stroke : strokes_of(gcode)) {
+        if ((stroke.middle().x() > middle) != right)
+            continue;
+        std::ostringstream text;
+        text << stroke.layer << ' ' << stroke.type << ' ' << stroke.z << ' ' << stroke.f;
+        for (const Vec2d &point : stroke.points)
+            text << ' ' << point.x() << ',' << point.y();
+        out.push_back(text.str());
+    }
+    return out;
+}
+
+double middle_x(const std::string &gcode)
+{
+    double low{std::numeric_limits<double>::max()}, high{std::numeric_limits<double>::lowest()};
+    for (const Stroke &stroke : strokes_of(gcode))
+        for (const Vec2d &point : stroke.points) {
+            low  = std::min(low, point.x());
+            high = std::max(high, point.x());
+        }
+    return 0.5 * (low + high);
+}
+
+} // namespace
+
+TEST_CASE("Arachne3D2 relay: a box with infill is printed in, out, in, then the infill", "[Arachne3D2][Relay]")
+{
+    const TriangleMesh box{make_cube(20., 20., 2.)};
+    const Made         normal{print_of(base, box)}, made{print_of(with(base, relay), box)};
+    const auto         of_normal{by_layer(normal.gcode)}, of_relay{by_layer(made.gcode)};
+    REQUIRE(of_relay.size() == made.layers);
+
+    // Filament per mm of the inner and outer lines of the normal print.
+    double inner{0.}, outer{0.};
+    for (const Stroke &stroke : of_normal.at(3))
+        if (stroke.type == "External perimeter")
+            outer = stroke.e / stroke.length;
+        else if (stroke.wall())
+            inner = stroke.e / stroke.length;
+    REQUIRE(inner > 0.);
+    REQUIRE(outer > 0.);
+
+    for (int layer{1}; layer < int(made.layers); ++layer) {
+        CAPTURE(layer);
+        const std::vector<Stroke> &strokes{of_relay.at(layer)};
+        const double               z{top_of(strokes)};
+        std::vector<Stroke>        walls;
+        std::size_t                last_wall{0}, first_infill{strokes.size()};
+        for (std::size_t i{0}; i < strokes.size(); ++i)
+            if (strokes[i].wall()) {
+                walls.push_back(strokes[i]);
+                last_wall = i;
+            } else if (strokes[i].infill())
+                first_infill = std::min(first_infill, i);
+        CHECK(first_infill > last_wall);
+        CHECK(first_infill < strokes.size());
+        REQUIRE(walls.size() == 5);
+        // In: the deepest first. Out: the face. In: from the face inward.
+        CHECK(walls[0].size() < walls[1].size());
+        CHECK(walls[1].size() < walls[2].size());
+        CHECK(walls[3].size() < walls[2].size());
+        CHECK(walls[4].size() < walls[3].size());
+        CHECK(std::abs(walls[0].size() - walls[4].size()) < 0.05);
+        CHECK(std::abs(walls[1].size() - walls[3].size()) < 0.05);
+        CHECK(walls[2].type == "External perimeter");
+        for (const int low : {0, 1})
+            CHECK(std::abs(walls[low].z - (z - 0.1)) < 1e-6);
+        for (const int high : {2, 3, 4})
+            CHECK(std::abs(walls[high].z - z) < 1e-6);
+        for (const int half : {0, 1, 3, 4})
+            CHECK(std::abs(walls[half].e / walls[half].length - 0.5 * inner) < 0.01 * inner);
+        CHECK(std::abs(walls[2].e / walls[2].length - outer) < 0.01 * outer);
+    }
+    // The first layer is printed as the normal print has it.
+    CHECK(wall_prints(of_relay.at(0)) == wall_prints(of_normal.at(0)));
+    CHECK(lowered_walls(of_relay.at(0)) == 0);
+    CHECK(tells(made, "are ordered"));
+    CHECK(tells(made, "every line lies where the normal print has it; order, starts and heights are new"));
+    CHECK(tells(made, "The passes of a wall are not joined yet"));
+    CHECK_FALSE(tells(made, "Not read where this path orders"));
+    CHECK(told(normal).empty());
+    check_lowered_clear(made.gcode, 0.825);
+
+    // The sparse lines run at the speed of the normal print.
+    const auto speeds = [](const std::map<int, std::vector<Stroke>> &layers) {
+        std::set<double> out;
+        for (const auto &[layer, strokes] : layers)
+            for (const Stroke &stroke : strokes)
+                if (stroke.type == "Internal infill")
+                    out.insert(stroke.f);
+        return out;
+    };
+    REQUIRE_FALSE(speeds(of_normal).empty());
+    CHECK(speeds(of_relay) == speeds(of_normal));
+}
+
+namespace {
+
+// One lap of a wall row, read on a straight side of a box: where it lies, what it puts down, and where along the wall
+// it starts and ends, counted from the start of the face.
+struct Lap
+{
+    double n, mm3, height, start, gap;
+    bool   low;
+};
+
+// The laps of the walls of one layer's path, on the side of the box with the smallest y.
+std::vector<Lap> laps_of(const std::vector<GCode::JoinedPath::Piece> &walls)
+{
+    std::vector<std::vector<Vec2d>> lines;
+    for (const GCode::JoinedPath::Piece &piece : walls) {
+        lines.emplace_back();
+        for (const GCode::SmoothPathElement &element : piece.path)
+            for (const Geometry::ArcWelder::Segment &segment : element.path)
+                if (lines.back().empty() || (lines.back().back() - unscaled(segment.point)).norm() > 1e-6)
+                    lines.back().push_back(unscaled(segment.point));
+    }
+    const auto        external{std::find_if(walls.begin(), walls.end(), [](const GCode::JoinedPath::Piece &piece) {
+        return piece.path.front().path_attributes.role.is_external_perimeter();
+    })};
+    const std::size_t face{std::size_t(external - walls.begin())};
+    const Vec2d       from{lines.at(face).front()};
+    double            face_y{std::numeric_limits<double>::max()};
+    for (const Vec2d &point : lines[face])
+        face_y = std::min(face_y, point.y());
+
+    std::vector<Lap> out;
+    for (std::size_t i{0}; i < walls.size(); ++i) {
+        std::vector<Vec2d> loop{lines[i]};
+        const double       gap{(loop.back() - loop.front()).norm()};
+        loop.push_back(loop.front());
+        double length{0.}, at{0.}, nearest{std::numeric_limits<double>::max()}, y{std::numeric_limits<double>::max()};
+        for (std::size_t k{1}; k < loop.size(); ++k) {
+            const Vec2d  way{loop[k] - loop[k - 1]};
+            const double squared{way.squaredNorm()};
+            const double share{squared > 0. ? std::clamp((from - loop[k - 1]).dot(way) / squared, 0., 1.) : 0.};
+            if (const double distance{(loop[k - 1] + share * way - from).norm()}; distance < nearest) {
+                nearest = distance;
+                at      = length + share * way.norm();
+            }
+            length += way.norm();
+            y = std::min(y, loop[k].y());
+        }
+        double start{std::fmod(length - at, length)};
+        if (start > 0.5 * length)
+            start -= length;
+        const ExtrusionAttributes &attributes{walls[i].path.front().path_attributes};
+        out.push_back({y - face_y, attributes.mm3_per_mm, attributes.height, start, gap,
+            walls[i].part == GCode::Routes::Part::Lower});
+    }
+    return out;
+}
+
+// A straight stretch of the wall: each lap comes past the place where it started, and later closes there.
+RouteTest::Bead3d::Model model_of_laps(const std::vector<Lap> &laps, const double layer, const double face_at,
+    const double length, const double face_width)
+{
+    namespace Bead = RouteTest::Bead3d;
+    // Slic3r has a Model too, so the bead model's names are written out.
+    // The wall goes on past both ends of the stretch which is read, farther than the flat reaches.
+    constexpr double beyond{1.};
+    Bead::Model model{Bead::Printer{}, Bead::Frame{}, Bead::Region{-beyond, length + beyond, -0.8, 2.}, 0.,
+        -face_width / 2.};
+    for (const Lap &lap : laps) {
+        const double z{lap.low ? 0.5 * layer : layer};
+        const double start{face_at + lap.start};
+        for (const auto &[from, to] :
+            {std::make_pair(start, length + beyond), std::make_pair(-beyond, start - lap.gap)})
+            model.lay({{{from, lap.n, z, lap.mm3}, {to, lap.n, z, lap.mm3}}, lap.height}, Bead::Readings[0]);
+    }
+    return model;
+}
+
+} // namespace
+
+TEST_CASE("Arachne3D2 relay: a wall of three lines printed as five laps is full", "[Arachne3D2][Relay][Bead3D]")
+{
+    constexpr double layer{0.2}, face_at{5.}, length{10.};
+    std::vector<GCode::JoinedPath::Piece> walls;
+    {
+        struct Hook
+        {
+            ~Hook() { Arachne3D2::path_for_test = nullptr; }
+        } hook;
+        int planned{0};
+        Arachne3D2::path_for_test = [&](GCode::JoinedPath::LayerPath &path) {
+            if (++planned == 3)
+                for (const GCode::JoinedPath::Piece &piece : path.pieces)
+                    if (piece.kind == GCode::JoinedPath::Kind::Wall)
+                        walls.push_back(piece);
+        };
+        print_of(with(base, relay), make_cube(20., 20., 2.));
+    }
+    REQUIRE(walls.size() == 5);
+    const std::vector<Lap> laps{laps_of(walls)};
+    REQUIRE(std::count_if(laps.begin(), laps.end(), [](const Lap &lap) { return lap.low; }) == 2);
+    for (std::size_t i{0}; i < laps.size(); ++i) {
+        CAPTURE(i, laps[i].n, laps[i].mm3, laps[i].height, laps[i].start, laps[i].gap);
+        CHECK(std::abs(laps[i].start - (double(i) - 2.)) < 0.01);
+        CHECK(laps[i].gap < 0.1);
+    }
+
+    // Today: the three lines at the full height, the inner ones first, all of them starting where the face does.
+    const auto full = [&](const Lap &lap) {
+        const double share{layer / lap.height};
+        return Lap{lap.n, lap.mm3 * share, layer, 0., lap.gap, false};
+    };
+    const std::vector<Lap> today{full(laps[0]), full(laps[1]), full(laps[2])};
+    const double           face_width{laps[2].mm3 / laps[2].height};
+
+    const auto made{model_of_laps(laps, layer, face_at, length, face_width)};
+    const auto control{model_of_laps(today, layer, face_at, length, face_width)};
+    const auto lane_of = [&](const std::size_t line) {
+        return RouteTest::Bead3d::Lane{today[line].n, today[line].mm3 / layer};
+    };
+    // A lap's end costs about a tenth of its millimetre in this model, as today's seam does. The bar for every end is
+    // the worst end of today's inner lines.
+    double of_today{1.};
+    for (const std::size_t line : {0u, 1u})
+        for (const int half : {0, 1})
+            of_today = std::min(of_today,
+                control.fill(lane_of(line), half * layer / 2., (half + 1) * layer / 2., 2., 8., 1.));
+    constexpr double model_error{0.002}; // the bead model's stated error of calculation: its cells halved
+    for (const std::size_t line : {2u, 1u, 0u})
+        for (const int half : {0, 1}) {
+            const double low{half * layer / 2.}, high{(half + 1) * layer / 2.};
+            // The laps end from 2 mm before the face's end to 2 mm after it. Outside the ends is every millimetre no
+            // nearer to one of them than the flat is wide: today's own seam reads below 0.99 as far as 0.8 mm past
+            // itself.
+            const double before{made.fill(lane_of(line), low, high, 0.6, 1.9, 1.)};
+            const double after{made.fill(lane_of(line), low, high, 8., 9.4, 1.)};
+            const double ends{made.fill(lane_of(line), low, high, 2., 8., 1.)};
+            CAPTURE(line, half, before, after, ends, of_today);
+            CHECK(before >= 0.99);
+            CHECK(after >= 0.99);
+            CHECK(ends >= of_today - model_error);
+        }
+}
+
+TEST_CASE("Arachne3D2 relay: each lap starts the offset further along", "[Arachne3D2][Relay]")
+{
+    const Made made{print_of(with(base, relay), make_cylinder(10., 2.))};
+    const auto layers{by_layer(made.gcode)};
+    for (const int layer : {2, 5, 8}) {
+        CAPTURE(layer);
+        std::vector<Stroke> walls;
+        for (const Stroke &stroke : layers.at(layer))
+            if (stroke.wall())
+                walls.push_back(stroke);
+        REQUIRE(walls.size() == 5);
+        const Vec2d         centre{walls[2].middle()};
+        std::vector<double> steps;
+        for (std::size_t i{1}; i < walls.size(); ++i) {
+            const Vec2d  from{walls[i - 1].points.front() - centre}, to{walls[i].points.front() - centre};
+            const double angle{wrapped(std::atan2(to.y(), to.x()) - std::atan2(from.y(), from.x()))};
+            steps.push_back(angle * 0.5 * (from.norm() + to.norm()));
+        }
+        for (const double step : steps) {
+            CAPTURE(steps);
+            CHECK(std::abs(std::abs(step) - 1.) < 0.15);
+            CHECK(step * steps.front() > 0.);
+        }
+    }
+    CHECK_FALSE(tells(made, "from one lap of a wall to the next"));
+
+    // Far apart: the move between two laps retracts, and one warning says so.
+    const Made far_apart{print_of(with(with(base, relay), {{"arachne_3d2_start_offset", "5"}}),
+        make_cylinder(10., 2.))};
+    CHECK(count_with(far_apart.warnings, "from one lap of a wall to the next") == 1);
+
+    // A loop too short for them spreads its starts.
+    const Made small{print_of(with(base, relay), make_cylinder(1.5, 2.))};
+    const auto of_small{by_layer(small.gcode)};
+    std::vector<Stroke> walls;
+    for (const Stroke &stroke : of_small.at(3))
+        if (stroke.wall())
+            walls.push_back(stroke);
+    REQUIRE(walls.size() == 5);
+    CHECK((walls[0].points.front() - walls[4].points.front()).norm() > 0.2);
+}
+
+TEST_CASE("Arachne3D2 relay: half a layer thinner than the lowest layer is not printed", "[Arachne3D2][Relay]")
+{
+    const Items thin{with(with(base, relay), {{"layer_height", "0.12"}})};
+    const Made  made{print_of(thin, make_cube(20., 20., 2.))};
+    for (const auto &[layer, strokes] : by_layer(made.gcode))
+        CHECK(lowered_walls(strokes) == 0);
+    CHECK(tells(made, name_of(Reason::HalfTooThin)));
+    CHECK(tells(made, "are ordered"));
+}
+
+TEST_CASE("Arachne3D2 relay: a lowered start beside another object", "[Arachne3D2][Relay]")
+{
+    for (const bool wide : {true, false}) {
+        CAPTURE(wide);
+        auto sliced{std::make_unique<Sliced>()};
+        sliced->config = config_of(with(with(base, relay), {{"nozzle_flat_diameter", wide ? "2" : "1"}}));
+        Test::init_print(std::vector<TriangleMesh>{cube(10., 2.), cube(10., 2.)}, sliced->print, sliced->model,
+            sliced->config);
+        // The second 0.3 mm right of the first.
+        ModelInstance &first{*sliced->model.objects[0]->instances[0]};
+        sliced->model.objects[1]->instances[0]->set_offset(first.get_offset() + Vec3d{10.3, 0., 0.});
+        sliced->print.apply(sliced->model, sliced->config);
+        const Made  made{exported(*sliced)};
+        std::size_t lowered{0};
+        for (const auto &[layer, strokes] : by_layer(made.gcode))
+            lowered += lowered_walls(strokes);
+        CHECK((lowered == 0) == wide);
+        CHECK(tells(made, name_of(Reason::LowNear)) == wide);
+    }
+}
+
+TEST_CASE("Arachne3D2 relay: a flat below the nozzle is refused also with the route off", "[Arachne3D2][Relay]")
+{
+    const Items items{with(base, {{"nozzle_flat_diameter", "0.3"}})};
+    const auto  selected{placed(with(items, relay), make_cube(20., 20., 2.))};
+    CHECK(selected->print.validate().find("flat") != std::string::npos);
+    const auto normal{placed(items, make_cube(20., 20., 2.))};
+    CHECK(normal->print.validate().empty());
+}
+
+TEST_CASE("Arachne3D2 relay: a wall over air beyond the limit is printed at full height", "[Arachne3D2][Relay]")
+{
+    const Made made{print_of(with(with(base, relay), {{"overhangs", "0"}}), mushroom())};
+    const auto layers{by_layer(made.gcode)};
+    // Layer 10 is the first of the cap: its wall hangs over the stem.
+    CHECK(lowered_walls(layers.at(10)) == 0);
+    CHECK(lowered_walls(layers.at(12)) > 0);
+    CHECK(tells(made, name_of(Reason::OverAir)));
+}
+
+TEST_CASE("Arachne3D2 relay: a wall with inner lines over air is printed as the normal print has it",
+    "[Arachne3D2][Relay]")
+{
+    for (const char *thick : {"0", "1"})
+        for (const char *dynamic : {"0", "1"}) {
+            CAPTURE(thick, dynamic);
+            const Items items{with(base, {{"thick_bridges", thick}, {"enable_dynamic_overhang_speeds", dynamic}})};
+            const Made  normal{print_of(items, ledge())}, made{print_of(with(items, relay), ledge())};
+            const auto  of_normal{by_layer(normal.gcode)}, of_relay{by_layer(made.gcode)};
+            // Layer 10 is the first of the cap: stretches of its inner lines are over air.
+            REQUIRE_FALSE(wall_prints(of_normal.at(10)).empty());
+            CHECK(wall_prints(of_relay.at(10)) == wall_prints(of_normal.at(10)));
+            CHECK(lowered_walls(of_relay.at(10)) == 0);
+            CHECK(lowered_walls(of_relay.at(3)) > 0);
+            CHECK(tells(made, name_of(Reason::OverAir)));
+        }
+}
+
+TEST_CASE("Arachne3D2 relay: an island with the range off keeps its route", "[Arachne3D2][Relay]")
+{
+    const Items        items{with(base, half_height)};
+    const TriangleMesh mesh{two_cubes(5.f)};
+    const Made today{print_of(items, mesh, right_off(5.f))}, made{print_of(with(items, relay), mesh, right_off(5.f))};
+    const double middle{middle_x(today.gcode)};
+    REQUIRE_FALSE(part_of(today.gcode, middle, true).empty());
+    CHECK(part_of(made.gcode, middle, true) == part_of(today.gcode, middle, true));
+    CHECK(part_of(made.gcode, middle, false) != part_of(today.gcode, middle, false));
+    CHECK(tells(made, name_of(Reason::RangeBorder)));
+    CHECK(tells(made, "are ordered"));
+}
+
+TEST_CASE("Arachne3D2 relay: islands which share an order of Half height are ordered together or not at all",
+    "[Arachne3D2][Relay]")
+{
+    const Items        items{with(base, half_height)};
+    const TriangleMesh mesh{two_cubes(0.3f)};
+    const Made today{print_of(items, mesh, right_off(0.3f))}, made{print_of(with(items, relay), mesh, right_off(0.3f))};
+    CHECK(RouteTest::body_of(made.gcode) == RouteTest::body_of(today.gcode));
+    CHECK(tells(made, name_of(Reason::RangeBorder)));
+    CHECK_FALSE(tells(made, "are ordered"));
+    // Both ordered: nothing lowered runs beside what already stands.
+    const Made both{print_of(with(items, relay), mesh)};
+    CHECK(tells(both, "are ordered"));
+    check_lowered_clear(both.gcode, 0.825);
+}
+
+TEST_CASE("Arachne3D2 relay: settings of the order which are not read are named", "[Arachne3D2][Relay]")
+{
+    const TriangleMesh box{make_cube(20., 20., 2.)};
+    const Made made{print_of(with(with(base, relay), {{"first_internal_perimeter_last", "1"},
+        {"continuous_route", "half_height"}}), box)};
+    CHECK(tells(made, "Not read where this path orders"));
+    CHECK(tells(made, print_config_def.get("first_internal_perimeter_last")->label));
+    CHECK(tells(made, print_config_def.get("continuous_route")->label));
+    const Made plain_order{print_of(with(base, relay), box)};
+    CHECK_FALSE(tells(plain_order, "Not read where this path orders"));
+}
+
+TEST_CASE("Arachne3D2 relay: Arachne 3D joins no layer whose walls the path orders", "[Arachne3D2][Relay]")
+{
+    const Items one_line{with(base, {{"perimeter_generator", "arachne_3d"}, {"arachne_3d_join_layers", "1"},
+        {"perimeters", "1"}, {"fill_density", "0"}, {"top_solid_layers", "0"}, {"bottom_solid_layers", "0"}})};
+    const Made made{print_of(with(one_line, relay), make_cylinder(10., 2.))};
+    CHECK(tells(made, "are ordered"));
+    CHECK(count_with(made.warnings, "does not act where the print path Arachne3D") == 1);
+}
+
+TEST_CASE("Arachne3D2 relay: a plate with four holes: each wall row once, nothing lowered beside what stands",
+    "[Arachne3D2][Relay]")
+{
+    const std::vector<Vec2d> centres{{10., 10.}, {30., 10.}, {10., 30.}, {30., 30.}};
+    const Made               made{print_of(with(base, relay),
+        RouteTest::Parts::plate(40., 40., {{{10., 10.}, 3.}, {{30., 10.}, 3.}, {{10., 30.}, 3.}, {{30., 30.}, 3.}},
+            2.))};
+    for (const auto &[layer, strokes] : by_layer(made.gcode)) {
+        if (layer == 0)
+            continue;
+        CAPTURE(layer);
+        // The plate's middle, from its outline.
+        std::vector<Stroke> walls;
+        for (const Stroke &stroke : strokes)
+            if (stroke.wall())
+                walls.push_back(stroke);
+        REQUIRE(walls.size() == 25);
+        const Vec2d middle{std::max_element(walls.begin(), walls.end(),
+            [](const Stroke &a, const Stroke &b) { return a.size() < b.size(); })->middle()};
+        const auto row_of = [&](const Stroke &stroke) {
+            if (stroke.size() > 20.)
+                return 0;
+            for (std::size_t hole{0}; hole < centres.size(); ++hole)
+                if ((stroke.middle() - middle - centres[hole] + Vec2d{20., 20.}).norm() < 1.)
+                    return int(hole) + 1;
+            return -1;
+        };
+        std::vector<int> rows;
+        for (std::size_t i{0}; i < walls.size(); ++i) {
+            const int row{row_of(walls[i])};
+            REQUIRE(row >= 0);
+            if (rows.empty() || rows.back() != row)
+                rows.push_back(row);
+            else
+                CHECK_FALSE(walls[i].retracted_before);
+        }
+        CHECK(rows.size() == 5);
+        CHECK(std::set<int>(rows.begin(), rows.end()).size() == 5);
+        CHECK(rows.front() == 0);
+    }
+    check_lowered_clear(made.gcode, 0.825);
+}
+
+TEST_CASE("Arachne3D2 relay: copies, a moved object, supports, ironing, two passes, arcs, two extruders",
+    "[Arachne3D2][Relay]")
+{
+    const Items items{with(base, relay)};
+    SECTION("supports, ironing, two-pass bridge, arcs, one-line top") {
+        for (const Items &more : {Items{{"support_material", "1"}}, Items{{"ironing", "1"}},
+                 Items{{"two_pass_bridge_scope", "bridge_infill_and_perims"}},
+                 Items{{"arc_fitting", "emit_center"}}, Items{{"top_one_perimeter_type", "topmost"}},
+                 Items{{"infill_every_layers", "2"}}, Items{{"infill_first", "1"}},
+                 Items{{"perimeter_generator", "classic"}}, Items{{"external_perimeter_sublayers", "2"}},
+                 Items{{"hole_walls_order", "at_infill"}}}) {
+            CAPTURE(more.front().first, more.front().second);
+            Made made;
+            CHECK_NOTHROW(made = print_of(with(items, more), mushroom()));
+            CHECK_FALSE(told(made).empty());
+        }
+    }
+    SECTION("two extruders") {
+        const Made made{print_of(with(items, {{"nozzle_diameter", "0.4,0.4"}, {"infill_extruder", "2"}}),
+            make_cube(20., 20., 2.))};
+        CHECK(tells(made, name_of(Reason::OtherFirst)));
+    }
+    SECTION("copies and a moved object") {
+        auto sliced{processed(items, make_cube(20., 20., 2.))};
+        ModelInstance *copy{sliced->model.objects.front()->add_instance()};
+        copy->set_offset(sliced->model.objects.front()->instances.front()->get_offset() + Vec3d{30., 0., 0.});
+        sliced->print.apply(sliced->model, sliced->config);
+        const Made  two{exported(*sliced)};
+        const auto  layers{by_layer(two.gcode)};
+        std::size_t walls{0};
+        for (const Stroke &stroke : layers.at(3))
+            walls += stroke.wall();
+        CHECK(walls == 10);
+
+        auto moved{processed(items, make_cube(20., 20., 2.))};
+        exported(*moved);
+        moved->model.objects.front()->instances.front()->set_offset(X, 130.);
+        moved->print.apply(moved->model, moved->config);
+        const Made after{exported(*moved)};
+        auto       fresh{placed(items, make_cube(20., 20., 2.))};
+        fresh->model.objects.front()->instances.front()->set_offset(X, 130.);
+        fresh->print.apply(fresh->model, fresh->config);
+        CHECK(RouteTest::body_of(after.gcode) == RouteTest::body_of(exported(*fresh).gcode));
+    }
+}
+
+TEST_CASE("Arachne3D2 relay: the report counts the stops of the G-code, each with a reason", "[Arachne3D2][Relay]")
+{
+    const Made made{print_of(with(base, relay), RouteTest::Parts::plate(30., 20., {{{8., 10.}, 4.}}, 2.))};
+    std::istringstream in{made.gcode};
+    const auto         counted{RouteTest::Account::today_of(in)};
+    const std::string  text{told(made)};
+    const std::size_t  at{text.find("Stops: ")};
+    REQUIRE(at != std::string::npos);
+    CHECK(std::stoul(text.substr(at + 7)) == counted.stops);
+    CHECK_FALSE(tells(made, std::string{" x "} + name_of(Reason::Other)));
+    CHECK_FALSE(tells(made, std::string{" x "} + name_of(Reason::AsToday)));
+}
+
+TEST_CASE("Arachne3D2 relay: a line missing from a layer's path stops the export", "[Arachne3D2][Relay]")
+{
+    struct Hook
+    {
+        ~Hook() { Arachne3D2::path_for_test = nullptr; }
+    } hook;
+    int layers{0};
+    Arachne3D2::path_for_test = [&layers](GCode::JoinedPath::LayerPath &path) {
+        if (++layers == 4)
+            path.pieces.erase(path.pieces.begin());
+    };
+    auto        sliced{processed(with(base, relay), make_cube(20., 20., 2.))};
+    std::string error;
+    try {
+        Test::gcode(sliced->print);
+    } catch (const std::exception &stopped) {
+        error = stopped.what();
+    }
+    CHECK(error.find("Arachne3D") != std::string::npos);
+    CHECK(error.find("part.stl") != std::string::npos);
+    CHECK(error.find("1.00 mm") != std::string::npos);
+    CHECK(error.find("wall") != std::string::npos);
+}

@@ -76,17 +76,43 @@ void add_path(const ExtrusionPath &path, const Found &found, std::vector<Line> &
     lines.emplace_back(std::move(line));
 }
 
+// The paths of a loop, multi-path or path.
+std::vector<const ExtrusionPath *> paths_of(const ExtrusionEntity &entity)
+{
+    std::vector<const ExtrusionPath *> out;
+    if (const auto *loop = dynamic_cast<const ExtrusionLoop *>(&entity)) {
+        for (const ExtrusionPath &path : loop->paths)
+            out.push_back(&path);
+    } else if (const auto *multi_path = dynamic_cast<const ExtrusionMultiPath *>(&entity)) {
+        for (const ExtrusionPath &path : multi_path->paths)
+            out.push_back(&path);
+    } else if (const auto *path = dynamic_cast<const ExtrusionPath *>(&entity)) {
+        out.push_back(path);
+    }
+    return out;
+}
+
 // `keeps_order`: a collection which may not be sorted prescribes the turn of its lines. This holds for fills
-// (monotonic lines, bridges). The order of the walls is that of the settings, not of one line. Every loop, multi-path
-// and path which gives a line gets the next number of the layer.
-void add_entity(const ExtrusionEntity &entity, Found found, const bool keeps_order, Layer &layer)
+// (monotonic lines, bridges). The order of the walls is that of the settings, not of one line. A loop, multi-path or
+// path without any line (add_path()) is not listed.
+void collect(const ExtrusionEntity &entity, EntityAt at, const bool keeps_order, std::vector<EntityAt> &out)
 {
     if (const auto *collection = dynamic_cast<const ExtrusionEntityCollection *>(&entity)) {
-        found.fixed_order = found.fixed_order || (keeps_order && collection->no_sort);
+        at.fixed_order = at.fixed_order || (keeps_order && collection->no_sort);
         for (const ExtrusionEntity *child : collection->entities)
-            add_entity(*child, found, keeps_order, layer);
+            collect(*child, at, keeps_order, out);
         return;
     }
+    const std::vector<const ExtrusionPath *> paths{paths_of(entity)};
+    if (std::any_of(paths.begin(), paths.end(), [](const ExtrusionPath *path) { return path->polyline.size() >= 2; })) {
+        at.entity = &entity;
+        out.push_back(at);
+    }
+}
+
+// The lines of one loop, multi-path or path, which gets the next number of the layer.
+void add_entity(const ExtrusionEntity &entity, Found found, Layer &layer)
+{
     found.entity = layer.entities;
     const size_t before{layer.lines.size()};
     if (const auto *loop = dynamic_cast<const ExtrusionLoop *>(&entity)) {
@@ -122,8 +148,11 @@ int island_at(const std::vector<Island> &islands, const Point &point)
     return nearest;
 }
 
-void read_lines(const Slic3r::Layer &source, Layer &layer)
+} // namespace
+
+std::vector<EntityAt> entities_of(const Slic3r::Layer &source)
 {
+    std::vector<EntityAt> out;
     const size_t region_count{source.regions().size()};
     // Which island each entity of each region belongs to.
     std::vector<std::vector<int>> wall_islands(region_count), fill_islands(region_count);
@@ -140,33 +169,47 @@ void read_lines(const Slic3r::Layer &source, Layer &layer)
                     fill_islands[range.region()][index] = int(slice);
         }
 
-    // An entity which no island lists is put where its first point lies.
-    const auto add = [&layer](const ExtrusionEntity &entity, Found found, const bool keeps_order) {
+    for (size_t region{0}; region < region_count; ++region) {
+        const LayerRegion &layer_region{*source.regions()[region]};
+        EntityAt           at;
+        at.region = int(region);
+        for (const bool fill : {false, true}) {
+            const ExtrusionEntityCollection &of{fill ? layer_region.fills() : layer_region.perimeters()};
+            at.fill = fill;
+            for (size_t index{0}; index < of.entities.size(); ++index) {
+                at.collection = dynamic_cast<const ExtrusionEntityCollection *>(of.entities[index]);
+                at.island     = (fill ? fill_islands : wall_islands)[region][index];
+                collect(*of.entities[index], at, fill, out);
+            }
+        }
+        at.fill       = false;
+        at.collection = nullptr;
+        at.island     = -1;
+        for (const ExtrusionEntityCollection &sub_pass : layer_region.external_sub_passes())
+            for (const ExtrusionEntity *entity : sub_pass.entities)
+                collect(*entity, at, false, out);
+    }
+    return out;
+}
+
+namespace {
+
+void read_lines(const Slic3r::Layer &source, Layer &layer)
+{
+    for (const EntityAt &at : entities_of(source)) {
+        Found found;
+        found.region      = at.region;
+        found.island      = at.island;
+        found.fixed_order = at.fixed_order;
+        found.acts        = source.regions()[at.region]->region().config().arachne_3d2_in_range.value;
         const size_t before{layer.lines.size()};
-        add_entity(entity, found, keeps_order, layer);
+        add_entity(*at.entity, found, layer);
+        // An entity which no island lists is put where its first point lies.
         if (found.island < 0 && layer.lines.size() > before) {
             const int island{island_at(layer.islands, layer.lines[before].polyline.first_point())};
             for (size_t index{before}; index < layer.lines.size(); ++index)
                 layer.lines[index].island = island;
         }
-    };
-    for (size_t region{0}; region < region_count; ++region) {
-        const LayerRegion &layer_region{*source.regions()[region]};
-        Found              found;
-        found.region = int(region);
-        found.acts   = layer_region.region().config().arachne_3d2_in_range.value;
-        for (size_t index{0}; index < layer_region.perimeters().entities.size(); ++index) {
-            found.island = wall_islands[region][index];
-            add(*layer_region.perimeters().entities[index], found, false);
-        }
-        for (size_t index{0}; index < layer_region.fills().entities.size(); ++index) {
-            found.island = fill_islands[region][index];
-            add(*layer_region.fills().entities[index], found, true);
-        }
-        found.island = -1;
-        for (const ExtrusionEntityCollection &sub_pass : layer_region.external_sub_passes())
-            for (const ExtrusionEntity *entity : sub_pass.entities)
-                add(*entity, found, false);
     }
 }
 
@@ -305,8 +348,11 @@ Layer object_layer(const PrintObject &object, const size_t index)
 
 void add_support(const SupportLayer &source, Layer &layer)
 {
+    std::vector<EntityAt> entities;
     for (const ExtrusionEntity *entity : source.support_fills.entities)
-        add_entity(*entity, Found{}, false, layer);
+        collect(*entity, {}, false, entities);
+    for (const EntityAt &at : entities)
+        add_entity(*at.entity, Found{}, layer);
 }
 
 // The islands of the object layers next to each other which lie on one another. Which pairs: as the layers have

@@ -4340,6 +4340,7 @@ void Planner::init(
     m_reports.clear();
     m_visits.clear();
     m_hole_walls.clear();
+    m_counts.clear();
     if (config.spiral_vase.value)
         return;
 
@@ -4375,14 +4376,15 @@ void Planner::init(
                 }
             });
         std::vector<LayerJoins> joins;
+        // 'Hole walls': what the planned sets of each layer add to the report.
+        std::vector<HoleWalls::Report> holes(layers.size());
         // With held seams each layer needs the finished one below it; the hole sets which wait are planned with it.
         if (holding) {
             std::vector<HoleWalls::Report> counted(layers.size());
             plan_held_layers(print, *object, seam_placer, config.prefer_clockwise_movements.value, *lowered, results,
                 counted, throw_if_canceled);
             if (HoleWalls::any_hole_walls(*object))
-                for (const HoleWalls::Report &of_layer : counted)
-                    HoleWalls::merge(m_hole_walls, of_layer);
+                holes = std::move(counted);
         } else if (joining) {
             joins = choose_joins(print, *object, results, throw_if_canceled);
             if (change_held_for_test)
@@ -4410,17 +4412,28 @@ void Planner::init(
                             results[i] = std::move(*visited);
                     }
                 });
-            for (const HoleWalls::Report &of_layer : counted)
-                HoleWalls::merge(m_hole_walls, of_layer);
+            holes = std::move(counted);
         }
 
+        // Routes start above the first layer; the 'Hole walls' of the first are counted as well.
+        if (!holes.empty())
+            m_counts.emplace_back(layers.front(),
+                [this, of_holes = std::move(holes.front())]() { HoleWalls::merge(m_hole_walls, of_holes); });
         for (std::size_t i = 1; i < results.size(); ++i) {
-            for (const auto &[route, findings] : results[i].findings) {
-                add_layer(m_reports[object][route], findings, *layers[i], i);
-                if (findings.routed && config.autoemit_temperature_commands.value &&
-                    TemperatureSettings::from_config(layers[i]->object_config()).waits_between_perimeters())
-                    ++m_reports[object][route].temperature_wait_layers;
-            }
+            const bool waits{config.autoemit_temperature_commands.value &&
+                TemperatureSettings::from_config(layers[i]->object_config()).waits_between_perimeters()};
+            for (const auto &[route, findings] : results[i].findings)
+                m_reports[object][route]; // the export counts into it
+            m_counts.emplace_back(layers[i],
+                [this, object, layer = static_cast<const Layer *>(layers[i]), i, waits,
+                    findings = results[i].findings, of_holes = std::move(holes[i])]() {
+                    for (const auto &[route, of_route] : findings) {
+                        add_layer(m_reports[object][route], of_route, *layer, i);
+                        if (of_route.routed && waits)
+                            ++m_reports[object][route].temperature_wait_layers;
+                    }
+                    HoleWalls::merge(m_hole_walls, of_holes);
+                });
             m_halves.insert(results[i].halved.begin(), results[i].halved.end());
             m_unscarfed.insert(results[i].unscarfed.begin(), results[i].unscarfed.end());
             m_held_starts.insert(results[i].held_starts.begin(), results[i].held_starts.end());
@@ -4436,12 +4449,16 @@ void Planner::init(
             std::move(results[i].routes.begin(), results[i].routes.end(), std::back_inserter(m_routes));
             m_route_layers.resize(m_routes.size(), {object, i});
         }
-        for (const auto &[route, report] : m_reports[object])
+    }
+
+    for (const auto &[layer, count] : m_counts)
+        count();
+    for (const auto &[object, reports] : m_reports)
+        for (const auto &[route, report] : reports)
             if (report.join_short > 0)
                 BOOST_LOG_TRIVIAL(debug) << "Continuous route join: " << report.join_short
                                          << " walls start where the nozzle arrives, " << report.join_clamped
                                          << " of them at the nearest place which may";
-    }
 
     if (change_route_for_test)
         for (Route &route : m_routes)
@@ -4453,6 +4470,17 @@ void Planner::init(
         for (const std::vector<const ExtrusionLoop *> *loops : {&m_routes[i].members, &m_routes[i].joined})
             for (const ExtrusionLoop *loop : *loops)
                 m_table.emplace(loop, i);
+}
+
+void Planner::recount(const std::function<bool(const Layer &)> &printed_elsewhere)
+{
+    for (auto &[object, reports] : m_reports)
+        for (auto &[route, report] : reports)
+            report = {};
+    m_hole_walls.clear();
+    for (const auto &[layer, count] : m_counts)
+        if (!printed_elsewhere(*layer))
+            count();
 }
 
 const Route *Planner::find(const ExtrusionEntity *entity) const

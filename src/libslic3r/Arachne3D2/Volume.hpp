@@ -17,6 +17,8 @@
 #include "libslic3r/Surface.hpp"
 
 namespace Slic3r {
+class ExtrusionEntityCollection;
+class Layer;
 class PrintObject;
 } // namespace Slic3r
 
@@ -119,6 +121,21 @@ struct Volume
 {
     std::vector<Layer> layers; // from the bed upwards
 };
+
+// One of the slicer's loops, multi-paths or paths of an object layer which give a line, with where it was found.
+struct EntityAt
+{
+    const ExtrusionEntity           *entity{nullptr};
+    // The entry of the region's walls or fills which holds it; nullptr: a lower external pass.
+    const ExtrusionEntityCollection *collection{nullptr};
+    int                              region{-1};
+    int                              island{-1}; // the slice which lists the collection; -1: none does
+    bool                             fill{false}; // of the region's fills, not of its walls
+    bool                             fixed_order{false};
+};
+
+// The entities of an object layer in the order in which the volume numbers them: Line::entity is the place in this list.
+std::vector<EntityAt> entities_of(const Slic3r::Layer &source);
 
 // Reads the object's layers and support layers and changes none of them.
 std::shared_ptr<const Volume> make_volume(const PrintObject &object, const std::function<void()> &throw_if_canceled);

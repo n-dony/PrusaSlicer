@@ -926,7 +926,8 @@ bool PrintObject::invalidate_state_by_config_options(
                 steps.emplace_back(posSlice);
             steps.emplace_back(posPerimeters);
             steps.emplace_back(posSupportMaterial);
-        } else if (opt_key == "print_path" || opt_key == "arachne_3d2_in_range") {
+        } else if (opt_key == "print_path" || opt_key == "arachne_3d2_in_range" ||
+                   opt_key == "arachne_3d2_face_start" || opt_key == "arachne_3d2_start_offset") {
             steps.emplace_back(posArachne3D2);
         } else if (opt_key == "two_pass_bridge_scope" || opt_key == "bridge_anchor_length") {
             steps.emplace_back(posPerimeters);
@@ -1109,20 +1110,24 @@ void PrintObject::cleanup()
         this->clear_fills();
     if (this->query_reset_dirty_step_unguarded(posSupportMaterial))
         this->clear_support_layers();
-    if (this->query_reset_dirty_step_unguarded(posArachne3D2))
+    if (this->query_reset_dirty_step_unguarded(posArachne3D2)) {
         m_arachne_3d2_volume.reset();
+        m_arachne_3d2_lanes.reset();
+    }
 }
 
 void PrintObject::generate_arachne_3d2()
 {
     if (this->set_started(posArachne3D2)) {
         m_arachne_3d2_volume.reset();
+        m_arachne_3d2_lanes.reset();
         if (Arachne3D2::selected(this->config())) {
             BOOST_LOG_TRIVIAL(debug) << "Arachne3D2: final volume - start";
             const auto throw_if_canceled = [this]() { m_print->throw_if_canceled(); };
             m_arachne_3d2_volume = Arachne3D2::make_volume(*this, throw_if_canceled);
-            const auto lanes{Arachne3D2::make_lanes(*this, *m_arachne_3d2_volume, throw_if_canceled)};
+            auto lanes{Arachne3D2::make_lanes(*this, *m_arachne_3d2_volume, throw_if_canceled)};
             Arachne3D2::check_lanes(*this, *m_arachne_3d2_volume, *lanes);
+            m_arachne_3d2_lanes = std::move(lanes);
             BOOST_LOG_TRIVIAL(debug) << "Arachne3D2: final volume - end";
         }
         this->set_done(posArachne3D2);

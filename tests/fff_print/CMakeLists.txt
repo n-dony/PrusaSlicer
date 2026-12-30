@@ -72,6 +72,7 @@ add_executable(${_TEST_NAME}_tests
     test_arachne3d_links.cpp
     arachne3d_order.hpp
     test_arachne3d2.cpp
+    test_arachne3d2_relay.cpp
     test_arachne3d_picture.cpp
     path_account.hpp
     arachne3d_links.hpp

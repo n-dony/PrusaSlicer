@@ -319,6 +319,8 @@ TEST_CASE("Planners: a box which a planner orders has no route on it", "[JoinedP
     REQUIRE_FALSE(offset_warnings(plain).empty());
     REQUIRE(offset_warnings(today) != offset_warnings(plain));
     CHECK(offset_warnings(ordered) == offset_warnings(plain));
+    // Nothing is told of a route which is not printed: the warnings are those of the route off (audit 072, note 4).
+    CHECK(ordered.warnings == plain.warnings);
 }
 
 TEST_CASE("Planners: every question to the routes is answered with none for what a planner orders",

@@ -486,6 +486,11 @@ static const t_config_enum_values s_keys_map_PrintPathType {
 };
 CONFIG_OPTION_ENUM_DEFINE_STATIC_MAPS(PrintPathType)
 
+static const t_config_enum_values s_keys_map_Arachne3D2FaceStart {
+    { "seam_settings", int(Arachne3D2FaceStart::SeamSettings) },
+};
+CONFIG_OPTION_ENUM_DEFINE_STATIC_MAPS(Arachne3D2FaceStart)
+
 static const t_config_enum_values s_keys_map_CombinePerimetersMethod {
     { "legacy_mask",   int(cpmLegacyMask)   },
     { "legacy_mask_v2", int(cpmLegacyMaskV2) },
@@ -4969,12 +4974,15 @@ void PrintConfigDef::init_fff_params()
     def->mode = comAdvanced;
     def->set_default_value(new ConfigOptionEnum<TwoPassBridgeScope>(TwoPassBridgeScope::Disabled));
 
-    // No category before there is something to print: without one, no menu of the GUI offers the two options.
     def = this->add("print_path", coEnum);
     def->label = L("Print path");
-    def->tooltip = L("Normal prints in the slicer's own order. Arachne3D² will take the finished walls and infill of "
-                     "all layers and join them into as few paths as possible. It is not active yet: a print with it "
-                     "selected is made in the normal order.");
+    def->category = L("Layers and Perimeters");
+    def->tooltip = L("Normal prints in the slicer's own order. Arachne3D² takes the finished walls and infill of all "
+                     "layers and orders them itself: where a wall has infill, its inner lines are laid in two halves "
+                     "of a layer, one before and one after the outer line, each lap starting a little further on. "
+                     "Every line lies where Normal has it. The passes of a wall are not joined yet, so there are more "
+                     "stops than with Half height. The nozzle goes down half a layer beside the outer line: 'Nozzle "
+                     "flat diameter' must be the measured flat of the nozzle tip.");
     def->set_enum<PrintPathType>({
         { "normal",     L("Normal")      },
         { "arachne3d2", L("Arachne3D²") },
@@ -4982,8 +4990,31 @@ void PrintConfigDef::init_fff_params()
     def->mode = comExpert;
     def->set_default_value(new ConfigOptionEnum<PrintPathType>(PrintPathType::Normal));
 
+    def = this->add("arachne_3d2_face_start", coEnum);
+    def->label = L("Arachne3D²: start of the outer line");
+    def->category = L("Layers and Perimeters");
+    def->tooltip = L("Where the outer line of each wall starts when 'Print path' is Arachne3D². The inner lines start "
+                     "beside it.");
+    def->set_enum<Arachne3D2FaceStart>({
+        { "seam_settings", L("As the seam settings say") },
+    });
+    def->mode = comExpert;
+    def->set_default_value(new ConfigOptionEnum<Arachne3D2FaceStart>(Arachne3D2FaceStart::SeamSettings));
+
+    def = this->add("arachne_3d2_start_offset", coFloat);
+    def->label = L("Arachne3D²: offset between starts");
+    def->category = L("Layers and Perimeters");
+    def->tooltip = L("Where 'Print path' is Arachne3D², each lap of a wall starts this far along from the start of the "
+                     "lap before it, so that the starts do not lie on each other. A loop which is too short for it "
+                     "spreads its starts evenly.");
+    def->sidetext = L("mm");
+    def->min = 0;
+    def->mode = comExpert;
+    def->set_default_value(new ConfigOptionFloat(1.));
+
     def = this->add("arachne_3d2_in_range", coBool);
     def->label = L("Arachne3D² acts here");
+    def->category = L("Layers and Perimeters");
     def->tooltip = L("Where 'Print path' is Arachne3D², it can be switched off for a height range, a part or a "
                      "modifier with this option.");
     def->mode = comExpert;
