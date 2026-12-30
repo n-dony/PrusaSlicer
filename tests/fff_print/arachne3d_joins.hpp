@@ -27,6 +27,7 @@
 #include <limits>
 #include <map>
 #include <mutex>
+#include <optional>
 #include <set>
 #include <stdexcept>
 #include <string>
@@ -34,7 +35,12 @@
 #include <vector>
 
 #include "bead_model_3d.hpp"
+#include "libslic3r/ExtrusionEntity.hpp"
+#include "libslic3r/GCode/RouteClearance.hpp"
 #include "libslic3r/GCode/RouteDefaults.hpp"
+#include "libslic3r/GCode/RouteGeometry.hpp"
+#include "libslic3r/GCode/RouteHalfHeight.hpp"
+#include "libslic3r/libslic3r.h"
 
 namespace RouteTest::A3d {
 
@@ -157,6 +163,7 @@ struct Built
         int layer; // 0: n, 1: n+1
         double from, to;
         int halves{3}; // 1: the lower floor only, 2: the upper one, 3: both
+        double aside{0.}; // mm by which the line lies beside its place in this layer
     };
     // A line which does not run along the wall, read along itself: from `a` to `b` in plan, over a whole layer.
     struct Across
@@ -169,6 +176,7 @@ struct Built
         std::size_t line;
         int side, layer;
         double from, to;
+        double aside{0.};
     };
     struct Amount
     {
@@ -725,7 +733,7 @@ inline Lowest lowest_of(const Join &join, const Built &built, const Model &model
     Lowest result;
     const double h{built.layer};
     for (const Built::Read &read : built.reads) {
-        const double n{join.wall.n(read.line)};
+        const double n{join.wall.n(read.line) + read.aside};
         const Lane lane{built.mirror ? -n : n, join.wall.widths[read.line]};
         for (const int half : {0, 1}) {
             if ((read.halves & (1 << half)) == 0)
@@ -838,12 +846,14 @@ inline double lead_of(const double section, const double height)
     return known[key] = (3. * section - found) / section;
 }
 
-inline Verdict judge(const Join &join, const Built &built)
+inline Verdict judge(const Join &join, const Built &built, const std::function<void(const Model &)> &seen = {})
 {
     Verdict verdict;
     const double h{built.layer}, L{built.stretch};
     double coarse{lowest_of(join, built, model_of(built, Readings[0], 0.005)).value};
     const Model model{model_of(built, Readings[0], Printer{}.column)};
+    if (seen)
+        seen(model);
     verdict.plan = lowest_of(join, built, model);
     // Every reading is of the lines along the wall and of those across it.
     std::vector<double> across; // each line across in kind plan
@@ -890,7 +900,7 @@ inline Verdict judge(const Join &join, const Built &built)
     for (const Built::Face &face : built.faces) {
         const double width{join.wall.widths[face.line]};
         const int side{built.mirror ? -face.side : face.side};
-        const double expected{(built.mirror ? -1. : 1.) * join.wall.n(face.line) + side * width / 2.};
+        const double expected{(built.mirror ? -1. : 1.) * (join.wall.n(face.line) + face.aside) + side * width / 2.};
         for (const double z : {h * face.layer + h / 4., h * face.layer + 3. * h / 4.})
             for (const double edge : model.edge(z, side, face.from - built.origin, face.to - built.origin)) {
                 const double out{std::isnan(edge) ? -1. : side * (edge - expected)};
@@ -1371,6 +1381,715 @@ inline void draw(const Join &join, const Built &built, const std::string &file)
     }
     std::fprintf(out, "</svg>\n");
     std::fclose(out);
+}
+
+// ---- The inside climb of a thin wall (plan 2026-12-30-inside-climb-plan.md, STEP-01) ----
+//
+// A wall of three lines, E the outer face, M the middle line, H the hole face, in Half height in the order 'crossing'.
+// Its path is the slicer's own (crossing_span(), half_height_crossing() and build()), of two layers, n and n+1. The
+// seam of layer n is at s = 0, that of layer n+1 behind it; layer n is z 0 to h, layer n+1 h to 2h. A path is cut into
+// windows of wall for the bead model, which loses nothing by it: a window's passes start 3.2 mm before what is read.
+
+// mm, half the side of the squares the straight wall is taken from. The three are of one size, moved by the lines'
+// distances: their lower sides are straight all along what is read, and a place is the same mm along all three.
+constexpr double InsideHalfSide{200.};
+// Facets of a circle of the pot's wall: 1.2857 degrees each in its G-code.
+constexpr int PotFacets{280};
+
+struct ThinThree
+{
+    std::string name;
+    double outer, middle, hole; // mm, the widths as written in the G-code: E, M, H
+    double layer{0.2};          // mm
+    double radius{0.};          // mm of E's middle line, with the facets of the pot's G-code; 0: straight
+    double link{Routes::DefaultLinkLength};
+    double steepness{Routes::DefaultSigmoidSteepness};
+
+    double width(const std::size_t line) const { return line == 0 ? outer : line == 1 ? middle : hole; }
+    double spacing(const std::size_t line) const { return this->width(line) - layer * (1. - PI / 4.); }
+    // The lines of the bead model, E first.
+    Wall wall() const { return {name, {this->spacing(0), this->spacing(1), this->spacing(2)}, true}; }
+};
+
+// The radius of a corner of a line of facets whose mean radius is `radius`.
+inline double corner_radius(const double radius) { return radius * (1. + PI * PI / (3. * PotFacets * PotFacets)); }
+
+// The n at the place s of the line whose mean n is `n`: a circle is drawn with facets.
+inline double faceted(const ThinThree &wall, const double s, const double n)
+{
+    if (wall.radius <= 0.)
+        return n;
+    const double facet{2. * PI / PotFacets}, turn{s / wall.radius};
+    const double within{turn - facet * std::floor(turn / facet)};
+    return wall.radius - corner_radius(wall.radius - n) * std::cos(facet / 2.) / std::cos(within - facet / 2.);
+}
+
+// A piece of a path in the wall's coordinates: s mm along E (on over the laps), n mm from the middle of E towards the
+// hole, z mm over the floor.
+struct InsideMove
+{
+    double s0, s1, n0, n1, z0, z1;
+    double t0{0.}, t1{0.};            // the slicer's wall coordinate
+    std::array<double, 2> meant{};    // mm3 of layer n and of layer n+1, without the extra plastic
+    std::array<double, 2> brought{};  // with it
+    double low_m{0.};                 // of meant[1], by passes 1 and 2 of a join: that of M's lower half
+    std::size_t line{1};              // 0: E, 1: M, 2: H
+    int tag{0};                       // 1, 2: passes 1 and 2 of a join
+};
+
+struct InsideLayer
+{
+    std::vector<InsideMove> moves; // in print order
+    Slic3r::GCode::Routes::CrossingSpan span;
+    double seam{0.};  // s of the slicer's wall coordinate 0: where the link onto E ends
+    double onto{0.};  // the link onto E, in the wall coordinate
+    double lap_t{0.}; // one lap in the wall coordinate
+    double lap_s{0.}; // one lap in s
+    double b_t{0.};   // the wall coordinate of B, where M high begins to narrow
+    double s_of(const double t) const { return seam + t * lap_s / lap_t; }
+    double mm_of_m(const ThinThree &wall) const // mm of M per mm of s
+    {
+        return wall.radius > 0. ? (wall.radius - wall.wall().n(1)) / wall.radius : 1.;
+    }
+};
+
+// The part of a move between two shares of its way.
+inline InsideMove part_of(const InsideMove &move, const double from, const double to)
+{
+    const auto at = [](const double a, const double b, const double f) { return a + (b - a) * f; };
+    InsideMove result{move};
+    result.s0 = at(move.s0, move.s1, from), result.s1 = at(move.s0, move.s1, to);
+    result.n0 = at(move.n0, move.n1, from), result.n1 = at(move.n0, move.n1, to);
+    result.z0 = at(move.z0, move.z1, from), result.z1 = at(move.z0, move.z1, to);
+    result.t0 = at(move.t0, move.t1, from), result.t1 = at(move.t0, move.t1, to);
+    for (std::size_t layer = 0; layer < 2; ++layer)
+        result.meant[layer] *= to - from, result.brought[layer] *= to - from;
+    result.low_m *= to - from;
+    return result;
+}
+
+// Before and from the wall coordinate `t`.
+inline std::pair<std::vector<InsideMove>, std::vector<InsideMove>> split_at(const std::vector<InsideMove> &moves,
+    const double t)
+{
+    std::pair<std::vector<InsideMove>, std::vector<InsideMove>> result;
+    for (const InsideMove &move : moves) {
+        if (move.t1 <= t + 1e-9)
+            result.first.push_back(move);
+        else if (move.t0 >= t - 1e-9)
+            result.second.push_back(move);
+        else {
+            const double share{(t - move.t0) / (move.t1 - move.t0)};
+            result.first.push_back(part_of(move, 0., share));
+            result.second.push_back(part_of(move, share, 1.));
+        }
+    }
+    return result;
+}
+
+// Before the first place s of the path and from it on; the path goes forwards there.
+inline std::pair<std::vector<InsideMove>, std::vector<InsideMove>> split_at_s(const std::vector<InsideMove> &moves,
+    const double s)
+{
+    std::pair<std::vector<InsideMove>, std::vector<InsideMove>> result;
+    std::size_t i{0};
+    for (; i < moves.size() && moves[i].s1 <= s + 1e-9; ++i)
+        result.first.push_back(moves[i]);
+    if (i < moves.size() && moves[i].s0 < s - 1e-9) {
+        const double share{(s - moves[i].s0) / (moves[i].s1 - moves[i].s0)};
+        result.first.push_back(part_of(moves[i], 0., share));
+        result.second.push_back(part_of(moves[i], share, 1.));
+        ++i;
+    }
+    result.second.insert(result.second.end(), moves.begin() + std::ptrdiff_t(i), moves.end());
+    return result;
+}
+
+inline std::vector<Slic3r::GCode::Routes::LoopLine> loops_of(const ThinThree &wall)
+{
+    using Slic3r::Vec2d;
+    const Wall lines{wall.wall()};
+    std::vector<Routes::LoopLine> loops(3); // innermost first
+    for (std::size_t i = 0; i < 3; ++i) {
+        const Slic3r::ExtrusionAttributes attributes{
+            i == 1 ? Slic3r::ExtrusionRole::Perimeter : Slic3r::ExtrusionRole::ExternalPerimeter,
+            Slic3r::ExtrusionFlow{wall.layer * wall.spacing(i), float(wall.width(i)), float(wall.layer)}};
+        std::vector<Vec2d> points;
+        if (wall.radius > 0.) {
+            const double r{corner_radius(wall.radius - lines.n(i))};
+            for (int k = 0; k <= PotFacets; ++k) {
+                const double turn{2. * PI * (k % PotFacets) / PotFacets};
+                points.push_back({r * std::sin(turn), -r * std::cos(turn)});
+            }
+        } else {
+            const double half{InsideHalfSide}, low{lines.n(i) - InsideHalfSide};
+            points = {{0., low}, {half, low}, {half, low + 2. * half}, {-half, low + 2. * half}, {-half, low},
+                {0., low}};
+        }
+        loops[2 - i] = Routes::make_loop_line(points,
+            std::vector<Slic3r::ExtrusionAttributes>(points.size() - 1, attributes));
+    }
+    return loops;
+}
+
+// The slicer's path of one layer of the wall, its seam at `seam` mm of s. Built twice: as the slicer lays it and
+// without any extra plastic, which moves nothing.
+inline InsideLayer product_layer(const ThinThree &wall, const double seam, const int layer)
+{
+    using Slic3r::Vec2d;
+    const std::vector<Routes::LoopLine> loops{loops_of(wall)};
+    Routes::Request request{{}, 0.,
+        {wall.link, wall.link * Routes::DefaultOverlapPercent / 100., Routes::DefaultRampLength, 0., wall.steepness}};
+    for (const Routes::LoopLine &loop : loops)
+        request.lengths.push_back(loop.arc.back());
+    request.thin = Routes::ThinWall{};
+    const auto section = [&](const std::size_t line) { return wall.layer * wall.spacing(line); };
+    const std::optional<Routes::CrossingSpan> span{Routes::crossing_span(
+        {section(0), section(1), section(2), wall.spacing(0), wall.spacing(1), wall.spacing(2), wall.outer, wall.layer,
+            Routes::NozzleFlatDiameter},
+        request.shape, Routes::DefaultJointFlowPercent / 100.)};
+    if (!span)
+        throw std::logic_error("no crossing span");
+    const Routes::CrossingPlan planned{Routes::half_height_crossing(request, *span)};
+    if (!planned.plan)
+        throw std::logic_error("no crossing plan");
+
+    InsideLayer result;
+    result.span = *span;
+    result.seam = seam;
+    result.lap_t = request.lengths.back();
+    result.lap_s = wall.radius > 0. ? 2. * PI * wall.radius : result.lap_t;
+    result.onto = Routes::on_external(wall.link, result.lap_t, request.lengths[1], request.lengths[2]);
+    result.b_t = planned.plan->crossing->place +
+        Routes::on_external(2. * request.lengths[1] + span->x0, result.lap_t, request.lengths[1], request.lengths[1]);
+    const double seam_arc{seam * result.lap_t / result.lap_s};
+
+    Routes::Refusal refusal{Routes::Refusal::None};
+    std::size_t failed_link{0};
+    const std::optional<Routes::Built> built{
+        Routes::build(loops, *planned.plan, request.shape, seam_arc, &refusal, {}, &failed_link)};
+    Routes::Shape bare{request.shape};
+    bare.tuning.joint_extra = bare.tuning.last_step_extra = bare.tuning.last_step_behind_extra =
+        bare.tuning.crossing_extra = 0.;
+    const std::optional<Routes::Built> meant{Routes::build(loops, *planned.plan, bare, seam_arc)};
+    if (!built || !meant || built->samples.size() != meant->samples.size())
+        throw std::logic_error("the path cannot be built, refusal " + std::to_string(int(refusal)) + ", link " +
+            std::to_string(failed_link));
+
+    // {s on the first lap, n}, or nothing off the side of the wall which is modelled: of a square, its lower one. The
+    // path gives a long straight stretch as one piece, from corner to corner.
+    const auto on_wall = [&](const Vec2d &point) -> std::optional<std::pair<double, double>> {
+        const std::pair<double, double> at{wall.radius > 0. ?
+                std::pair{wall.radius * std::atan2(point.x(), -point.y()), wall.radius - point.norm()} :
+                std::pair{point.x(), point.y() + InsideHalfSide}};
+        if (at.second < -2. || at.second > 4.)
+            return std::nullopt;
+        return at;
+    };
+    for (std::size_t i = 1; i < built->samples.size(); ++i) {
+        const Routes::Sample &from{built->samples[i - 1]}, &to{built->samples[i]};
+        if ((to.point - meant->samples[i].point).norm() > 1e-9)
+            throw std::logic_error("the path without extra plastic is another one");
+        const auto a{on_wall(from.point)}, b{on_wall(to.point)};
+        if (!a || !b)
+            continue;
+        // On the lap on which the wall coordinate says the path is.
+        const auto unrolled = [&](const double s, const double t) {
+            return s + result.lap_s * std::round((result.s_of(t) - s) / result.lap_s);
+        };
+        InsideMove move{unrolled(a->first, from.t), unrolled(b->first, to.t), a->second, b->second,
+            (layer + from.z) * wall.layer, (layer + to.z) * wall.layer, from.t, to.t};
+        const double length{(to.point - from.point).norm()};
+        move.meant[std::size_t(layer)] = meant->samples[i].section * length;
+        move.brought[std::size_t(layer)] = to.section * length;
+        move.line = 2 - to.loop;
+        result.moves.push_back(move);
+    }
+    return result;
+}
+
+// The path with its layer's end, B, on the first lap: a layer goes round some laps before it ends, and on a closed wall
+// a place is the same a lap on.
+inline InsideLayer end_on_first_lap(InsideLayer layer)
+{
+    const double b{split_at(layer.moves, layer.b_t).second.front().s0};
+    const double back{layer.lap_s * std::floor(b / layer.lap_s + 0.5)};
+    for (InsideMove &move : layer.moves)
+        move.s0 -= back, move.s1 -= back;
+    return layer;
+}
+
+// A window of a path for the bead model, from `from` to `to` mm of s: what of it lies there and 3.2 mm beside it, in
+// print order, a new pass wherever the path comes back. The read parts are s = 0 to to - from of the Built.
+struct InsideWindow
+{
+    Built built;
+    std::vector<unsigned> tags; // of each pass, a bit for each tag it holds
+    double from{0.}, to{0.};
+};
+
+// `aside`: mm by which the lines of layer n+1 are read beside their places.
+inline InsideWindow inside_window(const ThinThree &wall, const std::vector<InsideMove> &path, const double lap_s,
+    const double from, const double to, const double aside = 0.)
+{
+    constexpr double Before{3.2};
+    const Wall lines{wall.wall()};
+    const double length{to - from}, h{wall.layer};
+    InsideWindow window;
+    window.from = from, window.to = to;
+    Built &built{window.built};
+    built.layer = h;
+    built.frame = Frame{0., wall.radius};
+    built.origin = wall.radius > 0. ? length / 2. : 0.;
+    built.stretch = length;
+    built.align = -lines.widths[0] / 2.;
+    built.region = {-4.5, length + 4.5, -lines.widths[0] / 2. - 0.9, lines.n(2) + lines.widths[2] / 2. + 0.9};
+    built.line_extra.assign(3, 0.);
+    for (std::size_t line = 0; line < 3; ++line)
+        for (const int layer : {0, 1}) {
+            built.reads.push_back({line, layer, 0., length, 3, layer == 1 ? aside : 0.});
+            if (line != 1)
+                built.faces.push_back({line, line == 0 ? -1 : 1, layer, 0., length, layer == 1 ? aside : 0.});
+        }
+
+    const Frame &frame{built.frame};
+    std::optional<std::array<double, 3>> last; // {s, n, z} where the last pass ends
+    for (const InsideMove &raw : path) {
+        InsideMove move{raw};
+        const double laps{std::round(((move.s0 + move.s1) / 2. - (from + to) / 2.) / lap_s)};
+        move.s0 -= laps * lap_s, move.s1 -= laps * lap_s;
+        const double low{from - Before}, high{to + Before};
+        double first{0.}, second{1.};
+        if (std::abs(move.s1 - move.s0) > 1e-9) {
+            const double a{(low - move.s0) / (move.s1 - move.s0)}, b{(high - move.s0) / (move.s1 - move.s0)};
+            first = std::max(first, std::min(a, b)), second = std::min(second, std::max(a, b));
+        } else if (move.s0 < low || move.s0 > high)
+            continue;
+        if (second - first <= 1e-9)
+            continue;
+        if (first > 0. || second < 1.)
+            move = part_of(move, first, second);
+        const bool goes_on{last && std::abs((*last)[0] - move.s0) <= 2e-3 && std::abs((*last)[1] - move.n0) <= 2e-3 &&
+            std::abs((*last)[2] - move.z0) <= 1e-4};
+        Place a{frame.to_plan(move.s0 - from - built.origin, move.n0)};
+        const Place b{frame.to_plan(move.s1 - from - built.origin, move.n1)};
+        // What goes on starts exactly where it was: a step of a thousandth across would be a turn.
+        if (goes_on)
+            a = {built.passes.back().nodes.back().x, built.passes.back().nodes.back().y};
+        const double run{std::hypot(b.x - a.x, b.y - a.y)};
+        if (run <= 1e-9)
+            continue;
+        const double volume{move.brought[0] + move.brought[1]};
+        if (!goes_on) {
+            built.passes.push_back({{}, h});
+            window.tags.push_back(0);
+        }
+        Pass &pass{built.passes.back()};
+        pass.nodes.push_back({a.x, a.y, move.z0, volume / run});
+        pass.nodes.push_back({b.x, b.y, move.z1, volume / run});
+        window.tags.back() |= 1u << move.tag;
+        last = std::array<double, 3>{move.s1, move.n1, move.z1};
+
+        const double begin{std::min(move.s0, move.s1) - from};
+        const double end{std::max(std::max(move.s0, move.s1) - from, begin + 1e-6)};
+        const double inside{std::max(0., std::min(end, length) - std::max(begin, 0.)) / (end - begin)};
+        for (const int layer : {0, 1}) {
+            if (move.brought[std::size_t(layer)] == 0.)
+                continue;
+            built.amounts.push_back({begin, end, move.line, layer, move.meant[std::size_t(layer)],
+                move.brought[std::size_t(layer)]});
+            built.stretch_meant += inside * move.meant[std::size_t(layer)];
+            built.stretch_brought += inside * move.brought[std::size_t(layer)];
+        }
+    }
+    return window;
+}
+
+// The extra plastic of each line over one layer, the larger of the two, mm3.
+inline std::vector<double> line_extra_of(const std::vector<InsideMove> &path)
+{
+    std::array<std::array<double, 2>, 3> extra{};
+    for (const InsideMove &move : path)
+        for (std::size_t layer = 0; layer < 2; ++layer)
+            extra[move.line][layer] += move.brought[layer] - move.meant[layer];
+    std::vector<double> result;
+    for (const std::array<double, 2> &line : extra)
+        result.push_back(std::max(line[0], line[1]));
+    return result;
+}
+
+// ---- The layer change in one move (plan rev 2; rev 3 keeps form G of it, and form O further down) ----
+//
+// B: the end of layer n's M high begins to narrow. P: where it ends today. S: the first plastic of layer n+1 today, the
+// gap behind P. T: its seam, where the link onto E ends. Layer n stops at B; pass 1, the climb, goes on from there with
+// the plastic of layer n's end and half of the low half of M, and pass 2, the low lap coming by one lap later, brings
+// the rest and takes the link onto E. A: pass 1 goes from the middle of M straight onto its strip on H's side. B: it
+// ends layer n as today, towards E, and goes across behind P. Films: the two passes one over the other, as plan rev 0
+// had them, which the thickness check must refuse. G, of rev 3, at a gap of 0 alone: the two shares of the films, the
+// climb going on to half a layer behind the end.
+enum class ClimbForm { A, B, Films, G };
+
+inline const char *name_of(const ClimbForm form)
+{
+    return form == ClimbForm::A ? "A" : form == ClimbForm::B ? "B" : form == ClimbForm::G ? "G" : "films";
+}
+
+struct InsideClimb
+{
+    ClimbForm form{ClimbForm::B};
+    double gap{8.7};    // mm of s from P to S
+    double plastic{1.}; // of passes 1 and 2; other than 1 their extra plastic is left out
+    double aside{0.};   // mm by which layer n+1 lies beside layer n, towards the hole
+    bool low_only{false}; // M's low half of layer n+1 alone lies so far beside its place
+};
+
+struct InsidePrint
+{
+    std::vector<InsideMove> moves; // in print order
+    double b{0.}, p{0.}, s{0.}, t{0.}, lap_s{0.};
+    double p2{0.};       // form B: where the way across behind P ends; else P
+    double thin{0.};     // mm of s on which the climb is less than 0.07 mm over layer n
+    double rise{0.};     // the steepest mm of z per mm of s of the climb
+    // Per mm from B to T: the low half of M which passes 1 and 2 bring over what it needs, the least and the most.
+    double share_low{1e9}, share_high{0.};
+    // Form O: the plastic of the one bead from B to P, in half lines of M, the least and the most.
+    double flow_low{1e9}, flow_high{0.};
+};
+
+// The thinnest a steady stretch may be, mm: 'min_layer_height' as the owner has it saved.
+constexpr double InsideThinnest{0.07};
+
+// The way across of the end of the crossing order runs behind its plastic, with its own constants: u the plastic has
+// reached, result the u the place has reached.
+inline double inside_behind(const ThinThree &wall, const double u, const double way = 0.)
+{
+    return detail::behind(u, Routes::CrossingBackLag, (wall.spacing(1) + wall.spacing(2)) / 2.,
+        way > 0. ? way : wall.link + Routes::CrossingBackExtra);
+}
+
+inline InsidePrint build_inside(const ThinThree &wall, const InsideClimb &climb)
+{
+    const Wall lines{wall.wall()};
+    const double h{wall.layer}, n_m{lines.n(1)}, width_m{lines.widths[1]};
+    const double half{h * width_m / 2.}; // mm2 of M's low half per mm of M
+    const auto rounded = [&](const double u) { return Routes::sigmoid(u, wall.steepness); };
+
+    // Today's parts, from the slicer.
+    const InsideLayer below{end_on_first_lap(product_layer(wall, 0., 0))};
+    const auto [kept, tail]{split_at(below.moves, below.b_t)};
+    if (tail.empty())
+        throw std::logic_error("layer n has no end");
+    for (const InsideMove &move : tail)
+        if (move.line != 1)
+            throw std::logic_error("layer n's end is not on M");
+    const double mm_m{below.mm_of_m(wall)};
+    InsidePrint result;
+    result.lap_s = below.lap_s;
+    result.b = tail.front().s0;
+    result.p = tail.back().s1;
+    result.s = result.p + climb.gap / mm_m;
+    const double onto_s{below.onto * below.lap_s / below.lap_t};
+    result.t = result.s + onto_s;
+    const InsideLayer above{product_layer(wall, result.t, 1)};
+    const auto [start_bead, rest]{split_at(above.moves, 0.)};
+    if (std::abs(rest.front().s0 - result.t) > 0.02)
+        throw std::logic_error("layer n+1 does not start at its seam");
+    const auto [first_lap, later]{split_at_s(rest, result.b + above.lap_s)};
+    const auto [replaced, ramp_on]{split_at(later, above.lap_t)};
+    const auto [lap_piece, link]{split_at(replaced, above.lap_t - above.onto)};
+
+    // The amount of layer n's end up to s, without and with its extra plastic.
+    const auto end_of = [&tail = tail](const double s) {
+        std::array<double, 2> amount{};
+        for (const InsideMove &move : tail) {
+            const double share{move.s1 - move.s0 > 1e-9 ? std::clamp((s - move.s0) / (move.s1 - move.s0), 0., 1.) :
+                                                           s >= move.s1 ? 1. : 0.};
+            amount[0] += share * move.meant[0], amount[1] += share * move.brought[0];
+        }
+        return amount;
+    };
+
+    const double b{result.b}, p{result.p}, s0{result.s}, t{result.t}, across{p - b};
+    result.p2 = climb.form == ClimbForm::B ? p + (wall.link + Routes::CrossingBackExtra) / mm_m : p;
+    if (result.p2 > s0 + 1e-9)
+        throw std::logic_error("the gap is too short for this form");
+    const bool films{climb.form == ClimbForm::Films}, behind{climb.form == ClimbForm::G};
+    const bool middle_line{films || behind}; // neither pass leaves M's middle
+    // The climb's height over layer n's top and its place beside M's middle, towards the hole.
+    const auto height_1 = [&](const double s) {
+        const double top{middle_line ? 0.25 : 0.5};
+        if (s <= p)
+            return top * rounded((s - b) / across);
+        return behind && s > s0 ? 0.25 + 0.25 * rounded((s - s0) / onto_s) : top;
+    };
+    const auto place_1 = [&](const double s) {
+        if (middle_line)
+            return 0.;
+        const double strip{width_m / 4.};
+        if (s > s0)
+            return strip * (1. - rounded((s - s0) / onto_s));
+        if (climb.form == ClimbForm::A)
+            return s <= p ? strip * rounded(inside_behind(wall, (s - b) / across)) : strip;
+        if (s <= p)
+            return -width_m / 2. * rounded(inside_behind(wall, (s - b) / across));
+        if (s <= result.p2)
+            return -width_m / 2. + (width_m / 2. + strip) * rounded(inside_behind(wall, (s - p) / (result.p2 - p)));
+        return strip;
+    };
+    // Its plastic, in shares of M's low half, that of layer n's end aside.
+    const auto share_1 = [&](const double s) {
+        return s <= p ? 0.5 * rounded((s - b) / across) : s <= s0 ? 0.5 : 0.5 + 0.5 * rounded((s - s0) / onto_s);
+    };
+    const auto place_2 = [&](const double s) {
+        return middle_line ? 0. : -width_m / 4. * (s <= p ? rounded(inside_behind(wall, (s - b) / across)) : 1.);
+    };
+    const auto share_2 = [&](const double s) { return s <= p ? 1. - 0.5 * rounded((s - b) / across) : 0.5; };
+
+    // Pieces of 0.02 mm between the places at which something changes.
+    const auto pieces = [](const std::vector<double> &places) {
+        std::vector<std::pair<double, double>> found;
+        for (std::size_t i = 1; i < places.size(); ++i) {
+            const int count{int(std::ceil((places[i] - places[i - 1]) / 0.02 - 1e-9))};
+            for (int k = 0; k < count; ++k)
+                found.push_back({places[i - 1] + (places[i] - places[i - 1]) * k / count,
+                    places[i - 1] + (places[i] - places[i - 1]) * (k + 1) / count});
+        }
+        return found;
+    };
+    // The places move while the pass goes across: there it has the extra plastic of a link.
+    const auto reserve = [&](const bool moves) { return climb.plastic == 1. && moves ? Routes::JointReserve : 0.; };
+    const auto laid = [&](const double a, const double c, const double n_a, const double n_c, const double z_a,
+                          const double z_c, const int tag) {
+        InsideMove move{a, c, n_a, n_c, z_a, z_c};
+        move.line = 1;
+        move.tag = tag;
+        return move;
+    };
+
+    std::vector<InsideMove> moves{kept};
+    std::vector<double> places_1{b, p};
+    if (climb.form == ClimbForm::B)
+        places_1.push_back(result.p2);
+    if (s0 > places_1.back() + 1e-9)
+        places_1.push_back(s0);
+    places_1.push_back(t);
+    for (const auto &[a, c] : pieces(places_1)) {
+        const double middle{(a + c) / 2.};
+        // Over to where M of layer n+1 lies as the climb rises.
+        const auto beside = [&](const double s) { return climb.aside * (s <= p ? rounded((s - b) / across) : 1.); };
+        InsideMove move{laid(a, c, faceted(wall, a, n_m + place_1(a) + beside(a)),
+            faceted(wall, c, n_m + place_1(c) + beside(c)), h + h * height_1(a), h + h * height_1(c), 1)};
+        const double own{share_1(middle) * half * mm_m * (c - a)};
+        move.meant[1] = own;
+        move.low_m = own;
+        move.brought[1] = climb.plastic * own *
+            (1. + reserve(!films && (middle < result.p2 || middle > s0)));
+        if (middle < p) {
+            const auto from{end_of(a)}, to{end_of(c)};
+            move.meant[0] = to[0] - from[0];
+            move.brought[0] = climb.plastic == 1. ? to[1] - from[1] : climb.plastic * move.meant[0];
+        }
+        moves.push_back(move);
+    }
+    // Today's low lap, moved aside with its layer. 'low_only': M's low lap alone, the rest of the layer in its place.
+    const auto moved = [&climb](InsideMove move, const bool low_lap) {
+        if (low_lap || !climb.low_only)
+            move.n0 += climb.aside, move.n1 += climb.aside;
+        return move;
+    };
+    for (const InsideMove &move : first_lap)
+        moves.push_back(moved(move, move.line == 1));
+    // Today's second lap from B to S, the whole of M's low half, is what pass 2 takes the place of.
+    double replaced_lap{0.};
+    for (const InsideMove &move : lap_piece)
+        replaced_lap += move.meant[1];
+    if (std::abs(replaced_lap / (half * mm_m * (s0 - b)) - 1.) > 0.02)
+        throw std::logic_error("the second lap is cut at the wrong place");
+    std::vector<double> places_2{b, p};
+    if (s0 > p + 1e-9)
+        places_2.push_back(s0);
+    for (const auto &[a, c] : pieces(places_2)) {
+        const double middle{(a + c) / 2.};
+        // It goes on from the low lap, which lies where M of layer n+1 does.
+        const double from{a + above.lap_s}, to{c + above.lap_s};
+        InsideMove move{laid(from, to, faceted(wall, from, n_m + place_2(a) + climb.aside),
+            faceted(wall, to, n_m + place_2(c) + climb.aside), h + h / 2., h + h / 2., 2)};
+        const double own{share_2(middle) * half * mm_m * (c - a)};
+        move.meant[1] = own;
+        move.low_m = own;
+        move.brought[1] = climb.plastic * own * (1. + reserve(!middle_line && middle < p));
+        moves.push_back(move);
+    }
+    // The link onto E from S to T: today's, from the strip instead of the middle, and half of M's share.
+    for (const InsideMove &today : link) {
+        InsideMove move{today};
+        const double u{((today.t0 + today.t1) / 2. - (above.lap_t - above.onto)) / above.onto};
+        const double left{1. - rounded(u)}; // of M's low half which today's link lays
+        const double run{std::hypot(today.s1 - today.s0, today.n1 - today.n0)};
+        const double meant_e{std::max(0., today.meant[1] - left * half * run)};
+        const double own{0.5 * left * half * mm_m * std::abs(today.s1 - today.s0)};
+        // Today's way to E, begun a quarter of M beside its middle.
+        const auto place = [&](const double n) {
+            const double done{std::clamp((n_m - n) / n_m, 0., 1.)};
+            return n + (climb.aside - (middle_line ? 0. : width_m / 4.)) * (1. - done) +
+                (climb.low_only ? 0. : climb.aside * done);
+        };
+        move.n0 = place(today.n0), move.n1 = place(today.n1);
+        move.meant[1] = meant_e + own;
+        move.low_m = own;
+        move.brought[1] = climb.plastic == 1. && today.meant[1] > 0. ?
+            move.meant[1] * today.brought[1] / today.meant[1] :
+            climb.plastic * move.meant[1];
+        move.tag = 2;
+        moves.push_back(move);
+    }
+    for (const InsideMove &move : ramp_on)
+        moves.push_back(moved(move, false));
+    result.moves = std::move(moves);
+
+    // The climb's own account: what is thinner than the least, its steepest rise, and the two shares of M.
+    for (const auto &[a, c] : pieces(places_1)) {
+        const double z_a{h * height_1(a)}, z_c{h * height_1(c)};
+        if ((z_a + z_c) / 2. + EPSILON < InsideThinnest)
+            result.thin += (c - a) * mm_m;
+        result.rise = std::max(result.rise, (z_c - z_a) / ((c - a) * mm_m));
+    }
+    for (double a = b; a < t - 1e-6; a += 1.) {
+        const double c{std::min(t, a + 1.)};
+        double low{0.};
+        for (const InsideMove &move : result.moves) {
+            if (move.tag == 0 || move.low_m == 0.)
+                continue;
+            const double laps{std::floor(((move.s0 + move.s1) / 2. - b) / above.lap_s + 1e-9)};
+            const double from{std::min(move.s0, move.s1) - laps * above.lap_s};
+            const double to{std::max(move.s0, move.s1) - laps * above.lap_s};
+            if (to - from > 1e-12)
+                low += move.low_m * std::max(0., std::min(to, c) - std::max(from, a)) / (to - from);
+        }
+        const double share{low / (half * mm_m * (c - a))};
+        result.share_low = std::min(result.share_low, share);
+        result.share_high = std::max(result.share_high, share);
+    }
+    return result;
+}
+
+// ---- Form O of plan rev 3, "over the end" ----
+//
+// The next layer starts where the one below ends: its start bead lies on the end, Plan::start in the middle of B to P,
+// and the two are one bead which climbs half a layer over S to T. All plastic is today's: the end of layer n, the start
+// bead of layer n+1 and, from T to P, its low lap; one lap later the link from M onto E, untouched.
+
+// The plastic of layer `layer` which `moves`, going forwards along s, have laid before s: {meant, brought}.
+inline std::array<double, 2> laid_before(const std::vector<InsideMove> &moves, const std::size_t layer, const double s)
+{
+    std::array<double, 2> result{};
+    for (const InsideMove &move : moves) {
+        const double share{move.s1 - move.s0 > 1e-9 ? std::clamp((s - move.s0) / (move.s1 - move.s0), 0., 1.) :
+                                                       s >= move.s1 ? 1. : 0.};
+        result[0] += share * move.meant[layer], result[1] += share * move.brought[layer];
+    }
+    return result;
+}
+
+// `towards_e`: the bead goes half a line towards E and back instead of staying on M's middle. `plastic`: of both passes
+// of the climb; other than 1 their extra plastic is left out.
+inline InsidePrint build_over(const ThinThree &wall, const bool towards_e, const double plastic = 1.)
+{
+    const Wall lines{wall.wall()};
+    const double h{wall.layer}, n_m{lines.n(1)}, width_m{lines.widths[1]};
+    const double half{h * width_m / 2.};
+    const auto rounded = [&](const double u) { return Routes::sigmoid(u, wall.steepness); };
+
+    const InsideLayer below{end_on_first_lap(product_layer(wall, 0., 0))};
+    const auto [kept, tail]{split_at(below.moves, below.b_t)};
+    const double mm_m{below.mm_of_m(wall)};
+    InsidePrint result;
+    result.lap_s = below.lap_s;
+    result.b = tail.front().s0;
+    result.p = tail.back().s1;
+    const double onto_s{below.onto * below.lap_s / below.lap_t};
+    const double b{result.b}, p{result.p}, middle_of_end{(b + p) / 2.};
+    const double t{middle_of_end + onto_s / 2.}, s0{t - onto_s};
+    result.s = s0, result.t = t, result.p2 = p;
+    const InsideLayer above{product_layer(wall, t, 1)};
+    const auto [start, rest]{split_at(above.moves, 0.)};
+    if (std::abs(rest.front().s0 - t) > 0.02 || s0 < b || t > p)
+        throw std::logic_error("the start bead does not lie on the end");
+    const auto [on_end, on]{split_at_s(rest, p)};
+    for (const std::vector<InsideMove> *merged : {&tail, &start, &on_end})
+        for (const InsideMove &move : *merged)
+            if (move.line != 1)
+                throw std::logic_error("the one bead is not on M");
+
+    const auto height = [&](const double s) { return 0.5 * rounded((s - s0) / onto_s); };
+    // Half a line towards E at the middle of the end and back, the place behind the plastic as at the end today.
+    const auto place = [&](const double s) {
+        if (!towards_e)
+            return 0.;
+        const double half_way{(p - b) / 2.}, length{half_way * mm_m};
+        const double way{s <= middle_of_end ?
+                rounded(inside_behind(wall, (s - b) / half_way, length)) :
+                1. - rounded(inside_behind(wall, (s - middle_of_end) / half_way, length))};
+        return -width_m / 2. * way;
+    };
+    std::vector<InsideMove> moves{kept};
+    const std::vector<double> places{b, s0, middle_of_end, t, p};
+    for (std::size_t i = 1; i < places.size(); ++i) {
+        const int count{int(std::ceil((places[i] - places[i - 1]) / 0.02 - 1e-9))};
+        for (int k = 0; k < count; ++k) {
+            const double a{places[i - 1] + (places[i] - places[i - 1]) * k / count};
+            const double c{places[i - 1] + (places[i] - places[i - 1]) * (k + 1) / count};
+            InsideMove move{a, c, faceted(wall, a, n_m + place(a)), faceted(wall, c, n_m + place(c)),
+                h + h * height(a), h + h * height(c)};
+            move.tag = 1;
+            const auto end_from{laid_before(tail, 0, a)}, end_to{laid_before(tail, 0, c)};
+            const auto start_from{laid_before(start, 1, a)}, start_to{laid_before(start, 1, c)};
+            const auto lap_from{laid_before(on_end, 1, a)}, lap_to{laid_before(on_end, 1, c)};
+            move.meant = {end_to[0] - end_from[0], start_to[0] - start_from[0] + lap_to[0] - lap_from[0]};
+            move.brought = {end_to[1] - end_from[1], start_to[1] - start_from[1] + lap_to[1] - lap_from[1]};
+            if (plastic != 1.)
+                move.brought = {plastic * move.meant[0], plastic * move.meant[1]};
+            move.low_m = move.meant[1];
+            const double flow{(move.meant[0] + move.meant[1]) / (half * mm_m * (c - a))};
+            result.flow_low = std::min(result.flow_low, flow);
+            result.flow_high = std::max(result.flow_high, flow);
+            if (h * (height(a) + height(c)) / 2. + EPSILON < InsideThinnest)
+                result.thin += (c - a) * mm_m;
+            result.rise = std::max(result.rise, h * (height(c) - height(a)) / ((c - a) * mm_m));
+            moves.push_back(move);
+        }
+    }
+    // The second visit from B to T: today's low lap and link, which bring what of M's low half the bead does not.
+    for (InsideMove move : on) {
+        const double from{move.s0 - above.lap_s}, to{move.s1 - above.lap_s};
+        if (to > b + 1e-9 && from < t - 1e-9 && move.t1 <= above.lap_t + 1e-6) {
+            move.tag = 2;
+            const double u{((move.t0 + move.t1) / 2. - (above.lap_t - above.onto)) / above.onto};
+            move.low_m = u <= 0. ? move.meant[1] : (1. - rounded(u)) * half * mm_m * (move.s1 - move.s0);
+            if (plastic != 1.)
+                move.brought = {plastic * move.meant[0], plastic * move.meant[1]};
+        }
+        moves.push_back(move);
+    }
+    result.moves = std::move(moves);
+
+    for (double a = b; a < t - 1e-6; a += 1.) {
+        const double c{std::min(t, a + 1.)};
+        double low{0.};
+        for (const InsideMove &move : result.moves) {
+            if (move.tag == 0 || move.low_m == 0.)
+                continue;
+            const double laps{std::round(((move.s0 + move.s1) / 2. - (b + t) / 2.) / above.lap_s)};
+            const double from{std::min(move.s0, move.s1) - laps * above.lap_s};
+            const double to{std::max(move.s0, move.s1) - laps * above.lap_s};
+            if (to - from > 1e-12)
+                low += move.low_m * std::max(0., std::min(to, c) - std::max(from, a)) / (to - from);
+        }
+        const double share{low / (half * mm_m * (c - a))};
+        result.share_low = std::min(result.share_low, share);
+        result.share_high = std::max(result.share_high, share);
+    }
+    return result;
 }
 
 } // namespace RouteTest::A3d

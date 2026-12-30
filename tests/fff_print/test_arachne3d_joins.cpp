@@ -4,9 +4,12 @@
 #include <catch2/catch_test_macros.hpp>
 
 #include <algorithm>
+#include <array>
 #include <cstdio>
 #include <cstdlib>
 #include <map>
+#include <mutex>
+#include <optional>
 #include <set>
 #include <stdexcept>
 #include <string>
@@ -1371,4 +1374,798 @@ TEST_CASE("Arachne 3D joins: the climb of the routes is the one the model judges
         INFO(cases[c].key() << ": " << verdicts[c].plan.value);
         CHECK(verdicts[c].result == (cases[c].join.link < 2. ? Result::AtBar : Result::Meets));
     }
+}
+
+// ---- The inside climb (plan 2026-12-30-inside-climb-plan.md, STEP-01): a thin wall in the order 'crossing' as
+// today, and with its layer change made in one move inside the wall.
+
+namespace {
+
+const ThinThree InsideW1{"W1", 0.48, 0.61, 0.48, 0.2};       // the owner's test file
+const ThinThree InsideW2{"W2", 0.45, 0.65, 0.45, 0.15};
+const ThinThree InsideW3{"W3", 0.45, 0.67, 0.45, 0.2};
+const ThinThree InsideW4{"W4", 0.48, 0.61, 0.48, 0.2, 45.}; // W1 round, with the facets of the pot
+
+Join inside_join(const ThinThree &wall)
+{
+    Join join{wall.name, Kind::Steps, wall.wall(), {2, 1, 0}};
+    join.form = Today, join.link = wall.link, join.layer = wall.layer, join.radius = wall.radius;
+    return join;
+}
+
+// What the windows of a path read, the worst of all.
+struct InsideRead
+{
+    // Of each line, layer and half: the lowest fill and the middle of the 1 mm of s in which it is.
+    std::array<std::array<std::array<double, 2>, 2>, 3> low{};
+    double lowest{1e9}, at{0.};
+    std::string where;
+    double dent{0.}, bump{0.}, sink{0.}, overflow{0.}, face_overflow{0.}, layer_off{0.}, line_off{0.}, excess{0.};
+    double strict{1e9}, e{0.}, speed{1e9};
+    std::array<double, 3> extra{}; // mm of each line beyond need in one layer
+    // Where a face reaches furthest out: mm of s, and which face.
+    double bump_read{0.}, bump_at{0.};
+    std::string bump_where;
+    std::set<std::string> broken;
+    bool judged{true};
+
+    InsideRead()
+    {
+        for (auto &line : low)
+            for (auto &layer : line)
+                layer.fill(1e9);
+    }
+
+    std::string table() const
+    {
+        std::string result;
+        static const char *lines[]{"E", "M", "H"};
+        for (std::size_t line = 0; line < 3; ++line)
+            for (std::size_t layer = 0; layer < 2; ++layer)
+                for (std::size_t half = 0; half < 2; ++half) {
+                    char text[64];
+                    std::snprintf(text, sizeof(text), "%s %s %s %.4f, ", lines[line], layer == 0 ? "n" : "n+1",
+                        half == 0 ? "low" : "up", low[line][layer][half]);
+                    result += text;
+                }
+        return result;
+    }
+
+    std::string row() const
+    {
+        char text[512];
+        std::snprintf(text, sizeof(text),
+            "lowest %.4f (%s, at s %.2f), strict %.4f, e %.4f, dent %.3f, bump %.3f, sink %.3f, overflow %.4f, on faces "
+            "%.6f, layer %.4f, line %.4f, excess %.4f, %.0f mm/s, extra mm of E %.2f, M %.2f, H %.2f",
+            lowest, where.c_str(), at, strict, e, dent, bump, sink, overflow, face_overflow, layer_off, line_off,
+            excess, speed, extra[0], extra[1], extra[2]);
+        std::string result{text};
+        std::snprintf(text, sizeof(text), "; bump most on %s at s %.2f", bump_where.c_str(), bump_at);
+        result += text;
+        for (const std::string &limit : broken)
+            result += "; " + limit;
+        if (!judged)
+            result += "; not judged";
+        return result;
+    }
+};
+
+// Reads `path` from `from` to `to` mm of s in windows of at most 10 mm, each judged, and takes the worst. `more`: what
+// else is to be read of a window in kind plan.
+InsideRead inside_read(const ThinThree &wall, const std::vector<InsideMove> &path, const double lap_s,
+    const double from, const double to, const std::function<void(InsideWindow &)> &change = {},
+    const std::function<void(const InsideWindow &, const Model &)> &more = {}, const double aside = 0.)
+{
+    constexpr double Longest{10.}, Overlap{0.3};
+    const int count{std::max(1, int(std::ceil((to - from) / Longest - 1e-9)))};
+    const double part{(to - from) / count};
+    const Join join{inside_join(wall)};
+    const std::vector<double> extra{line_extra_of(path)};
+    std::vector<InsideRead> found(std::size_t(count), InsideRead{});
+    std::mutex guard;
+    // A round wall's windows one after the other: they take the more memory.
+    tbb::task_arena arena{wall.radius > 0. ? 1 : 2};
+    arena.execute([&] {
+        tbb::parallel_for(0, count, [&](const int i) {
+            InsideWindow window{inside_window(wall, path, lap_s, from + i * part,
+                std::min(to, from + (i + 1) * part + Overlap), aside)};
+            if (change)
+                change(window);
+            Built &built{window.built};
+            built.line_extra = extra;
+            InsideRead &result{found[std::size_t(i)]};
+            const auto seen = [&](const Model &model) {
+                const double length{built.stretch};
+                for (const Built::Read &read : built.reads) {
+                    const Lane lane{join.wall.n(read.line) + read.aside, join.wall.widths[read.line]};
+                    for (const std::size_t half : {0u, 1u}) {
+                        const double z{wall.layer * read.layer + half * wall.layer / 2.};
+                        const double top{z + wall.layer / 2.};
+                        const double value{model.fill(lane, z, top, -built.origin, length - built.origin)};
+                        result.low[read.line][std::size_t(read.layer)][half] = value;
+                        if (value >= result.lowest)
+                            continue;
+                        result.lowest = value;
+                        result.where = std::string{read.line == 0 ? "E" : read.line == 1 ? "M" : "H"} + " layer " +
+                            (read.layer == 0 ? "n" : "n+1") + (half == 0 ? " low" : " up");
+                        // Where: the first of the pieces of 1 mm which holds it.
+                        for (double at = 0.; at < length - 0.3; at += 1.) {
+                            const double past{std::min(length, at + 1.3)};
+                            if (model.fill(lane, z, top, at - built.origin, past - built.origin) < value + 1e-9) {
+                                result.at = window.from + (at + past) / 2.;
+                                break;
+                            }
+                        }
+                    }
+                }
+                for (const Built::Face &face : built.faces) {
+                    const double expected{
+                        join.wall.n(face.line) + face.aside + face.side * join.wall.widths[face.line] / 2.};
+                    for (const double z : {wall.layer * face.layer + wall.layer / 4.,
+                             wall.layer * face.layer + 3. * wall.layer / 4.}) {
+                        const std::vector<double> edge{
+                            model.edge(z, face.side, face.from - built.origin, face.to - built.origin)};
+                        for (std::size_t i = 0; i < edge.size(); ++i) {
+                            const double out{face.side * (edge[i] - expected)};
+                            if (out > result.bump_read) {
+                                result.bump_read = out;
+                                result.bump_at = window.from + 0.01 * double(i);
+                                result.bump_where = std::string{face.line == 0 ? "E" : "H"} + " layer " +
+                                    (face.layer == 0 ? "n" : "n+1");
+                            }
+                        }
+                    }
+                }
+                if (more) {
+                    const std::lock_guard<std::mutex> lock{guard};
+                    more(window, model);
+                }
+            };
+            const Verdict verdict{judge(join, built, seen)};
+            result.dent = verdict.dent, result.bump = verdict.bump, result.sink = verdict.sink;
+            result.overflow = verdict.overflow, result.face_overflow = verdict.face_overflow;
+            result.layer_off = verdict.layer_off, result.line_off = verdict.line_off, result.excess = verdict.excess;
+            result.strict = verdict.strict, result.e = verdict.e, result.speed = verdict.speed;
+            result.broken.insert(verdict.broken.begin(), verdict.broken.end());
+            result.judged = verdict.result != Result::NotJudged;
+        });
+    });
+    InsideRead result;
+    for (std::size_t line = 0; line < 3; ++line)
+        result.extra[line] = extra[line] / (wall.spacing(line) * wall.layer);
+    for (const InsideRead &part_read : found) {
+        for (std::size_t line = 0; line < 3; ++line)
+            for (std::size_t layer = 0; layer < 2; ++layer)
+                for (std::size_t half = 0; half < 2; ++half)
+                    result.low[line][layer][half] =
+                        std::min(result.low[line][layer][half], part_read.low[line][layer][half]);
+        if (part_read.lowest < result.lowest)
+            result.lowest = part_read.lowest, result.where = part_read.where, result.at = part_read.at;
+        result.dent = std::max(result.dent, part_read.dent), result.bump = std::max(result.bump, part_read.bump);
+        result.sink = std::max(result.sink, part_read.sink);
+        result.overflow = std::max(result.overflow, part_read.overflow);
+        result.face_overflow = std::max(result.face_overflow, part_read.face_overflow);
+        result.layer_off = std::max(result.layer_off, part_read.layer_off);
+        result.line_off = std::max(result.line_off, part_read.line_off);
+        result.excess = std::max(result.excess, part_read.excess);
+        result.strict = std::min(result.strict, part_read.strict), result.e = std::max(result.e, part_read.e);
+        result.speed = std::min(result.speed, part_read.speed);
+        if (part_read.bump_read > result.bump_read)
+            result.bump_read = part_read.bump_read, result.bump_at = part_read.bump_at,
+            result.bump_where = part_read.bump_where;
+        result.broken.insert(part_read.broken.begin(), part_read.broken.end());
+        result.judged = result.judged && part_read.judged;
+    }
+    return result;
+}
+
+// Today: layer n ends at P, a travel, and layer n+1 starts `gap` mm of s ahead, its seam one link further on.
+struct TodayPrint
+{
+    InsideLayer below, above;
+    std::vector<InsideMove> moves;
+    double b, p, s, t; // B and P of layer n, S and T of layer n+1, in s
+};
+
+TodayPrint today_print(const ThinThree &wall, const double gap)
+{
+    TodayPrint result;
+    result.below = end_on_first_lap(product_layer(wall, 0., 0));
+    result.b = split_at(result.below.moves, result.below.b_t).second.front().s0;
+    result.p = result.below.moves.back().s1;
+    result.s = result.p + gap / result.below.mm_of_m(wall);
+    result.t = result.s + result.below.onto * result.below.lap_s / result.below.lap_t;
+    result.above = product_layer(wall, result.t, 1);
+    result.moves = result.below.moves;
+    result.moves.insert(result.moves.end(), result.above.moves.begin(), result.above.moves.end());
+    return result;
+}
+
+} // namespace
+
+namespace {
+
+// The extruder `by` mm of path late: each pass gets at a place the plastic meant for the place `by` mm before it.
+void late_extruder(Built &built, const double by)
+{
+    for (Pass &pass : built.passes) {
+        struct Piece
+        {
+            Node a, b;
+            double from, length;
+        };
+        std::vector<Piece> pieces;
+        std::vector<double> at{0.}, sum{0.}; // mm along the pass, mm3 up to there
+        for (std::size_t i = 1; i < pass.nodes.size(); ++i) {
+            const Node &a{pass.nodes[i - 1]}, &b{pass.nodes[i]};
+            const double length{std::hypot(b.x - a.x, b.y - a.y)};
+            if (length <= 1e-9)
+                continue;
+            pieces.push_back({a, b, at.back(), length});
+            at.push_back(at.back() + length);
+            sum.push_back(sum.back() + length * (a.section + b.section) / 2.);
+        }
+        const auto brought = [&at, &sum](const double s) {
+            if (s <= 0.)
+                return 0.;
+            const auto next{std::upper_bound(at.begin(), at.end(), s)};
+            if (next == at.end())
+                return sum.back();
+            const std::size_t i{std::size_t(next - at.begin())};
+            return sum[i - 1] + (sum[i] - sum[i - 1]) * (s - at[i - 1]) / (at[i] - at[i - 1]);
+        };
+        Pass shifted{{}, pass.layer};
+        for (const Piece &piece : pieces) {
+            const int count{std::max(1, int(std::ceil(piece.length / 0.02 - 1e-9)))};
+            for (int k = 0; k < count; ++k) {
+                const double u{double(k) / count}, v{double(k + 1) / count};
+                const double run{piece.length / count};
+                const double section{
+                    (brought(piece.from + v * piece.length - by) - brought(piece.from + u * piece.length - by)) / run};
+                const auto node = [&](const double f) {
+                    return Node{piece.a.x + f * (piece.b.x - piece.a.x), piece.a.y + f * (piece.b.y - piece.a.y),
+                        piece.a.z + f * (piece.b.z - piece.a.z), section};
+                };
+                shifted.nodes.push_back(node(u));
+                shifted.nodes.push_back(node(v));
+            }
+        }
+        pass = std::move(shifted);
+    }
+}
+
+// What a layer change in one move reads.
+struct InsideCase
+{
+    InsidePrint print;
+    InsideRead read;
+    // Layer n's M high from B to P, apart; and the plastic pass 1 puts above layer n's H there, as a share of what H of
+    // layer n+1 needs on that stretch.
+    double end_of_m{1e9}, above_h{0.};
+    std::array<double, 2> thickness{1e9, 1e9}; // of passes 1 and 2 on their steady stretch; 1e9: there is none
+
+    bool thick_enough() const
+    {
+        for (const double value : thickness)
+            if (value < 1e8 && value + EPSILON < InsideThinnest)
+                return false;
+        return true;
+    }
+    bool shares_add_up() const { return print.share_low >= 0.995 && print.share_high <= 1.005; }
+    bool passes() const
+    {
+        return read.lowest >= Bar && read.broken.empty() && read.judged && thick_enough() && shares_add_up();
+    }
+    std::string row() const
+    {
+        char text[512];
+        std::snprintf(text, sizeof(text),
+            "end of M high %.4f, above H %.4f, thickness %.4f/%.4f, shares %.4f..%.4f, thin %.2f mm, climb %.0f mm/s, ",
+            end_of_m, above_h, thickness[0], thickness[1], print.share_low, print.share_high, print.thin,
+            JerkZ / print.rise);
+        return std::string{passes() ? "PASS " : "FAIL "} + read.row() + " | " + text;
+    }
+};
+
+// `middle`: only 10 mm of the steady stretch are read, from 10 mm behind P on. `late`: mm of path.
+InsideCase read_inside(const ThinThree &wall, const InsideClimb &climb, const bool middle = false,
+    const double late = 0.)
+{
+    InsideCase result;
+    result.print = build_inside(wall, climb);
+    const InsidePrint &print{result.print};
+    const Wall lines{wall.wall()};
+    const double from{middle ? print.p + 10. : print.b - 5.}, to{middle ? print.p + 20. : print.t + 5.};
+    const bool films{climb.form == ClimbForm::Films};
+    const auto change = [late](InsideWindow &window) {
+        if (late > 0.)
+            late_extruder(window.built, late);
+    };
+    // The thickness of passes 1 and 2 where they are steady, over the 0.05 mm in the middle of their strips: what the
+    // model laid there above layer n.
+    const auto more = [&](const InsideWindow &window, const Model &model) {
+        const double low{std::max(window.from, print.p2 + 0.3)}, high{std::min(window.to, print.s - 0.3)};
+        if (high - low < 0.5)
+            return;
+        const Built &built{window.built};
+        for (const int tag : {1, 2}) {
+            const double n{lines.n(1) + climb.aside + (films ? 0. : (tag == 1 ? 1. : -1.) * lines.widths[1] / 4.)};
+            const double s_from{low - window.from - built.origin}, s_to{high - window.from - built.origin};
+            const double mm{wall.radius > 0. ? (wall.radius - n) / wall.radius : 1.};
+            const double volume{model.within(
+                [&](const double s, const double at) {
+                    const bool here{s >= s_from && s < s_to && std::abs(at - n) <= 0.025};
+                    return here ? std::pair{wall.layer, 3. * wall.layer} : std::pair{0., 0.};
+                },
+                [&window, tag](const int pass) { return (window.tags[std::size_t(pass - 1)] & (1u << tag)) != 0; })};
+            double &thickness{result.thickness[std::size_t(tag - 1)]};
+            thickness = std::min(thickness, volume / ((high - low) * mm * 0.05));
+        }
+    };
+    result.read = inside_read(wall, print.moves, print.lap_s, from, to, change, more,
+        climb.low_only ? 0. : climb.aside);
+    if (middle)
+        return result;
+
+    // Layer n's end apart.
+    InsideWindow window{inside_window(wall, print.moves, print.lap_s, print.b - 1., print.p + 1.)};
+    change(window);
+    const Built &built{window.built};
+    const Model model{model_of(built, Readings[0], Printer{}.column)};
+    const double s_from{print.b - window.from - built.origin}, s_to{print.p - window.from - built.origin};
+    result.end_of_m = model.fill({lines.n(1), lines.widths[1]}, wall.layer / 2., wall.layer, s_from, s_to);
+    const double n_h{lines.n(2)}, width{lines.widths[2]};
+    const double above{model.within(
+        [&](const double s, const double at) {
+            return s >= s_from && s < s_to && std::abs(at - n_h) <= width / 2. ?
+                std::pair{wall.layer, 3. * wall.layer} :
+                std::pair{0., 0.};
+        },
+        [&window](const int pass) { return (window.tags[std::size_t(pass - 1)] & (1u << 1)) != 0; })};
+    const double mm{wall.radius > 0. ? (wall.radius - n_h) / wall.radius : 1.};
+    result.above_h = above / (wall.layer * width * (print.p - print.b) * mm);
+    return result;
+}
+
+} // namespace
+
+namespace {
+
+std::string broken_of(const std::set<std::string> &broken)
+{
+    std::string result;
+    for (const std::string &limit : broken)
+        result += (result.empty() ? "" : " ") + limit;
+    return result;
+}
+
+// Today's print, both layers' joints: from B - 5 of layer n to the end of layer n+1's.
+InsideRead read_today(const ThinThree &wall, const std::function<void(InsideWindow &)> &change = {},
+    const double gap = 8.7)
+{
+    const TodayPrint today{today_print(wall, gap)};
+    return inside_read(wall, today.moves, today.below.lap_s, today.b - 5., today.t + today.p + 5., change);
+}
+
+// Today's print with layer n+1 `aside` mm beside its place, towards the hole; `low_only`: M's low half alone.
+InsideRead read_today_beside(const ThinThree &wall, const double aside, const bool low_only)
+{
+    const TodayPrint today{today_print(wall, 8.7)};
+    const double n_m{wall.wall().n(1)}, lap{today.above.lap_t};
+    std::vector<InsideMove> moves{today.below.moves};
+    for (InsideMove move : today.above.moves) {
+        const bool low{move.line == 1 && std::max(move.z0, move.z1) <= 1.5 * wall.layer + 1e-6};
+        const bool link{move.t0 >= lap - today.above.onto - 1e-6 && move.t1 <= lap + 1e-6};
+        // On the link onto E the low half goes back to its place as it leaves M.
+        const auto shift = [&](const double n) {
+            if (!low_only)
+                return n + aside;
+            if (link)
+                return n + aside * std::clamp(n / n_m, 0., 1.);
+            return low ? n + aside : n;
+        };
+        move.n0 = shift(move.n0), move.n1 = shift(move.n1);
+        moves.push_back(move);
+    }
+    return inside_read(wall, moves, today.below.lap_s, today.b - 5., today.t + today.p + 5., {}, {},
+        low_only ? 0. : aside);
+}
+
+void report(const std::string &name, const std::string &row, const InsideRead &read)
+{
+    if (std::getenv("A3D_PRINT") != nullptr)
+        WARN(name << "\n" << read.table() << "\n" << row);
+}
+
+// The cut across the wall at the place s, as read over 0.3 mm: how much of each cell is filled, into `file` (SVG).
+void draw_cut(const ThinThree &wall, const std::vector<InsideMove> &path, const double lap_s, const double s,
+    const std::string &file)
+{
+    const InsideWindow window{inside_window(wall, path, lap_s, s - 1.5, s + 1.5)};
+    const Model model{model_of(window.built, Readings[0], Printer{}.column)};
+    const Wall lines{wall.wall()};
+    const double h{wall.layer}, at{1.5 - window.built.origin};
+    const double n_from{-lines.widths[0] / 2.}, n_to{lines.n(2) + lines.widths[2] / 2.};
+    constexpr double PerN{500.}, PerZ{1000.}, Cell{0.01};
+    const double dz{h / 10.}, z_from{0.5 * h}, z_to{2. * h};
+    const int columns{int(std::ceil((n_to - n_from) / Cell))}, rows{int(std::lround((z_to - z_from) / dz))};
+    const double dn{(n_to - n_from) / columns};
+    const auto x = [&](const double n) { return (n - n_from) * PerN + 10.; };
+    const auto y = [&](const double z) { return (z_to - z) * PerZ + 40.; };
+    std::FILE *out{std::fopen(file.c_str(), "w")};
+    REQUIRE(out != nullptr);
+    std::fprintf(out, "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"%.0f\" height=\"%.0f\">\n", x(n_to) + 10.,
+        y(z_from) + 30.);
+    std::fprintf(out, "<rect width=\"100%%\" height=\"100%%\" fill=\"white\"/>\n");
+    std::fprintf(out, "<text x=\"10\" y=\"16\" font-size=\"13\">%s at s %.2f: E left, H right, z up. Blue: full; red: "
+                      "0.9 full or less</text>\n",
+        wall.name.c_str(), s);
+    for (int row = 0; row < rows; ++row)
+        for (int column = 0; column < columns; ++column) {
+            const double n{n_from + column * dn}, z{z_from + row * dz};
+            const double share{model.volume(n, n + dn, z, z + dz, at - 0.15, at + 0.15) / (dn * dz * 0.3)};
+            const double red{std::clamp((1. - share) / 0.1, 0., 1.)};
+            std::fprintf(out, "<rect x=\"%.1f\" y=\"%.1f\" width=\"%.1f\" height=\"%.1f\" fill=\"rgb(%d,0,%d)\"/>\n",
+                x(n), y(z + dz), dn * PerN + 0.3, dz * PerZ + 0.3, int(255. * red), int(255. * (1. - red)));
+        }
+    static const char *names[]{"E", "M", "H"};
+    for (std::size_t line = 0; line < 3; ++line) {
+        std::fprintf(out,
+            "<rect x=\"%.1f\" y=\"%.1f\" width=\"%.1f\" height=\"%.1f\" fill=\"none\" stroke=\"white\"/>\n",
+            x(lines.n(line) - lines.widths[line] / 2.), y(z_to), lines.widths[line] * PerN, (z_to - z_from) * PerZ);
+        std::fprintf(out, "<text x=\"%.1f\" y=\"%.1f\" font-size=\"13\">%s</text>\n", x(lines.n(line)), y(z_from) + 18.,
+            names[line]);
+    }
+    for (const double z : {h, 1.5 * h})
+        std::fprintf(out,
+            "<line x1=\"%.1f\" y1=\"%.1f\" x2=\"%.1f\" y2=\"%.1f\" stroke=\"#ccc\" stroke-dasharray=\"4\"/>\n",
+            x(n_from), y(z), x(n_to), y(z));
+    std::fprintf(out, "</svg>\n");
+    std::fclose(out);
+}
+
+} // namespace
+
+// Today's print of the owner's walls, the order 'crossing' with its own end and start. The fill is at the bar on every
+// wall. Two of judge()'s limits are broken by today's print itself: the hole's line has 0.67 to 0.78 mm of extra plastic
+// in a layer against 0.5 ('line'), and on W1 and W4 the hole's face of layer n stands 0.031 and 0.032 mm out at B
+// against 0.03 ('bump').
+TEST_CASE("Arachne 3D joins: a thin wall's crossing order as today", "[Arachne3D][Joins][Inside]")
+{
+    struct Recorded
+    {
+        ThinThree wall;
+        double lowest;
+        std::string broken;
+    };
+    for (const Recorded &recorded : std::vector<Recorded>{
+             {InsideW1, 0.9979, "bump line"},
+             {InsideW2, 0.9960, "line"},
+             {InsideW3, 0.9956, "line"},
+             {InsideW4, 0.9953, "bump line"},
+         }) {
+        const InsideRead read{read_today(recorded.wall)};
+        report(recorded.wall.name + " today", read.row(), read);
+        INFO(recorded.wall.name << " today\n" << read.table() << "\n" << read.row());
+        CHECK(read.judged);
+        CHECK(read.lowest == Approx(recorded.lowest).margin(0.0015));
+        CHECK(read.lowest >= Bar);
+        CHECK(broken_of(read.broken) == recorded.broken);
+    }
+}
+
+// Plan rev 2, out since rev 3 ('strips' and gaps above 0), kept as read; run with A3D_WIDE set.
+// The layer change in one move, form A: pass 1 goes from M's middle straight onto its strip. It does not pass by the
+// plan's line: on W2 at a gap of 0 the fill is 0.988 (the model's own error there 0.0036), and the limits today's print
+// breaks stay broken, by as much.
+TEST_CASE("Arachne 3D joins: the layer change inside a thin wall", "[.][Arachne3D][Inside][Wide]")
+{
+    if (std::getenv("A3D_WIDE") == nullptr)
+        return;
+    struct Recorded
+    {
+        ThinThree wall;
+        double gap, lowest; // gap 30: the steady middle alone is read
+        std::string broken;
+    };
+    for (const Recorded &recorded : std::vector<Recorded>{
+             {InsideW1, 0., 0.9941, "bump line"}, {InsideW1, 8.7, 0.9972, "bump line"}, {InsideW1, 30., 0.9984, "line"},
+             {InsideW2, 0., 0.9880, "line"}, {InsideW2, 8.7, 0.9946, "line"}, {InsideW2, 30., 0.9978, "line"},
+             {InsideW3, 0., 0.9902, "line"}, {InsideW3, 8.7, 0.9947, "line"}, {InsideW3, 30., 0.9980, "line"},
+             {InsideW4, 0., 0.9913, "bump line"}, {InsideW4, 8.7, 0.9915, "bump line"}, {InsideW4, 30., 0.9953, "line"},
+         }) {
+        const bool middle{recorded.gap > 20.};
+        const InsideCase made{read_inside(recorded.wall, {ClimbForm::A, recorded.gap}, middle)};
+        const std::string name{recorded.wall.name + " A, gap " + std::to_string(recorded.gap)};
+        report(name, made.row(), made.read);
+        INFO(name << "\n" << made.read.table() << "\n" << made.row());
+        CHECK(made.read.judged);
+        CHECK(made.read.lowest == Approx(recorded.lowest).margin(0.0015));
+        CHECK(broken_of(made.read.broken) == recorded.broken);
+        CHECK(made.thick_enough());
+        CHECK(made.shares_add_up());
+        // Below 0.07 mm over layer n: 3.55 mm of the climb at a layer of 0.2, 4.45 mm at 0.15.
+        CHECK(made.print.thin == Approx(recorded.wall.layer < 0.18 ? 4.45 : 3.55).margin(0.1));
+        CHECK(JerkZ / made.print.rise == Approx(recorded.wall.layer < 0.18 ? 55. : 41.).margin(1.));
+        if (!middle)
+            CHECK(made.end_of_m >= Bar);
+    }
+}
+
+// Plan rev 2 as well: what the model and the two checks refuse: form B, the two films of plan rev 0, and 5 % too little
+// plastic.
+TEST_CASE("Arachne 3D joins: what is refused of the climb inside a thin wall", "[.][Arachne3D][Inside][Wide]")
+{
+    if (std::getenv("A3D_WIDE") == nullptr)
+        return;
+    {
+        const InsideCase made{read_inside(InsideW1, {ClimbForm::B, 8.7})};
+        report("W1 B, gap 8.7", made.row(), made.read);
+        INFO(made.read.table() << "\n" << made.row());
+        CHECK(made.read.lowest == Approx(0.8805).margin(0.0015));
+        CHECK(made.read.lowest < Bar);
+    }
+    {
+        const InsideCase made{read_inside(InsideW1, {ClimbForm::Films, 8.7})};
+        report("W1 films, gap 8.7", made.row(), made.read);
+        INFO(made.read.table() << "\n" << made.row());
+        // Each a quarter of the layer: 0.05 mm, under the least of 0.07.
+        CHECK(made.thickness[0] == Approx(0.05).margin(0.002));
+        CHECK(made.thickness[1] == Approx(0.05).margin(0.002));
+        CHECK_FALSE(made.thick_enough());
+        CHECK(made.read.lowest < Bar);
+    }
+    {
+        const InsideCase made{read_inside(InsideW1, {ClimbForm::A, 8.7, 0.95})};
+        report("W1 A, gap 8.7, 5 % less", made.row(), made.read);
+        INFO(made.read.table() << "\n" << made.row());
+        CHECK(made.read.lowest < Bar);
+    }
+}
+
+// The range on W1 with form A, one value at a time, at gaps of 0 and 8.7, and the late extruder; run with A3D_WIDE set.
+// Form A is at the bar at both gaps with E and H .42 and .50, M .55, layers of .14 and .30. Below it: M .70 at a gap
+// of 0, K 10 and k 6 at 8.7 (today's print is at the bar there), and a sideways move of 0.1 mm, where today's print
+// reads as low or lower: the model lets a bead which overhangs fall. At K 3 and k 20 the slicer builds no path.
+TEST_CASE("Arachne 3D joins: the climb inside a thin wall over its range", "[.][Arachne3D][Inside][Wide]")
+{
+    if (std::getenv("A3D_WIDE") == nullptr)
+        return;
+    struct Range
+    {
+        std::string name;
+        std::array<double, 2> lowest; // at gaps 0 and 8.7; NoPath: the slicer builds no path
+        std::array<std::string, 2> broken;
+        std::function<void(ThinThree &, InsideClimb &)> set;
+    };
+    constexpr double NoPath{-1.};
+    const std::vector<Range> range{
+        {"E and H .42", {0.9908, 0.9964}, {"line", "line"},
+            [](ThinThree &w, InsideClimb &) { w.outer = w.hole = 0.42; }},
+        {"E and H .50", {0.9941, 0.9971}, {"bump line", "bump line"},
+            [](ThinThree &w, InsideClimb &) { w.outer = w.hole = 0.50; }},
+        {"M .55", {0.9946, 0.9977}, {"bump line", "bump line"}, [](ThinThree &w, InsideClimb &) { w.middle = 0.55; }},
+        {"M .70", {0.9876, 0.9949}, {"bump line", "bump line"}, [](ThinThree &w, InsideClimb &) { w.middle = 0.70; }},
+        {"h .14", {0.9915, 0.9958}, {"bump line", "bump line"}, [](ThinThree &w, InsideClimb &) { w.layer = 0.14; }},
+        {"h .30", {0.9923, 0.9967}, {"line", "line"}, [](ThinThree &w, InsideClimb &) { w.layer = 0.30; }},
+        {"K 3", {NoPath, NoPath}, {}, [](ThinThree &w, InsideClimb &) { w.link = 3.; }},
+        {"K 10", {0.9979, 0.9820}, {"line", "line"}, [](ThinThree &w, InsideClimb &) { w.link = 10.; }},
+        {"k 6", {0.9969, 0.9805}, {"bump line", "bump line"}, [](ThinThree &w, InsideClimb &) { w.steepness = 6.; }},
+        {"k 20", {NoPath, NoPath}, {}, [](ThinThree &w, InsideClimb &) { w.steepness = 20.; }},
+        {"wall beside +0.1", {0.8465, 0.8476}, {"bump dent layer line", "bump dent layer line"},
+            [](ThinThree &, InsideClimb &c) { c.aside = 0.1; }},
+        {"wall beside -0.1", {0.8465, 0.8465}, {"bump dent layer line", "bump dent layer line"},
+            [](ThinThree &, InsideClimb &c) { c.aside = -0.1; }},
+        {"M low beside +0.1", {0.9152, 0.9153}, {"bump layer line", "bump layer line"},
+            [](ThinThree &, InsideClimb &c) { c.aside = 0.1, c.low_only = true; }},
+        {"M low beside -0.1", {0.9021, 0.9041}, {"bump layer line", "bump layer line"},
+            [](ThinThree &, InsideClimb &c) { c.aside = -0.1, c.low_only = true; }},
+    };
+    const char *only{std::getenv("A3D_ONLY")};
+    for (const Range &one : range) {
+        if (only != nullptr && std::string{only}.find("|" + one.name + "|") == std::string::npos)
+            continue;
+        for (const std::size_t i : {0u, 1u}) {
+            ThinThree wall{InsideW1};
+            InsideClimb climb{ClimbForm::A, i == 0 ? 0. : 8.7};
+            one.set(wall, climb);
+            const std::string name{one.name + ", gap " + std::to_string(climb.gap)};
+            INFO(name);
+            std::optional<InsideCase> made;
+            try {
+                made = read_inside(wall, climb);
+            } catch (const std::logic_error &error) {
+                if (std::getenv("A3D_PRINT") != nullptr)
+                    WARN(name << "\n" << error.what());
+                CHECK(one.lowest[i] == NoPath);
+                continue;
+            }
+            report(name, made->row(), made->read);
+            INFO(made->read.table() << "\n" << made->row());
+            CHECK(made->read.judged);
+            CHECK(made->read.lowest == Approx(one.lowest[i]).margin(0.0015));
+            CHECK(broken_of(made->read.broken) == one.broken[i]);
+        }
+    }
+    // At K 3 and at k 20 the slicer builds no path on the round wall either.
+    ThinThree short_link{InsideW4}, steep{InsideW4};
+    short_link.link = 3.;
+    steep.steepness = 20.;
+    CHECK_THROWS_AS(product_layer(short_link, 0., 0), std::logic_error);
+    CHECK_THROWS_AS(product_layer(steep, 0., 0), std::logic_error);
+    // Today's print with the same values where the climb reads below the bar, at a gap of 8.7.
+    struct Beside
+    {
+        std::string name;
+        double lowest;
+        std::function<void(ThinThree &)> set;
+        double aside;
+        bool low_only;
+    };
+    for (const Beside &one : std::vector<Beside>{
+             {"M .70", 0.9949, [](ThinThree &w) { w.middle = 0.70; }, 0., false},
+             {"K 10", 0.9979, [](ThinThree &w) { w.link = 10.; }, 0., false},
+             {"k 6", 0.9979, [](ThinThree &w) { w.steepness = 6.; }, 0., false},
+             {"wall beside +0.1", 0.8472, [](ThinThree &) {}, 0.1, false},
+             {"wall beside -0.1", 0.8461, [](ThinThree &) {}, -0.1, false},
+             {"M low beside +0.1", 0.8956, [](ThinThree &) {}, 0.1, true},
+             {"M low beside -0.1", 0.8843, [](ThinThree &) {}, -0.1, true},
+         }) {
+        ThinThree wall{InsideW1};
+        one.set(wall);
+        const InsideRead read{read_today_beside(wall, one.aside, one.low_only)};
+        report("today, " + one.name, read.row(), read);
+        INFO("today, " << one.name << "\n" << read.table() << "\n" << read.row());
+        CHECK(read.lowest == Approx(one.lowest).margin(0.0015));
+    }
+    // The extruder 0.25 mm of path late: reported beside today's, no pass or fail.
+    const auto late = [](InsideWindow &window) { late_extruder(window.built, 0.25); };
+    const InsideRead before{read_today(InsideW1, late, 30.)};
+    report("today, late", before.row(), before);
+    CHECK(before.lowest == Approx(0.9763).margin(0.0015));
+    const InsideCase made{read_inside(InsideW1, {ClimbForm::A, 30.}, false, 0.25)};
+    report("A, late", made.row(), made.read);
+    CHECK(made.read.lowest == Approx(0.9754).margin(0.0015));
+}
+
+namespace {
+
+// Plan rev 3: each layer starts where the one below ended. The fill per mm of wall, from B - 2 on.
+constexpr int Millimetres{15};
+
+struct PerMm
+{
+    InsideRead read;
+    std::array<double, Millimetres> mm{}; // the lowest over any 0.3 mm of all lines and half layers; 1e9: not read
+
+    std::string row() const
+    {
+        std::string result{"per mm from B - 2:"};
+        for (const double value : mm) {
+            char text[16];
+            std::snprintf(text, sizeof(text), " %.3f", value);
+            result += value < 1e8 ? text : " -";
+        }
+        return result + "\n" + read.row();
+    }
+};
+
+// From B - 5 to T + 5.
+PerMm read_per_mm(const ThinThree &wall, const std::vector<InsideMove> &moves, const double lap_s, const double b,
+    const double t)
+{
+    PerMm result;
+    result.mm.fill(1e9);
+    const Wall lines{wall.wall()};
+    const auto more = [&](const InsideWindow &window, const Model &model) {
+        const Built &built{window.built};
+        for (int i = 0; i < Millimetres; ++i) {
+            const double from{std::max(b - 2. + i - 0.15, window.from)};
+            const double to{std::min(b - 1. + i + 0.15, window.to)};
+            if (to - from < 0.3)
+                continue;
+            for (const Built::Read &read : built.reads) {
+                const Lane lane{lines.n(read.line) + read.aside, lines.widths[read.line]};
+                for (const std::size_t half : {0u, 1u}) {
+                    const double z{wall.layer * read.layer + half * wall.layer / 2.};
+                    double &lowest{result.mm[std::size_t(i)]};
+                    lowest = std::min(lowest, model.fill(lane, z, z + wall.layer / 2.,
+                                                  from - window.from - built.origin, to - window.from - built.origin));
+                }
+            }
+        }
+    };
+    result.read = inside_read(wall, moves, lap_s, b - 5., t + 5., {}, more);
+    return result;
+}
+
+} // namespace
+
+// Plan rev 3, gap 0: today's print with the start where the last layer ended (the start bead behind the end) against
+// form O (the start bead on the end, on M's middle; on W1 also half a line towards E and back) and, since O is below the
+// bar on W2 and W3, form G (the start behind the end, M's low half shared). The model says: neither form passes. O is
+// below the bar on W2 and W3 (within the model's error) and breaks 'bump' on the E face of layer n on all four walls;
+// G is clearly below the bar on W2 and W3. Today's print at the same gap is below the bar there too, on the link onto E.
+// With A3D_OUT set, the cut through the lowest place of O on M's middle is drawn there.
+TEST_CASE("Arachne 3D joins: the start moved onto the end inside a thin wall", "[Arachne3D][Joins][Inside]")
+{
+    struct Read
+    {
+        double lowest;      // fill over 0.3 mm; 0: not recorded
+        const char *broken; // the limits of judge()
+    };
+    struct Recorded
+    {
+        ThinThree wall;
+        Read today, over, shared; // forms O and G
+    };
+    double worst{1e9}, worst_at{0.};
+    ThinThree worst_wall{InsideW1};
+    InsidePrint worst_print;
+    for (const Recorded &recorded : std::vector<Recorded>{
+             {InsideW1, {0.9898, "bump line"}, {0.9942, "bump line"}, {0., ""}},
+             {InsideW2, {0.9879, "line"}, {0.9871, "bump line"}, {0.9743, "line"}},
+             {InsideW3, {0.9880, "line"}, {0.9884, "bump line"}, {0.9756, "line"}},
+             {InsideW4, {0.9900, "bump line"}, {0.9901, "bump line"}, {0., ""}},
+         }) {
+        const ThinThree &wall{recorded.wall};
+        const auto check = [&](const std::string &name, const PerMm &made, const Read &read) {
+            report(wall.name + " " + name, made.row(), made.read);
+            INFO(wall.name << " " << name << "\n" << made.read.table() << "\n" << made.row());
+            CHECK(made.read.judged);
+            if (read.lowest != 0.) {
+                CHECK(broken_of(made.read.broken) == read.broken);
+                CHECK(made.read.lowest == Approx(read.lowest).margin(0.0015));
+            }
+        };
+        const auto text_of = [](const char *name, const InsidePrint &print) {
+            char text[256];
+            std::snprintf(text, sizeof(text), "%s: flow %.3f..%.3f, shares %.4f..%.4f, thin %.2f mm, climb %.1f mm/s",
+                name, print.flow_low, print.flow_high, print.share_low, print.share_high, print.thin,
+                JerkZ / print.rise);
+            return std::string{text};
+        };
+        const TodayPrint today{today_print(wall, 0.)};
+        check("today, gap 0", read_per_mm(wall, today.moves, today.below.lap_s, today.b, today.t), recorded.today);
+
+        const InsidePrint over{build_over(wall, false)};
+        const PerMm made{read_per_mm(wall, over.moves, over.lap_s, over.b, over.t)};
+        check(text_of("O staying", over), made, recorded.over);
+        if (made.read.lowest < worst)
+            worst = made.read.lowest, worst_at = made.read.at, worst_wall = wall, worst_print = over;
+        CHECK(over.share_low >= 0.995);
+        CHECK(over.share_high <= 1.005);
+        // The halves of layer n+1 are steady at half the layer, 0.075 mm at the least.
+        CHECK(wall.layer / 2. + EPSILON >= InsideThinnest);
+        CHECK(over.thin == Approx(wall.layer < 0.18 ? 4.2 : 3.5).margin(0.15));
+        CHECK(JerkZ / over.rise == Approx(wall.layer < 0.18 ? 44. : 33.).margin(1.));
+
+        // The other place across, on W1 alone: it leaves M's place a fifth short.
+        if (wall.name == InsideW1.name) {
+            const InsidePrint aside{build_over(wall, true)};
+            const PerMm other{read_per_mm(wall, aside.moves, aside.lap_s, aside.b, aside.t)};
+            report(wall.name + " " + text_of("O towards E", aside), other.row(), other.read);
+            CHECK(other.read.lowest < 0.85);
+        }
+
+        const InsidePrint shared{build_inside(wall, {ClimbForm::G, 0.})};
+        check(text_of("G", shared), read_per_mm(wall, shared.moves, shared.lap_s, shared.b, shared.t),
+            recorded.shared);
+        CHECK(shared.share_low >= 0.995);
+        CHECK(shared.share_high <= 1.005);
+    }
+    // 5 % less plastic in the passes of the climb, their extra plastic left out, fails.
+    const InsidePrint less{build_over(InsideW1, false, 0.95)};
+    const PerMm made{read_per_mm(InsideW1, less.moves, less.lap_s, less.b, less.t)};
+    report("W1 O staying, 5 % less", made.row(), made.read);
+    INFO(made.row());
+    CHECK(made.read.lowest < 0.95);
+    // Halves of exactly the least thickness pass the check of rev 2, as two_pass_height_allowed() compares.
+    InsideCase exact;
+    exact.thickness = {InsideThinnest, InsideThinnest - EPSILON / 2.};
+    CHECK(exact.thick_enough());
+    exact.thickness[1] = InsideThinnest - 2. * EPSILON;
+    CHECK_FALSE(exact.thick_enough());
+    if (const char *out{std::getenv("A3D_OUT")}; out != nullptr)
+        draw_cut(worst_wall, worst_print.moves, worst_print.lap_s, worst_at, std::string{out} + "/inside-lowest.svg");
 }
