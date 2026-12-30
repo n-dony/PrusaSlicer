@@ -529,7 +529,8 @@ TEST_CASE("Arachne 3D: two objects with a route, one of them of Arachne 3D", "[A
 
 TEST_CASE("Arachne 3D: every setting which is not applied is told, and only then", "[Arachne3D]")
 {
-    const Items items{with(filled, {{"continuous_route", "off"}})};
+    // 'Join layers', on by default, tells for its own where it joins nothing (test_joined_layers.cpp).
+    const Items items{with(filled, {{"continuous_route", "off"}, {"arachne_3d_join_layers", "0"}})};
     const auto  warnings = [&items](const Items &more, const Change &change = {}) {
         const auto sliced{placed(with(items, more), box(3.), change)};
         Test::gcode(sliced->print);
