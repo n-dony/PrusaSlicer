@@ -375,6 +375,8 @@ void LayerRegion::make_perimeters(
             ExtrusionRange{ gap_fills_begin,  uint32_t(m_thin_fills.size()) });
         fill_expolygons_ranges.emplace_back(ExtrusionRange{ fill_expolygons_begin, uint32_t(fill_expolygons.size()) });
     }
+    // The table is complete: what its surfaces shared goes.
+    m_lane_table.release_below();
 
     // External perimeter resolution. Only the single LayerRegion layers without PerimeterRegions are supported for now.
     // TODO: layers merging several LayerRegions (slices merged from their sub-slices) and layers with PerimeterRegions fall back to k = 1.

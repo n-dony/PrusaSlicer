@@ -5,6 +5,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <optional>
 #include <vector>
 
@@ -79,9 +80,13 @@ public:
         const ExPolygons *lower_slices{nullptr};
     };
 
-    // Append the lanes of one surface.
+    // Append the lanes of one surface. The surfaces of a layer region lie over the same layer below: its search tree
+    // is built for the first of them and kept for the others, so settings.lower_slices must not change before
+    // release_below() or clear().
     void add(const Walls &walls, const Settings &settings);
-    void clear() { m_lanes.clear(); }
+    // No further surface follows: the tree of the layer below is dropped.
+    void release_below() { m_below.reset(); }
+    void clear() { m_lanes.clear(); release_below(); }
 
     const std::vector<Lane> &lanes() const { return m_lanes; }
     bool                     empty() const { return m_lanes.empty(); }
@@ -90,7 +95,10 @@ public:
     std::optional<std::size_t> find(const ExtrusionEntity &entity) const;
 
 private:
-    std::vector<Lane> m_lanes;
+    struct Below;
+
+    std::vector<Lane>            m_lanes;
+    std::shared_ptr<const Below> m_below;
 };
 
 } // namespace Slic3r::Arachne3D

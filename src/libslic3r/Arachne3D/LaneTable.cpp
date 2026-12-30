@@ -135,6 +135,20 @@ double Lane::length() const
     return length;
 }
 
+// The outlines of the layer below, ready to be asked how far a point lies past them.
+struct LaneTable::Below
+{
+    const ExPolygons                                    *of;
+    std::optional<AABBTreeLines::LinesDistancer<Linef>>  outlines; // none if there is no outline
+
+    explicit Below(const ExPolygons &slices) : of(&slices)
+    {
+        std::vector<Linef> lines{to_unscaled_linesf(slices)};
+        if (!lines.empty())
+            outlines.emplace(std::move(lines));
+    }
+};
+
 void LaneTable::add(const Walls &walls, const Settings &settings)
 {
     const std::size_t first{m_lanes.size()};
@@ -167,12 +181,8 @@ void LaneTable::add(const Walls &walls, const Settings &settings)
             m_lanes.push_back(std::move(lane));
         }
 
-    std::vector<Linef> below_lines;
-    if (settings.lower_slices != nullptr)
-        below_lines = to_unscaled_linesf(*settings.lower_slices);
-    std::optional<AABBTreeLines::LinesDistancer<Linef>> below;
-    if (!below_lines.empty())
-        below.emplace(below_lines);
+    if (settings.lower_slices != nullptr && (!m_below || m_below->of != settings.lower_slices))
+        m_below = std::make_shared<const Below>(*settings.lower_slices);
 
     std::vector<BoundingBox> top_boxes;
     top_boxes.reserve(walls.top.size());
@@ -189,8 +199,8 @@ void LaneTable::add(const Walls &walls, const Settings &settings)
             station.dead_end      = !lane.closed && (s == 0 || s + 1 == lane.stations.size());
             // The measure of RouteFallback's leaves_layer_below(), station by station: negative is inside.
             if (settings.lower_slices != nullptr)
-                station.past_below = below_lines.empty() ? std::numeric_limits<float>::max() :
-                    float((below->distance_from_lines<true>(unscaled<double>(station.position)) - EPSILON) /
+                station.past_below = !m_below->outlines ? std::numeric_limits<float>::max() :
+                    float((m_below->outlines->distance_from_lines<true>(unscaled<double>(station.position)) - EPSILON) /
                         std::max(unscale<double>(station.width), EPSILON));
             if (!walls.top.empty()) {
                 const Vec2d direction{direction_at(lane, s).normalized()};

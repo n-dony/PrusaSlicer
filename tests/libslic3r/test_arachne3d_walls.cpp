@@ -321,6 +321,69 @@ TEST_CASE("Arachne 3D perimeters: a large outline takes a few times what Arachne
     CHECK(seconds < 4. * arachne_seconds + 0.5);
 }
 
+TEST_CASE("Arachne 3D walls: with many islands the table takes a few times what Arachne takes", "[Arachne3D]")
+{
+    // A plate of 30 x 30 pillars: each is a surface of its own, and the layer below has the outlines of all of them.
+    // A table which takes in the whole layer below once for each surface grows with the square of their number.
+    ExPolygons pillars;
+    for (int x = 0; x < 30; ++x)
+        for (int y = 0; y < 30; ++y) {
+            Points contour;
+            for (int i = 0; i < 64; ++i) // counter-clockwise
+                contour.emplace_back(scaled<coord_t>(3. * x + std::cos(2. * PI * i / 64.)),
+                    scaled<coord_t>(3. * y + std::sin(2. * PI * i / 64.)));
+            pillars.emplace_back(Polygon{std::move(contour)});
+        }
+    Setup setup;
+    setup.region.perimeters.value = 2;
+    Arachne3D::LaneTable table;
+    const Generate       with_table{[&table](auto &&...arguments) {
+        Arachne3D::process_arachne_3d(std::forward<decltype(arguments)>(arguments)..., &table);
+    }};
+    const auto timed = [&setup, &pillars](const Generate &generate) {
+        const auto begun{std::chrono::steady_clock::now()};
+        Made       made{run(generate, setup, pillars, &pillars, nullptr)};
+        return std::pair{std::chrono::duration<double>(std::chrono::steady_clock::now() - begun).count(),
+            described(made)};
+    };
+    const auto [arachne_seconds, arachne]{timed(PerimeterGenerator::process_arachne)};
+    const auto [seconds, made]{timed(with_table)};
+    CAPTURE(arachne_seconds, seconds);
+    CHECK(made == arachne);
+    CHECK(seconds < 4. * arachne_seconds + 0.5);
+
+    // Every station over the same outlines lies inside the layer below.
+    const auto inside = [](const Arachne3D::LaneTable &of, const std::size_t from) {
+        std::size_t stations{0}, within{0};
+        for (std::size_t lane = from; lane < of.lanes().size(); ++lane)
+            for (const Arachne3D::Station &station : of.lanes()[lane].stations) {
+                ++stations;
+                within += station.past_below < 0.f;
+            }
+        return std::pair{stations, within};
+    };
+    const auto [stations, within]{inside(table, 0)};
+    CHECK(stations > 900);
+    CHECK(within == stations);
+
+    // What is shared between surfaces is not carried over to other outlines, nor kept beyond clear().
+    ExPolygons one{pillars.front()}, under{pillars.front()};
+    ExPolygons elsewhere{moved({pillars.front()}, 200., 0.)};
+    table.clear();
+    run(with_table, setup, one, &under, nullptr);
+    const std::size_t over_the_first{table.lanes().size()};
+    REQUIRE(over_the_first > 0);
+    CHECK(inside(table, 0).first == inside(table, 0).second);
+    run(with_table, setup, one, &elsewhere, nullptr);
+    REQUIRE(table.lanes().size() > over_the_first);
+    CHECK(inside(table, over_the_first).second == 0);
+    table.clear();
+    under = elsewhere;
+    run(with_table, setup, one, &under, nullptr);
+    REQUIRE_FALSE(table.empty());
+    CHECK(inside(table, 0).second == 0);
+}
+
 TEST_CASE("Arachne 3D walls: the table finds what is beside by where it is, not by how long the lines are", "[Arachne3D]")
 {
     // Two straight lines of 100 mm side by side. Before it was simplified, the first half of the lower one was jagged
