@@ -154,6 +154,7 @@ void check_accounts(const PrintObject &object)
 {
     const Volume &volume{volume_of(object)};
     const auto    normal{normal_paths(object)};
+    REQUIRE_FALSE(volume.layers.empty());
 
     std::size_t lines_seen{0};
     for (const Arachne3D2::Layer &layer : volume.layers) {
@@ -307,6 +308,7 @@ TEST_CASE("Arachne3D2: selected per object, switched off per height range", "[Ar
                     CHECK(Arachne3D2::acts(object, region->region().config()) != inside);
                 }
         // The volume holds the whole object and says where the path acts.
+        REQUIRE(volume_of(object).layers.size() == object.layers().size());
         for (const Arachne3D2::Layer &layer : volume_of(object).layers) {
             CAPTURE(layer.print_z);
             const bool inside{layer.print_z > 0.7 && layer.print_z < 1.3};
@@ -350,6 +352,7 @@ TEST_CASE("Arachne3D2: a change of walls, infill or supports runs the step again
             CHECK_FALSE(other->print.objects().front()->is_step_done(posArachne3D2));
             other->print.process();
             const auto fresh{processed(with(items, change), mushroom())};
+            REQUIRE_FALSE(volume_of(fresh->object()).layers.empty());
             CHECK(text_of(volume_of(other->object())) == text_of(volume_of(fresh->object())));
         }
     }
@@ -626,7 +629,9 @@ TEST_CASE("Arachne3D2: combined infill and combined inner walls keep their real 
 TEST_CASE("Arachne3D2: a part keeps its need when its lines are taken away", "[Arachne3D2]")
 {
     const auto sliced{processed(with(plain, path_3d2), box())};
-    for (const Arachne3D2::Layer &layer : volume_of(sliced->object()).layers)
+    REQUIRE_FALSE(volume_of(sliced->object()).layers.empty());
+    for (const Arachne3D2::Layer &layer : volume_of(sliced->object()).layers) {
+        REQUIRE_FALSE(layer.parts.empty());
         for (Arachne3D2::Part part : layer.parts) {
             const double need{part.need};
             CHECK(need > 0.);
@@ -634,6 +639,7 @@ TEST_CASE("Arachne3D2: a part keeps its need when its lines are taken away", "[A
             CHECK(part.need == need);
             CHECK(mm2(part.area) > 0.);
         }
+    }
 }
 
 TEST_CASE("Arachne3D2: every inner and solid line lies in its part", "[Arachne3D2]")
@@ -641,7 +647,8 @@ TEST_CASE("Arachne3D2: every inner and solid line lies in its part", "[Arachne3D
     for (const char *generator : {"classic", "arachne", "arachne_3d"}) {
         CAPTURE(generator);
         const auto sliced{processed(with(with(plain, path_3d2), {{"perimeter_generator", generator}}), holed_plate())};
-        double least_of_a_layer{1.};
+        double      least_of_a_layer{1.};
+        std::size_t layers_measured{0};
         for (const Arachne3D2::Layer &layer : volume_of(sliced->object()).layers) {
             CAPTURE(layer.print_z);
             double inside_own{0.}, in_all{0.};
@@ -664,9 +671,12 @@ TEST_CASE("Arachne3D2: every inner and solid line lies in its part", "[Arachne3D
                     in_all += line.length();
                 }
             }
-            if (in_all > 0.)
+            if (in_all > 0.) {
+                ++layers_measured;
                 least_of_a_layer = std::min(least_of_a_layer, inside_own / in_all);
+            }
         }
+        CHECK(layers_measured == sliced->object().layers().size());
         CAPTURE(least_of_a_layer);
         CHECK(least_of_a_layer > 0.9);
     }
