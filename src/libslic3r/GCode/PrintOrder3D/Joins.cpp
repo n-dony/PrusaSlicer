@@ -297,6 +297,7 @@ void Joins::init(const Print &print)
     m_walls.clear();
     m_lines.clear();
     m_counts.clear();
+    m_unmade.clear();
     m_bead = {};
     m_resolution = scaled<double>(std::max(print.config().gcode_resolution.value, 0.001));
     m_vase = false;
@@ -463,6 +464,9 @@ std::optional<JoinedPath::LayerPath> Joins::plan(const Layer &layer, const std::
     const Wall &wall{found->second};
     JoinedPath::LayerPath path{JoinedPath::repeat_normal(normal)};
     if (path.pieces.size() != 1 || path.pieces.front().line != wall.line || path.pieces.front().path.empty()) {
+        if (wall.in) {
+            m_unmade.insert(&layer);
+        }
         m_bead = {};
         return std::nullopt;
     }
@@ -471,6 +475,9 @@ std::optional<JoinedPath::LayerPath> Joins::plan(const Layer &layer, const std::
     // The climb starts where the lap below ended and comes over to this lap's line.
     const bool goes_on{wall.in && m_bead.layer != nullptr && m_bead.layer == layer.lower_layer &&
         m_bead.instance == instance};
+    if (wall.in && !goes_on) {
+        m_unmade.insert(&layer);
+    }
     if (!goes_on && !wall.out) {
         m_bead = {};
         return std::nullopt;
@@ -521,18 +528,30 @@ std::vector<std::string> Joins::warnings() const
         result.emplace_back("Arachne 3D, 'Join layers' does not act with a spiral vase, which is one bead itself.");
     }
     for (const auto &[object, count] : m_counts) {
-        std::size_t changes{count.joined};
-        for (const auto &[why, number] : count.stops) {
+        // The joins were counted as planned: what the export did not write so is taken off.
+        const auto unmade{std::size_t(std::count_if(m_unmade.begin(), m_unmade.end(),
+            [object = object](const Layer *layer) { return layer->object() == object; }))};
+        const std::size_t joined{count.joined - unmade};
+        std::map<Reason, std::size_t> stops{count.stops};
+        if (unmade > 0) {
+            stops[Reason::Other] += unmade;
+        }
+        std::size_t changes{joined};
+        for (const auto &[why, number] : stops) {
             changes += number;
         }
-        std::string text{"Arachne 3D, 'Join layers': " + std::to_string(count.joined) + " of " +
+        std::string text{"Arachne 3D, 'Join layers': " + std::to_string(joined) + " of " +
             std::to_string(changes) + " layer changes of " + object->model_object()->name + " are joined."};
-        if (!count.stops.empty()) {
+        if (!stops.empty()) {
             text += " Stops:";
-            for (const auto &[why, number] : count.stops) {
+            for (const auto &[why, number] : stops) {
                 text += " " + std::to_string(number) + " x " + JoinedPath::name_of(why) + ";";
             }
             text.back() = '.';
+        }
+        if (unmade > 0) {
+            text += " " + std::to_string(unmade) + " x other were planned and not made: the export had other walls "
+                    "there than the plan.";
         }
         if (!count.command.empty()) {
             text += " The before or after layer change G-code of the printer settings has " + count.command +
@@ -543,7 +562,7 @@ std::vector<std::string> Joins::warnings() const
             text += " Where 'Continuous route: link length' changes, as a height range can make it, that layer change "
                     "is not joined.";
         }
-        if (count.joined == 0) {
+        if (joined == 0) {
             text += " This build joins only a wall of one closed line with nothing else on its layer.";
         } else {
             text += " On the joined walls the seam settings only choose where the bead starts: it goes on where it "

@@ -4,6 +4,7 @@
 #include <cstddef>
 #include <map>
 #include <optional>
+#include <set>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -85,6 +86,7 @@ private:
     std::unordered_map<const Layer *, Wall> m_walls;
     std::unordered_map<const ExtrusionEntity *, const Layer *> m_lines;
     std::map<const PrintObject *, Count> m_counts;
+    std::set<const Layer *> m_unmade; // planned as joined to the layer below, and not written so
     Bead m_bead;
     double m_resolution{0.}; // scaled
     bool m_vase{false};      // asked for, with a spiral vase

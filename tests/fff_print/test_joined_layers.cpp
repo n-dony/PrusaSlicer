@@ -692,6 +692,49 @@ TEST_CASE("Join layers: the wait of a nozzle which goes back from an offset is n
     CHECK(waits > 0);
 }
 
+TEST_CASE("Join layers: a join which was planned and is not written is not counted as made", "[JoinedPath]")
+{
+    namespace Order = Slic3r::GCode::ExtrusionOrder;
+    Print print;
+    Model model;
+    DynamicPrintConfig config{config_with(ring_items())};
+    Test::init_print({ring()}, print, model, config);
+    print.process();
+    const PrintObject &object{*print.objects().front()};
+    Slic3r::GCode::PrintOrder3D::Joins joins;
+    joins.init(print);
+    const std::size_t planned{joins.counts().at(&object).joined};
+    REQUIRE(planned > 10);
+    // At export something else than its one line comes for a layer, for two copies of it: nothing is planned.
+    CHECK_FALSE(joins.plan(*object.layers()[5], 0, {}));
+    CHECK_FALSE(joins.plan(*object.layers()[5], 1, {}));
+    // The line of the layer above comes as it should, but no bead comes up to it.
+    const Layer &above{*object.layers()[object.layer_count() - 1]};
+    const ExtrusionEntity *entity{above.regions().front()->perimeters().entities.front()};
+    while (const auto *collection{dynamic_cast<const ExtrusionEntityCollection *>(entity)})
+        entity = collection->entities.front();
+    const auto *loop{dynamic_cast<const ExtrusionLoop *>(entity)};
+    REQUIRE(loop != nullptr);
+    Slic3r::GCode::SmoothPath smooth;
+    for (const ExtrusionPath &path : loop->paths) {
+        smooth.push_back({path.attributes(), {}});
+        for (const Point &point : path.polyline.points)
+            smooth.back().path.push_back({point});
+    }
+    std::vector<Order::SliceExtrusions> normal(1);
+    normal.front().common_extrusions.push_back({&above.regions().front()->region()});
+    normal.front().common_extrusions.front().perimeters.push_back({smooth, false, loop, 0});
+    CHECK_FALSE(joins.plan(above, 0, normal));
+
+    const std::vector<std::string> warnings{joins.warnings()};
+    REQUIRE(warnings.size() == 1);
+    INFO(warnings.front());
+    CHECK(warnings.front().find(" " + std::to_string(planned - 2) + " of " + std::to_string(planned + 1) +
+        " layer changes") != std::string::npos);
+    CHECK(warnings.front().find("2 x other") != std::string::npos);
+    CHECK(warnings.front().find("planned and not made") != std::string::npos);
+}
+
 TEST_CASE("Join layers: walls of several lines are not joined, and this is told", "[JoinedPath]")
 {
     const Sliced2 walls{sliced(ring_items({{"perimeters", "3"}}), {ring()})};
