@@ -750,7 +750,11 @@ Judged Planning::judge(const Row &row)
             return {false, Reason::OverAir};
     }
     const PrintRegion &region{region_of(row.inner.front())};
-    if (!two_pass_height_allowed(m_print.config(), region.config().perimeter_extruder.value, m_source.height))
+    double thinnest{m_source.height};
+    for (const std::size_t l : row.inner)
+        for (const ExtrusionPath *path : paths_of(*lane(l).entity))
+            thinnest = std::min(thinnest, double(path->height()));
+    if (!two_pass_height_allowed(m_print.config(), region.config().perimeter_extruder.value, thinnest))
         return {false, Reason::HalfTooThin};
     std::vector<Routes::LoweredSegment> lowered;
     for (const std::size_t l : row.inner)
@@ -806,12 +810,32 @@ void Planning::emit_group(const std::vector<std::size_t> &group)
         return number * std::min(offset, length_of(*lane(l).entity) / laps);
     };
 
+    // The low laps, row by row and the deepest first. A line of two combined layers has higher halves, so its lower
+    // half runs lower: it goes before every half which is lowered less, or the nozzle would run into that one.
+    struct Low
+    {
+        double      drop; // mm below the layer's height
+        const Face *face;
+        int         lap;
+    };
+    std::vector<Low> lows;
     for (const Face &face : faces) {
         const Row &row{m_rows[face.row]};
-        const int  count{int(row.inner.size())};
-        for (int i{0}; i < count; ++i)
-            push_lap(row.inner[i], row.island, int(face.row), Routes::Part::Lower, shift(row, row.inner[i], i - count),
-                face.start);
+        for (int i{0}; i < int(row.inner.size()); ++i) {
+            double drop{0.};
+            for (const ExtrusionPath *path : paths_of(*lane(row.inner[i]).entity))
+                drop = std::max(drop, 0.5 * path->height());
+            lows.push_back({drop, &face, i});
+        }
+    }
+    std::stable_sort(lows.begin(), lows.end(),
+        [](const Low &a, const Low &b) { return a.drop > b.drop + EPSILON; });
+    // A lap's number, which says where it starts, counts from the face along the order in which the row's laps print.
+    std::map<const Face *, int> printed;
+    for (const Low &low : lows) {
+        const Row &row{m_rows[low.face->row]};
+        push_lap(row.inner[low.lap], row.island, int(low.face->row), Routes::Part::Lower,
+            shift(row, row.inner[low.lap], printed[low.face]++ - int(row.inner.size())), low.face->start);
     }
     for (const std::size_t r : full) {
         const Row &row{m_rows[r]};

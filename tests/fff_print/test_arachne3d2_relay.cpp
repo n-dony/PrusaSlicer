@@ -156,6 +156,19 @@ double top_of(const std::vector<Stroke> &strokes)
     return z;
 }
 
+// How far from the nearest corner of its square a loop starts.
+double from_corner(const Stroke &stroke)
+{
+    const Vec2d start{stroke.points.front()};
+    Vec2d       low{start}, high{start};
+    for (const Vec2d &point : stroke.points) {
+        low  = low.cwiseMin(point);
+        high = high.cwiseMax(point);
+    }
+    return Vec2d{std::min(start.x() - low.x(), high.x() - start.x()), std::min(start.y() - low.y(), high.y() - start.y())}
+        .norm();
+}
+
 std::size_t lowered_walls(const std::vector<Stroke> &strokes)
 {
     const double z{top_of(strokes)};
@@ -175,26 +188,27 @@ double distance_to(const Vec2d &point, const std::vector<Vec2d> &line)
     return best;
 }
 
-// No lowered move runs closer than `clearance` to a line of its layer which is already at the full height.
+// No lowered move runs closer than `clearance` to a line of its layer which was printed before it higher than the
+// nozzle is now: one at the full height, or a lower half which was lowered less.
 void check_lowered_clear(const std::string &gcode, const double clearance)
 {
     for (const auto &[layer, strokes] : by_layer(gcode)) {
         const double                z{top_of(strokes)};
-        std::vector<const Stroke *> high;
+        std::vector<const Stroke *> printed;
         for (const Stroke &stroke : strokes) {
-            if (stroke.z > z - 0.01) {
-                high.push_back(&stroke);
-                continue;
+            if (stroke.z <= z - 0.01) {
+                double nearest{std::numeric_limits<double>::max()};
+                for (std::size_t i{1}; i < stroke.points.size(); ++i)
+                    for (const double share : {0., 0.5, 1.}) {
+                        const Vec2d point{stroke.points[i - 1] + share * (stroke.points[i] - stroke.points[i - 1])};
+                        for (const Stroke *other : printed)
+                            if (other->z > stroke.z + 0.001)
+                                nearest = std::min(nearest, distance_to(point, other->points));
+                    }
+                CAPTURE(layer, stroke.z, nearest);
+                CHECK(nearest >= clearance - 0.02);
             }
-            double nearest{std::numeric_limits<double>::max()};
-            for (std::size_t i{1}; i < stroke.points.size(); ++i)
-                for (const double share : {0., 0.5, 1.}) {
-                    const Vec2d point{stroke.points[i - 1] + share * (stroke.points[i] - stroke.points[i - 1])};
-                    for (const Stroke *other : high)
-                        nearest = std::min(nearest, distance_to(point, other->points));
-                }
-            CAPTURE(layer, stroke.z, nearest);
-            CHECK(nearest >= clearance - 0.02);
+            printed.push_back(&stroke);
         }
     }
 }
@@ -562,6 +576,41 @@ TEST_CASE("Arachne3D2 relay: half a layer thinner than the lowest layer is not p
         CHECK(lowered_walls(strokes) == 0);
     CHECK(tells(made, name_of(Reason::HalfTooThin)));
     CHECK(tells(made, "are ordered"));
+}
+
+TEST_CASE("Arachne3D2 relay: a wall line of two layers has its lower half first", "[Arachne3D2][Relay]")
+{
+    // The first inner line is combined over two layers, so its half is as high as the whole second inner line.
+    const Items combined{with(with(base, relay), {{"layer_height", "0.15"},
+        {"first_internal_perimeter_every_layers", "2"}, {"automatic_internal_perimeters_combination", "1"}})};
+    const Made  made{print_of(combined, make_cube(20., 20., 2.))};
+    std::size_t both{0};
+    for (const auto &[layer, strokes] : by_layer(made.gcode)) {
+        std::vector<Stroke> walls;
+        std::set<long>      low;
+        for (const Stroke &stroke : strokes)
+            if (stroke.wall()) {
+                walls.push_back(stroke);
+                if (stroke.z < top_of(strokes) - 0.01)
+                    low.insert(std::lround(stroke.z * 1000.));
+            }
+        if (low.empty())
+            continue;
+        both += low.size() == 2;
+        // The laps of the one row start one offset apart in the order they print, whatever order the heights ask
+        // for: the low laps before the face, which starts at its corner, the high laps after it.
+        REQUIRE(walls.size() % 2 == 1);
+        for (std::size_t i{0}; i < walls.size(); ++i) {
+            const double start{from_corner(walls[i])}, expected{std::abs(double(i) - double(walls.size() / 2))};
+            CAPTURE(layer, i, start, expected);
+            CHECK(std::abs(start - expected) < 0.1);
+        }
+    }
+    REQUIRE(both > 0);
+    // At a seam on a sharp corner, from the deepest low lap to the face is two lines across and 1 mm along, 2.05 mm:
+    // over the 2 mm of 'Minimum travel after retraction', and the warning says so.
+    CHECK(count_with(made.warnings, "from one lap of a wall to the next") == 1);
+    check_lowered_clear(made.gcode, 0.825);
 }
 
 TEST_CASE("Arachne3D2 relay: a lowered start beside another object", "[Arachne3D2][Relay]")
