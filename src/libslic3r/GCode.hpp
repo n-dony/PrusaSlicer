@@ -439,6 +439,10 @@ private:
     GCode::HoleWalls::Report            m_hole_walls;
     // 'Join layers' of Arachne 3D.
     GCode::PrintOrder3D::Joins          m_joins;
+    // The planners of the print (GCode/JoinedPath/PathExport.hpp), and the continuous routes as the export asks for
+    // them: none for what a planner orders.
+    GCode::JoinedPath::Planners         m_planners;
+    GCode::JoinedPath::RoutesView       m_routes_view{m_routes, m_planners};
 
     /* Origin of print coordinates expressed in unscaled G-code coordinates.
        This affects the input arguments supplied to the extrude*() and travel_to()

@@ -82,8 +82,9 @@ namespace Slic3r::GCode::HoleWalls {
 struct Export;
 }
 
-namespace Slic3r::GCode::PrintOrder3D {
-class Joins;
+namespace Slic3r::GCode::JoinedPath {
+class RoutesView;
+struct Planners;
 }
 
 namespace Slic3r::GCode::ExtrusionOrder {
@@ -272,9 +273,9 @@ std::vector<ExtruderExtrusions> get_extrusions(
     const PathSmoothingFunction &smooth_path,
     bool get_brim,
     std::optional<Point> previous_position,
-    const Routes::Planner *routes = nullptr, // the order of its islands
-    const HoleWalls::Export *holes = nullptr, // 'Hole walls'; nullptr: all walls are printed before the infill
-    PrintOrder3D::Joins *joins = nullptr      // 'Join layers'; nullptr: each layer by itself
+    const JoinedPath::RoutesView *routes = nullptr, // the continuous routes, the order of its islands
+    const HoleWalls::Export *holes = nullptr,   // 'Hole walls'; nullptr: all walls are printed before the infill
+    const JoinedPath::Planners *planners = nullptr // the planners; nullptr: none
 );
 
 // The first point of the extrusions.
