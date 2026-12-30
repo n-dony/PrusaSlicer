@@ -300,11 +300,13 @@ struct CombineReport
     // Why a wall was left at the height of its own layer.
     enum class Reason {
         TooNarrow,      // a combined line has to be at least as wide as it is tall
-        NoMatchingWall, // not found on every other layer of its group
-        MixedKinds,     // a bridge, or a loop with bridging parts
+        Moved,          // farther from the wall of the other layer than allowed
+        NoWall,         // another layer of its group has no such wall there
+        Unassigned,     // lies along more than one wall of another layer
+        CountChanges,   // the two layers have not the same number of walls there
+        MixedKinds,     // a bridge, or bridging parts, on it or on the wall it would be combined with
         NoGroup,        // the group would be too tall, or the layer was left over
         Fragments,      // 'Keep wall fragments together' left it out
-        Arachne3D,      // the layer is printed by Arachne 3D
         NotRecorded,    // the combine method does not record reasons
         Count
     };

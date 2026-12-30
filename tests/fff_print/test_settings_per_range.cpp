@@ -331,7 +331,7 @@ std::vector<std::string> warnings_of(Print &print)
 {
     std::vector<std::string> out;
     for (const auto &warning : print.step_state_with_warnings(psGCodeExport).warnings)
-        if (warning.message.find(" % not combined over layers (") == std::string::npos)
+        if (warning.message.find(" % of the length not combined over layers (") == std::string::npos)
             out.push_back(warning.message);
     return out;
 }

@@ -3759,6 +3759,9 @@ struct RoleLoopProbe {
     int    target      { -1 };  // loop of the other index that received >= 98% of the usable samples
     double max_lateral { 0. };  // worst normal-projected distance over the usable samples (scaled)
     double p90_lateral { 0. };  // 90th percentile of the same distances (the max when fewer than 10 usable samples)
+    // For the combine report only.
+    bool   split        { false }; // usable samples enough, but no loop received 98% of them
+    double max_distance { 0. };    // farthest sample from its nearest segment, usable or not (scaled)
 };
 
 // Sample a loop at vertices, segment midpoints and every <= 1 mm, and cast every sample onto the
@@ -3777,7 +3780,10 @@ static RoleLoopProbe probe_role_loop(const RoleLoop &loop, const RoleLoopIndex &
     auto sample = [&](const Point &p, const Vec2d &t) {
         ++ total;
         double d; size_t lid; Vec2d line_dir, np;
-        if (! other.nearest(p, loop.perimeter_index, d, lid, line_dir, np) || std::abs(t.dot(line_dir)) < 0.5)
+        if (! other.nearest(p, loop.perimeter_index, d, lid, line_dir, np))
+            return;
+        result.max_distance = std::max(result.max_distance, d);
+        if (std::abs(t.dot(line_dir)) < 0.5)
             return;
         ++ usable;
         ++ counts[lid];
@@ -3816,8 +3822,10 @@ static RoleLoopProbe probe_role_loop(const RoleLoop &loop, const RoleLoopIndex &
             best       = kv.first;
             best_count = kv.second;
         }
-    if (best_count * 100 < usable * 98)
+    if (best_count * 100 < usable * 98) {
+        result.split = true;
         return result; // no dominant target
+    }
     result.target      = int(best);
     result.max_lateral = max_lat;
     if (laterals.size() < 10)
@@ -3830,18 +3838,16 @@ static RoleLoopProbe probe_role_loop(const RoleLoop &loop, const RoleLoopIndex &
     return result;
 }
 
-// Match the loops of a sub-layer to the loops of the top layer. Returns, for every top loop,
-// the matched sub loop index or -1.
-static std::vector<int> match_role_loops(const RoleLoopIndex &sub, const RoleLoopIndex &top,
-                                         double shift_scaled, double nominal_spacing, bool tolerant, CombineStats &stats)
+// The tests of one pair: the loop `s` of `own`, the loop of `other` which it is cast on, and that one cast back.
+// Returns the index of that loop, or -1. `refusal` is written where -1 is returned, and only then.
+static int match_role_pair(const RoleLoopIndex &own, size_t s, const RoleLoopIndex &other,
+                           double shift_scaled, double nominal_spacing, bool tolerant,
+                           CombineReport::Reason *refusal = nullptr)
 {
-    const size_t ns = sub.loop_count(), nt = top.loop_count();
-    std::vector<int> sub_to_top(ns, -1);
-    auto half_spacing = [&](const RoleLoop &a, const RoleLoop &b) {
-        const double sa = a.min_spacing_path > 0. ? a.min_spacing_path : nominal_spacing;
-        const double sb = b.min_spacing_path > 0. ? b.min_spacing_path : nominal_spacing;
-        return 0.5 * std::min(sa, sb);
-    };
+    using Reason = CombineReport::Reason;
+    const RoleLoop &S = own.loop(s);
+    auto spacing = [&](const RoleLoop &l) { return l.min_spacing_path > 0. ? l.min_spacing_path : nominal_spacing; };
+    auto half_spacing = [&](const RoleLoop &a, const RoleLoop &b) { return 0.5 * std::min(spacing(a), spacing(b)); };
     // Lateral acceptance. Strict: worst usable sample <= e_max (capped at half a spacing).
     // Tolerant: 90th percentile <= shift AND worst usable sample <= e_hard (half a spacing).
     auto lateral_ok = [&](const RoleLoopProbe &pr, const RoleLoop &a, const RoleLoop &b) {
@@ -3851,25 +3857,48 @@ static std::vector<int> match_role_loops(const RoleLoopIndex &sub, const RoleLoo
         // e_hard is half a spacing, NOT capped by the shift
         return pr.p90_lateral <= std::max(shift_scaled, 5.) && pr.max_lateral <= std::max(half, 5.);
     };
+    auto refuse = [&](Reason reason) {
+        if (refusal != nullptr)
+            *refusal = reason;
+        return -1;
+    };
+    // A probe which refuses: where a part of the wall probed is more than a line away from every wall of the other
+    // layer, the wall is not there; else `near`.
+    auto refuse_probe = [&](const RoleLoopProbe &pr, const RoleLoop &probed, Reason near) {
+        return refuse(pr.max_distance > spacing(probed) ? Reason::NoWall : near);
+    };
+    if (S.mixed)
+        return refuse(Reason::MixedKinds);
+    const RoleLoopProbe fwd = probe_role_loop(S, other);
+    if (fwd.target < 0)
+        return refuse_probe(fwd, S, fwd.split ? Reason::Unassigned : Reason::NoWall);
+    const RoleLoop &T = other.loop(size_t(fwd.target));
+    if (T.mixed)
+        return refuse(Reason::MixedKinds);
+    if (T.perimeter_index != S.perimeter_index || T.is_open != S.is_open ||
+        (! S.is_open && T.clockwise != S.clockwise))
+        return refuse_probe(fwd, S, Reason::Unassigned);
+    if (! lateral_ok(fwd, S, T))
+        return refuse_probe(fwd, S, Reason::Moved);
+    const RoleLoopProbe rev = probe_role_loop(T, own);
+    if (rev.target != int(s))
+        return refuse_probe(rev, T, rev.split || rev.target >= 0 ? Reason::Unassigned : Reason::NoWall);
+    if (! lateral_ok(rev, S, T))
+        return refuse_probe(rev, T, Reason::Moved);
+    return fwd.target;
+}
+
+// Match the loops of a sub-layer to the loops of the top layer. Returns, for every top loop,
+// the matched sub loop index or -1.
+static std::vector<int> match_role_loops(const RoleLoopIndex &sub, const RoleLoopIndex &top,
+                                         double shift_scaled, double nominal_spacing, bool tolerant, CombineStats &stats)
+{
+    const size_t ns = sub.loop_count(), nt = top.loop_count();
+    std::vector<int> sub_to_top(ns, -1);
     // Proposal (sub -> top) and identity check (top -> sub).
     for (size_t s = 0; s < ns; ++ s) {
-        const RoleLoop &S = sub.loop(s);
         ++ stats.sub_loops;
-        if (S.mixed)
-            continue;
-        const RoleLoopProbe fwd = probe_role_loop(S, top);
-        if (fwd.target < 0)
-            continue;
-        const RoleLoop &T = top.loop(size_t(fwd.target));
-        if (T.mixed || T.perimeter_index != S.perimeter_index || T.is_open != S.is_open ||
-            (! S.is_open && T.clockwise != S.clockwise))
-            continue;
-        if (! lateral_ok(fwd, S, T))
-            continue;
-        const RoleLoopProbe rev = probe_role_loop(T, sub);
-        if (rev.target != int(s) || ! lateral_ok(rev, S, T))
-            continue;
-        sub_to_top[s] = fwd.target;
+        sub_to_top[s] = match_role_pair(sub, s, top, shift_scaled, nominal_spacing, tolerant);
     }
     // One-to-one: a top loop proposed by several sub loops stays unmatched.
     {
@@ -5340,7 +5369,7 @@ void PrintObject::combine_perimeters()
                 const size_t first_noted = record == Record::TopOnly ? top_idx : group_start;
                 if (record != Record::Off)
                     for (size_t i = first_noted; i <= top_idx; ++ i)
-                        note_layer(i, Reason::NoMatchingWall);
+                        note_layer(i, Reason::NoWall);
 
                 // Only proceed when the top layer has perimeters for this region.
                 LayerRegion *top_rm = m_layers[top_idx]->m_regions[region_id];
@@ -5390,6 +5419,25 @@ void PrintObject::combine_perimeters()
                     return WindowPlan();
                 }
 
+                // Why the loop `s` of `own`, which was given no partner in `other`, has none. Where it passes the tests
+                // of its pair, a test over all walls refused it: the two layers have not the same number of walls.
+                auto refusal_of = [&](const RoleLoopIndex &own, size_t s, const RoleLoopIndex &other) {
+                    Reason reason = Reason::CountChanges;
+                    match_role_pair(own, s, other, shift_scaled, double(top_flow.scaled_spacing()),
+                                    cfg.combine_perimeters_method != cpmLoopStrict, &reason);
+                    return reason;
+                };
+                if (record == Record::Window)
+                    for (size_t k = 0; k < n_sub; ++ k) {
+                        std::vector<bool> matched(sub_indices[k]->loop_count(), false);
+                        for (const int s : top_to_sub[k])
+                            if (s >= 0)
+                                matched[size_t(s)] = true;
+                        for (size_t s = 0; s < matched.size(); ++ s)
+                            if (! matched[s])
+                                reasons[sub_indices[k]->loop(s).entity] = refusal_of(*sub_indices[k], s, top_index);
+                    }
+
                 // A top loop and the loops matched to it share one fate (TopOnly: the top loop alone).
                 auto note_matched = [&](size_t t, Reason reason) {
                     reasons[top_index.loop(t).entity] = reason;
@@ -5424,6 +5472,11 @@ void PrintObject::combine_perimeters()
                                     note_narrow_line(report, H, width, height);
                             });
                         }
+                    } else if (record != Record::Off) {
+                        size_t k = 0;
+                        while (top_to_sub[k][t] >= 0)
+                            ++ k;
+                        note_matched(t, refusal_of(top_index, t, *sub_indices[k]));
                     }
                     if (all)
                         combinable.push_back(t);

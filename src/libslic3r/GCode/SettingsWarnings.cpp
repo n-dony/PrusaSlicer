@@ -440,10 +440,20 @@ std::string uncombined_reason(const CombineReport::Role &role, const CombineRepo
                               range(role.height_min, role.height_max, "%1$.2f"),
                               range(role.need_min, role.need_max, "%1$.3f"),
                               Slic3r::format("%1$.3f", role.narrowest), walls);
-    case CombineReport::Reason::NoMatchingWall:
-        return Slic3r::format(_u8L("No wall in the same place on the other layers: %1% wall(s)."), walls);
+    case CombineReport::Reason::Moved:
+        return Slic3r::format(_u8L("Moves too far between the layers (more than 'Combine perimeters: max shift' or half "
+                                   "a line): %1% wall(s)."), walls);
+    case CombineReport::Reason::NoWall:
+        return Slic3r::format(_u8L("No such wall on another layer of the group (it ends there, or other settings apply "
+                                   "there): %1% wall(s)."), walls);
+    case CombineReport::Reason::Unassigned:
+        return Slic3r::format(_u8L("Cannot be assigned to one wall of the other layers (walls meet or touch there, or "
+                                   "are cut differently): %1% wall(s)."), walls);
+    case CombineReport::Reason::CountChanges:
+        return Slic3r::format(_u8L("The number of walls there changes between the layers: %1% wall(s)."), walls);
     case CombineReport::Reason::MixedKinds:
-        return Slic3r::format(_u8L("Walls with bridging parts: %1% wall(s)."), walls);
+        return Slic3r::format(_u8L("Bridging parts, on this wall or on the one it would be combined with: %1% wall(s)."),
+                              walls);
     case CombineReport::Reason::NoGroup:
         return Slic3r::format(_u8L("No layers to combine with (together too tall, or the layer was left over): "
                                    "%1% wall(s)."), walls);
@@ -463,8 +473,8 @@ std::string uncombined_text(const CombineReport::Role &role, const std::string &
     const std::string percent{share < 0.005 ? "<1" :
                               share >= 0.995 && share < 1. - 1e-6 ? ">99" :
                               std::to_string(std::lround(100. * share))};
-    std::string text{Slic3r::format(_u8L("%1%: %2% %% not combined over layers (%3% wall(s) on %4% layer(s), first "
-                                         "at height %5% mm). Why:"),
+    std::string text{Slic3r::format(_u8L("%1%: %2% %% of the length not combined over layers (%3% wall(s), on %4% "
+                                         "layer(s), first at height %5% mm). Why:"),
                                     role_name, percent, role.walls, role.layers,
                                     Slic3r::format("%1$.2f", role.first_z))};
     std::vector<CombineReport::Reason> reasons;
@@ -490,24 +500,26 @@ void add_combine_warnings(std::vector<std::string> &result, const Print &print)
             add(result, *object, uncombined_text(roles[1], _u8L("2nd and deeper perimeters")));
 
         // The first layer of an object is never combined: from the second on. Where Arachne 3D prints the walls, its
-        // own message tells that nothing is combined.
-        const auto [layers, first]{count_layers(*object, 1, [](const Layer &layer) {
-            return any_region(layer, [](const LayerRegion &region) {
-                const PrintRegionConfig &config{region.region().config()};
-                return !region.slices().empty() && !region.arachne_3d_walls() && config.perimeters.value > 0 &&
-                    config.automatic_internal_perimeters_combination.value &&
-                    config.first_internal_perimeter_every_layers.value < 2 &&
-                    config.second_internal_perimeter_every_layers.value < 2;
-            });
-        })};
-        if (layers > 0)
-            add(result, *object, Slic3r::format(_u8L("'Automatic internal perimeters combination' is on, but nothing is "
-                                                     "combined, because 'Combine first internal perimeter every' and "
-                                                     "'Combine 2nd and deeper perimeters every' are both 1 (%1% "
-                                                     "layer(s), first at height %2% mm). Set one of them to 2 or more."),
-                                                layers, Slic3r::format("%1$.2f", first)));
-        if (!print.config().spiral_vase)
+        // own message tells that nothing is combined; in spiral vase the message below does. With one perimeter there
+        // is no inner wall, whatever the numbers are.
+        if (!print.config().spiral_vase) {
+            const auto [layers, first]{count_layers(*object, 1, [](const Layer &layer) {
+                return any_region(layer, [](const LayerRegion &region) {
+                    const PrintRegionConfig &config{region.region().config()};
+                    return !region.slices().empty() && !region.arachne_3d_walls() && config.perimeters.value > 1 &&
+                        config.automatic_internal_perimeters_combination.value &&
+                        config.first_internal_perimeter_every_layers.value < 2 &&
+                        config.second_internal_perimeter_every_layers.value < 2;
+                });
+            })};
+            if (layers > 0)
+                add(result, *object, Slic3r::format(_u8L("'Automatic internal perimeters combination' is on, but nothing is "
+                                                         "combined, because 'Combine first internal perimeter every' and "
+                                                         "'Combine 2nd and deeper perimeters every' are both 1 (%1% "
+                                                         "layer(s), first at height %2% mm). Set one of them to 2 or more."),
+                                                    layers, Slic3r::format("%1$.2f", first)));
             continue;
+        }
         const auto [vase, first_vase]{count_layers(*object, 1, [](const Layer &layer) {
             return any_region(layer, [](const LayerRegion &region) {
                 return !region.slices().empty() && !region.arachne_3d_walls() &&

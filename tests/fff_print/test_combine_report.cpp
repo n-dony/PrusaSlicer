@@ -15,6 +15,7 @@
 #include "libslic3r/Layer.hpp"
 #include "libslic3r/Model.hpp"
 #include "libslic3r/Print.hpp"
+#include "libslic3r/Tesselate.hpp"
 #include "test_data.hpp"
 
 using namespace Slic3r;
@@ -92,6 +93,48 @@ TriangleMesh plus_sign(const float len, const float w, const float top_scale, co
     TriangleMesh b = polygon_loft({Vec2f(-w, -len), Vec2f(w, -len), Vec2f(w, len), Vec2f(-w, len)}, top_scale, h);
     a.merge(b);
     return a;
+}
+
+// A prism of `shape` (mm after unscaling) from z0 to z1.
+TriangleMesh prism(const ExPolygon &shape, const double z0, const double z1)
+{
+    indexed_triangle_set its = wall_strip(shape.contour, z0, z1);
+    for (const Polygon &hole : shape.holes)
+        its_merge(its, wall_strip(hole, z0, z1));
+    for (const auto &[z, flip] : {std::pair<double, bool>{z0, NORMALS_DOWN}, std::pair<double, bool>{z1, NORMALS_UP}}) {
+        const std::vector<Vec3d> triangles = triangulate_expolygon_3d(shape, z, flip);
+        for (size_t i = 0; i + 2 < triangles.size(); i += 3) {
+            const int first = int(its.vertices.size());
+            for (size_t k = 0; k < 3; ++k)
+                its.vertices.emplace_back(triangles[i + k].cast<float>());
+            its.indices.emplace_back(first, first + 1, first + 2);
+        }
+    }
+    its_merge_vertices(its);
+    return TriangleMesh(std::move(its));
+}
+
+// A rectangle, counterclockwise.
+Polygon rectangle(const double x0, const double y0, const double x1, const double y1)
+{
+    return Polygon{Point::new_scale(x0, y0), Point::new_scale(x1, y0), Point::new_scale(x1, y1), Point::new_scale(x0, y1)};
+}
+
+// A rectangle with rectangular holes.
+ExPolygon plate(Polygon contour, Polygons holes)
+{
+    for (Polygon &hole : holes)
+        hole.make_clockwise();
+    ExPolygon result;
+    result.contour = std::move(contour);
+    result.holes   = std::move(holes);
+    return result;
+}
+
+// A square frame of 30 mm with a wall of 1.45 mm: its four middle lines end on the loops of its corners.
+TriangleMesh short_frame(const double height)
+{
+    return prism(plate(rectangle(-15., -15., 15., 15.), {rectangle(-13.55, -13.55, 13.55, 13.55)}), 0., height);
 }
 
 // Arachne walls, the first internal perimeter combined every 2 layers, the second not.
@@ -238,9 +281,9 @@ TEST_CASE("Combine report: lines too narrow for the combined height", "[Perimete
     const std::vector<std::string> warnings = with(s->warnings(), "not combined");
     REQUIRE(warnings.size() == 1);
     INFO(warnings.front());
-    CHECK(has(warnings.front(), "First internal perimeter: 100 % not combined over layers (60 wall(s) on 30 layer(s), "
-                                "first at height 0.40 mm). Why: Lines too narrow to be 0.40 mm tall (they need a "
-                                "width of 0.374 mm, the narrowest has 0.3"));
+    CHECK(has(warnings.front(), "First internal perimeter: 100 % of the length not combined over layers (60 wall(s), "
+                                "on 30 layer(s), first at height 0.40 mm). Why: Lines too narrow to be 0.40 mm tall "
+                                "(they need a width of 0.374 mm, the narrowest has 0.3"));
     CHECK(has(warnings.front(), "mm): 60 wall(s)."));
 }
 
@@ -340,10 +383,11 @@ TEST_CASE("Combine report: automatic combination, a group and then a layer whose
     CHECK(s->first().walls == 1);
     CHECK(s->first().layers == 1);
     CHECK(s->first().first_z == Approx(0.9));
-    CHECK(s->first().of(Reason::NoMatchingWall) == 1);
+    CHECK(s->first().of(Reason::Moved) == 1);
     const std::vector<std::string> warnings = with(s->warnings(), "not combined");
     REQUIRE(warnings.size() == 1);
-    CHECK(has(warnings.front(), "No wall in the same place on the other layers: 1 wall(s)."));
+    CHECK(has(warnings.front(), "Moves too far between the layers (more than 'Combine perimeters: max shift' or half a "
+                                "line): 1 wall(s)."));
 
     // Recording changes neither the walls nor the counters of the matching.
     const auto off = slice(mesh, config(0.15, automatic), false);
@@ -355,6 +399,78 @@ TEST_CASE("Combine report: automatic combination, a group and then a layer whose
     CHECK(off->first().loops_combined == s->first().loops_combined);
     CHECK(off->first().walls == s->first().walls);
     CHECK(off->first().of(Reason::NotRecorded) == 1);
+}
+
+TEST_CASE("Combine report: a layer whose wall is somewhere else", "[Perimeters][CombineReport]")
+{
+    // 0.15 mm, six layers: the last one is a thin frame on a solid plate, far from the plate's own walls.
+    TriangleMesh mesh = prism(plate(rectangle(-20., -10., 20., 10.), {}), 0., 0.75);
+    mesh.merge(prism(plate(rectangle(-12., -6., 12., 6.), {rectangle(-10.55, -4.55, 10.55, 4.55)}), 0.75, 0.9));
+    const auto s = slice(mesh, config(0.15, {{"automatic_internal_perimeters_combination", "1"}}));
+    REQUIRE(s->layer_count() == 6);
+    CHECK(s->first().of(Reason::NoWall) > 0);
+    CHECK(s->first().of(Reason::Moved) == 0);
+    CHECK(s->first().of(Reason::MixedKinds) == 0);
+    const std::vector<std::string> warnings = with(s->warnings(), "not combined");
+    REQUIRE(warnings.size() == 1);
+    INFO(warnings.front());
+    CHECK(has(warnings.front(), "No such wall on another layer of the group (it ends there, or other settings apply "
+                                "there): "));
+}
+
+TEST_CASE("Combine report: a second hole which begins inside a group", "[Perimeters][CombineReport]")
+{
+    const Polygon contour = rectangle(-20., -10., 20., 10.);
+    const Polygon left    = rectangle(-13., -3., -7., 3.);
+    const Polygon right   = rectangle(7., -3., 13., 3.);
+    // 0.2 mm: the groups are the layers 0.2 to 0.6 mm and 0.6 to 1.0 mm, and one layer is left over. The second hole
+    // begins at 0.8 mm: its own wall has nothing below, and the wall of the first hole, which did not change, is
+    // refused with it because the two layers have not the same number of hole walls.
+    TriangleMesh mesh = prism(plate(contour, {left}), 0., 0.8);
+    mesh.merge(prism(plate(contour, {left, right}), 0.8, 1.2));
+    const auto s = slice(mesh, config(0.2));
+    REQUIRE(s->layer_count() == 6);
+    CHECK(s->first().of(Reason::CountChanges) == 2);
+    CHECK(s->first().of(Reason::NoWall) == 1);
+    CHECK(s->first().of(Reason::Moved) == 0);
+    CHECK(s->first().of(Reason::Unassigned) == 0);
+    const std::vector<std::string> warnings = with(s->warnings(), "not combined");
+    REQUIRE(warnings.size() == 1);
+    CHECK(has(warnings.front(), "The number of walls there changes between the layers: 2 wall(s)."));
+}
+
+TEST_CASE("Combine report: walls which meet, on a short frame", "[Perimeters][CombineReport]")
+{
+    // The walls are the same on every layer: none has moved and none is missing.
+    const auto s = slice(short_frame(6.), config(0.2));
+    const CombineReport::Role &role = s->first();
+    REQUIRE(role.walls > 0);
+    CHECK(role.of(Reason::Unassigned) > 0);
+    CHECK(role.of(Reason::Unassigned) + role.of(Reason::NoGroup) == role.walls);
+    const std::vector<std::string> warnings = with(s->warnings(), "not combined");
+    REQUIRE(warnings.size() == 1);
+    INFO(warnings.front());
+    CHECK(has(warnings.front(), "Cannot be assigned to one wall of the other layers (walls meet or touch there, or "
+                                "are cut differently): "));
+    CHECK_FALSE(has(warnings.front(), "No such wall"));
+    CHECK_FALSE(has(warnings.front(), "Moves too far"));
+}
+
+TEST_CASE("Combine report: the advice for the automatic combination only where it can help",
+          "[Perimeters][CombineReport]")
+{
+    const Items automatic{{"first_internal_perimeter_every_layers", "1"},
+                          {"automatic_internal_perimeters_combination", "1"}};
+    // Spiral vase combines nothing, whatever the numbers are: its own message alone.
+    Items vase = automatic;
+    vase.emplace_back("spiral_vase", "1");
+    const auto s = slice(ring(0., 2.), config(0.2, vase));
+    CHECK(with(s->warnings(), "nothing is combined").empty());
+    CHECK(with(s->warnings(), "no perimeters are combined").size() == 1);
+    // One perimeter: there is no inner wall to combine.
+    Items one = automatic;
+    one.emplace_back("perimeters", "1");
+    CHECK(with(slice(ring(0., 2.), config(0.2, one))->warnings(), "nothing is combined").empty());
 }
 
 TEST_CASE("Combine report: lines which 'Keep wall fragments together' leaves out", "[Perimeters][CombineReport]")
