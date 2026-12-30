@@ -285,6 +285,7 @@ void LayerRegion::make_perimeters(
 {
     m_perimeters.clear();
     m_thin_fills.clear();
+    m_lane_table.clear();
     m_external_sub_passes.clear();
     m_external_sub_passes_missed = false;
 
@@ -341,7 +342,8 @@ void LayerRegion::make_perimeters(
                 // output:
                 m_perimeters,
                 m_thin_fills,
-                fill_expolygons);
+                fill_expolygons,
+                &m_lane_table);
         // Where Arachne 3D does not act because of 'arachne_3d_in_range', the walls are Arachne's.
         else if (this->layer()->object()->config().perimeter_generator.value != PerimeterGeneratorType::Classic &&
                  !spiral_vase)

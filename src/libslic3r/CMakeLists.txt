@@ -550,6 +550,8 @@ set(SLIC3R_SOURCES
     BranchingTree/PointCloud.hpp
     Arachne3D/Generator.cpp
     Arachne3D/Generator.hpp
+    Arachne3D/LaneTable.cpp
+    Arachne3D/LaneTable.hpp
     Arachne3D/Selection.cpp
     Arachne3D/Selection.hpp
     Arachne3D/Walls.cpp

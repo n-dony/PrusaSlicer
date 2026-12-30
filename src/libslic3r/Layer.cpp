@@ -760,6 +760,7 @@ void Layer::make_perimeters()
         layerm.m_fill_expolygons_bboxes.clear();
         layerm.m_fill_expolygons_composite.clear();
         layerm.m_fill_expolygons_composite_bboxes.clear();
+        layerm.m_lane_table.clear();
         layerm.m_arachne_3d_walls = false;
         layerm.m_arachne_3d_shares_walls = false;
     };

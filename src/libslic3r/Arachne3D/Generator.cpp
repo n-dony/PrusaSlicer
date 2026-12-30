@@ -13,6 +13,7 @@
 #include <tuple>
 #include <vector>
 
+#include "LaneTable.hpp"
 #include "Walls.hpp"
 #include "libslic3r/Arachne/PerimeterOrder.hpp"
 #include "libslic3r/Arachne/utils/ExtrusionJunction.hpp"
@@ -292,7 +293,8 @@ ExtrusionEntityCollection traverse_extrusions(const PerimeterGenerator::Paramete
 
 void process_arachne_3d(const PerimeterGenerator::Parameters &params, const Surface &surface,
     const ExPolygons *lower_slices, const ExPolygons *upper_slices, Polygons &lower_slices_polygons_cache,
-    ExtrusionEntityCollection &out_loops, ExtrusionEntityCollection &out_gap_fill, ExPolygons &out_fill_expolygons)
+    ExtrusionEntityCollection &out_loops, ExtrusionEntityCollection &out_gap_fill, ExPolygons &out_fill_expolygons,
+    LaneTable *lane_table)
 {
     // The first layer of an object is printed as Arachne prints it (spec 9.7).
     if (params.layer_id <= params.object_config.raft_layers) {
@@ -317,6 +319,11 @@ void process_arachne_3d(const PerimeterGenerator::Parameters &params, const Surf
     }
 
     Walls walls = walls_of_surface(params, surface, lower_slices, upper_slices, params.config.arachne_3d_neighbour_tolerance.value);
+    if (lane_table != nullptr) {
+        const double spacing = params.config.arachne_3d_station_spacing.value;
+        lane_table->add(walls, {spacing > 0. ? spacing :
+            params.print_config.nozzle_diameter.get_at(params.config.perimeter_extruder.value - 1), lower_slices});
+    }
     Arachne::Perimeters &perimeters     = walls.toolpaths;
     ExPolygons          &infill_contour = walls.infill_contour;
     const int            loop_number    = int(perimeters.size()) - 1;

@@ -17,6 +17,7 @@
 
 #include "arachne3d_outlines.hpp"
 #include "libslic3r/Arachne3D/Generator.hpp"
+#include "libslic3r/Arachne3D/LaneTable.hpp"
 #include "libslic3r/Arachne3D/Walls.hpp"
 #include "libslic3r/ClipperUtils.hpp"
 #include "libslic3r/ExtrusionEntity.hpp"
@@ -318,4 +319,74 @@ TEST_CASE("Arachne 3D perimeters: a large outline takes a few times what Arachne
     CAPTURE(arachne_seconds, seconds);
     CHECK(made == arachne);
     CHECK(seconds < 4. * arachne_seconds + 0.5);
+}
+
+TEST_CASE("Arachne 3D walls: the table finds what is beside by where it is, not by how long the lines are", "[Arachne3D]")
+{
+    // Two straight lines of 100 mm side by side. Before it was simplified, the first half of the lower one was jagged
+    // by 30 um, as such a line can be: it was 8 mm longer than the printed one.
+    const coord_t width{scaled<coord_t>(0.45)};
+    const auto    at = [](const double x, const double y) { return Point{scaled<coord_t>(x), scaled<coord_t>(y)}; };
+
+    Arachne3D::Walls walls;
+    walls.run_of_inset = {0, 0};
+    std::vector<std::size_t> pieces_of[2];
+    for (std::size_t inset = 0; inset < 2; ++inset) {
+        const double y{0.45 * double(inset)};
+        Points       points;
+        if (inset == 0) {
+            points.push_back(at(0., 0.));
+            for (int i = 1; i < 500; ++i)
+                points.push_back(at(0.1 * i, i % 2 ? 0.03 : -0.03));
+            for (int i = 10; i <= 20; ++i)
+                points.push_back(at(5. * i, 0.));
+        } else
+            for (int i = 0; i <= 20; ++i)
+                points.push_back(at(5. * i, y));
+
+        Arachne::ExtrusionLine printed(inset, false);
+        printed.junctions = {{at(0., y), width, coord_t(inset)}, {at(100., y), width, coord_t(inset)}};
+        Arachne3D::Line raw;
+        raw.inset_idx = inset;
+        for (std::size_t i = 0; i < points.size(); ++i) {
+            const std::size_t before{i == 0 ? Arachne3D::Junction::no_piece : walls.pieces.size() - 1};
+            std::size_t       after{Arachne3D::Junction::no_piece};
+            if (i + 1 < points.size()) {
+                after = walls.pieces.size();
+                walls.pieces.push_back({points[i], points[i + 1], width, width, inset});
+                pieces_of[inset].push_back(after);
+            }
+            raw.junctions.emplace_back(Arachne::ExtrusionJunction{points[i], width, coord_t(inset)}, before, after);
+        }
+        walls.toolpaths.push_back({printed});
+        walls.raw.push_back({raw});
+    }
+    for (const std::size_t lower : pieces_of[0])
+        for (const std::size_t upper : pieces_of[1])
+            if (std::min(walls.pieces[lower].to.x(), walls.pieces[upper].to.x()) >
+                std::max(walls.pieces[lower].from.x(), walls.pieces[upper].from.x()))
+                Arachne3D::link(walls.pieces, lower, &Arachne3D::Piece::inward, upper, &Arachne3D::Piece::outward);
+    walls.run_of_piece.assign(walls.pieces.size(), 0);
+
+    Arachne3D::LaneTable table;
+    table.add(walls, {0.4, nullptr});
+    REQUIRE(table.lanes().size() == 2);
+    for (std::size_t lane = 0; lane < 2; ++lane) {
+        double      farthest{0.};
+        std::size_t alone{0};
+        for (const Arachne3D::Station &station : table.lanes()[lane].stations) {
+            // The upper line is on the left of the lower one.
+            const Arachne3D::Beside &beside{lane == 0 ? station.left : station.right};
+            if (!beside) {
+                ++alone;
+                continue;
+            }
+            const Arachne3D::Station &other{table.lanes()[1 - lane].stations.at(beside.station)};
+            farthest = std::max(farthest, std::abs(unscale<double>(other.position.x() - station.position.x())));
+        }
+        CAPTURE(lane);
+        CHECK(alone == 0);
+        // Stations are 0.4 mm apart at most.
+        CHECK(farthest <= 0.21);
+    }
 }

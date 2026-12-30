@@ -3,17 +3,23 @@
 
 #include <algorithm>
 #include <cstddef>
+#include <iomanip>
 #include <memory>
+#include <optional>
+#include <sstream>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include <boost/filesystem.hpp>
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/matchers/catch_matchers_floating_point.hpp>
+#include <tbb/global_control.h>
 
 #include "arachne3d_fixtures.hpp"
 #include "libslic3r/Arachne3D/Selection.hpp"
 #include "libslic3r/Format/3mf.hpp"
+#include "libslic3r/GCode/RouteFallback.hpp"
 #include "route_fixtures.hpp"
 
 using namespace Slic3r;
@@ -597,4 +603,276 @@ TEST_CASE("Arachne 3D: with parts and modifiers of their own walls, the walls ar
         CHECK(walls_of(made->print) == walls_of(expected->print));
         CHECK(fills_of(made->print) == fills_of(expected->print));
     }
+}
+
+
+// STEP-13: the table beside the walls, which the next stages read.
+
+namespace {
+
+// The number of stations of the lanes, which of them are one-sided and how far apart two stations are at most.
+struct TableCheck
+{
+    std::size_t lanes{0}, stations{0}, one_sided{0}, with_neighbour{0};
+    double      widest_gap{0.};
+};
+
+TableCheck check(const Arachne3D::LaneTable &table, TableCheck sum = {})
+{
+    const std::vector<Arachne3D::Lane> &lanes{table.lanes()};
+    for (std::size_t number = 0; number < lanes.size(); ++number) {
+        const Arachne3D::Lane &lane{lanes[number]};
+        ++sum.lanes;
+        sum.stations += lane.stations.size();
+        for (std::size_t s = 0; s < lane.stations.size(); ++s) {
+            const Arachne3D::Station &station{lane.stations[s]};
+            for (const Arachne3D::Beside *beside : {&station.left, &station.right})
+                if (*beside) {
+                    ++sum.with_neighbour;
+                    const Arachne3D::Station &other{lanes.at(beside->lane).stations.at(beside->station)};
+                    sum.one_sided += other.left.lane != number && other.right.lane != number;
+                }
+            const bool last{s + 1 == lane.stations.size()};
+            if (!last || lane.closed)
+                sum.widest_gap = std::max(sum.widest_gap,
+                    unscale<double>((lane.stations[last ? 0 : s + 1].position - station.position).cast<double>().norm()));
+        }
+    }
+    return sum;
+}
+
+std::vector<const LayerRegion *> regions_of(const Sliced &sliced, const std::size_t layer)
+{
+    const LayerRegionPtrs &regions{sliced.object().layers()[layer]->regions()};
+    return {regions.begin(), regions.end()};
+}
+
+// Stations of the lanes of one layer which `is`.
+template<class Is> std::size_t count_stations(const Sliced &sliced, const std::size_t layer, const Is &is)
+{
+    std::size_t count{0};
+    for (const LayerRegion *region : regions_of(sliced, layer))
+        for (const Arachne3D::Lane &lane : region->lane_table().lanes())
+            count += std::count_if(lane.stations.begin(), lane.stations.end(), is);
+    return count;
+}
+
+std::string table_text(const Print &print)
+{
+    std::ostringstream out;
+    out << std::setprecision(17);
+    for (const Layer *layer : print.objects().front()->layers())
+        for (const LayerRegion *region : layer->regions()) {
+            out << "region\n";
+            for (const Arachne3D::Lane &lane : region->lane_table().lanes()) {
+                out << "lane " << lane.perimeter_index << ' ' << lane.run << ' ' << lane.closed << ' ' << lane.odd << '\n';
+                for (const Arachne3D::Station &s : lane.stations)
+                    out << s.position.x() << ' ' << s.position.y() << ' ' << s.width << ' ' << s.left.lane << ' '
+                        << s.left.station << ' ' << s.right.lane << ' ' << s.right.station << ' ' << s.face
+                        << s.past_below << ' ' << s.dead_end << s.single_middle << s.beside_infill << s.beside_top << '\n';
+            }
+        }
+    return out.str();
+}
+
+const Items table_items{{"layer_height", "0.2"}, {"first_layer_height", "0.2"}, {"perimeters", "3"}, {"skirts", "0"},
+    {"fill_density", "15%"}, {"perimeter_generator", "arachne_3d"}};
+
+TriangleMesh stepped_cone()
+{
+    TriangleMesh mesh{make_cylinder(10., 1.)};
+    TriangleMesh upper{make_cylinder(5., 1.)};
+    upper.translate(0.f, 0.f, 1.f);
+    mesh.merge(upper);
+    return mesh;
+}
+
+// A column of 10 x 10 mm with a plate which hangs out past it by `ledge` mm from a height of 1 mm on.
+TriangleMesh ledge(const double by)
+{
+    TriangleMesh mesh{make_cube(10., 10., 1.)};
+    TriangleMesh plate{make_cube(10. + by, 10., 1.)};
+    plate.translate(0.f, 0.f, 1.f);
+    mesh.merge(plate);
+    return mesh;
+}
+
+} // namespace
+
+TEST_CASE("Arachne 3D table: stations, neighbours and lengths", "[Arachne3D]")
+{
+    for (const char *spacing : {"0", "1.0"}) {
+        std::vector<std::pair<std::string, TriangleMesh>> shapes;
+        shapes.emplace_back("ring", ring());
+        shapes.emplace_back("box", box());
+        shapes.emplace_back("thick ring", RouteTest::Parts::tube(10., 6., 1.2));
+        shapes.emplace_back("stepped cone", stepped_cone());
+        // With overhang speeds the overhang step builds the walls anew, split where they leave the layer below.
+        shapes.emplace_back("ledge", ledge(0.3));
+        for (auto &[name, mesh] : shapes) {
+            CAPTURE(name, spacing);
+            const Items items{with(table_items, {{"arachne_3d_station_spacing", spacing},
+                {"enable_dynamic_overhang_speeds", name == "ledge" ? "1" : "0"}})};
+            const auto sliced{processed(items, std::move(mesh))};
+            const double asked{std::string{spacing} == "0" ? 0.4 : 1.0};
+            TableCheck   sum;
+            std::size_t  entities{0};
+            for (std::size_t i = 1; i < sliced->object().layers().size(); ++i)
+                for (const LayerRegion *region : regions_of(*sliced, i)) {
+                    const Arachne3D::LaneTable &table{region->lane_table()};
+                    sum = check(table, sum);
+                    std::vector<char> found(table.lanes().size(), 0);
+                    std::vector<const ExtrusionEntity *> walls;
+                    for (const ExtrusionEntity *island : region->perimeters().entities)
+                        for (const ExtrusionEntity *wall : static_cast<const ExtrusionEntityCollection *>(island)->entities)
+                            walls.push_back(wall);
+                    for (const ExtrusionEntity *wall : walls) {
+                        ++entities;
+                        const std::optional<std::size_t> lane{table.find(*wall)};
+                        CAPTURE(i);
+                        REQUIRE(lane);
+                        found[*lane] = 1;
+                        CHECK_THAT(unscale<double>(table.lanes()[*lane].length()),
+                            Catch::Matchers::WithinRel(unscale<double>(wall->length()), 0.001));
+                    }
+                    CHECK(std::count(found.begin(), found.end(), 0) == 0);
+                }
+            CHECK(entities > 0);
+            CHECK(sum.one_sided == 0);
+            CHECK(sum.with_neighbour > sum.stations / 2);
+            CHECK(sum.widest_gap <= asked + 1e-3);
+            CHECK(sum.widest_gap > 0.5 * asked);
+        }
+    }
+}
+
+TEST_CASE("Arachne 3D table: the first layer and regions where it does not act have none", "[Arachne3D]")
+{
+    const auto sliced{processed(table_items, box())};
+    for (const LayerRegion *region : regions_of(*sliced, 0))
+        CHECK(region->lane_table().empty());
+    CHECK_FALSE(regions_of(*sliced, 1).front()->lane_table().empty());
+    const auto off{processed(with(table_items, {{"arachne_3d_in_range", "0"}}), box())};
+    const auto arachne_print{processed(with(table_items, {{"perimeter_generator", "arachne"}}), box())};
+    for (const auto *print : {off.get(), arachne_print.get()})
+        for (std::size_t i = 0; i < print->object().layers().size(); ++i)
+            for (const LayerRegion *region : regions_of(*print, i))
+                CHECK(region->lane_table().empty());
+}
+
+TEST_CASE("Arachne 3D table: marks", "[Arachne3D]")
+{
+    SECTION("a ring of 1.3 mm: two faces and one line between them") {
+        const auto sliced{processed(table_items, ring())};
+        const LayerRegion &region{*regions_of(*sliced, 2).front()};
+        std::size_t faces{0}, middles{0};
+        for (const Arachne3D::Lane &lane : region.lane_table().lanes()) {
+            CHECK(lane.closed);
+            faces += lane.perimeter_index == 0;
+            middles += lane.odd;
+        }
+        CHECK(faces == 2);
+        CHECK(middles == 1);
+        CHECK(count_stations(*sliced, 2, [](const Arachne3D::Station &s) { return s.over_air(50.) || s.dead_end; }) == 0);
+        CHECK(count_stations(*sliced, 2, [](const Arachne3D::Station &s) { return s.beside_infill; }) == 0);
+    }
+    SECTION("a box: its innermost lines lie beside the infill, E does not") {
+        const auto sliced{processed(table_items, box())};
+        CHECK(count_stations(*sliced, 2, [](const Arachne3D::Station &s) { return s.beside_infill; }) > 0);
+        CHECK(count_stations(*sliced, 2, [](const Arachne3D::Station &s) { return s.face && s.beside_infill; }) == 0);
+    }
+    SECTION("a wedge ends in dead ends and a middle line") {
+        const auto sliced{processed(table_items, RouteTest::Parts::prism({{0., 0.}, {20., 0.9}, {0., 1.8}}, 1.2))};
+        CHECK(count_stations(*sliced, 2, [](const Arachne3D::Station &s) { return s.dead_end; }) > 0);
+        CHECK(count_stations(*sliced, 2, [](const Arachne3D::Station &s) { return s.single_middle; }) > 0);
+    }
+    SECTION("a ledge is over air as far as continuous_route_max_overhang says") {
+        // The first layer of the plate: its outer line's centre lies half its width in from the edge of the plate,
+        // that is `by` - 0.21 mm past the column.
+        const auto over_air = [](const double by, const double limit) {
+            const auto sliced{processed(table_items, ledge(by))};
+            return count_stations(*sliced, 5,
+                [limit](const Arachne3D::Station &s) { return s.over_air(limit) && s.face; });
+        };
+        // The line is 0.45 mm wide: at 75 % it may lie 0.11 mm past, at 50 % not at all, at 100 % 0.22 mm.
+        CHECK(over_air(0.15, 50.) == 0);
+        CHECK(over_air(0.28, 50.) > 0);
+        CHECK(over_air(0.28, 75.) == 0);
+        CHECK(over_air(0.38, 75.) > 0);
+        CHECK(over_air(0.38, 100.) == 0);
+        CHECK(over_air(0.50, 100.) > 0);
+    }
+    SECTION("over air means what the route's checks mean") {
+        // hangs_past_half() and rests_fully() are the route's rule at 50 % and at 0 %.
+        std::size_t walls{0}, past_half{0}, not_fully{0};
+        for (const double by : {0.1, 0.15, 0.28, 0.5}) {
+            const auto sliced{processed(table_items, ledge(by))};
+            for (std::size_t i = 1; i < sliced->object().layers().size(); ++i) {
+                const Layer &layer{*sliced->object().layers()[i]};
+                for (const LayerRegion *region : layer.regions())
+                    for (const ExtrusionEntity *island : region->perimeters().entities)
+                        for (const ExtrusionEntity *wall : static_cast<const ExtrusionEntityCollection *>(island)->entities) {
+                            const auto lane{region->lane_table().find(*wall)};
+                            CAPTURE(by, i);
+                            REQUIRE(lane);
+                            const auto &stations{region->lane_table().lanes()[*lane].stations};
+                            const auto  any = [&stations](const double limit) {
+                                return std::any_of(stations.begin(), stations.end(),
+                                    [limit](const Arachne3D::Station &s) { return s.over_air(limit); });
+                            };
+                            CHECK(any(50.) == GCode::Routes::hangs_past_half(*wall, layer, 0.));
+                            CHECK(any(0.) != GCode::Routes::rests_fully(*wall, layer, 0.));
+                            ++walls;
+                            past_half += any(50.);
+                            not_fully += any(0.);
+                        }
+            }
+        }
+        CHECK(past_half > 0);
+        CHECK(not_fully > past_half);
+        CHECK(walls > not_fully);
+    }
+    SECTION("beside a top surface") {
+        const auto sliced{processed(with(table_items, {{"top_one_perimeter_type", "top"}}), stepped_cone())};
+        CHECK(count_stations(*sliced, 4, [](const Arachne3D::Station &s) { return s.beside_top; }) > 0);
+        CHECK(count_stations(*sliced, 2, [](const Arachne3D::Station &s) { return s.beside_top; }) == 0);
+    }
+}
+
+TEST_CASE("Arachne 3D table: the same with one thread and with many, and new after a change", "[Arachne3D]")
+{
+    const Items items{with(table_items, {{"top_one_perimeter_type", "top"}})};
+    const auto  text = [&items](const int threads) {
+        tbb::global_control control(tbb::global_control::max_allowed_parallelism, threads);
+        return table_text(processed(items, stepped_cone())->print);
+    };
+    const std::string one{text(1)};
+    REQUIRE(one.size() > 1000);
+    CHECK(text(8) == one);
+
+    auto sliced{processed(items, box())};
+    const std::string before{table_text(sliced->print)};
+    const std::string walls{[&sliced] { std::string all; for (const auto &l : walls_of(sliced->print)) all += l; return all; }()};
+    const auto set = [&sliced](const char *key, const char *value) {
+        sliced->config.set_deserialize_strict(key, value);
+        sliced->print.apply(sliced->model, sliced->config);
+        sliced->print.process();
+    };
+    const std::string gcode{body_of_gcode(Test::gcode(sliced->print))};
+    REQUIRE(gcode.size() > 1000);
+    // Only the table changes with the spacing.
+    set("arachne_3d_station_spacing", "1.0");
+    CHECK(table_text(sliced->print) != before);
+    std::string now;
+    for (const auto &l : walls_of(sliced->print))
+        now += l;
+    CHECK(now == walls);
+    CHECK(body_of_gcode(Test::gcode(sliced->print)) == gcode);
+    set("arachne_3d_station_spacing", "0");
+    CHECK(table_text(sliced->print) == before);
+    // No old table stays.
+    set("arachne_3d_in_range", "0");
+    for (const Layer *layer : sliced->object().layers())
+        for (const LayerRegion *region : layer->regions())
+            CHECK(region->lane_table().empty());
 }
