@@ -43,6 +43,7 @@
 
 #include <Eigen/Geometry>
 
+#include <array>
 #include <functional>
 #include <optional>
 #include <set>
@@ -292,6 +293,41 @@ private:
     size_t                                      m_ref_cnt{ 0 };
 };
 
+// The selected combining of internal perimeters which did not happen on an object. Filled by
+// PrintObject::combine_perimeters() and told by the print warnings; nothing in the print depends on it.
+struct CombineReport
+{
+    // Why a wall was left at the height of its own layer.
+    enum class Reason {
+        TooNarrow,      // a combined line has to be at least as wide as it is tall
+        NoMatchingWall, // not found on every other layer of its group
+        MixedKinds,     // a bridge, or a loop with bridging parts
+        NoGroup,        // the group would be too tall, or the layer was left over
+        Fragments,      // 'Keep wall fragments together' left it out
+        Arachne3D,      // the layer is printed by Arachne 3D
+        NotRecorded,    // the combine method does not record reasons
+        Count
+    };
+
+    // The walls of one of the two inner roles, on the layers which 'Combine ... every' covers.
+    struct Role {
+        size_t walls   { 0 };   // loops and open lines left uncombined
+        size_t layers  { 0 };   // layers which have one
+        double first_z { 0. };  // print height of the lowest of them, mm
+        double length  { 0. };  // of all walls of the role before combining, mm
+        double uncombined_length { 0. };
+        std::array<size_t, size_t(Reason::Count)> reasons {}; // walls per reason, `walls` in all
+        // Reason::TooNarrow: the combined heights, the line width which each needs and the narrowest one found, mm.
+        double height_min { 0. }, height_max { 0. }, need_min { 0. }, need_max { 0. }, narrowest { 0. };
+        // The counters of the matching.
+        size_t sub_loops { 0 }, matched_loops { 0 }, windows { 0 }, windows_combined { 0 }, loops_combined { 0 };
+
+        size_t of(Reason reason) const { return this->reasons[size_t(reason)]; }
+    };
+
+    std::array<Role, 2> roles; // first internal perimeter, 2nd and deeper perimeters
+};
+
 class PrintObject : public PrintObjectBaseWithState<Print, PrintObjectStep, posCount>
 {
 private: // Prevents erroneous use by other classes.
@@ -304,6 +340,10 @@ public:
     auto                         layers() const         { return SpanOfConstPtrs<Layer>(const_cast<const Layer* const* const>(m_layers.data()), m_layers.size()); }
     // Arachne3D²: the final volume, made by the step posArachne3D2; null where the print path is another.
     const Arachne3D2::Volume*    arachne_3d2_volume() const { return m_arachne_3d2_volume.get(); }
+    // What the last run of combine_perimeters() did not combine.
+    const CombineReport&         combine_report() const { return m_combine_report; }
+    // For the tests: with the reasons not recorded, combining has to do the same and count the same.
+    void                         set_combine_reasons_recorded(bool recorded) { m_combine_reasons_recorded = recorded; }
     auto                         support_layers() const { return SpanOfConstPtrs<SupportLayer>(const_cast<const SupportLayer* const* const>(m_support_layers.data()), m_support_layers.size()); }
     const Transform3d&           trafo() const          { return m_trafo; }
     // Trafo with the center_offset() applied after the transformation, to center the object in XY before slicing.
@@ -517,6 +557,8 @@ private:
     SupportLayerPtrs                        m_support_layers;
     // Arachne3D²: the final volume of this object; only where that print path is selected.
     std::shared_ptr<const Arachne3D2::Volume> m_arachne_3d2_volume;
+    CombineReport                           m_combine_report;
+    bool                                    m_combine_reasons_recorded { true };
 
     // this is set to true when LayerRegion->slices is split in top/internal/bottom
     // so that next call to make_perimeters() performs a union() before computing loops
