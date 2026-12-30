@@ -2082,11 +2082,15 @@ PerMm read_per_mm(const ThinThree &wall, const std::vector<InsideMove> &moves, c
 } // namespace
 
 // Plan rev 3, gap 0: today's print with the start where the last layer ended (the start bead behind the end) against
-// form O (the start bead on the end, on M's middle; on W1 also half a line towards E and back) and, since O is below the
-// bar on W2 and W3, form G (the start behind the end, M's low half shared). The model says: neither form passes. O is
-// below the bar on W2 and W3 (within the model's error) and breaks 'bump' on the E face of layer n on all four walls;
-// G is clearly below the bar on W2 and W3. Today's print at the same gap is below the bar there too, on the link onto E.
-// With A3D_OUT set, the cut through the lowest place of O on M's middle is drawn there.
+// form O (the start bead on the end, on M's middle, the two passes one low half; on W1 also half a line towards E and
+// back) and form G (the start behind the end, M's low half shared). As the model reads it: O is below the bar on W2, W3
+// and W4 and breaks 'bump' on the E face of layer n on all four walls; G is below the bar on all four. Today's print at
+// the same gap is below it on W1 to W3, on the link onto E.
+// Not explained: every fill below .99 lies within 1.7 mm after the start of a window of inside_read(), and on W1 one
+// window from B - 1 to B + 8 reads .9979 where the reading of the whole joint has O's .9941. Settle that before any of
+// these fills decides anything.
+// With A3D_OUT set, the cut through the lowest place of O on M's middle is drawn there; with A3D_OVER set, form O is
+// read alone.
 TEST_CASE("Arachne 3D joins: the start moved onto the end inside a thin wall", "[Arachne3D][Joins][Inside]")
 {
     struct Read
@@ -2102,11 +2106,12 @@ TEST_CASE("Arachne 3D joins: the start moved onto the end inside a thin wall", "
     double worst{1e9}, worst_at{0.};
     ThinThree worst_wall{InsideW1};
     InsidePrint worst_print;
+    const bool over_alone{std::getenv("A3D_OVER") != nullptr};
     for (const Recorded &recorded : std::vector<Recorded>{
-             {InsideW1, {0.9898, "bump line"}, {0.9942, "bump line"}, {0., ""}},
-             {InsideW2, {0.9879, "line"}, {0.9871, "bump line"}, {0.9743, "line"}},
-             {InsideW3, {0.9880, "line"}, {0.9884, "bump line"}, {0.9756, "line"}},
-             {InsideW4, {0.9900, "bump line"}, {0.9901, "bump line"}, {0., ""}},
+             {InsideW1, {0.9898, "bump line"}, {0.9941, "bump line"}, {0.9770, "bump line"}},
+             {InsideW2, {0.9879, "line"}, {0.9840, "bump line"}, {0.9743, "line"}},
+             {InsideW3, {0.9880, "line"}, {0.9867, "bump line"}, {0.9756, "line"}},
+             {InsideW4, {0.9900, "bump line"}, {0.9893, "bump line"}, {0.9728, "bump line"}},
          }) {
         const ThinThree &wall{recorded.wall};
         const auto check = [&](const std::string &name, const PerMm &made, const Read &read) {
@@ -2125,8 +2130,10 @@ TEST_CASE("Arachne 3D joins: the start moved onto the end inside a thin wall", "
                 JerkZ / print.rise);
             return std::string{text};
         };
-        const TodayPrint today{today_print(wall, 0.)};
-        check("today, gap 0", read_per_mm(wall, today.moves, today.below.lap_s, today.b, today.t), recorded.today);
+        if (!over_alone) {
+            const TodayPrint today{today_print(wall, 0.)};
+            check("today, gap 0", read_per_mm(wall, today.moves, today.below.lap_s, today.b, today.t), recorded.today);
+        }
 
         const InsidePrint over{build_over(wall, false)};
         const PerMm made{read_per_mm(wall, over.moves, over.lap_s, over.b, over.t)};
@@ -2140,6 +2147,8 @@ TEST_CASE("Arachne 3D joins: the start moved onto the end inside a thin wall", "
         CHECK(over.thin == Approx(wall.layer < 0.18 ? 4.2 : 3.5).margin(0.15));
         CHECK(JerkZ / over.rise == Approx(wall.layer < 0.18 ? 44. : 33.).margin(1.));
 
+        if (over_alone)
+            continue;
         // The other place across, on W1 alone: it leaves M's place a fifth short.
         if (wall.name == InsideW1.name) {
             const InsidePrint aside{build_over(wall, true)};
@@ -2154,6 +2163,8 @@ TEST_CASE("Arachne 3D joins: the start moved onto the end inside a thin wall", "
         CHECK(shared.share_low >= 0.995);
         CHECK(shared.share_high <= 1.005);
     }
+    if (over_alone)
+        return;
     // 5 % less plastic in the passes of the climb, their extra plastic left out, fails.
     const InsidePrint less{build_over(InsideW1, false, 0.95)};
     const PerMm made{read_per_mm(InsideW1, less.moves, less.lap_s, less.b, less.t)};
@@ -2168,4 +2179,45 @@ TEST_CASE("Arachne 3D joins: the start moved onto the end inside a thin wall", "
     CHECK_FALSE(exact.thick_enough());
     if (const char *out{std::getenv("A3D_OUT")}; out != nullptr)
         draw_cut(worst_wall, worst_print.moves, worst_print.lap_s, worst_at, std::string{out} + "/inside-lowest.svg");
+}
+
+// Form O's bump on the E face of layer n, on W1 from B - 1 to B + 8, with one quantity moved at a time. Run with
+// A3D_WIDE and A3D_PRINT set. Read so: .0325 as it is, and the same with 3 % less plastic in pass 1, with the start
+// 0.5 mm earlier or later and with the link per mm of wall (the place of the bump moves with the start). Only the bead's
+// place across moved it: 0.05 mm towards H gives .0300 (and the largest of all faces .0313).
+TEST_CASE("Arachne 3D joins: what moves the bump of form O", "[.][Arachne3D][Inside][Wide]")
+{
+    if (std::getenv("A3D_WIDE") == nullptr)
+        return;
+    const ThinThree &wall{InsideW1};
+    const Wall lines{wall.wall()};
+    const std::vector<std::pair<const char *, OverProbe>> probes{
+        {"as it is", {}},
+        {"bead 0.05 mm towards H", {0.05}},
+        {"3 % less plastic in pass 1", {0., 0.97}},
+        {"start 0.5 mm later", {0., 1., 0.5}},
+        {"start 0.5 mm earlier", {0., 1., -0.5}},
+        {"link of pass 2 per mm of wall", {0., 1., 0., true}},
+    };
+    for (const auto &[name, probe] : probes) {
+        const InsidePrint print{build_over(wall, false, 1., probe)};
+        double face{0.}, face_at{0.}; // the E face of layer n: how far out, and mm after B
+        const auto more = [&](const InsideWindow &window, const Model &model) {
+            const Built &built{window.built};
+            const double expected{lines.n(0) - lines.widths[0] / 2.};
+            for (const double z : {wall.layer / 4., 3. * wall.layer / 4.}) {
+                const std::vector<double> edge{
+                    model.edge(z, -1, -built.origin, window.to - window.from - built.origin)};
+                for (std::size_t i = 0; i < edge.size(); ++i)
+                    if (const double out{expected - edge[i]}; out > face)
+                        face = out, face_at = window.from + 0.01 * double(i) - print.b;
+            }
+        };
+        const InsideRead read{inside_read(wall, print.moves, print.lap_s, print.b - 1., print.b + 8., {}, more)};
+        char text[256];
+        std::snprintf(text, sizeof(text), "probe W1, %s: E face of layer n %.4f at B%+.2f, lowest %.4f, any face %.4f",
+            name, face, face_at, read.lowest, read.bump_read);
+        WARN(text);
+        CHECK(read.judged);
+    }
 }

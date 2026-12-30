@@ -1991,9 +1991,29 @@ inline std::array<double, 2> laid_before(const std::vector<InsideMove> &moves, c
     return result;
 }
 
+// A move's mm of M over the mm of its way: the slicer's plastic is per mm of that way, which goes across, and on a round
+// wall runs on its own radius.
+inline double along_wall(const InsideMove &move, const ThinThree &wall, const double mm_m)
+{
+    const double radius{wall.radius > 0. ? 1. - (move.n0 + move.n1) / 2. / wall.radius : 1.};
+    const double way{std::hypot((move.s1 - move.s0) * radius, move.n1 - move.n0)};
+    return way > 0. ? std::abs(move.s1 - move.s0) * mm_m / way : 1.;
+}
+
+// One quantity of form O moved, to find what controls its bump.
+struct OverProbe
+{
+    double towards_h{0.};      // mm the bead lies beside M's middle towards the hole, from 1 mm after B to 1 mm before P
+    double bead{1.};           // factor on the plastic of pass 1
+    double late{0.};           // mm of M by which the start lies behind its place on the end
+    bool link_straight{false}; // the link of pass 2 lays its plastic per mm of wall, not of its slanted way
+};
+
 // `towards_e`: the bead goes half a line towards E and back instead of staying on M's middle. `plastic`: of both passes
-// of the climb; other than 1 their extra plastic is left out.
-inline InsidePrint build_over(const ThinThree &wall, const bool towards_e, const double plastic = 1.)
+// of the climb; other than 1 their extra plastic is left out. The start bead is the slicer's, which comes in from the
+// side; here it lies straight on M, so it has its plastic per mm of wall: then the two passes are one low half.
+inline InsidePrint build_over(const ThinThree &wall, const bool towards_e, const double plastic = 1.,
+    const OverProbe &probe = {})
 {
     const Wall lines{wall.wall()};
     const double h{wall.layer}, n_m{lines.n(1)}, width_m{lines.widths[1]};
@@ -2009,7 +2029,7 @@ inline InsidePrint build_over(const ThinThree &wall, const bool towards_e, const
     result.p = tail.back().s1;
     const double onto_s{below.onto * below.lap_s / below.lap_t};
     const double b{result.b}, p{result.p}, middle_of_end{(b + p) / 2.};
-    const double t{middle_of_end + onto_s / 2.}, s0{t - onto_s};
+    const double t{middle_of_end + probe.late / mm_m + onto_s / 2.}, s0{t - onto_s};
     result.s = s0, result.t = t, result.p2 = p;
     const InsideLayer above{product_layer(wall, t, 1)};
     const auto [start, rest]{split_at(above.moves, 0.)};
@@ -2021,7 +2041,17 @@ inline InsidePrint build_over(const ThinThree &wall, const bool towards_e, const
             if (move.line != 1)
                 throw std::logic_error("the one bead is not on M");
 
+    std::vector<InsideMove> straight{start};
+    for (InsideMove &move : straight) {
+        const double share{along_wall(move, wall, mm_m)};
+        move.meant[1] *= share, move.brought[1] *= share;
+    }
+
     const auto height = [&](const double s) { return 0.5 * rounded((s - s0) / onto_s); };
+    const auto beside = [&](const double s) {
+        const double u{std::clamp(std::min(s - b, p - s) * mm_m, 0., 1.)};
+        return probe.towards_h * u * u * (3. - 2. * u);
+    };
     // Half a line towards E at the middle of the end and back, the place behind the plastic as at the end today.
     const auto place = [&](const double s) {
         if (!towards_e)
@@ -2039,16 +2069,18 @@ inline InsidePrint build_over(const ThinThree &wall, const bool towards_e, const
         for (int k = 0; k < count; ++k) {
             const double a{places[i - 1] + (places[i] - places[i - 1]) * k / count};
             const double c{places[i - 1] + (places[i] - places[i - 1]) * (k + 1) / count};
-            InsideMove move{a, c, faceted(wall, a, n_m + place(a)), faceted(wall, c, n_m + place(c)),
+            InsideMove move{a, c, faceted(wall, a, n_m + place(a) + beside(a)),
+                faceted(wall, c, n_m + place(c) + beside(c)),
                 h + h * height(a), h + h * height(c)};
             move.tag = 1;
             const auto end_from{laid_before(tail, 0, a)}, end_to{laid_before(tail, 0, c)};
-            const auto start_from{laid_before(start, 1, a)}, start_to{laid_before(start, 1, c)};
+            const auto start_from{laid_before(straight, 1, a)}, start_to{laid_before(straight, 1, c)};
             const auto lap_from{laid_before(on_end, 1, a)}, lap_to{laid_before(on_end, 1, c)};
             move.meant = {end_to[0] - end_from[0], start_to[0] - start_from[0] + lap_to[0] - lap_from[0]};
             move.brought = {end_to[1] - end_from[1], start_to[1] - start_from[1] + lap_to[1] - lap_from[1]};
             if (plastic != 1.)
                 move.brought = {plastic * move.meant[0], plastic * move.meant[1]};
+            move.brought = {probe.bead * move.brought[0], probe.bead * move.brought[1]};
             move.low_m = move.meant[1];
             const double flow{(move.meant[0] + move.meant[1]) / (half * mm_m * (c - a))};
             result.flow_low = std::min(result.flow_low, flow);
@@ -2068,6 +2100,10 @@ inline InsidePrint build_over(const ThinThree &wall, const bool towards_e, const
             move.low_m = u <= 0. ? move.meant[1] : (1. - rounded(u)) * half * mm_m * (move.s1 - move.s0);
             if (plastic != 1.)
                 move.brought = {plastic * move.meant[0], plastic * move.meant[1]};
+            if (probe.link_straight && u > 0.) {
+                const double share{along_wall(move, wall, mm_m)};
+                move.meant[1] *= share, move.brought[1] *= share;
+            }
         }
         moves.push_back(move);
     }
