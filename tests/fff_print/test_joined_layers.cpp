@@ -603,6 +603,95 @@ TEST_CASE("Join layers: custom G-code which moves the head is a stop", "[JoinedP
     CHECK(joined_warning(moved).find("custom G-code") != std::string::npos);
 }
 
+TEST_CASE("Join layers: a wait or a pause in the layer G-code is a stop", "[JoinedPath]")
+{
+    const auto moves_of = [](const Sliced2 &of) {
+        std::vector<std::string> result;
+        for (const Move &move : of.read.moves)
+            result.push_back(of.read.lines[move.line]);
+        return result;
+    };
+    const Sliced2 today{sliced(ring_items({{"arachne_3d_join_layers", "0"}}), {ring()})};
+    struct Case { std::string key, gcode, reason, command; };
+    const std::string waited{"a temperature which is waited for"}, stopped{"pause or custom G-code"};
+    for (const Case &one : std::vector<Case>{
+             {"layer_gcode", "G92 E0\nM109 S200", waited, "M109"},
+             {"before_layer_gcode", "M190 S60", waited, "M190"},
+             {"layer_gcode", "G92 E0\nm191 S40", waited, "M191"},
+             {"layer_gcode", "G92 E0\nTEMPERATURE_WAIT SENSOR=extruder MINIMUM=200", waited, "TEMPERATURE_WAIT"},
+             {"layer_gcode", "G92 E0\nG4 P500", stopped, "G4"},
+             {"layer_gcode", "G92 E0\n{if layer_num==10}M600{endif}", stopped, "M600"},
+             {"before_layer_gcode", "M601", stopped, "M601"},
+             {"layer_gcode", "G92 E0\nM0", stopped, "M0"},
+             {"layer_gcode", "G92 E0\nM1 go on", stopped, "M1"},
+             {"layer_gcode", "G92 E0\nM25", stopped, "M25"},
+             {"layer_gcode", "G92 E0\nM400", stopped, "M400"},
+             {"layer_gcode", "G92 E0\n  T0", stopped, "T0"},
+             {"layer_gcode", "G92 E0\nPAUSE", stopped, "PAUSE"},
+             {"layer_gcode", "G92 E0\n{(layer_num == 10) ? \"M600\" : \"\"}", stopped, "M600"},
+             {"layer_gcode", "G92 E0\n{if layer_num == 10 then \"M600\" endif}", stopped, "M600"},
+             {"layer_gcode", "G92 E0\nT{initial_tool}", stopped, "T"},
+         }) {
+        INFO(one.gcode);
+        const Sliced2 result{sliced(ring_items({{one.key, one.gcode}}), {ring()})};
+        const Sliced2 off{sliced(ring_items({{one.key, one.gcode}, {"arachne_3d_join_layers", "0"}}), {ring()})};
+        CHECK(moves_of(result) == moves_of(off));
+        const std::string warning{joined_warning(result)};
+        INFO(warning);
+        CHECK(warning.find(" 0 of ") != std::string::npos);
+        CHECK(warning.find(one.reason) != std::string::npos);
+        CHECK(warning.find("G-code of the printer settings has " + one.command + ",") != std::string::npos);
+    }
+    // Commands which neither wait nor move the head stay inside the bead. A comment is no command, and what stands
+    // behind a value in braces is in the middle of its line: the T of M104 is no tool change.
+    const Sliced2 plain{sliced(ring_items({{"layer_gcode",
+        "G92 E0\nM201 X{1000} Y{1000}\nM74 W[extruded_weight_total]\nM204 S800\nM104 S{200} T{initial_tool}\n"
+        "M106 S128\nM117 T1 M600\n; M600\n{if layer_num > 5}M106 S{100 + 28} T0{endif}"}}), {ring()})};
+    INFO(joined_warning(plain));
+    CHECK(breaks(plain.read, 1) == std::vector<std::string>{});
+    // The layer change G-code of Prusa's own profile for the MK4S.
+    const std::string x{"{interpolate_table(extruded_weight_total, (0,4000), (1400,2500), (20000,2500))}"};
+    const Sliced2 stock{sliced(ring_items({
+        {"before_layer_gcode", ";BEFORE_LAYER_CHANGE\nG92 E0.0\n;[layer_z]\nM201 X" + x + " Y" + x + "\n"},
+        {"layer_gcode", ";AFTER_LAYER_CHANGE\n;[layer_z]\n{if ! spiral_vase}M74 W[extruded_weight_total]{endif}\n"}}),
+        {ring()})};
+    INFO(joined_warning(stock));
+    CHECK(breaks(stock.read, 1) == std::vector<std::string>{});
+    CHECK(count_of(stock.gcode, "M74 W") > 10);
+    CHECK(breaks(today.read, 1) != std::vector<std::string>{});
+}
+
+TEST_CASE("Join layers: the wait of a nozzle which goes back from an offset is not inside the bead", "[JoinedPath]")
+{
+    // A range without offsets and without waiting: the nozzle which goes into it is still waited for, as below.
+    const auto without = [](Model &model, DynamicPrintConfig &) {
+        ModelConfig range;
+        range.set_deserialize_strict("layer_height", "0.15");
+        range.set_deserialize_strict("enable_temperature_offsets", "0");
+        range.set_deserialize_strict("temperature_wait_for_region_change", "0");
+        model.objects.front()->layer_config_ranges[{1., 2.}] = range;
+    };
+    const Sliced2 result{sliced(ring_items({{"enable_temperature_offsets", "1"}, {"temperature_offset_layers", "all"},
+        {"external_perimeter_temperature_offset", "-10"}, {"temperature_change_threshold", "0"},
+        {"temperature_wait_for_region_change", "1"}}), {ring()}, 1, without)};
+    // Every command which waits comes after a retraction, not after a line of the bead.
+    bool retracted{true};
+    std::size_t next{0}, waits{0};
+    for (const Move &move : result.read.moves) {
+        for (; next < move.line; ++next)
+            if (result.read.lines[next].rfind("M109", 0) == 0 && move.layer >= 2) {
+                ++waits;
+                INFO("layer " << move.layer << ": " << result.read.lines[next]);
+                CHECK(retracted);
+            }
+        if (move.retracts())
+            retracted = true;
+        else if (move.extrudes())
+            retracted = false;
+    }
+    CHECK(waits > 0);
+}
+
 TEST_CASE("Join layers: walls of several lines are not joined, and this is told", "[JoinedPath]")
 {
     const Sliced2 walls{sliced(ring_items({{"perimeters", "3"}}), {ring()})};

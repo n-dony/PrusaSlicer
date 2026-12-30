@@ -4,6 +4,7 @@
 #include <cctype>
 #include <cmath>
 #include <cstdio>
+#include <initializer_list>
 #include <limits>
 #include <memory>
 #include <variant>
@@ -182,26 +183,104 @@ bool has_custom_gcode(const Print &print, const Layer &lower, const Layer &upper
     });
 }
 
-// Whether custom G-code moves the head: a move, an arc or homing, in any of its lines.
-bool moves_the_head(const std::string &gcode)
+// A command of custom G-code which a bead cannot go on over.
+struct Stopper
 {
-    std::size_t from{0};
-    while (from < gcode.size()) {
-        const std::size_t to{std::min(gcode.find_first_of("\n}", from), gcode.size())};
-        std::size_t at{gcode.find_first_not_of(" \t", from)};
-        if (at < to && (gcode[at] == 'G' || gcode[at] == 'g')) {
-            int number{0};
-            std::size_t digits{0};
-            for (++at; at < to && std::isdigit(static_cast<unsigned char>(gcode[at])); ++at, ++digits) {
-                number = 10 * number + (gcode[at] - '0');
-            }
-            if (digits > 0 && (number <= 3 || number == 27 || number == 28)) {
-                return true;
+    Reason why;
+    std::string command; // as told
+};
+
+// Custom G-code as lines each of which starts with its command, as far as the template shows it: the braces of a
+// condition begin a line, a value in braces stays in the middle of its line, and what is quoted within braces is a
+// line of its own, since a condition or a choice may write it.
+std::string lines_of(const std::string &gcode)
+{
+    const auto of_a_word = [](const char c) { return std::isalnum(static_cast<unsigned char>(c)) != 0 || c == '_'; };
+    std::string result, quoted;
+    for (std::size_t at = 0; at < gcode.size(); ++at) {
+        if (gcode[at] != '{') {
+            result += gcode[at];
+            continue;
+        }
+        const std::size_t first{std::min(gcode.find_first_not_of(" \t\n", at + 1), gcode.size())};
+        std::size_t end{first};
+        while (end < gcode.size() && of_a_word(gcode[end])) {
+            ++end;
+        }
+        const std::string word{gcode.substr(first, end - first)};
+        result += word == "if" || word == "elsif" || word == "else" || word == "endif" ? "\n" : "{}";
+        bool in_quotes{false};
+        for (++at; at < gcode.size() && (in_quotes || gcode[at] != '}'); ++at) {
+            if (gcode[at] == '"') {
+                in_quotes = !in_quotes;
+                quoted += '\n';
+            } else if (in_quotes && gcode[at] == '\\' && at + 1 < gcode.size()) {
+                ++at;
+                quoted += gcode[at] == 'n' ? '\n' : gcode[at];
+            } else if (in_quotes) {
+                quoted += gcode[at];
             }
         }
-        from = to + 1;
     }
-    return false;
+    return result + quoted;
+}
+
+// The first command of custom G-code which moves the head (a move, an arc, homing, parking, a tool change) or makes
+// the printer wait or pause, in any of its lines. The text is read as it is written: what a condition guards counts.
+std::optional<Stopper> stopper_in(const std::string &custom_gcode)
+{
+    const std::string gcode{lines_of(custom_gcode)};
+    const auto one_of = [](const std::initializer_list<int> numbers, const int number) {
+        return std::find(numbers.begin(), numbers.end(), number) != numbers.end();
+    };
+    const auto is_digit = [](const char c) { return std::isdigit(static_cast<unsigned char>(c)) != 0; };
+    const auto upper = [](const char c) { return char(std::toupper(static_cast<unsigned char>(c))); };
+
+    std::size_t from{0};
+    while (from < gcode.size()) {
+        const std::size_t to{std::min(gcode.find('\n', from), gcode.size())};
+        const std::size_t at{gcode.find_first_not_of(" \t", from)};
+        from = to + 1;
+        if (at >= to) {
+            continue;
+        }
+        // The first word of the line, for the macros of Klipper.
+        std::string word;
+        for (std::size_t i = at; i < to && (std::isalpha(static_cast<unsigned char>(gcode[i])) || gcode[i] == '_'); ++i) {
+            word += upper(gcode[i]);
+        }
+        if (word == "PAUSE") {
+            return Stopper{Reason::CustomGcode, word};
+        }
+        if (word == "TEMPERATURE_WAIT") {
+            return Stopper{Reason::TemperatureWait, word};
+        }
+        const char letter{upper(gcode[at])};
+        std::size_t end{at + 1};
+        while (end < to && is_digit(gcode[end])) {
+            ++end;
+        }
+        const std::size_t digits{end - at - 1};
+        const int number{digits > 0 && digits < 5 ? std::stoi(gcode.substr(at + 1, digits)) : -1};
+        const std::string command{letter + std::to_string(number)};
+        if ((letter == 'G' && one_of({0, 1, 2, 3, 4, 27, 28}, number)) ||
+            (letter == 'M' && one_of({0, 1, 25, 125, 226, 400, 600, 601, 602, 701, 702}, number)) ||
+            (letter == 'T' && number >= 0)) {
+            return Stopper{Reason::CustomGcode, command};
+        }
+        if (letter == 'M' && one_of({109, 116, 190, 191}, number)) {
+            return Stopper{Reason::TemperatureWait, command};
+        }
+        // A tool change whose number is a placeholder, or one of a multi material unit: Tx, Tc, T?.
+        if (letter == 'T' && at + 1 < to) {
+            const char next{gcode[at + 1]};
+            const bool alone{at + 2 >= to || gcode[at + 2] == ' ' || gcode[at + 2] == ';'};
+            if (next == '[' || next == '{' || next == '?' || ((next == 'x' || next == 'c') && alone)) {
+                return Stopper{Reason::CustomGcode, "T"};
+            }
+        }
+    }
+    return std::nullopt;
 }
 
 std::string number_of(const double value)
@@ -231,9 +310,12 @@ void Joins::init(const Print &print)
     }
     const std::vector<double> &jerks{print.config().machine_max_jerk_z.values};
     const double jerk{jerks.empty() ? 0. : jerks.front()};
-    // The layer's G-code is written inside the bead. Where it moves the head, the bead cannot go on behind it.
-    const bool custom_moves{moves_the_head(print.config().layer_gcode.value) ||
-        moves_the_head(print.config().before_layer_gcode.value)};
+    // The layer's G-code is written inside the bead: the bead cannot go on over a command there which moves the head
+    // or makes the printer wait.
+    std::optional<Stopper> in_layer_gcode{stopper_in(print.config().before_layer_gcode.value)};
+    if (!in_layer_gcode) {
+        in_layer_gcode = stopper_in(print.config().layer_gcode.value);
+    }
 
     for (const PrintObject *object : print.objects()) {
         if (!Arachne3D::selected(object->config())) {
@@ -302,7 +384,12 @@ void Joins::init(const Print &print)
                 stop(Reason::OtherFirst);
                 continue;
             }
-            if (custom_moves || has_custom_gcode(print, under, upper)) {
+            if (in_layer_gcode) {
+                count.command = in_layer_gcode->command;
+                stop(in_layer_gcode->why);
+                continue;
+            }
+            if (has_custom_gcode(print, under, upper)) {
                 stop(Reason::CustomGcode);
                 continue;
             }
@@ -312,7 +399,8 @@ void Joins::init(const Print &print)
             const bool top_differs{is.enabled && is.layers == TemperatureOffsetLayers::SkipTopmost &&
                 index + 1 == layers.size() && upper.object_config().external_perimeter_temperature_offset.value != 0};
             const bool temperature_changes{was != is || top_differs};
-            if (temperature_changes && is.wait) {
+            // A nozzle which goes back from an offset is waited for as the settings which sent it there ask.
+            if (temperature_changes && (is.wait || (was.enabled && was.wait))) {
                 stop(Reason::TemperatureWait);
                 continue;
             }
@@ -445,6 +533,11 @@ std::vector<std::string> Joins::warnings() const
                 text += " " + std::to_string(number) + " x " + JoinedPath::name_of(why) + ";";
             }
             text.back() = '.';
+        }
+        if (!count.command.empty()) {
+            text += " The before or after layer change G-code of the printer settings has " + count.command +
+                ", at which the printer waits, pauses or moves the head. The text is read as written: a condition "
+                "around the command does not lift the stop.";
         }
         if (count.length_differs) {
             text += " Where 'Continuous route: link length' changes, as a height range can make it, that layer change "
