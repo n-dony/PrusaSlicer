@@ -1832,6 +1832,7 @@ void TabPrint::build()
         optgroup->append_single_option_line("wall_distribution_count");
         optgroup->append_single_option_line("min_bead_width");
         optgroup->append_single_option_line("min_feature_size");
+        optgroup->append_single_option_line("perimeter_taper_mean_width");
 
         optgroup = page->new_optgroup(L("Custom parameters"), 0);
         auto option = optgroup->get_option("custom_parameters_print");

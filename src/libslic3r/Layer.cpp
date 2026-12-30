@@ -702,8 +702,8 @@ inline bool has_compatible_dynamic_overhang_speed(const PrintRegionConfig &confi
 // If there is any incompatibility, separate LayerRegions have to be created.
 // The continuous_route keys are not listed on purpose: a different route must not cut a wall, and a modifier
 // which covers a part of it would add perimeters through the part. Routes::choice_of() decides which region's
-// values a wall takes. arachne_3d_in_range is not listed for the same reason: a wall shared by regions takes the
-// value of the region which holds it.
+// values a wall takes. arachne_3d_in_range and perimeter_taper_mean_width are not listed for the same reason: a
+// wall shared by regions takes the value of the region which holds it.
 inline bool has_compatible_layer_regions(const PrintRegionConfig &config, const PrintRegionConfig &other_config)
 {
     return config.perimeter_extruder                                    == other_config.perimeter_extruder &&

@@ -1031,6 +1031,8 @@ PRINT_CONFIG_CLASS_DEFINE(
     ((ConfigOptionInt,                  perimeter_extruder))
     ((ConfigOptionFloatOrPercent,       perimeter_extrusion_width))
     ((ConfigOptionFloat,                perimeter_speed))
+    // Arachne walls: each piece of a tapering line at the mean of its two end widths, not at the wider one.
+    ((ConfigOptionBool,                 perimeter_taper_mean_width))
     // Total number of perimeters.
     ((ConfigOptionInt,                  perimeters))
     ((ConfigOptionFloatOrPercent,       small_perimeter_speed))

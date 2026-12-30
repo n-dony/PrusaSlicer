@@ -5464,6 +5464,20 @@ void PrintConfigDef::init_fff_params()
     def->min = 0;
     def->set_default_value(new ConfigOptionFloatOrPercent(85, true));
 
+    def = this->add("perimeter_taper_mean_width", coBool);
+    def->label = L("Tapering walls: mean width per piece");
+    def->category = L("Layers and Perimeters");
+    def->tooltip  = L("Where a line of a wall gets wider or narrower, it is printed in short pieces of one width "
+                       "each. Off (as PrusaSlicer does it): a piece gets the plastic of its wider end, which is a "
+                       "little more than it needs. On: a piece gets the plastic of its average width. This lowers the "
+                       "plastic where a wall's line gets wider or narrower, mostly at the corners of thin walls. The "
+                       "pieces stay where they are, but neighbouring pieces which were printed as one run of one width "
+                       "may now differ: the G-code then has more moves and, with arc fitting, fewer arcs. Only walls "
+                       "made by Arachne or Arachne 3D. A wall which is shared with a modifier or another part has one "
+                       "value for all of it.");
+    def->mode = comExpert;
+    def->set_default_value(new ConfigOptionBool(false));
+
     // Declare retract values for filament profile, overriding the printer's extruder profile.
     for (const char *opt_key : {
         // floats

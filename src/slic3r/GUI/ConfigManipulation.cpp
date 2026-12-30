@@ -511,6 +511,7 @@ void ConfigManipulation::toggle_print_fff_options(DynamicPrintConfig* config)
     toggle_field("wall_distribution_count", have_arachne);
     toggle_field("min_feature_size", have_arachne);
     toggle_field("min_bead_width", have_arachne);
+    toggle_field("perimeter_taper_mean_width", have_arachne);
     toggle_field("thin_walls", !have_arachne);
     toggle_field("external_perimeter_sublayers", have_perimeters && generator == PerimeterGeneratorType::Arachne);
     toggle_field("bridge_anchor_length", have_perimeters &&

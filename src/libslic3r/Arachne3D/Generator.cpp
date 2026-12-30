@@ -197,13 +197,13 @@ ExtrusionEntityCollection traverse_extrusions(const PerimeterGenerator::Paramete
 
             // get non-overhang paths by intersecting this loop with the grown lower slices
             extrusion_paths_append(paths, clip_extrusion(extrusion_path, lower_slices_paths, ClipperLib_Z::ctIntersection), role_normal,
-                                   params.perimeter_flow_at_depth(extrusion.inset_idx), extrusion.inset_idx);
+                                   params.perimeter_flow_at_depth(extrusion.inset_idx), extrusion.inset_idx, params.config.perimeter_taper_mean_width);
 
             // get overhang paths by checking what parts of this loop fall
             // outside the grown lower slices (thus where the distance between
             // the loop centerline and original lower slices is >= half nozzle diameter
             extrusion_paths_append(paths, clip_extrusion(extrusion_path, lower_slices_paths, ClipperLib_Z::ctDifference), role_overhang,
-                                   params.overhang_flow, extrusion.inset_idx);
+                                   params.overhang_flow, extrusion.inset_idx, params.config.perimeter_taper_mean_width);
 
             // Reapply the nearest point search for starting point.
             // We allow polyline reversal because Clipper may have randomly reversed polylines during clipping.
@@ -243,7 +243,7 @@ ExtrusionEntityCollection traverse_extrusions(const PerimeterGenerator::Paramete
                 chain_and_reorder_extrusion_paths(paths, &start_point);
             }
         } else {
-            extrusion_paths_append(paths, extrusion, role_normal, params.perimeter_flow_at_depth(extrusion.inset_idx), extrusion.inset_idx);
+            extrusion_paths_append(paths, extrusion, role_normal, params.perimeter_flow_at_depth(extrusion.inset_idx), extrusion.inset_idx, params.config.perimeter_taper_mean_width);
         }
 
         // Append paths to collection.

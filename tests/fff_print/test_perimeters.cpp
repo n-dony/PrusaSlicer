@@ -2026,3 +2026,309 @@ SCENARIO("Fork: scarf contours mode keeps the inner seam next to the external sc
         }
     }
 }
+
+// ---------------------------------------------------------------------------
+// Fork: 'perimeter_taper_mean_width' (Expert, off by default). A piece of a tapering wall line of Arachne gets the
+// plastic of the mean of its two end widths instead of that of the wider one.
+// ---------------------------------------------------------------------------
+
+namespace {
+
+// An upright prism over a convex counter-clockwise outline.
+TriangleMesh taper_prism(const std::vector<Vec2f> &outline, const float height)
+{
+    const int          n = int(outline.size());
+    std::vector<Vec3f> vertices;
+    std::vector<Vec3i> faces;
+    for (const Vec2f &p : outline) {
+        vertices.emplace_back(p.x(), p.y(), 0.f);
+        vertices.emplace_back(p.x(), p.y(), height);
+    }
+    for (int i = 0; i < n; ++i) {
+        const int a = 2 * i, b = 2 * ((i + 1) % n);
+        faces.emplace_back(a, b, b + 1);
+        faces.emplace_back(a, b + 1, a + 1);
+    }
+    for (int i = 1; i + 1 < n; ++i) {
+        faces.emplace_back(1, 2 * i + 1, 2 * i + 3);
+        faces.emplace_back(0, 2 * i + 2, 2 * i);
+    }
+    return TriangleMesh(std::move(vertices), std::move(faces));
+}
+
+// A square frame centred on the origin.
+TriangleMesh taper_frame(const float side, const float wall, const float height)
+{
+    std::vector<Vec3f> vertices;
+    std::vector<Vec3i> faces;
+    const float        x[4] = {-1.f, 1.f, 1.f, -1.f}, y[4] = {-1.f, -1.f, 1.f, 1.f};
+    for (int i = 0; i < 4; ++i)
+        for (const float half : {side / 2.f, side / 2.f - wall})
+            for (const float z : {0.f, height})
+                vertices.emplace_back(half * x[i], half * y[i], z);
+    for (int i = 0; i < 4; ++i) {
+        const int a = 4 * i, b = 4 * ((i + 1) % 4);
+        faces.emplace_back(a, b, b + 1);
+        faces.emplace_back(a, b + 1, a + 1);
+        faces.emplace_back(a + 2, b + 3, b + 2);
+        faces.emplace_back(a + 2, a + 3, b + 3);
+        faces.emplace_back(a + 1, b + 1, b + 3);
+        faces.emplace_back(a + 1, b + 3, a + 3);
+        faces.emplace_back(a, b + 2, b);
+        faces.emplace_back(a, a + 2, b + 2);
+    }
+    return TriangleMesh(std::move(vertices), std::move(faces));
+}
+
+void taper_collect_paths(const ExtrusionEntity &entity, ExtrusionPaths &out)
+{
+    if (const auto *collection = dynamic_cast<const ExtrusionEntityCollection *>(&entity)) {
+        for (const ExtrusionEntity *child : collection->entities)
+            taper_collect_paths(*child, out);
+    } else if (const auto *loop = dynamic_cast<const ExtrusionLoop *>(&entity))
+        append(out, loop->paths);
+    else if (const auto *multi_path = dynamic_cast<const ExtrusionMultiPath *>(&entity))
+        append(out, multi_path->paths);
+    else if (const auto *path = dynamic_cast<const ExtrusionPath *>(&entity))
+        out.emplace_back(*path);
+}
+
+// The points of the paths, each once where two paths meet.
+Points taper_points(const ExtrusionPaths &paths)
+{
+    Points points;
+    for (const ExtrusionPath &path : paths)
+        for (const Point &point : path.polyline.points)
+            if (points.empty() || points.back() != point)
+                points.emplace_back(point);
+    return points;
+}
+
+// The inner lines of the frame against the free space between its external perimeters, in the lower left corner,
+// cut square across both legs `legs` mm beyond the middle of the wall: the plastic too much, in percent.
+double taper_corner_excess(const Polygons &external, const double external_spacing, const ExtrusionPaths &inner, const double legs)
+{
+    const double limit  = -(15. - 0.75) + legs;
+    double       amount = 0.;
+    for (const ExtrusionPath &path : inner) {
+        const double spacing = path.mm3_per_mm() / path.height();
+        for (size_t i = 0; i + 1 < path.polyline.points.size(); ++i) {
+            const Vec2d a = unscale(path.polyline.points[i]), b = unscale(path.polyline.points[i + 1]);
+            double      from = 0., to = 1.;
+            for (int axis = 0; axis < 2; ++axis) {
+                const double step = b[axis] - a[axis];
+                if (std::abs(step) < 1e-12) {
+                    if (a[axis] > limit)
+                        to = -1.;
+                } else if (step > 0.)
+                    to = std::min(to, (limit - a[axis]) / step);
+                else
+                    from = std::max(from, (limit - a[axis]) / step);
+            }
+            amount += std::max(0., to - from) * (b - a).norm() * spacing;
+        }
+    }
+    // The free space: the two external perimeters, moved by half their spacing towards each other.
+    Polygon outer = external.front(), hole = external.back();
+    if (std::abs(outer.area()) < std::abs(hole.area()))
+        std::swap(outer, hole);
+    outer.make_counter_clockwise();
+    hole.make_counter_clockwise();
+    const float   half   = float(scale_(0.5 * external_spacing));
+    const Polygon corner = Polygon::new_scale({ { -20., -20. }, { limit, -20. }, { limit, limit }, { -20., limit } });
+    double        free_space = 0.;
+    for (const Polygon &part : intersection(diff(offset(outer, -half), offset(hole, half)), Polygons{ corner }))
+        free_space += unscale<double>(unscale<double>(part.area()));
+    return 100. * (amount / free_space - 1.);
+}
+
+// The G-code without its date line and without the settings at its end.
+std::string taper_gcode_body(const std::string &gcode)
+{
+    const size_t from = gcode.find('\n');
+    const size_t to   = gcode.find("; prusaslicer_config = begin");
+    return gcode.substr(from, to == std::string::npos ? std::string::npos : to - from);
+}
+
+} // namespace
+
+SCENARIO("Fork: taper mean width, a line of linearly changing width", "[Perimeters][TaperMeanWidth]")
+{
+    const Flow    flow(0.45f, 0.2f, 0.4f);
+    const double  length = 10., narrow = 0.4, wide = 0.79;
+    ThickPolyline line;
+    line.points = { Point(0, 0), Point::new_scale(length, 0.) };
+    line.width  = { scale_(narrow), scale_(wide) };
+
+    auto pieces = [&](bool mean_width) {
+        return PerimeterGenerator::thick_polyline_to_multi_path(line, ExtrusionRole::Perimeter, flow,
+            scaled<float>(0.05), float(SCALED_EPSILON), std::nullopt, mean_width).paths;
+    };
+    auto plastic = [](const ExtrusionPaths &paths) {
+        double sum = 0.;
+        for (const ExtrusionPath &path : paths)
+            sum += unscale<double>(path.length()) * path.mm3_per_mm();
+        return sum;
+    };
+    const ExtrusionPaths off = pieces(false), on = pieces(true);
+    // A line of spacing s lays height * s mm^3 per mm, so the exact plastic is the area under the width.
+    const double exact = flow.height() * 0.5 * (narrow + wide) * length;
+
+    THEN("with the switch on the pieces hold the exact plastic") {
+        CHECK(plastic(on) == Approx(exact).epsilon(0.001));
+    }
+    THEN("with the switch off every piece is extruded at its wider end, as before") {
+        // Eight pieces of 0.04875 mm of width change each: the wider ends are 9/16 of the way up on average.
+        CHECK(off.size() == 8);
+        CHECK(plastic(off) == Approx(flow.height() * (narrow + 9. / 16. * (wide - narrow)) * length).epsilon(1e-4));
+    }
+    THEN("the pieces keep their ends and their number") {
+        CHECK(on.size() == off.size());
+        CHECK(taper_points(on) == taper_points(off));
+    }
+}
+
+SCENARIO("Fork: taper mean width, the inner lines of a frame at its corner", "[Perimeters][TaperMeanWidth]")
+{
+    for (const char *generator : {"arachne", "arachne_3d"})
+        for (const char *overhangs : {"0", "1"}) {
+            struct Walls
+            {
+                Polygons       external;
+                double         external_spacing{0.};
+                ExtrusionPaths external_paths, inner;
+            };
+            auto walls = [&](const char *mean_width) {
+                Print print;
+                Model model;
+                Test::init_print({ taper_frame(30.f, 1.5f, 2.f) }, print, model, {
+                    { "perimeter_generator",                generator },
+                    { "perimeter_taper_mean_width",         mean_width },
+                    { "overhangs",                          overhangs },
+                    { "perimeters",                         3 },
+                    { "layer_height",                       0.2 },
+                    { "first_layer_height",                 0.2 },
+                    { "perimeter_extrusion_width",          0.45 },
+                    { "external_perimeter_extrusion_width", 0.45 },
+                    { "skirts",                             0 },
+                });
+                print.process();
+                Walls out;
+                for (const LayerRegion *region : print.objects().front()->layers()[3]->regions()) {
+                    const ExtrusionEntityCollection all = region->perimeters().flatten();
+                    for (const ExtrusionEntity *entity : all.entities) {
+                        ExtrusionPaths paths;
+                        taper_collect_paths(*entity, paths);
+                        if (paths.front().attributes().perimeter_index != std::optional<uint16_t>(0)) {
+                            append(out.inner, std::move(paths));
+                            continue;
+                        }
+                        const auto *loop = dynamic_cast<const ExtrusionLoop *>(entity);
+                        REQUIRE(loop != nullptr);
+                        out.external.emplace_back(loop->polygon());
+                        out.external_spacing = paths.front().mm3_per_mm() / paths.front().height();
+                        append(out.external_paths, std::move(paths));
+                    }
+                }
+                return out;
+            };
+            CAPTURE(generator, overhangs);
+            const Walls off = walls("0"), on = walls("1");
+            REQUIRE(off.external.size() == 2);
+            REQUIRE(! off.inner.empty());
+
+            const double near_off = taper_corner_excess(off.external, off.external_spacing, off.inner, 0.7);
+            const double near_on  = taper_corner_excess(on.external, on.external_spacing, on.inner, 0.7);
+            const double far_off  = taper_corner_excess(off.external, off.external_spacing, off.inner, 2.0);
+            const double far_on   = taper_corner_excess(on.external, on.external_spacing, on.inner, 2.0);
+            CAPTURE(near_off, near_on, far_off, far_on);
+            // Too much plastic within 0.7 mm of the corner: +7.8 % with the switch off, +2.8 % with it on; within
+            // 2 mm: +3.0 % and +1.1 %. (The estimate made beforehand, +2.3 % and +1.0 %, had also narrowed the one
+            // piece at the corner whose two ends have the same width, which the mean leaves as it is.) What remains
+            // is Arachne's own widening.
+            CHECK(near_off == Approx(7.8).margin(0.2));
+            CHECK(near_on == Approx(2.8).margin(0.2));
+            CHECK(far_off == Approx(3.0).margin(0.2));
+            CHECK(far_on == Approx(1.1).margin(0.2));
+            CHECK(taper_points(on.inner) == taper_points(off.inner));
+            CHECK(taper_points(on.external_paths) == taper_points(off.external_paths));
+        }
+}
+
+SCENARIO("Fork: taper mean width changes nothing where no wall changes width", "[Perimeters][TaperMeanWidth]")
+{
+    for (const char *generator : {"arachne", "arachne_3d"}) {
+        auto gcode = [&](const char *mean_width) {
+            return taper_gcode_body(Test::slice({ Test::TestMesh::cube_20x20x20 }, {
+                { "perimeter_generator",        generator },
+                { "perimeter_taper_mean_width", mean_width },
+            }));
+        };
+        CAPTURE(generator);
+        const std::string off = gcode("0");
+        REQUIRE(off.find("G1 X") != std::string::npos);
+        CHECK(gcode("1") == off);
+    }
+}
+
+SCENARIO("Fork: taper mean width leaves Classic and concentric infill as they are", "[Perimeters][TaperMeanWidth]")
+{
+    // One plate of two bodies: a wedge for thin walls, gap fill and concentric infill of varying width, and the
+    // frame, whose walls of Arachne taper at its corners.
+    TriangleMesh plate = taper_prism({ {20.f, -0.25f}, {50.f, -3.f}, {50.f, 3.f}, {20.f, 0.25f} }, 2.f);
+    plate.merge(taper_frame(30.f, 1.5f, 2.f));
+    auto slice = [&](const char *generator, const char *mean_width, ExtrusionPaths &walls, ExtrusionPaths &fills) {
+        Print print;
+        Model model;
+        Test::init_print({ plate }, print, model, {
+            { "perimeter_generator",        generator },
+            { "perimeter_taper_mean_width", mean_width },
+            { "perimeters",                 3 },
+            { "thin_walls",                 "1" },
+            { "fill_pattern",               "concentric" },
+            { "top_fill_pattern",           "concentric" },
+            { "bottom_fill_pattern",        "concentric" },
+            // Only solid concentric infill of Arachne has varying widths.
+            { "fill_density",               "100%" },
+        });
+        const std::string gcode = Test::gcode(print);
+        for (const LayerRegion *region : print.objects().front()->layers()[3]->regions()) {
+            taper_collect_paths(region->perimeters(), walls);
+            taper_collect_paths(region->thin_fills(), walls);
+            taper_collect_paths(region->fills(), fills);
+        }
+        return taper_gcode_body(gcode);
+    };
+    auto widths = [](const ExtrusionPaths &paths) {
+        std::set<float> out;
+        for (const ExtrusionPath &path : paths)
+            out.insert(path.width());
+        return out;
+    };
+    auto same = [](const ExtrusionPaths &a, const ExtrusionPaths &b) {
+        return a.size() == b.size() && std::equal(a.begin(), a.end(), b.begin(), [](const ExtrusionPath &p, const ExtrusionPath &q) {
+            return p.polyline.points == q.polyline.points && p.mm3_per_mm() == q.mm3_per_mm() && p.width() == q.width();
+        });
+    };
+
+    GIVEN("Classic with thin walls and gap fill") {
+        ExtrusionPaths walls_off, fills_off, walls_on, fills_on;
+        const std::string off = slice("classic", "0", walls_off, fills_off);
+        const std::string on  = slice("classic", "1", walls_on, fills_on);
+        THEN("there are widths which vary, and the G-code is the same") {
+            CHECK(widths(walls_off).size() > 3);
+            CHECK(on == off);
+        }
+    }
+    GIVEN("Arachne with concentric infill") {
+        ExtrusionPaths walls_off, fills_off, walls_on, fills_on;
+        slice("arachne", "0", walls_off, fills_off);
+        slice("arachne", "1", walls_on, fills_on);
+        THEN("the walls change and the infill does not") {
+            REQUIRE(! fills_off.empty());
+            CHECK(widths(fills_off).size() > 1);
+            CHECK(same(fills_on, fills_off));
+            CHECK_FALSE(same(walls_on, walls_off));
+        }
+    }
+}
