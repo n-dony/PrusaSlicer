@@ -5474,7 +5474,8 @@ void PrintConfigDef::init_fff_params()
                        "pieces stay where they are, but neighbouring pieces which were printed as one run of one width "
                        "may now differ: the G-code then has more moves and, with arc fitting, fewer arcs. Only walls "
                        "made by Arachne or Arachne 3D. A wall which is shared with a modifier or another part has one "
-                       "value for all of it.");
+                       "value for all of it: that of the region with the most infill, or, where they have the same, "
+                       "of the first of them, which as a rule is the object's and not the modifier's.");
     def->mode = comExpert;
     def->set_default_value(new ConfigOptionBool(false));
 

@@ -9,11 +9,13 @@
 #include <limits>
 #include <algorithm>
 #include <array>
+#include <functional>
 #include <catch2/catch_approx.hpp>
 
 #include "libslic3r/Config.hpp"
 #include "libslic3r/ClipperUtils.hpp"
 #include "libslic3r/GCode.hpp"
+#include "libslic3r/GCode/SettingsWarnings.hpp"
 #include "libslic3r/Layer.hpp"
 #include "libslic3r/PerimeterGenerator.hpp"
 #include "libslic3r/Print.hpp"
@@ -2330,5 +2332,166 @@ SCENARIO("Fork: taper mean width leaves Classic and concentric infill as they ar
             CHECK(same(fills_on, fills_off));
             CHECK_FALSE(same(walls_on, walls_off));
         }
+    }
+}
+
+namespace {
+
+using TaperItems = std::vector<std::pair<std::string, std::string>>;
+
+struct TaperSliced
+{
+    // The warnings of the export which name the setting.
+    std::vector<std::string> warnings;
+    double                   wall_plastic{0.}; // mm^3
+};
+
+// `mesh` sliced with Arachne, 0.2 mm layers and 3 perimeters; `change` adds a modifier to the object.
+TaperSliced taper_sliced(const TriangleMesh &mesh, const TaperItems &items,
+                         const std::function<void(ModelObject &)> &change = {})
+{
+    DynamicPrintConfig config = DynamicPrintConfig::full_print_config();
+    config.set_deserialize_strict({ { "layer_height", 0.2 }, { "first_layer_height", 0.2 }, { "perimeters", 3 },
+        { "perimeter_extrusion_width", 0.45 }, { "external_perimeter_extrusion_width", 0.45 }, { "skirts", 0 },
+        { "perimeter_generator", "arachne" } });
+    for (const auto &[key, value] : items)
+        config.set_deserialize_strict(key, value);
+    Print print;
+    Model model;
+    Test::init_print(std::vector<TriangleMesh>{ mesh }, print, model, config);
+    if (change) {
+        change(*model.objects.front());
+        print.apply(model, config);
+        print.set_status_silent();
+    }
+    print.process();
+    TaperSliced out;
+    for (const Layer *layer : print.objects().front()->layers())
+        for (const LayerRegion *region : layer->regions()) {
+            ExtrusionPaths paths;
+            taper_collect_paths(region->perimeters(), paths);
+            for (const ExtrusionPath &path : paths)
+                out.wall_plastic += unscale<double>(path.length()) * path.mm3_per_mm();
+        }
+    for (std::string &warning : GCode::settings_warnings(print, {}, {}, {}))
+        if (warning.find("Tapering walls: mean width per piece") != std::string::npos)
+            out.warnings.emplace_back(std::move(warning));
+    return out;
+}
+
+// A modifier over the right half of the frame.
+std::function<void(ModelObject &)> taper_modifier(const TaperItems &items)
+{
+    return [items](ModelObject &object) {
+        TriangleMesh half = make_cube(20., 40., 4.);
+        half.translate(0.f, -20.f, -1.f);
+        ModelVolume *volume = object.add_volume(std::move(half), ModelVolumeType::PARAMETER_MODIFIER);
+        for (const auto &[key, value] : items)
+            volume->config.set_deserialize_strict(key, value);
+    };
+}
+
+bool taper_says(const std::vector<std::string> &warnings, const std::string &part)
+{
+    return warnings.size() == 1 && warnings.front().find(part) != std::string::npos;
+}
+
+const std::pair<std::string, std::string> taper_on{ "perimeter_taper_mean_width", "1" };
+const std::pair<std::string, std::string> taper_off{ "perimeter_taper_mean_width", "0" };
+
+} // namespace
+
+SCENARIO("Fork: taper mean width says where Classic walls and a spiral vase leave it without effect",
+         "[Perimeters][TaperMeanWidth]")
+{
+    const TriangleMesh frame = taper_frame(30.f, 1.5f, 2.f); // ten layers
+    const TriangleMesh box   = make_cube(20., 20., 2.);
+    const TaperItems   vase{ { "spiral_vase", "1" }, { "perimeters", "1" }, { "top_solid_layers", "0" },
+        { "bottom_solid_layers", "3" }, { "bottom_solid_min_thickness", "0" }, { "fill_density", "0%" } };
+    auto with = [](TaperItems items, const std::pair<std::string, std::string> &item) {
+        items.push_back(item);
+        return items;
+    };
+
+    THEN("Arachne and Arachne 3D walls give no warning") {
+        CHECK(taper_sliced(frame, { taper_on }).warnings.empty());
+        CHECK(taper_sliced(frame, { taper_on, { "perimeter_generator", "arachne_3d" } }).warnings.empty());
+    }
+    THEN("Classic walls are told, and only with the switch on") {
+        const auto warnings = taper_sliced(frame, { taper_on, { "perimeter_generator", "classic" } }).warnings;
+        CAPTURE(warnings);
+        CHECK(taper_says(warnings, "has no effect on 10 layer(s), first at height 0.20 mm"));
+        CHECK(taper_says(warnings, "Classic"));
+        CHECK(taper_sliced(frame, { taper_off, { "perimeter_generator", "classic" } }).warnings.empty());
+        CHECK(taper_sliced(frame, { taper_on, { "perimeter_generator", "classic" }, { "perimeters", "0" } }).warnings.empty());
+    }
+    THEN("the wall of a spiral vase above its base is told") {
+        const auto warnings = taper_sliced(box, with(vase, taper_on)).warnings;
+        CAPTURE(warnings);
+        CHECK(taper_says(warnings, "spiral vase"));
+        CHECK(taper_says(warnings, "7 layer(s), first at height 0.80 mm"));
+        CHECK(taper_sliced(box, with(vase, taper_off)).warnings.empty());
+    }
+}
+
+SCENARIO("Fork: taper mean width names the value of a shared wall", "[Perimeters][TaperMeanWidth]")
+{
+    const TriangleMesh frame = taper_frame(30.f, 1.5f, 2.f);
+    const TaperSliced  off = taper_sliced(frame, { taper_off }), on = taper_sliced(frame, { taper_on });
+    const double       difference = std::abs(on.wall_plastic - off.wall_plastic);
+    REQUIRE(difference > 0.);
+    const std::string where{ "share a wall on 10 layer(s), first at height 0.20 mm" };
+    // What is printed is what the message names.
+    auto printed_as = [difference](const TaperSliced &sliced, const TaperSliced &plain) {
+        return std::abs(sliced.wall_plastic - plain.wall_plastic) < 0.25 * difference;
+    };
+
+    THEN("a modifier with the same infill does not count") {
+        const TaperSliced sliced = taper_sliced(frame, { taper_off }, taper_modifier({ taper_on }));
+        CAPTURE(sliced.warnings);
+        CHECK(taper_says(sliced.warnings, where));
+        CHECK(taper_says(sliced.warnings, "printed with it off"));
+        CHECK(printed_as(sliced, off));
+    }
+    THEN("the object's value counts against such a modifier") {
+        const TaperSliced sliced = taper_sliced(frame, { taper_on }, taper_modifier({ taper_off }));
+        CAPTURE(sliced.warnings);
+        CHECK(taper_says(sliced.warnings, "printed with it on"));
+        CHECK(printed_as(sliced, on));
+    }
+    THEN("a modifier with more infill gives the whole wall its value") {
+        const TaperSliced sliced =
+            taper_sliced(frame, { taper_off }, taper_modifier({ taper_on, { "fill_density", "50%" } }));
+        CAPTURE(sliced.warnings);
+        CHECK(taper_says(sliced.warnings, "printed with it on"));
+        CHECK(printed_as(sliced, on));
+    }
+    THEN("regions which agree give no warning") {
+        CHECK(taper_sliced(frame, { taper_on }, taper_modifier({ { "fill_density", "50%" } })).warnings.empty());
+        CHECK(taper_sliced(frame, { taper_off }, taper_modifier({ { "fill_density", "50%" } })).warnings.empty());
+    }
+    THEN("with Classic walls only that is told") {
+        const auto warnings =
+            taper_sliced(frame, { taper_off, { "perimeter_generator", "classic" } }, taper_modifier({ taper_on })).warnings;
+        CAPTURE(warnings);
+        CHECK(taper_says(warnings, "Classic"));
+    }
+}
+
+SCENARIO("Fork: taper mean width says that 'Legacy A' combining gives one width", "[Perimeters][TaperMeanWidth]")
+{
+    const TriangleMesh frame = taper_frame(30.f, 1.5f, 2.f);
+    auto items = [](const std::pair<std::string, std::string> &item, const char *method) {
+        return TaperItems{ item, { "first_internal_perimeter_every_layers", "2" }, { "combine_perimeters_method", method } };
+    };
+    // Layers 1+2, 3+4, 5+6 and 7+8 are combined.
+    const auto warnings = taper_sliced(frame, items(taper_on, "legacy_mask")).warnings;
+    CAPTURE(warnings);
+    CHECK(taper_says(warnings, "'Legacy A' combines"));
+    CHECK(taper_says(warnings, "4 layer(s), first at height 0.60 mm"));
+    CHECK(taper_sliced(frame, items(taper_off, "legacy_mask")).warnings.empty());
+    for (const char *method : { "legacy_mask_v2", "legacy_mask_v3", "loop_strict", "loop_tolerant", "arc_coverage" }) {
+        CAPTURE(method);
+        CHECK(taper_sliced(frame, items(taper_on, method)).warnings.empty());
     }
 }

@@ -763,6 +763,7 @@ void Layer::make_perimeters()
         layerm.m_lane_table.clear();
         layerm.m_arachne_3d_walls = false;
         layerm.m_arachne_3d_shares_walls = false;
+        layerm.m_taper_mean_width_mixed = false;
     };
 
     // Remove layer islands, remove references to perimeters and fills from these layer islands to LayerRegion ExtrusionEntities.
@@ -873,6 +874,11 @@ void Layer::make_perimeters()
             // Make perimeters.
             layerm_config->m_arachne_3d_walls        = arachne_3d_walls;
             layerm_config->m_arachne_3d_shares_walls = arachne_3d_shares_walls;
+            layerm_config->m_taper_mean_width_mixed  = std::any_of(layer_region_ids.begin(), layer_region_ids.end(),
+                [this, &curr_config](const uint32_t region_id) {
+                    return m_regions[region_id]->region().config().perimeter_taper_mean_width.value !=
+                        curr_config.perimeter_taper_mean_width.value;
+                });
             layerm_config->make_perimeters(new_slices, perimeter_regions, perimeter_and_gapfill_ranges, fill_expolygons, fill_expolygons_ranges);
             this->sort_perimeters_into_islands(new_slices, region_id_config, perimeter_and_gapfill_ranges, std::move(fill_expolygons), fill_expolygons_ranges, layer_region_ids);
         }

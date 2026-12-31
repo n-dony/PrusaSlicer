@@ -176,6 +176,10 @@ public:
     // Set with it if the wall is shared with a region where Arachne 3D does not act.
     bool    arachne_3d_shares_walls() const { return m_arachne_3d_shares_walls; }
 
+    // Set on the region which holds a wall if the regions which share it differ in 'perimeter_taper_mean_width':
+    // the wall has the value of this region.
+    bool    taper_mean_width_mixed() const { return m_taper_mean_width_mixed; }
+
     // True when combine_infill() voided internal infill of this region because it will be
     // printed merged at combined height on the group-top layer above this one.
     bool    infill_moved_to_upper_layer() const { return m_infill_moved_to_upper_layer; }
@@ -284,6 +288,8 @@ private:
     // Set by Layer::make_perimeters(), see arachne_3d_walls().
     bool    m_arachne_3d_walls { false };
     bool    m_arachne_3d_shares_walls { false };
+    // Set by Layer::make_perimeters(), see taper_mean_width_mixed().
+    bool    m_taper_mean_width_mixed { false };
 
     // Set by PrintObject::combine_infill() on the lower (thin) layers of each infill combine group.
     // Reset to false at the top of combine_infill() before each run.

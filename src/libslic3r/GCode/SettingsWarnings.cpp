@@ -536,6 +536,65 @@ void add_combine_warnings(std::vector<std::string> &result, const Print &print)
     }
 }
 
+// 'Tapering walls: mean width per piece' and where it does not do what is set: walls which Classic makes, the spiral
+// vase's among them, a wall shared by regions which differ in it, and inner walls which 'Legacy A' combined.
+void add_taper_warnings(std::vector<std::string> &result, const Print &print)
+{
+    const std::string name{I18N::translate(print_config_def.get("perimeter_taper_mean_width")->label)};
+    for (const PrintObject *object : print.objects()) {
+        // Tells `text` if `holds` for a region with walls: its number of layers and the first height.
+        const auto tell = [&](const std::string &text, auto &&holds) {
+            const auto [layers, first]{count_layers(*object, 0, [&holds](const Layer &layer) {
+                return any_region(layer, [&](const LayerRegion &region) {
+                    const PrintRegionConfig &config{region.region().config()};
+                    return !region.slices().empty() && config.perimeters.value > 0 && holds(layer, region, config);
+                });
+            })};
+            if (layers > 0)
+                add(result, *object, Slic3r::format(text, name, layers, Slic3r::format("%1$.2f", first)));
+        };
+        if (object->config().perimeter_generator.value == PerimeterGeneratorType::Classic) {
+            tell(_u8L("'%1%' has no effect on %2% layer(s), first at height %3% mm: 'Perimeter generator' is Classic, "
+                      "and only walls made by Arachne or Arachne 3D have it. The setting is unchanged."),
+                 [](const Layer &, const LayerRegion &, const PrintRegionConfig &config) {
+                     return config.perimeter_taper_mean_width.value;
+                 });
+            continue;
+        }
+        // As LayerRegion::make_perimeters() decides which layers are the vase's.
+        const auto vase = [&print](const Layer &layer, const PrintRegionConfig &config) {
+            return print.config().spiral_vase && layer.id() >= size_t(config.bottom_solid_layers.value) &&
+                layer.print_z >= config.bottom_solid_min_thickness - EPSILON;
+        };
+        tell(_u8L("'%1%' has no effect on the wall of the spiral vase, which is made as Classic makes it: %2% layer(s), "
+                  "first at height %3% mm. The setting is unchanged."),
+             [&vase](const Layer &layer, const LayerRegion &, const PrintRegionConfig &config) {
+                 return config.perimeter_taper_mean_width.value && vase(layer, config);
+             });
+        // `region` holds the wall: its value is the one which was printed.
+        for (const bool used : {false, true})
+            tell(used ? _u8L("Regions which differ in '%1%' share a wall on %2% layer(s), first at height %3% mm. That "
+                             "wall is printed with it on: the value of the region with the most infill counts for all of "
+                             "it, of the first one where they have the same.") :
+                        _u8L("Regions which differ in '%1%' share a wall on %2% layer(s), first at height %3% mm. That "
+                             "wall is printed with it off: the value of the region with the most infill counts for all of "
+                             "it, of the first one where they have the same."),
+                 [&vase, used](const Layer &layer, const LayerRegion &region, const PrintRegionConfig &config) {
+                     return region.taper_mean_width_mixed() && !vase(layer, config) &&
+                         config.perimeter_taper_mean_width.value == used;
+                 });
+        tell(_u8L("'%1%' has no effect on the combined inner walls of %2% layer(s), first at height %3% mm, as the "
+                  "'Combine perimeters method' 'Legacy A' combines them into lines of one width. The setting is "
+                  "unchanged."),
+             [&print](const Layer &, const LayerRegion &region, const PrintRegionConfig &config) {
+                 constexpr uint8_t walls{LayerRegion::CombineRoleFirstInternal | LayerRegion::CombineRoleSecondInternal};
+                 // In spiral vase nothing is combined, and the marks of an earlier slicing may be left.
+                 return !print.config().spiral_vase && config.perimeter_taper_mean_width.value &&
+                     config.combine_perimeters_method.value == cpmLegacyMask && (region.combine_top_mask() & walls) != 0;
+             });
+    }
+}
+
 } // namespace
 
 std::vector<std::string> settings_warnings(const Print &print,
@@ -602,6 +661,7 @@ std::vector<std::string> settings_warnings(const Print &print,
     }
     add_arachne_3d_warnings(result, print);
     add_combine_warnings(result, print);
+    add_taper_warnings(result, print);
     add_temperature_warnings(result, print);
     return result;
 }
