@@ -341,12 +341,25 @@ private:
     // One for each element of the path.
     std::vector<RouteMotion> route_motion(const GCode::Routes::Route &route, bool &slowed,
         std::optional<std::pair<double, double>> &on_climb) const;
-    // Whether the nozzle stands at the height of the layer below, where what was printed last there is `last`, so near
-    // `start` that it can go there without retraction, and nothing is printed before the first path of the layer (a
-    // climb, CL-01).
-    bool climb_can_start(const Point &start, GCode::Routes::PrintedLast last,
+    // Whether the first path of `layer` can climb from `start`: the nozzle stands at the height of the layer below,
+    // where what was printed last there is `last`, and nothing is printed before that path. After infill (CL-01) it
+    // is so near that it can go there without retraction. Inside a thin wall (`last` is Wall) it is at that very
+    // point, where the path of the layer below was cut (m_left_end).
+    bool climb_can_start(const Layer &layer, const Point &start, GCode::Routes::PrintedLast last,
         const std::vector<GCode::ExtrusionOrder::ExtruderExtrusions> &extrusions,
         const std::vector<GCode::InstanceToPrint> &instances_to_print) const;
+    // 'Join layers' inside a thin wall: the path of a layer was cut where the layer above starts on it, and that
+    // climb is not written yet. Should it be refused, what was cut off (Routes::Route::tail) is printed after all.
+    struct LeftEnd {
+        const GCode::Routes::Route     *route;
+        const Layer                    *layer;  // the one it belongs to
+        const PrintRegion              *region; // whose settings the path was printed with
+        GCode::PrintObjectInstance      instance;
+        Vec2d                           origin;
+    };
+    std::optional<LeftEnd> m_left_end;
+    // Prints the end which is left, as the path it was cut from was printed; empty: none is left.
+    std::string print_left_end();
 
     std::string extrude_smooth_path(
         const GCode::SmoothPath &smooth_path,

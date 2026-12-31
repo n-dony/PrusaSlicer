@@ -1067,4 +1067,27 @@ std::vector<std::string> Joins::warnings() const
     return result;
 }
 
+std::vector<std::string> Joins::errors() const
+{
+    std::vector<std::string> result;
+    for (const auto &[object, count] : m_counts) {
+        std::size_t number{0};
+        double first{std::numeric_limits<double>::max()};
+        for (const Layer *layer : m_unmade) {
+            if (layer->object() == object && m_inside.count(layer) > 0) {
+                ++number;
+                first = std::min(first, layer->print_z);
+            }
+        }
+        if (number > 0) {
+            result.emplace_back("Arachne 3D, 'Join layers': a fault of the program. " + std::to_string(number) +
+                " planned joins inside a thin wall of " + object->model_object()->name +
+                " could not be written, the first at height " + number_of(first) +
+                " mm. There the end of the layer below is printed by itself, and the layer starts after it as "
+                "without a join: no line is lost, but its start has too much plastic. Please report it.");
+        }
+    }
+    return result;
+}
+
 } // namespace Slic3r::GCode::PrintOrder3D

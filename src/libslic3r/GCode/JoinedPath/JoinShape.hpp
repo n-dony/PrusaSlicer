@@ -107,8 +107,8 @@ constexpr double NarrowestMiddle{0.55}, WidestMiddle{0.70}; // mm of M
 constexpr double NarrowestFace{0.42}, WidestFace{0.50};     // mm of the outer face line E and the hole's line H
 constexpr double ShortestLink{3.}, LongestLink{5.};         // mm
 constexpr double Flattest{12.}, Steepest{20.};              // curve steepness
-// mm: M moved this far sideways from one layer to the next reads as failing.
-constexpr double FailingMove{0.1};
+// mm: M moved this far sideways from one layer to the next reads as failing. 0.05 is the smallest move read.
+constexpr double FailingMove{0.05};
 } // namespace InsideRange
 
 // Joins or NoResult; `outer`, `middle`, `hole`: widths of E, M and H.

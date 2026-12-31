@@ -2,6 +2,7 @@
 #define slic3r_GCode_PrintOrder3D_Joins_hpp_
 
 #include <cstddef>
+#include <functional>
 #include <map>
 #include <optional>
 #include <set>
@@ -60,6 +61,10 @@ struct Count
     double climb_speed{0.}, line_speed{0.}; // mm/s
 };
 
+// For tests only: when set and true, the export refuses the climb into this layer inside its thin wall, as it would
+// after a fault of the program which left the nozzle elsewhere than planned.
+inline std::function<bool(const Layer &)> refuse_inside_climb_for_test{};
+
 class Joins final : public JoinedPath::Planner
 {
 public:
@@ -95,6 +100,9 @@ public:
     // What the export tells, one text for each object with the option on, also where no layer change is joined: a
     // selected option which does nothing says why.
     std::vector<std::string> warnings() const;
+    // What the export tells as an error, one text for each object: joins inside a thin wall which were planned and
+    // are not written. All was decided before the export, so this is a fault of the program.
+    std::vector<std::string> errors() const;
 
 private:
     struct Wall

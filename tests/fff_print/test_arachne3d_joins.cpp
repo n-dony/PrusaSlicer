@@ -2599,7 +2599,8 @@ void read_row(RangeRow &row)
 // STEP-01's range rows: form O with M moved 0.06 mm, and today's print beside it, both read with one window over the
 // joint, one value of W1 changed at a time. Run with A3D_WIDE and A3D_PRINT set. Read so, InsideRange may hold layers
 // .14 to .30, M .55 to .70, E and H .42 to .50, K 3 to 5 and k 12 to 20: K 10 and k 6 are short of fill where today's
-// print is not. M's low half 0.1 mm beside its place fails, as today's print does. No two values were changed at once.
+// print is not. M's low half 0.1 mm and 0.05 mm beside its place fails, as today's print does: InsideRange::FailingMove
+// is 0.05. No two values were changed at once.
 TEST_CASE("Arachne 3D joins: the range of the climb inside a thin wall on W1", "[.][Arachne3D][Inside][Range]")
 {
     if (std::getenv("A3D_WIDE") == nullptr)
@@ -2625,6 +2626,8 @@ TEST_CASE("Arachne 3D joins: the range of the climb inside a thin wall on W1", "
         with("k 20", [](ThinThree &wall) { wall.steepness = 20.; }),
         RangeRow{"M low +0.1", InsideW1, 0.1},
         RangeRow{"M low -0.1", InsideW1, -0.1},
+        RangeRow{"M low +0.05", InsideW1, 0.05},
+        RangeRow{"M low -0.05", InsideW1, -0.05},
     };
     tbb::task_arena arena{2};
     arena.execute([&] { tbb::parallel_for(std::size_t{0}, rows.size(), [&](const std::size_t i) { read_row(rows[i]); }); });
@@ -2637,7 +2640,7 @@ TEST_CASE("Arachne 3D joins: the range of the climb inside a thin wall on W1", "
         {"pass", 0.9979, 0.9972}, {"pass", 0.9979, 0.9972}, {"pass", 0.9979, 0.9972}, {"pass", 0.9979, 0.9951},
         {"pass", 0.9994, 0.9958}, {"pass", 0.9968, 0.9951}, {"pass", 0.9979, 0.9972}, {"fail: fill", 0.9687, 0.9972},
         {"fail: fill", 0.9562, 0.9972}, {"pass", 0.9979, 0.9972}, {"fail: fill bump", 0.9043, 0.9175},
-        {"fail: fill bump", 0.9183, 0.8998}};
+        {"fail: fill bump", 0.9183, 0.8998}, {"fail: fill", 0.9524, 0.9594}, {"fail: fill bump", 0.9577, 0.9519}};
     REQUIRE(recorded.size() == rows.size());
     for (std::size_t i = 0; i < rows.size(); ++i) {
         const RangeRow &row{rows[i]};
