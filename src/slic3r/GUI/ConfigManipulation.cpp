@@ -505,6 +505,7 @@ void ConfigManipulation::toggle_print_fff_options(DynamicPrintConfig* config)
     toggle_field("arachne_3d2_face_start", have_arachne_3d2);
     toggle_field("arachne_3d2_start_offset", have_arachne_3d2);
     toggle_field("arachne_3d2_in_range", have_arachne_3d2);
+    toggle_field("arachne_3d2_keep_thin_walls", have_arachne_3d2);
     toggle_field("wall_transition_length", have_arachne);
     toggle_field("wall_transition_filter_deviation", have_arachne);
     toggle_field("wall_transition_angle", have_arachne);

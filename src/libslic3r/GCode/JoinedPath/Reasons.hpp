@@ -76,6 +76,9 @@
     X(NoLowStart, "walls: no lower pass to climb onto")                               \
     X(NoInfillBelow, "infill: none below to climb from")                              \
     X(TemperatureWait, "layer: a temperature which is waited for")                    \
+    /* Arachne3D2: thin walls left to the normal print, and what is tied to one */     \
+    X(ThinWallLeft, "thin wall left to Half height")                                  \
+    X(BesideThinWall, "beside a thin wall left to Half height")                       \
     X(Other, "other")
 
 namespace Slic3r::GCode::JoinedPath {

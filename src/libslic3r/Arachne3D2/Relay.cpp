@@ -312,6 +312,9 @@ void Relay::State::read(const Routes::Planner &routes, const PrintObject &object
             append(switched_off, to_expolygons(region->slices().surfaces));
     switched_off = offset_ex(switched_off, -scaled<float>(0.01)); // a border in common is no overlap
 
+    // A thin wall: walls without infill (gap fill is none). Where selected it is left to the normal print, with its
+    // continuous route, its walls of holes and the joins of its layer changes.
+    const bool keep_thin{object.config().arachne_3d2_keep_thin_walls.value};
     for (std::size_t s{0}; s < info.islands.size(); ++s) {
         IslandInfo &island{info.islands[s]};
         if (island.empty())
@@ -336,6 +339,8 @@ void Relay::State::read(const Routes::Planner &routes, const PrintObject &object
             island.refused = Reason::RangeBorder;
         else if (extruders.size() > 1 || sub_passes || wiped)
             island.refused = Reason::OtherFirst;
+        else if (keep_thin && !island.walls.empty() && !island.infill)
+            island.refused = Reason::ThinWallLeft;
     }
 
     // Islands which share one order of Half height are ordered together or not at all (audit 072, note 1).
@@ -354,7 +359,10 @@ void Relay::State::read(const Routes::Planner &routes, const PrintObject &object
                 continue;
             for (const std::size_t s : islands)
                 if (!info.islands[s].refused) {
-                    info.islands[s].refused = info.islands[*refused].refused;
+                    // An island with infill is no thin wall itself: it is told as the one beside it.
+                    const Reason why{*info.islands[*refused].refused};
+                    info.islands[s].refused =
+                        why == Reason::ThinWallLeft && info.islands[s].infill ? Reason::BesideThinWall : why;
                     again = true;
                 }
         }

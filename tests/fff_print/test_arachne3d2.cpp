@@ -694,6 +694,7 @@ TEST_CASE("Arachne3D2: a change of walls, infill or supports runs the step again
             {{"infill_every_layers", "2"}},
             {{"enable_dynamic_overhang_speeds", "1"}},
             {{"arachne_3d2_in_range", "0"}},
+            {{"arachne_3d2_keep_thin_walls", "1"}},
             {{"layer_height", "0.15"}},
         };
         for (const Items &change : changes) {
@@ -775,12 +776,14 @@ TEST_CASE("Arachne3D2: with a spiral vase it is refused, and the text names both
 // Updated for STEP-01 Part B: there is something to print, so the menus offer the options.
 TEST_CASE("Arachne3D2: the options are Expert settings of 'Layers and perimeters'", "[Arachne3D2]")
 {
-    for (const char *key : {"print_path", "arachne_3d2_in_range", "arachne_3d2_face_start", "arachne_3d2_start_offset"}) {
+    for (const char *key : {"print_path", "arachne_3d2_in_range", "arachne_3d2_face_start", "arachne_3d2_start_offset",
+             "arachne_3d2_keep_thin_walls"}) {
         CAPTURE(key);
         CHECK(print_config_def.get(key)->category == "Layers and Perimeters");
         CHECK(print_config_def.get(key)->mode == comExpert);
     }
     CHECK(print_config_def.get("arachne_3d2_start_offset")->default_value->getFloat() == 1.);
+    CHECK_FALSE(print_config_def.get("arachne_3d2_keep_thin_walls")->default_value->getBool());
 }
 
 // STEP-07

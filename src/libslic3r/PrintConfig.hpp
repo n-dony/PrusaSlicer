@@ -875,6 +875,7 @@ PRINT_CONFIG_CLASS_DEFINE(
     ((ConfigOptionEnum<PrintPathType>, print_path))
     ((ConfigOptionEnum<Arachne3D2FaceStart>, arachne_3d2_face_start))
     ((ConfigOptionFloat,               arachne_3d2_start_offset))
+    ((ConfigOptionBool,                arachne_3d2_keep_thin_walls))
     ((ConfigOptionInt,                 external_perimeter_sublayers))
     ((ConfigOptionEnum<CombinedLayersCooling>, combined_layers_cooling))
     ((ConfigOptionBool,                enable_temperature_offsets))

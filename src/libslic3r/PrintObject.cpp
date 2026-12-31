@@ -928,7 +928,8 @@ bool PrintObject::invalidate_state_by_config_options(
             steps.emplace_back(posPerimeters);
             steps.emplace_back(posSupportMaterial);
         } else if (opt_key == "print_path" || opt_key == "arachne_3d2_in_range" ||
-                   opt_key == "arachne_3d2_face_start" || opt_key == "arachne_3d2_start_offset") {
+                   opt_key == "arachne_3d2_face_start" || opt_key == "arachne_3d2_start_offset" ||
+                   opt_key == "arachne_3d2_keep_thin_walls") {
             steps.emplace_back(posArachne3D2);
         } else if (opt_key == "two_pass_bridge_scope" || opt_key == "bridge_anchor_length") {
             steps.emplace_back(posPerimeters);

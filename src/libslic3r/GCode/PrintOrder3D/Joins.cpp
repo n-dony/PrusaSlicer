@@ -589,7 +589,7 @@ std::string in_words(const Reason why)
 {
     switch (why) {
     case Reason::FirstOrLast: return "the first layers stay as they are";
-    case Reason::OrderRule: return "the print path Arachne3D\xC2\xB2 orders these walls";
+    case Reason::OrderRule: return "the print path Arachne3D\xC2\xB2 orders that layer or the one below";
     case Reason::RangeBorder: return "a height range or modifier changes the settings there";
     case Reason::NotOneLine: return "a wall of one line needs one like it on both layers";
     case Reason::NoLowStart: return "no wall with a lower pass to climb onto";

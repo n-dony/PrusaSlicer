@@ -12,6 +12,7 @@
 #include <vector>
 
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/generators/catch_generators.hpp>
 
 #include "arachne3d_fixtures.hpp"
 #include "bead_model_3d.hpp"
@@ -1007,4 +1008,167 @@ TEST_CASE("Arachne3D2 relay: a line missing from a layer's path stops the export
     CHECK(error.find("part.stl") != std::string::npos);
     CHECK(error.find("1.00 mm") != std::string::npos);
     CHECK(error.find("wall") != std::string::npos);
+}
+
+// Thin walls left to Half height (plan 2026-12-31-arachne3d2-thin-walls-plan.md, STEP-01).
+
+namespace {
+
+const Items keep_thin{{"arachne_3d2_keep_thin_walls", "1"}};
+const std::string left_thin{"(thin wall left to Half height)"};
+
+// A tube of walls and nothing else: 15 layers.
+TriangleMesh thin_ring() { return RouteTest::Parts::tube(15., 13.55, 3.); }
+
+// The tube as three lines, with what the one-move layer change inside a thin wall needs, and what a layer change of a
+// normal print does.
+const Items chained{{"layer_height", "0.2"}, {"first_layer_height", "0.2"}, {"perimeters", "3"}, {"skirts", "0"},
+    {"top_solid_layers", "0"}, {"bottom_solid_layers", "0"}, {"fill_density", "0"}, {"top_one_perimeter_type", "none"},
+    {"seam_position", "aligned"}, {"perimeter_generator", "arachne_3d"}, {"continuous_route", "half_height"},
+    {"continuous_route_thin_wall_order", "crossing"}, {"external_perimeter_extrusion_width", "0.48"},
+    {"use_relative_e_distances", "1"}, {"layer_gcode", "G92 E0"}, {"retract_length", "0.8"},
+    {"retract_before_travel", "1.5"}, {"retract_layer_change", "1"}, {"wipe", "1"}, {"retract_lift", "0.2"},
+    {"machine_max_jerk_z", "2"}, {"gcode_resolution", "0.008"},
+    {"continuous_route_seam_without_infill", "layer_end"}};
+
+// The report of 'Join layers'.
+std::string joins_told(const Made &made)
+{
+    for (const std::string &warning : made.warnings)
+        if (warning.find("'Join layers'") != std::string::npos)
+            return warning;
+    return {};
+}
+
+} // namespace
+
+TEST_CASE("Arachne3D2 relay: a thin wall is ordered, and with thin walls left to Half height it is not",
+    "[Arachne3D2][Relay][ThinWalls]")
+{
+    const char *generator{GENERATE("classic", "arachne", "arachne_3d")};
+    CAPTURE(generator);
+    const Items items{with(with(base, half_height), {{"perimeter_generator", generator}})};
+    const Made  today{print_of(items, thin_ring())}, ordered{print_of(with(items, relay), thin_ring())};
+    const Made  left{print_of(with(with(items, relay), keep_thin), thin_ring())};
+    REQUIRE(today.layers == 15);
+    // Off: ordered, as before.
+    CHECK(tells(ordered, "of 14 layers of part.stl are ordered (14 islands)"));
+    CHECK_FALSE(tells(ordered, left_thin));
+    // With Classic the routes do not act on this tube: ordered or not, it is the same print.
+    if (std::string{generator} != "classic")
+        CHECK(RouteTest::body_of(ordered.gcode) != RouteTest::body_of(today.gcode));
+    // On: printed as the normal print has it, and counted.
+    CHECK(tells(left, "nothing of part.stl is ordered"));
+    CHECK(tells(left, "14 islands on 14 layers from 0.40 mm " + left_thin));
+    CHECK(RouteTest::body_of(left.gcode) == RouteTest::body_of(today.gcode));
+}
+
+// Gap fill is no infill.
+TEST_CASE("Arachne3D2 relay: a thin wall with gap fill is a thin wall", "[Arachne3D2][Relay][ThinWalls]")
+{
+    const Items        items{with(base, {{"perimeter_generator", "classic"}, {"gap_fill_enabled", "1"}})};
+    const TriangleMesh ring{RouteTest::Parts::tube(15., 13.3, 3.)};
+    const Made         today{print_of(items, ring)}, left{print_of(with(with(items, relay), keep_thin), ring)};
+    REQUIRE(today.gcode.find(";TYPE:Gap fill") != std::string::npos);
+    REQUIRE(today.gcode.find(";TYPE:Internal infill") == std::string::npos);
+    CHECK(tells(left, "14 islands on 14 layers from 0.40 mm " + left_thin));
+    CHECK(RouteTest::body_of(left.gcode) == RouteTest::body_of(today.gcode));
+}
+
+TEST_CASE("Arachne3D2 relay: with thin walls left to Half height, a part with infill is still ordered",
+    "[Arachne3D2][Relay][ThinWalls]")
+{
+    // The tube, and beside it a box with infill.
+    TriangleMesh mesh{thin_ring()};
+    TriangleMesh box{cube(10., 3.)};
+    box.translate(40.f, -5.f, 0.f); // the tube ends at 15: the middle between the two is clear of both
+    mesh.merge(box);
+    const Items items{with(base, half_height)};
+    const Made  today{print_of(items, mesh)}, made{print_of(with(with(items, relay), keep_thin), mesh)};
+    const double middle{middle_x(today.gcode)};
+    CHECK(tells(made, "of 14 layers of part.stl are ordered (14 islands)"));
+    CHECK(tells(made, "14 islands on 14 layers from 0.40 mm " + left_thin));
+    // The box is printed in laps, the tube as the normal print has it.
+    const auto lowered_of = [middle](const std::string &gcode, const bool right) {
+        std::map<int, std::vector<Stroke>> out{by_layer(gcode)};
+        std::size_t                        number{0};
+        for (const auto &[layer, strokes] : out) {
+            std::vector<Stroke> side;
+            for (const Stroke &stroke : strokes)
+                if ((stroke.middle().x() > middle) == right)
+                    side.push_back(stroke);
+            if (layer > 0 && !side.empty())
+                number += lowered_walls(side);
+        }
+        return number;
+    };
+    CHECK(lowered_of(made.gcode, true) == 14 * 2);
+    CHECK(lowered_of(made.gcode, false) == lowered_of(today.gcode, false));
+    const std::map<int, std::vector<Stroke>> of_today{by_layer(today.gcode)};
+    for (const auto &[layer, strokes] : by_layer(made.gcode)) {
+        CAPTURE(layer);
+        std::vector<Stroke> left, left_today;
+        for (const Stroke &stroke : strokes)
+            if (stroke.middle().x() < middle)
+                left.push_back(stroke);
+        for (const Stroke &stroke : of_today.at(layer))
+            if (stroke.middle().x() < middle)
+                left_today.push_back(stroke);
+        CHECK(wall_prints(left) == wall_prints(left_today));
+    }
+    check_lowered_clear(made.gcode, 0.825);
+}
+
+// The rule which ties islands of one order of Half height together stays.
+TEST_CASE("Arachne3D2 relay: a part with infill which shares an order with a thin wall is left with it, and told so",
+    "[Arachne3D2][Relay][ThinWalls]")
+{
+    TriangleMesh mesh{thin_ring()};
+    mesh.merge(make_cylinder(13.25, 3.));
+    const Items items{with(base, half_height)};
+    const Made  today{print_of(items, mesh)};
+    const Made  ordered{print_of(with(items, relay), mesh)};
+    const Made  left{print_of(with(with(items, relay), keep_thin), mesh)};
+    CHECK(tells(ordered, "are ordered (28 islands)"));
+    CHECK(tells(left, "14 islands on 14 layers from 0.40 mm " + left_thin));
+    CHECK(tells(left, "nothing of part.stl is ordered"));
+    // Not told as a thin wall: it has infill.
+    CHECK(tells(left, "14 islands on 14 layers from 0.40 mm (beside a thin wall left to Half height)"));
+    CHECK(RouteTest::body_of(left.gcode) == RouteTest::body_of(today.gcode));
+}
+
+TEST_CASE("Arachne3D2 relay: a thin wall left to Half height is climbed by 'Join layers' as in the normal print",
+    "[Arachne3D2][Relay][ThinWalls][Climb]")
+{
+    const Made today{print_of(chained, thin_ring())};
+    const Made ordered{print_of(with(chained, relay), thin_ring())};
+    const Made left{print_of(with(with(chained, relay), keep_thin), thin_ring())};
+    INFO(joins_told(today));
+    INFO(joins_told(left));
+    REQUIRE(joins_told(today).find("13 of 14 layer changes") != std::string::npos);
+    // Off: the print path orders the walls, so nothing is joined, and that is told.
+    CHECK(joins_told(ordered).find("0 of 14 layer changes") != std::string::npos);
+    CHECK(joins_told(ordered).find("does not act where the print path Arachne3D") != std::string::npos);
+    CHECK(joins_told(left) == joins_told(today));
+    CHECK(RouteTest::body_of(left.gcode) == RouteTest::body_of(today.gcode));
+}
+
+// A disk with a thin tube on it.
+TEST_CASE("Arachne3D2 relay: the layer change above a layer which the path orders is not joined, and told so",
+    "[Arachne3D2][Relay][ThinWalls][Climb]")
+{
+    TriangleMesh mesh{thin_ring()};
+    mesh.merge(make_cylinder(15., 0.8));
+    const Items items{with(chained, {{"bottom_solid_layers", "4"}})};
+    const Made  today{print_of(items, mesh)}, left{print_of(with(with(items, relay), keep_thin), mesh)};
+    INFO(joins_told(today));
+    INFO(joins_told(left));
+    CHECK(tells(left, "are ordered (3 islands)"));
+    CHECK(tells(left, "11 islands on 11 layers from 1.00 mm " + left_thin));
+    REQUIRE(joins_told(today).find("13 of 14 layer changes") != std::string::npos);
+    // The changes into the three ordered layers and into the first thin one above them: not joined, and told so. The
+    // ten changes between the thin layers are joined.
+    CHECK(joins_told(left).find("10 of 14 layer changes") != std::string::npos);
+    CHECK(joins_told(left).find("4 x the print path Arachne3D\xC2\xB2 orders that layer or the one below") !=
+        std::string::npos);
 }

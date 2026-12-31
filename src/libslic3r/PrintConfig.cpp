@@ -5044,6 +5044,18 @@ void PrintConfigDef::init_fff_params()
     def->mode = comExpert;
     def->set_default_value(new ConfigOptionBool(true));
 
+    def = this->add("arachne_3d2_keep_thin_walls", coBool);
+    def->label = L("Arachne3D²: leave thin walls to Half height");
+    def->category = L("Layers and Perimeters");
+    def->tooltip = L("Where 'Print path' is Arachne3D², a wall without infill (gap fill does not count) is not ordered "
+                     "by Arachne3D²; it is printed as the normal print prints it, so 'Continuous route', 'Hole walls' "
+                     "and 'Arachne 3D: join layers' act there; Arachne3D² orders only the parts with infill. A layer "
+                     "change to or from a layer which Arachne3D² orders is not joined. A part with infill close beside "
+                     "such a wall can be left to the normal print with it. The export tells both. Off: Arachne3D² "
+                     "orders walls with and without infill.");
+    def->mode = comExpert;
+    def->set_default_value(new ConfigOptionBool(false));
+
     def = this->add("external_perimeter_sublayers", coInt);
     def->label = L("External perimeter sub-layers");
     def->category = L("Layers and Perimeters");
