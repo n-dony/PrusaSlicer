@@ -10,6 +10,8 @@
 #include "libslic3r/GCode/RouteDefaults.hpp"
 #include "libslic3r/GCode/RoutePlanner.hpp"
 #include "libslic3r/I18N.hpp"
+#include "libslic3r/Layer.hpp"
+#include "libslic3r/LayerRegion.hpp"
 #include "libslic3r/Model.hpp"
 #include "libslic3r/Print.hpp"
 #include "libslic3r/format.hpp"
@@ -314,15 +316,30 @@ std::string hole_last_text(const CrossingUnfit cause)
     return {};
 }
 
+// Whether 'Seam on layers without infill' of this region is read. Where the print path Arachne3D2 orders the object,
+// it is read only for walls left to the normal print, from the third layer on: below it no layer change is inside a
+// thin wall.
+bool reads_seam_without_infill(const PrintObject &object, const PrintRegion &region, const Arachne3D2::Ordered &ordered)
+{
+    if (!Arachne3D2::selected(object.config()))
+        return true;
+    for (std::size_t i = 2; i < object.layer_count(); ++i)
+        for (const LayerRegion *layerm : object.get_layer(int(i))->regions())
+            if (&layerm->region() == &region && Arachne3D2::leaves_walls(*layerm, ordered))
+                return true;
+    return false;
+}
+
 // 'Seam on layers without infill' at 'Where the layer below ends' where something which it needs is not set: each such
 // thing named once, so that the selected entry never does nothing without saying so. Empty: nothing is missing.
-std::string missing_for_layer_end(const PrintObject &object)
+std::string missing_for_layer_end(const PrintObject &object, const Arachne3D2::Ordered &ordered)
 {
     const bool arachne_3d{Arachne3D::selected(object.config())};
     std::array<bool, 5> missing{};
     for (const PrintRegion &region : object.all_regions()) {
         const PrintRegionConfig &config{region.config()};
-        if (config.continuous_route_seam_without_infill.value != RouteSeamWithoutInfill::LayerEnd)
+        if (config.continuous_route_seam_without_infill.value != RouteSeamWithoutInfill::LayerEnd ||
+            !reads_seam_without_infill(object, region, ordered))
             continue;
         missing[0] = missing[0] || !arachne_3d;
         missing[1] = missing[1] || (arachne_3d && !config.arachne_3d_in_range.value);
@@ -621,7 +638,7 @@ std::string warning_text(const std::string &object_name, const Report &report, c
     return name + "\n" + header + close + lines;
 }
 
-std::vector<std::string> route_warnings(const Print &print, const Planner &planner)
+std::vector<std::string> route_warnings(const Print &print, const Planner &planner, const Arachne3D2::Ordered &ordered)
 {
     const PrintConfig &config{print.config()};
     const bool pressure_equalizer{config.max_volumetric_extrusion_rate_slope_positive.value > 0 ||
@@ -630,7 +647,7 @@ std::vector<std::string> route_warnings(const Print &print, const Planner &plann
     std::vector<std::string> result;
     for (const PrintObject *object : print.objects()) {
         // Before the objects without a route are left out: a route which is off is one of the things missing.
-        if (std::string text{missing_for_layer_end(*object)}; !text.empty())
+        if (std::string text{missing_for_layer_end(*object, ordered)}; !text.empty())
             result.push_back(std::move(text));
         if (!any_route(*object))
             continue;

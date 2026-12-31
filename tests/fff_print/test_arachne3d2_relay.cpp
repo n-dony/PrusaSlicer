@@ -711,6 +711,64 @@ TEST_CASE("Arachne3D2 relay: settings of the order which are not read are named"
     CHECK_FALSE(tells(plain_order, "Not read where this path orders"));
 }
 
+// The warnings about settings which the path does not read are left to what is printed as the normal print has it.
+TEST_CASE("Arachne3D2 relay: the ramp to the walls of holes is told only of walls which the path does not order",
+    "[Arachne3D2][Relay][Warnings]")
+{
+    const Items items{with(with(base, half_height),
+        {{"hole_walls_order", "at_sparse_infill"}, {"continuous_route_ramp_length", "1.2"}})};
+    const auto told_on = [](const Made &made, const std::size_t layers) {
+        return count_with(made.warnings, "'Continuous route: ramp length' is below 'Hole walls: shortest ramp' on " +
+            std::to_string(layers) + " layer(s), first at height 0.20 mm") == 1;
+    };
+    const TriangleMesh mesh{RouteTest::Parts::holed()};
+    const Made         normal{print_of(items, mesh)};
+    REQUIRE(normal.layers == 10);
+    CHECK(told_on(normal, 10));
+    // Ordered: only the first layer is printed as the normal print has it, and the report names both settings.
+    const Made made{print_of(with(items, relay), mesh)};
+    CHECK(told_on(made, 1));
+    CHECK(tells(made, "'" + print_config_def.get("hole_walls_order")->label + "' (9 layers)"));
+    CHECK(tells(made, "'" + print_config_def.get("continuous_route")->label + "' (9 layers)"));
+    // Nothing ordered: as the normal print.
+    CHECK(told_on(print_of(with(with(items, relay), {{"arachne_3d2_in_range", "0"}}), mesh), 10));
+
+    // One part ordered and one not: the warning is true of the walls which are not.
+    CHECK(told_on(print_of(with(items, relay), two_cubes(5.f), right_off(5.f)), 10));
+    // It reads the ramp of those walls: here it is long enough, and only the first layer of the other part is left.
+    // With one wall less the modifier keeps walls of its own.
+    const auto right_with_ramp = [](const char *length) {
+        return Change{[length](ModelObject &object) {
+            right_off(5.f)(object);
+            object.volumes.back()->config.set_deserialize_strict("perimeters", "2");
+            object.volumes.back()->config.set_deserialize_strict("continuous_route_ramp_length", length);
+        }};
+    };
+    CHECK(told_on(print_of(with(items, relay), two_cubes(5.f), right_with_ramp("3")), 1));
+    CHECK(told_on(
+        print_of(with(with(items, relay), {{"continuous_route_ramp_length", "3"}}), two_cubes(5.f),
+            right_with_ramp("1.2")),
+        10));
+}
+
+TEST_CASE("Arachne3D2 relay: what the layer change inside a thin wall misses is told only of walls which the path "
+          "does not order",
+    "[Arachne3D2][Relay][Warnings]")
+{
+    const Items        items{with(base, {{"continuous_route_seam_without_infill", "layer_end"}})};
+    const std::string  missing{"but it needs what is not set here"};
+    const std::string  unread{"'" + print_config_def.get("continuous_route_seam_without_infill")->label + "' (9 layers)"};
+    const TriangleMesh box{make_cube(20., 20., 2.)};
+    CHECK(count_with(print_of(items, box).warnings, missing) == 1);
+    const Made made{print_of(with(items, relay), box)};
+    CHECK(count_with(made.warnings, missing) == 0);
+    CHECK(tells(made, unread));
+    // Nothing ordered.
+    CHECK(count_with(print_of(with(with(items, relay), {{"arachne_3d2_in_range", "0"}}), box).warnings, missing) == 1);
+    // One part ordered and one not.
+    CHECK(count_with(print_of(with(items, relay), two_cubes(5.f), right_off(5.f)).warnings, missing) == 1);
+}
+
 TEST_CASE("Arachne3D2 relay: Arachne 3D joins no layer whose walls the path orders", "[Arachne3D2][Relay]")
 {
     const Items one_line{with(base, {{"perimeter_generator", "arachne_3d"}, {"arachne_3d_join_layers", "1"},

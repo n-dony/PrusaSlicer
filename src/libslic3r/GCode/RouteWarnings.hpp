@@ -4,6 +4,7 @@
 #include <string>
 #include <vector>
 
+#include "libslic3r/Arachne3D2/Selection.hpp"
 #include "libslic3r/GCode/RouteDefaults.hpp"
 #include "libslic3r/PrintConfig.hpp"
 
@@ -38,8 +39,10 @@ struct WarningSettings
 std::string warning_text(const std::string &object_name, const Report &report, const WarningSettings &settings);
 
 // The warnings of all objects of `print` that have a route on, one per object and route at most. To be called
-// when the export has planned the last layer: it counts the layers it slows.
-std::vector<std::string> route_warnings(const Print &print, const Planner &planner);
+// when the export has planned the last layer: it counts the layers it slows. ordered: the walls which the print path
+// Arachne3D2 orders; what a setting of theirs misses is not told.
+std::vector<std::string> route_warnings(const Print &print, const Planner &planner,
+    const Arachne3D2::Ordered &ordered = {});
 
 } // namespace Slic3r::GCode::Routes
 

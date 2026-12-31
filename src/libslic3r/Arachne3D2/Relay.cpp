@@ -449,6 +449,7 @@ void Relay::State::read(const Routes::Planner &routes, const PrintObject &object
                     told.unread[def->label].insert(print_z);
             };
             note("continuous_route");
+            note("continuous_route_seam_without_infill");
             note("hole_walls_order");
             if (island.infill)
                 for (const char *key : {"external_perimeters_first", "infill_first", "first_internal_perimeter_last",

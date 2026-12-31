@@ -1628,9 +1628,11 @@ void GCodeGenerator::_do_export(Print& print, GCodeOutputStream &file, Thumbnail
             file.write(m_wipe_tower->finalize(*this));
     }
 
+    // Settings which are not read for walls which the print path Arachne3D2 orders are not told of them.
+    const Arachne3D2::Ordered path_orders{[this](const ExtrusionEntity *walls) { return m_relay.orders(walls); }};
     // Which walls of the continuous routes print normally and why. Only now are the layers counted whose
     // speed the export lowered.
-    for (const std::string &warning : GCode::Routes::route_warnings(print, m_routes)) {
+    for (const std::string &warning : GCode::Routes::route_warnings(print, m_routes, path_orders)) {
         BOOST_LOG_TRIVIAL(warning) << warning;
         print.active_step_add_warning(PrintStateBase::WarningLevel::NON_CRITICAL, warning);
     }
@@ -1657,7 +1659,7 @@ void GCodeGenerator::_do_export(Print& print, GCodeOutputStream &file, Thumbnail
     // Where a setting of the print, an object or a height range asks for something the print does not have.
     for (const std::string &warning : GCode::settings_warnings(print, m_cooling_buffer->overruled_requests(),
                                                              m_cooling_buffer->cut_requests(),
-                                                             m_cooling_buffer->apart_requests())) {
+                                                             m_cooling_buffer->apart_requests(), path_orders)) {
         BOOST_LOG_TRIVIAL(warning) << warning;
         print.active_step_add_warning(PrintStateBase::WarningLevel::NON_CRITICAL, warning);
     }
