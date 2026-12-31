@@ -1532,15 +1532,23 @@ inline std::vector<Slic3r::GCode::Routes::LoopLine> loops_of(const ThinThree &wa
     return loops;
 }
 
-// The slicer's path of one layer of the wall, its seam at `seam` mm of s. Built twice: as the slicer lays it and
-// without any extra plastic, which moves nothing.
-inline InsideLayer product_layer(const ThinThree &wall, const double seam, const int layer)
+// The slicer's plan of the wall in the order 'crossing' and what it is made from.
+struct InsidePlanned
 {
-    using Slic3r::Vec2d;
-    const std::vector<Routes::LoopLine> loops{loops_of(wall)};
+    std::vector<Slic3r::GCode::Routes::LoopLine> loops; // innermost first
+    Slic3r::GCode::Routes::Shape shape;
+    Slic3r::GCode::Routes::Plan plan;
+    Slic3r::GCode::Routes::CrossingSpan span;
+    std::vector<double> lengths;
+};
+
+inline InsidePlanned inside_planned(const ThinThree &wall)
+{
+    InsidePlanned result;
+    result.loops = loops_of(wall);
     Routes::Request request{{}, 0.,
         {wall.link, wall.link * Routes::DefaultOverlapPercent / 100., Routes::DefaultRampLength, 0., wall.steepness}};
-    for (const Routes::LoopLine &loop : loops)
+    for (const Routes::LoopLine &loop : result.loops)
         request.lengths.push_back(loop.arc.back());
     request.thin = Routes::ThinWall{};
     const auto section = [&](const std::size_t line) { return wall.layer * wall.spacing(line); };
@@ -1553,29 +1561,34 @@ inline InsideLayer product_layer(const ThinThree &wall, const double seam, const
     const Routes::CrossingPlan planned{Routes::half_height_crossing(request, *span)};
     if (!planned.plan)
         throw std::logic_error("no crossing plan");
-
-    InsideLayer result;
+    result.shape = request.shape;
+    result.plan = *planned.plan;
     result.span = *span;
+    result.lengths = request.lengths;
+    return result;
+}
+
+// What is known of a layer whose seam, the slicer's wall coordinate 0, is at `seam` mm of s.
+inline InsideLayer inside_layer(const ThinThree &wall, const InsidePlanned &planned, const double seam)
+{
+    InsideLayer result;
+    result.span = planned.span;
     result.seam = seam;
-    result.lap_t = request.lengths.back();
+    result.lap_t = planned.lengths.back();
     result.lap_s = wall.radius > 0. ? 2. * PI * wall.radius : result.lap_t;
-    result.onto = Routes::on_external(wall.link, result.lap_t, request.lengths[1], request.lengths[2]);
-    result.b_t = planned.plan->crossing->place +
-        Routes::on_external(2. * request.lengths[1] + span->x0, result.lap_t, request.lengths[1], request.lengths[1]);
-    const double seam_arc{seam * result.lap_t / result.lap_s};
+    result.onto = Routes::on_external(wall.link, result.lap_t, planned.lengths[1], planned.lengths[2]);
+    result.b_t = planned.plan.crossing->place +
+        Routes::on_external(2. * planned.lengths[1] + planned.span.x0, result.lap_t, planned.lengths[1],
+            planned.lengths[1]);
+    return result;
+}
 
-    Routes::Refusal refusal{Routes::Refusal::None};
-    std::size_t failed_link{0};
-    const std::optional<Routes::Built> built{
-        Routes::build(loops, *planned.plan, request.shape, seam_arc, &refusal, {}, &failed_link)};
-    Routes::Shape bare{request.shape};
-    bare.tuning.joint_extra = bare.tuning.last_step_extra = bare.tuning.last_step_behind_extra =
-        bare.tuning.crossing_extra = 0.;
-    const std::optional<Routes::Built> meant{Routes::build(loops, *planned.plan, bare, seam_arc)};
-    if (!built || !meant || built->samples.size() != meant->samples.size())
-        throw std::logic_error("the path cannot be built, refusal " + std::to_string(int(refusal)) + ", link " +
-            std::to_string(failed_link));
-
+// The samples of a path in the wall's coordinates, what lies off the modelled side left out. `meant`: the same path
+// without any extra plastic.
+inline std::vector<InsideMove> moves_of(const ThinThree &wall, const std::vector<Routes::Sample> &samples,
+    const std::vector<Routes::Sample> &meant, const InsideLayer &of, const int layer)
+{
+    using Slic3r::Vec2d;
     // {s on the first lap, n}, or nothing off the side of the wall which is modelled: of a square, its lower one. The
     // path gives a long straight stretch as one piece, from corner to corner.
     const auto on_wall = [&](const Vec2d &point) -> std::optional<std::pair<double, double>> {
@@ -1586,25 +1599,49 @@ inline InsideLayer product_layer(const ThinThree &wall, const double seam, const
             return std::nullopt;
         return at;
     };
-    for (std::size_t i = 1; i < built->samples.size(); ++i) {
-        const Routes::Sample &from{built->samples[i - 1]}, &to{built->samples[i]};
-        if ((to.point - meant->samples[i].point).norm() > 1e-9)
+    std::vector<InsideMove> moves;
+    for (std::size_t i = 1; i < samples.size(); ++i) {
+        const Routes::Sample &from{samples[i - 1]}, &to{samples[i]};
+        if ((to.point - meant[i].point).norm() > 1e-9)
             throw std::logic_error("the path without extra plastic is another one");
         const auto a{on_wall(from.point)}, b{on_wall(to.point)};
         if (!a || !b)
             continue;
         // On the lap on which the wall coordinate says the path is.
         const auto unrolled = [&](const double s, const double t) {
-            return s + result.lap_s * std::round((result.s_of(t) - s) / result.lap_s);
+            return s + of.lap_s * std::round((of.s_of(t) - s) / of.lap_s);
         };
         InsideMove move{unrolled(a->first, from.t), unrolled(b->first, to.t), a->second, b->second,
             (layer + from.z) * wall.layer, (layer + to.z) * wall.layer, from.t, to.t};
         const double length{(to.point - from.point).norm()};
-        move.meant[std::size_t(layer)] = meant->samples[i].section * length;
+        move.meant[std::size_t(layer)] = meant[i].section * length;
         move.brought[std::size_t(layer)] = to.section * length;
         move.line = 2 - to.loop;
-        result.moves.push_back(move);
+        moves.push_back(move);
     }
+    return moves;
+}
+
+// The slicer's path of one layer of the wall, its seam at `seam` mm of s. Built twice: as the slicer lays it and
+// without any extra plastic, which moves nothing.
+inline InsideLayer product_layer(const ThinThree &wall, const double seam, const int layer)
+{
+    const InsidePlanned planned{inside_planned(wall)};
+    InsideLayer result{inside_layer(wall, planned, seam)};
+    const double seam_arc{seam * result.lap_t / result.lap_s};
+
+    Routes::Refusal refusal{Routes::Refusal::None};
+    std::size_t failed_link{0};
+    const std::optional<Routes::Built> built{
+        Routes::build(planned.loops, planned.plan, planned.shape, seam_arc, &refusal, {}, &failed_link)};
+    Routes::Shape bare{planned.shape};
+    bare.tuning.joint_extra = bare.tuning.last_step_extra = bare.tuning.last_step_behind_extra =
+        bare.tuning.crossing_extra = 0.;
+    const std::optional<Routes::Built> meant{Routes::build(planned.loops, planned.plan, bare, seam_arc)};
+    if (!built || !meant || built->samples.size() != meant->samples.size())
+        throw std::logic_error("the path cannot be built, refusal " + std::to_string(int(refusal)) + ", link " +
+            std::to_string(failed_link));
+    result.moves = moves_of(wall, built->samples, meant->samples, result, layer);
     return result;
 }
 

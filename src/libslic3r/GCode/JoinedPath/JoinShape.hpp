@@ -78,6 +78,41 @@ struct ClimbModel
 // `narrowest`, `widest`: of the line over the climb, mm.
 ClimbModel climb_model(double length, double layer_height, double narrowest, double widest, double steepness);
 
+// ---- The climb inside a thin wall (plan 2026-12-30-inside-climb-plan.md: RESULTS-01, form O) ----
+//
+// The layer below ends inside its wall: the path's end narrows on the middle line M, from B to P. The next layer starts
+// on that stretch, the middle of its start's link, S to T, on the middle of B to P, and the two are one bead which
+// climbs half a layer. Both are today's plastic (Routes::join_inside()).
+namespace Inside {
+constexpr double StartPlace{0.}; // mm of M by which the start's middle lies behind the middle of B to P
+constexpr double Aside{0.06};    // mm: the bead lies this far beside M's middle, towards the hole ...
+constexpr double AsideOver{1.};  // ... goes there over this many mm behind B and back over as many before P
+} // namespace Inside
+
+// Of that bead, at x mm of M behind B.
+struct InsideAt
+{
+    double own;   // share of the way from the M of the layer below to the layer's own: 0 at B, 1 from S on
+    double rise;  // how far the nozzle is above the top of the layer below, in layers: 0 to S, 0.5 from T on
+    double aside; // mm towards the hole beside M
+};
+// `start`, `end`: S and T, mm of M behind B; `length`: from B to P; `steepness`: of the curve of the rise.
+InsideAt inside_at(double x, double start, double end, double length, double steepness);
+
+// The walls the bead model has read (RESULTS-01, W1 to W4), outside which it says nothing. The range rows of STEP-01
+// are not in it.
+namespace InsideRange {
+constexpr double LowestLayer{0.15}, HighestLayer{0.20};     // mm
+constexpr double NarrowestMiddle{0.61}, WidestMiddle{0.67}; // mm of M
+constexpr double NarrowestFace{0.45}, WidestFace{0.48};     // mm of the outer face line E and the hole's line H
+constexpr double Link{5.}, Steepness{12.};                  // mm of the link and curve steepness: read at these alone
+} // namespace InsideRange
+
+// Joins or NoResult; `outer`, `middle`, `hole`: widths of E, M and H.
+ClimbVerdict inside_climb_model(
+    double layer_height, double outer, double middle, double hole, double link, double steepness
+);
+
 } // namespace Slic3r::GCode::JoinedPath
 
 #endif // slic3r_GCode_JoinedPath_JoinShape_hpp_

@@ -86,6 +86,11 @@ struct Built
     // Where the nozzle goes on to from the last sample, without plastic, at the layer's height (RouteDefaults,
     // FaceEndRetreat). Empty: the path does not end on a face.
     std::vector<Vec2d> retreat{};
+    // Of the crossing order, where the path can be cut (join_inside()), as indices of samples; not set: nowhere.
+    // start_to: the end of the start bead. head_to: the first sample at or behind P', half the end's length behind the
+    // middle of the start: where the end of a layer below this one ends. end_from: B, where the end of the middle line
+    // begins to narrow.
+    std::optional<std::size_t> start_to{}, head_to{}, end_from{};
 };
 
 // Logistic curve of steepness k, scaled to go from 0 at u <= 0 to 1 at u >= 1.
@@ -210,6 +215,38 @@ private:
     struct Data;
     std::unique_ptr<Data> m_data;
 };
+
+// ---- The layer change inside a thin wall (plan 2026-12-30-inside-climb-plan.md), on the crossing order ----
+
+// What a layer whose path can be cut hands up to the layer above. B: where the end of its middle line M begins to
+// narrow; P: where it has narrowed to nothing, the end of the path.
+struct InsideEnd
+{
+    Vec2d b, p;
+    double b_arc, p_arc;      // their places on `middle`
+    std::vector<Sample> tail; // from the sample at B to the last one
+    LoopLine middle;          // M
+    double layer_height;
+    bool clockwise; // the direction in which the path runs along M
+};
+// Of the path `built` of `loops`, as build() took them. Nothing: it has no such end.
+std::optional<InsideEnd> inside_end(const Built &built, const std::vector<LoopLine> &loops, double layer_height);
+
+// The seam of the layer above, one point of its outer line (`loops`: of the thin wall, innermost first): the middle of
+// its start lies on the middle of the end below (JoinedPath::Inside::StartPlace). The plan's wall coordinate 0 is there,
+// where the link onto the outer line ends. Nothing: the outer line is shorter than the link.
+std::optional<Vec2d> inside_seam(const InsideEnd &below, const std::vector<LoopLine> &loops, const Shape &shape);
+
+// The path of a layer change made in one climbing move, as three pieces of the samples of `built`: a head, up to
+// head_to; a body; an end, from end_from on. With `below` set the head is the climbing one, B to P': it starts at the
+// last point of the layer below cut at its B, comes over from that layer's M to its own up to the start S, lays that
+// layer's end together with its own start, climbs half a layer from S to T (JoinedPath::inside_at()) and is marked
+// Sample::climb where it rises. With `cut` the end is left to the layer above. steepest_rise and steepest_climb are
+// those of the path put together. Nothing: `built` has no such pieces, the start does not lie on the end below, or the
+// two run in different directions.
+std::optional<Built> join_inside(
+    const Built &built, const std::vector<LoopLine> &loops, const Shape &shape, const InsideEnd *below, bool cut
+);
 
 // One element per stretch of one loop, width, height and overhang, with the attributes of that loop. The first point
 // of an element repeats the last point of the previous one.

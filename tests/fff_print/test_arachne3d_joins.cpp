@@ -2420,3 +2420,79 @@ TEST_CASE("Arachne 3D joins: the reading of the layer change placed three ways",
         }
     }
 }
+
+// ---- STEP-02a: the product's own points ----
+
+// The path the slicer makes of a layer change (Routes::inside_end(), inside_seam() and join_inside()), read as
+// placed.log read form O with M moved 0.06 mm (RESULTS-01): one window over the whole joint, from B - 5 to T + 5.
+TEST_CASE("Arachne 3D joins: the product's climb inside a thin wall reads as RESULTS-01", "[Arachne3D][Joins][Inside]")
+{
+    struct Recorded
+    {
+        ThinThree wall;
+        double lowest;
+        std::array<double, 4> bump; // E of layer n, of n+1, H of n, of n+1
+    };
+    for (const Recorded &recorded : std::vector<Recorded>{
+             {InsideW1, 0.9979, {0.0275, 0.0275, 0.0313, 0.0163}},
+             {InsideW2, 0.9978, {0.0300, 0.0300, 0.0291, 0.0141}},
+             {InsideW3, 0.9977, {0.0275, 0.0275, 0.0288, 0.0163}},
+             {InsideW4, 0.9940, {0.0293, 0.0293, 0.0319, 0.0171}},
+         }) {
+        const ThinThree &wall{recorded.wall};
+        INFO(wall.name);
+        const InsidePlanned planned{inside_planned(wall)};
+        const std::optional<Routes::Built> below{Routes::build(planned.loops, planned.plan, planned.shape, 0.)};
+        REQUIRE(below);
+        const std::optional<Routes::InsideEnd> end{Routes::inside_end(*below, planned.loops, wall.layer)};
+        REQUIRE(end);
+        const std::optional<Slic3r::Vec2d> found{Routes::inside_seam(*end, planned.loops, planned.shape)};
+        REQUIRE(found);
+        const Slic3r::Vec2d seam{*found};
+        // Mm along E of the seam, and the same in s, which on a circle goes round with the angle.
+        const std::vector<Slic3r::Vec2d> &e{planned.loops.back().points};
+        double seam_arc{0.}, away{1e9};
+        for (std::size_t i = 0; i + 1 < e.size(); ++i) {
+            const Slic3r::Vec2d along{e[i + 1] - e[i]};
+            const double u{std::clamp((seam - e[i]).dot(along) / along.squaredNorm(), 0., 1.)};
+            if (const double distance{(e[i] + along * u - seam).norm()}; distance < away)
+                away = distance, seam_arc = planned.loops.back().arc[i] + u * along.norm();
+        }
+        const std::optional<Routes::Built> above{
+            Routes::build(planned.loops, planned.plan, planned.shape, seam_arc)};
+        REQUIRE(above);
+        const std::optional<Routes::Built> cut{
+            Routes::join_inside(*below, planned.loops, planned.shape, nullptr, true)};
+        const std::optional<Routes::Built> joined{
+            Routes::join_inside(*above, planned.loops, planned.shape, &*end, false)};
+        REQUIRE(cut);
+        REQUIRE(joined);
+
+        InsideLayer lower{inside_layer(wall, planned, 0.)};
+        lower.moves = moves_of(wall, below->samples, below->samples, lower, 0);
+        const double b_far{split_at(lower.moves, lower.b_t).second.front().s0};
+        const double back{lower.lap_s * std::floor(b_far / lower.lap_s + 0.5)};
+        const double b{b_far - back};
+        std::vector<InsideMove> moves{moves_of(wall, cut->samples, cut->samples, lower, 0)};
+        for (InsideMove &move : moves)
+            move.s0 -= back, move.s1 -= back;
+        double t{wall.radius > 0. ? wall.radius * std::atan2(seam.x(), -seam.y()) : seam.x()};
+        t += lower.lap_s * std::round((b - t) / lower.lap_s);
+        const std::vector<InsideMove> upper{
+            moves_of(wall, joined->samples, joined->samples, inside_layer(wall, planned, t), 1)};
+        moves.insert(moves.end(), upper.begin(), upper.end());
+
+        const Placed placed{read_placed(wall, moves, lower.lap_s, b - 5., b - 5., t + 5., 100.)};
+        char text[256];
+        std::snprintf(text, sizeof(text),
+            "PRODUCT|%s|lowest %.4f|at B%+.2f|bump En %.4f En1 %.4f Hn %.4f Hn1 %.4f|T - B %.3f|", wall.name.c_str(),
+            placed.lowest, placed.at - b, placed.bump[0], placed.bump[1], placed.bump[2], placed.bump[3], t - b);
+        if (std::getenv("A3D_PRINT") != nullptr)
+            WARN(text);
+        INFO(text);
+        CHECK(placed.lowest >= Bar);
+        CHECK(placed.lowest == Approx(recorded.lowest).margin(ErrorFloor));
+        for (std::size_t i = 0; i < 4; ++i)
+            CHECK(placed.bump[i] == Approx(recorded.bump[i]).margin(0.002));
+    }
+}
