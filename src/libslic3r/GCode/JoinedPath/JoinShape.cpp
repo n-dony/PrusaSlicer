@@ -259,4 +259,29 @@ ClimbModel climb_model(const double length, const double layer_height, const dou
     return result;
 }
 
+InsideAt inside_at(const double x, const double start, const double end, const double length, const double steepness,
+    const double aside, const double aside_over)
+{
+    // Smoothly aside behind B and back before P.
+    const double u{std::clamp(std::min(x, length - x) / std::max(aside_over, EPSILON), 0., 1.)};
+    return {std::clamp(x / start, 0., 1.), Routes::sigmoid((x - start) / (end - start), steepness) / 2.,
+        aside * u * u * (3. - 2. * u)};
+}
+
+ClimbVerdict inside_climb_model(const double layer_height, const double outer, const double middle, const double hole,
+    const double link, const double steepness)
+{
+    using namespace InsideRange;
+    // Widths and heights come from scaled and single precision numbers.
+    constexpr double Width{0.005}, Height{1e-4};
+    const auto within = [](const double value, const double low, const double high, const double slack) {
+        return value >= low - slack && value <= high + slack;
+    };
+    const bool read{within(layer_height, LowestLayer, HighestLayer, Height) &&
+        within(middle, NarrowestMiddle, WidestMiddle, Width) && within(outer, NarrowestFace, WidestFace, Width) &&
+        within(hole, NarrowestFace, WidestFace, Width) && within(link, ShortestLink, LongestLink, EPSILON) &&
+        within(steepness, Flattest, Steepest, EPSILON)};
+    return read ? ClimbVerdict::Joins : ClimbVerdict::NoResult;
+}
+
 } // namespace Slic3r::GCode::JoinedPath

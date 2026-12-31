@@ -327,6 +327,24 @@ TEST_CASE("Join layers: the first wall of a Half height climbs from the infill",
     }
 }
 
+// The guard of a climb measures from where the nozzle is to the start of the climb: both as the G-code has them.
+TEST_CASE("Join layers: an extruder offset keeps every climb", "[Arachne3D][Joins][Climb]")
+{
+    const Printed plain{printed(climb_items())}, offset{printed(climb_items({{"extruder_offset", "2x1.5"}}))};
+    INFO(offset.report);
+    CHECK(told_climbs(offset) == told_climbs(plain));
+    CHECK_FALSE(says(offset, "planned and not made"));
+    // The same print, moved by the offset.
+    const std::vector<Change> with{changes_of(offset)}, as_plain{changes_of(plain)};
+    REQUIRE(with.size() == as_plain.size());
+    for (std::size_t i = 0; i < with.size(); ++i) {
+        CAPTURE(i + 1);
+        CHECK(with[i].retracted == as_plain[i].retracted);
+        CHECK(with[i].travel == Approx(as_plain[i].travel).margin(3e-3));
+        CHECK(with[i].length == Approx(as_plain[i].length).margin(3e-3));
+    }
+}
+
 TEST_CASE("Join layers: the climb changes neither the walls nor their speeds on the face", "[Arachne3D][Joins][Climb]")
 {
     const char *length{GENERATE("10", "1.5")};
@@ -435,7 +453,8 @@ TEST_CASE("Join layers: each stop of a climb is told", "[Arachne3D][Joins][Climb
         {"no infill", {{"fill_density", "0"}, {"bottom_solid_layers", "0"}, {"top_solid_layers", "0"}}, 10.,
             "x no infill below to climb from"},
         {"no infill, and what is not covered", {{"fill_density", "0"}, {"bottom_solid_layers", "0"},
-            {"top_solid_layers", "0"}}, 10., "such as a pot's, are not covered yet."},
+            {"top_solid_layers", "0"}}, 10.,
+            "Without infill below, only a thin wall of three lines"},
         {"infill first", {{"infill_first", "1"}}, 10., "x something else comes first"},
         {"a skirt", {{"skirts", "1"}, {"skirt_height", "100"}}, 10., "x the skirt is printed in between"},
         {"a wait in the layer change", {{"layer_gcode", "G92 E0\nM109 S205"}}, 10.,

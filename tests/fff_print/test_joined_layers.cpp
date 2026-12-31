@@ -10,6 +10,7 @@
 #include <cstddef>
 #include <map>
 #include <memory>
+#include <optional>
 #include <sstream>
 #include <string>
 #include <vector>
@@ -790,4 +791,257 @@ TEST_CASE("Join layers: off, and not selected, the print is that of Arachne", "[
         CHECK(joined_warning(off).empty());
         CHECK(joined_warning(arachne).empty());
     }
+}
+
+// ---- The layer change inside a thin wall (plan 2026-12-30-inside-climb-plan.md, STEP-02d): what the export tells
+
+namespace {
+
+// A thin wall of three lines without infill, as the owner's pot has it, with the entry of the method selected.
+Items thin_items(const Items &more = {})
+{
+    Items items{{"perimeters", "3"}, {"perimeter_generator", "arachne_3d"}, {"continuous_route", "half_height"},
+        {"continuous_route_thin_wall_order", "crossing"}, {"external_perimeter_extrusion_width", "0.48"},
+        {"continuous_route_seam_without_infill", "layer_end"}, {"enable_temperature_offsets", "0"},
+        {"use_relative_e_distances", "1"}, {"layer_gcode", "G92 E0"}, {"retract_length", "0.8"},
+        {"retract_layer_change", "1"}, {"gcode_resolution", "0.008"}, {"seam_position", "rear"},
+        {"machine_max_jerk_z", "2"}};
+    items.insert(items.end(), more.begin(), more.end());
+    return items;
+}
+
+// 15 layers of 0.2 mm, the change into the second of them from the first layer: 13 of 14 changes can be joined.
+TriangleMesh thin_tube(const double outer = 15., const double thick = 1.45, const int sides = 180)
+{
+    return RouteTest::Parts::tube(outer, outer - thick, 3., sides);
+}
+
+const std::string Entry{"\"Where the layer below ends, and go on without a stop\""};
+
+// The text is in the report, once.
+void check_told(const std::string &report, const std::string &text)
+{
+    INFO(text);
+    CHECK(count_of(report, text) == 1);
+}
+
+bool tells(const std::string &report, const std::string &text) { return report.find(text) != std::string::npos; }
+
+// The number behind `before`.
+double number_after(const std::string &report, const std::string &before)
+{
+    const std::size_t at{report.find(before)};
+    REQUIRE(at != std::string::npos);
+    return std::stod(report.substr(at + before.size()));
+}
+
+// How far the climb of each layer of the thin tube starts beyond that of the layer below, round its middle, mm on the
+// outer line: the middle one of them.
+double climb_moves_on(const Read &read)
+{
+    Vec2d low{1e9, 1e9}, high{-1e9, -1e9};
+    std::map<int, Vec2d> start;
+    for (const Move &move : read.moves) {
+        if (move.layer < 0 || !move.extrudes())
+            continue;
+        low = low.cwiseMin(Vec2d{move.x, move.y});
+        high = high.cwiseMax(Vec2d{move.x, move.y});
+        if (move.z > move.z0 + 1e-6)
+            start.try_emplace(move.layer, move.x0, move.y0);
+    }
+    const Vec2d middle{(low + high) / 2.};
+    std::vector<double> on;
+    std::optional<double> before;
+    for (const auto &[layer, at] : start) {
+        const double angle{std::atan2(at.y() - middle.y(), at.x() - middle.x())};
+        if (before)
+            on.push_back(14.76 * std::abs(std::remainder(angle - *before, 2. * PI)));
+        before = angle;
+    }
+    REQUIRE(on.size() > 5);
+    std::sort(on.begin(), on.end());
+    return on[on.size() / 2];
+}
+
+} // namespace
+
+TEST_CASE("Join layers: a thin wall joined inside is told with its chain and how the seam winds",
+    "[JoinedPath][Inside]")
+{
+    const Sliced2 joined{sliced(thin_items(), {thin_tube()})};
+    const std::string report{joined_warning(joined)};
+    INFO(report);
+    check_told(report, "13 of 14 layer changes of ");
+    check_told(report, " are joined: 13 inside the wall, in 1 chain from height 0.4 mm.");
+    // What the report says, in the G-code: from the chain's start on the bead goes on to the top.
+    CHECK(breaks(joined.read, 1) == std::vector<std::string>{});
+    // The seam goes on by about the same each layer, and one turn takes a lap of the outer line.
+    check_told(report, " The seam winds round the part, about ");
+    const double on{number_after(report, " The seam winds round the part, about ")};
+    CHECK(on == Approx(climb_moves_on(joined.read)).margin(0.7));
+    CHECK(number_after(report, " mm per layer, one turn in ") * on == Approx(2. * PI * 14.76).margin(on));
+    // Nothing of walls of one line or of the climb length, which this join does not use.
+    CHECK_FALSE(tells(report, "one line"));
+    CHECK_FALSE(tells(report, "climb length"));
+    CHECK_FALSE(tells(report, "The bead starts"));
+    CHECK_FALSE(tells(report, "Stops: 1 x the first layers stay as they are. On"));
+    CHECK_FALSE(tells(report, Entry));
+    for (const std::string &warning : joined.warnings)
+        CHECK_FALSE(tells(warning, "seam settings are not followed"));
+
+    // Where the Z jerk slows the climb, it is told of the climb inside the wall.
+    const Sliced2 fast{sliced(thin_items({{"external_perimeter_speed", "100"}, {"first_internal_perimeter_speed", "100"},
+        {"max_volumetric_speed", "0"}, {"filament_max_volumetric_speed", "0"}}), {thin_tube()})};
+    const std::string slowed{joined_warning(fast)};
+    INFO(slowed);
+    check_told(slowed, " The climb inside the wall is written at 32 mm/s where its line runs at 100 mm/s: the Z "
+                       "jerk limit allows no more.");
+    CHECK_FALSE(tells(slowed, "climb length"));
+}
+
+TEST_CASE("Join layers: with the entry not selected the print is as without, and the report names it",
+    "[JoinedPath][Inside]")
+{
+    const auto body = [](const Sliced2 &of) {
+        const std::size_t from{of.gcode.find('\n') + 1};
+        return of.gcode.substr(from, of.gcode.find("; prusaslicer_config = begin") - from);
+    };
+    const Items kept = GENERATE(Items{{"continuous_route_seam_without_infill", "seam_settings"}},
+        Items{{"continuous_route_seam_without_infill", "layer_below"}, {"continuous_route_join_at_infill", "1"}});
+    CAPTURE(kept.front().second);
+    Items items{thin_items(kept)}, joins_off{items};
+    joins_off.emplace_back("arachne_3d_join_layers", "0");
+    const Sliced2 not_selected{sliced(items, {thin_tube()})}, off{sliced(joins_off, {thin_tube()})};
+    CHECK(body(not_selected) == body(off));
+    const std::string report{joined_warning(not_selected)};
+    INFO(report);
+    check_told(report, "0 of 14 layer changes of ");
+    check_told(report, " 13 x the next layer starts elsewhere");
+    // The last words: other sentences speak of "these changes" of the stops.
+    const std::string last{" Up to 13 more could go on inside the wall: select " + Entry +
+                           " in 'Continuous route: seam on layers without infill'."};
+    check_told(report, last);
+    CHECK(report.rfind(last) + last.size() == report.size());
+    CHECK_FALSE(tells(report, "not covered"));
+    CHECK_FALSE(tells(report, "The seam winds"));
+    // Walls which are not in the crossing order stay with their reason.
+    Items hole_last{items};
+    hole_last.emplace_back("continuous_route_thin_wall_order", "hole_last");
+    const std::string other{joined_warning(sliced(hole_last, {thin_tube()}))};
+    INFO(other);
+    check_told(other, " x no infill below to climb from");
+    check_told(other, " Without infill below, only a thin wall of three lines in the thin wall order 'Hole part way "
+                      "(crossing)' is joined, inside the wall, with 'Seam on layers without infill' at 'Where the "
+                      "layer below ends, and go on without a stop'.");
+    CHECK_FALSE(tells(other, "Up to "));
+}
+
+TEST_CASE("Join layers: the limits which stay inside a thin wall are told in plain words", "[JoinedPath][Inside]")
+{
+    TriangleMesh two{thin_tube()};
+    {
+        TriangleMesh second{thin_tube()};
+        second.translate(40.f, 0.f, 0.f);
+        two.merge(second);
+    }
+    const std::string one_after_another{
+        " Printed one after another ('Complete individual objects') they can be joined."};
+
+    std::string report{joined_warning(sliced(thin_items(), {two}))};
+    INFO(report);
+    check_told(report, " On 13 layers, from height 0.6 mm, there is more than one part. There the print goes from "
+                       "part to part, so the layers are not joined and the seams stay where the seam settings put "
+                       "them. This build joins only layers with one part.");
+
+    report = joined_warning(sliced(thin_items(), {thin_tube()}, 2));
+    INFO(report);
+    check_told(report, " On 13 layers, from height 0.6 mm, more than one copy is printed layer by layer." +
+                           one_after_another);
+
+    const Sliced2 objects{sliced(thin_items(), {thin_tube(), thin_tube(8.)})};
+    report = joined_warning(objects);
+    INFO(report);
+    check_told(report, " On 13 layers, from height 0.6 mm, another object is printed at the same height." +
+                           one_after_another);
+    CHECK_FALSE(tells(report, "copy"));
+
+    report = joined_warning(sliced(thin_items({{"continuous_route_max_seam_move", "0.01"}}), {thin_tube()}));
+    INFO(report);
+    check_told(report, " On 13 layers, from height 0.6 mm, 'Continuous route: seam move limit' (0.01 mm) keeps the "
+                       "seam from moving on.");
+
+    // With all heights.
+    report = joined_warning(sliced(thin_items({{"continuous_route_min_joint_flow", "150%"}}), {thin_tube()}));
+    INFO(report);
+    check_told(report, " On 13 layers, at heights 0.6, 0.8, 1, 1.2, 1.4, 1.6, 1.8, 2, 2.2, 2.4, 2.6, 2.8 and 3 mm, "
+                       "the climb would need less than 'Continuous route: minimum joint flow' (150 %).");
+
+    report = joined_warning(sliced(thin_items(), {thin_tube(15., 1.45, 12)}));
+    INFO(report);
+    check_told(report, ", there is no crossing: a corner of the model lies on the joint.");
+
+    report = joined_warning(sliced(thin_items(), {thin_tube(15., 1.9)}));
+    INFO(report);
+    check_told(report, ", there is no crossing: the wall is not of three lines, one inner perimeter between the two "
+                       "outer ones, as with two middle lines or none.");
+
+    report = joined_warning(sliced(thin_items({{"external_perimeter_extrusion_width", "0.52"}}), {thin_tube(15., 1.5)}));
+    INFO(report);
+    check_told(report, " the wall is outside what the bead model has judged for a climb inside it: layers of 0.14 "
+                       "to 0.3 mm, an inner perimeter of 0.55 to 0.7 mm, outer perimeters of 0.42 to 0.5 mm, a link "
+                       "length of 3 to 5 mm and a curve steepness of 12 to 20.");
+    CHECK_FALSE(tells(report, "a climb from the infill"));
+}
+
+TEST_CASE("Join layers: a painted seam which stops a change is told", "[JoinedPath][Inside]")
+{
+    // Sliced and exported by painted_where() already: a second export of a print with warnings is not to be asked.
+    const auto painted{RouteTest::Parts::painted_where(thin_items(), thin_tube(), TriangleStateType::ENFORCER,
+        [](const Vec2d &middle) { return middle.x() > 14.5 && std::abs(middle.y()) < 0.6; })};
+    std::string report;
+    for (const auto &warning : painted->print.step_state_with_warnings(psGCodeExport).warnings)
+        if (tells(warning.message, "'Join layers'"))
+            report = warning.message;
+    INFO(report);
+    check_told(report, " On 13 layers, from height 0.6 mm, the painted seam is kept there.");
+}
+
+TEST_CASE("Join layers: a wall which steps sideways is stopped at the largest wall move set", "[JoinedPath][Inside]")
+{
+    TriangleMesh stepped{RouteTest::Parts::tube(15., 13.55, 1.6)};
+    {
+        TriangleMesh upper{RouteTest::Parts::tube(15.15, 13.7, 1.4)};
+        upper.translate(0.f, 0.f, 1.6f);
+        stepped.merge(upper);
+    }
+    const std::string report{joined_warning(sliced(thin_items(), {stepped}))};
+    INFO(report);
+    check_told(report, "12 of 14 layer changes of ");
+    check_told(report, " are joined: 12 inside the wall, in 2 chains, the first from height 0.4 mm.");
+    check_told(report, " On 1 layer, at height 1.8 mm, the inner perimeter lies 0.05 mm or more beside that of the "
+                       "layer below ('Continuous route: climb inside the wall, largest wall move'), or the two run "
+                       "different ways.");
+    const std::string wider{
+        joined_warning(sliced(thin_items({{"continuous_route_inside_wall_move", "0.3"}}), {stepped}))};
+    INFO(wider);
+    check_told(wider, "13 of 14 layer changes of ");
+    CHECK_FALSE(tells(wider, "largest wall move"));
+}
+
+TEST_CASE("Join layers: with climbs from the infill and inside the wall each is named", "[JoinedPath][Inside]")
+{
+    // The thin wall on a disc 1 mm high, which has infill.
+    TriangleMesh cup{make_cylinder(15., 1.)};
+    TriangleMesh wall{thin_tube()};
+    wall.translate(0.f, 0.f, 1.f);
+    cup.merge(wall);
+    const std::string report{joined_warning(sliced(thin_items({{"fill_density", "20%"}, {"bottom_solid_layers", "2"},
+        {"continuous_route_join_at_infill", "1"}, {"external_perimeter_speed", "100"}, {"perimeter_speed", "100"},
+        {"first_internal_perimeter_speed", "100"}, {"second_internal_perimeter_speed", "100"},
+        {"max_volumetric_speed", "0"}, {"filament_max_volumetric_speed", "0"}}), {cup}))};
+    INFO(report);
+    check_told(report, " from the infill onto the wall, ");
+    check_told(report, " inside the wall, in 1 chain from height ");
+    check_told(report, " The climb from the infill is written at ");
+    check_told(report, " The climb inside the wall is written at ");
 }

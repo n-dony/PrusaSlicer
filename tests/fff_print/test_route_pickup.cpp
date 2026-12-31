@@ -824,6 +824,41 @@ TEST_CASE("A step along the whole stretch keeps the pick-up off", "[Routes][Pick
         }
 }
 
+// Plan 2026-12-30-inside-climb-plan.md, STEP-02b: the ends of the pieces of a path which a layer change cuts and joins.
+TEST_CASE("A pick-up keeps the marks of the path with their samples, and takes none", "[Routes][Pickup]")
+{
+    for (const PickupShape shape : Shapes) {
+        INFO("shape " << int(shape));
+        std::vector<LoopLine> lines{long_host()};
+        std::vector<Sample> samples{halves_of(lines)};
+        // One mark before the place of the pick-up in both passes, one between the passes and the last sample.
+        std::size_t early{1}, middle{4}, last{samples.size() - 1};
+        const std::vector<Sample> before{samples};
+        const std::size_t early_was{early}, middle_was{middle}, last_was{last};
+        REQUIRE(pick_up(samples, lines, small_rectangle(2.), {0}, shape, {}, 0., {&early, &middle, &last}).joined);
+        REQUIRE(samples.size() > before.size());
+        for (const auto &[mark, was] : {std::pair{early, early_was}, {middle, middle_was}, {last, last_was}}) {
+            REQUIRE(mark < samples.size());
+            CHECK((samples[mark].point - before[was].point).norm() < 1e-9);
+            CHECK(samples[mark].z == before[was].z);
+        }
+        CHECK(last == samples.size() - 1);
+        CHECK(last > last_was);
+    }
+    // A mark in the middle of the only stretch of the lower pass: the pick-up moves off it, the mark stays.
+    std::vector<LoopLine> lines{long_host()};
+    std::vector<Sample> samples{halves_of(lines)};
+    change(samples, 0.5, -0.05, 0.05, [](Sample &) {});
+    const auto at{std::find_if(samples.begin(), samples.end(),
+        [](const Sample &sample) { return sample.z == 0.5 && (sample.point - Vec2d{0.05, 0.}).norm() < 1e-9; })};
+    REQUIRE(at != samples.end());
+    std::size_t mark{std::size_t(at - samples.begin())};
+    REQUIRE(pick_up(samples, lines, small_rectangle(2.), {0}, PickupShape::UTurn, {}, 0., {&mark}).joined);
+    REQUIRE(mark < samples.size());
+    CHECK((samples[mark].point - Vec2d{0.05, 0.}).norm() < 1e-9);
+    CHECK_FALSE(samples[mark].pickup);
+}
+
 TEST_CASE("Every pass of the host has the pick-up, or none", "[Routes][Pickup]")
 {
     std::vector<LoopLine> lines{long_host()};

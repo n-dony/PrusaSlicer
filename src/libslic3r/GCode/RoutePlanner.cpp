@@ -248,7 +248,38 @@ struct Draft
     // Where no small loop is picked up: on the joint of the crossing order. Empty: nowhere.
     std::function<bool(const Vec2d &)> closed{};
     double thread_flow{MinFlowFraction}; // Tuning, of the wall of the path
+    // Of a chain of layer changes inside a thin wall: where the path can be cut (Built), which the pick-ups of small
+    // loops keep, and the shape of the wall.
+    std::optional<std::size_t> start_to{}, head_to{}, end_from{};
+    Shape shape{};
+    std::vector<std::size_t *> marks()
+    {
+        std::vector<std::size_t *> result;
+        for (std::optional<std::size_t> *mark : {&start_to, &head_to, &end_from})
+            if (*mark)
+                result.push_back(&**mark);
+        return result;
+    }
 };
+
+// Of a chain of layer changes inside a thin wall: why a layer does not start where the one below ends.
+ClimbOutcome stopped(const JoinedPath::Reason why, const std::optional<CrossingUnfit> unfit = {})
+{
+    ClimbOutcome result{why};
+    result.inside = true;
+    result.unfit = unfit;
+    return result;
+}
+
+// The same, of a wall whose path is not in the crossing order.
+ClimbOutcome no_crossing(const CrossingUnfit unfit)
+{
+    switch (unfit) {
+    case CrossingUnfit::Blocked: return stopped(JoinedPath::Reason::PaintedSeam);
+    case CrossingUnfit::ShortHole: return stopped(JoinedPath::Reason::ShortLoop);
+    default: return stopped(JoinedPath::Reason::NoLowStart, unfit);
+    }
+}
 
 // What one layer adds to the table and to the reports of its object.
 struct LayerResult
@@ -270,6 +301,9 @@ struct LayerResult
     bool ask{false};
     std::optional<ClimbOutcome> climb{};
     std::optional<Vec2d> below_end{};
+    // Of a chain of layer changes inside a thin wall: why plan_wall() did not put a seam where it was held only for
+    // the change (HeldSeam::only_joined).
+    std::optional<ClimbOutcome> inside_refused{};
     // For the choice of the joins, of a plan without them: whether it is recorded, the walls which ask for one, and
     // the carriers of the paths after which no path of their island runs beside them with the nozzle lowered.
     bool recording{false};
@@ -1036,7 +1070,7 @@ void join_small_loops(
         }
         const PickupResult picked{pick_up(
             draft.samples, draft.lines, loop_line(loop, loop.is_clockwise()), hosts, place.loop->shape, draft.closed,
-            draft.thread_flow)};
+            draft.thread_flow, draft.marks())};
         Findings &findings{result.findings[place.loop->route]};
         switch (picked.failure) {
         case PickupFailure::None:
@@ -1455,6 +1489,8 @@ void leave_out_scarfs(
 void count_routes(const std::vector<bool> &given_up, LayerResult &result)
 {
     std::vector<Route> kept;
+    std::vector<Draft> drafts; // and their drafts and notes, by the same index
+    std::vector<RouteNotes> of_kept;
     for (std::size_t i = 0; i < result.routes.size(); ++i) {
         if (given_up[i])
             continue;
@@ -1501,8 +1537,12 @@ void count_routes(const std::vector<bool> &given_up, LayerResult &result)
         if (notes.join_start)
             result.starts.emplace_back(notes.island, *notes.join_start);
         kept.push_back(std::move(result.routes[i]));
+        drafts.push_back(std::move(result.drafts[i]));
+        of_kept.push_back(result.notes[i]);
     }
     result.routes = std::move(kept);
+    result.drafts = std::move(drafts);
+    result.notes = std::move(of_kept);
 }
 
 // What became of a wall.
@@ -2023,6 +2063,30 @@ Outcome plan_wall(
         const double set{nearest_on(external, seam.point).second};
         for (const Vec2d &place : held->tries) {
             Attempt of{attempt(place, std::remainder(nearest_on(external, place).second - set, external.arc.back()))};
+            // A chain of layer changes inside a thin wall: the start is moved only where the change is joined, so the
+            // path has its seam at the wanted place, in the crossing order, with all its lines, or the wall keeps what
+            // it has.
+            if (held->only_joined) {
+                using Stop = JoinedPath::Reason;
+                std::optional<ClimbOutcome> refused;
+                if (of.hole_last) {
+                    refused = no_crossing(*of.hole_last);
+                } else if (of.path.built && blocked(of)) {
+                    refused = stopped(Stop::PaintedSeam);
+                } else if (!of.path.built || of.moves.moved.seam > 0. ||
+                    (point_at_arc(of.lines.back(), of.seam_arc) - place).norm() > HoldSame) {
+                    refused = stopped(Stop::NoLowStart);
+                } else if (of.lines.size() < wall.loops.size()) {
+                    refused = stopped(Stop::OtherFirst);
+                }
+                if (refused) {
+                    result.inside_refused = refused;
+                } else {
+                    found = std::move(of);
+                    is_held = true;
+                }
+                break;
+            }
             if (of.path.built && !blocked(of) && !leaves_crossing(of) &&
                 (of.lines.size() == wall.loops.size() || !as_set().path.built ||
                     as_set().lines.size() <= of.lines.size())) {
@@ -2275,9 +2339,12 @@ Outcome plan_wall(
     const std::optional<double> reach{planned.plan->crossing ?
         std::optional<double>{crossing_reach(request, *planned.plan->crossing)} : std::nullopt};
     Draft draft{built->samples, std::move(lines)};
+    const bool joined_inside{is_held && held->only_joined};
     if (reach) {
-        // From a link before the seam to the end of the joint.
-        draft.closed = [outer = draft.lines.back(), from = found->seam_arc - shape.link, way = shape.link + *reach](
+        // From a link before the seam to the end of the joint. Where the layer starts on the one below, its head
+        // begins a little further back.
+        const double back{shape.link + (joined_inside ? CrossingBackExtra : 0.)};
+        draft.closed = [outer = draft.lines.back(), from = found->seam_arc - back, way = back + *reach](
                            const Vec2d &point) {
             double behind{std::fmod(nearest_on(outer, point).second - from, outer.arc.back())};
             behind += behind < 0. ? outer.arc.back() : 0.;
@@ -2285,6 +2352,12 @@ Outcome plan_wall(
         };
     }
     draft.thread_flow = shape.tuning.thread_flow;
+    if (choice.inside_climb) {
+        draft.start_to = built->start_to;
+        draft.head_to = built->head_to;
+        draft.end_from = built->end_from;
+        draft.shape = shape;
+    }
     finish(route, draft, layer.height);
     result.drafts.push_back(std::move(draft));
     result.routes.push_back(std::move(route));
@@ -2306,7 +2379,9 @@ Outcome plan_wall(
     of_route.joint_flow = reach ? choice.min_joint_flow_percent : 0.;
     of_route.hole_last = found->hole_last;
     of_route.crossing_needs = found->crossing_needs;
-    if (is_held) {
+    if (joined_inside) {
+        // Told as a joined change, not as a held seam.
+    } else if (is_held) {
         const LoopLine &external{result.drafts.back().lines.back()};
         of_route.held = std::abs(std::remainder(
             found->seam_arc - nearest_on(external, seam.point).second, external.arc.back()));
@@ -2317,7 +2392,7 @@ Outcome plan_wall(
             of_route.hold_failed = cause;
             of_route.hold_needed = mm;
         }
-    } else if (holds_here) {
+    } else if (holds_here && !held->only_joined) {
         of_route.hold_failed = HoldFailure::Unfit;
     }
     if (joined && !join->visit) {
@@ -3045,7 +3120,8 @@ void hold_lines_on_their_own(
     for (std::size_t k = 0; k < outer.lines.size(); ++k) {
         const ExtrusionLoop *loop{outer.lines[k].loop};
         const auto held{joins.held.find(loop)};
-        if (held == joins.held.end() || taken(loop))
+        // A seam held only for a change inside a thin wall is not held on a line of its own.
+        if (held == joins.held.end() || held->second.only_joined || taken(loop))
             continue;
         const Vec2d &at{held->second.tries.front()};
         result.held_starts.emplace(loop, Point::new_scale(at.x(), at.y()));
@@ -3253,7 +3329,7 @@ LayerResult plan_layer_with(
     LayerResult result;
     result.recording = record;
     if (lowered != nullptr && lowered->climbs)
-        result.ask = lowered->climbs(object, layer_index);
+        result.ask = !lowered->climbs(object, layer_index);
     if (result.ask && layer_index == 1)
         result.below_end = end_of_first_layer(object, seam_placer, prefer_clockwise_movements);
     if (split != nullptr)
@@ -3734,8 +3810,11 @@ LayerResult plan_layer(
             if (lost.empty())
                 break;
             for (const ExtrusionLoop *loop : lost) {
+                // One held only for a change inside a thin wall is told by that change, not as a held seam.
+                const auto of{held.find(loop)};
+                const bool only_joined{of != held.end() && of->second.only_joined};
                 held.erase(loop);
-                if (const auto was{route_of_wall(without, loop)}; was != without.routes.end())
+                if (const auto was{route_of_wall(without, loop)}; !only_joined && was != without.routes.end())
                     given_up.push_back(was->mode);
             }
         }
@@ -4478,6 +4557,348 @@ void plan_held_layers(
                              << " layers planned again, then " << in_turn << " one after another";
 }
 
+// ---- The layer change inside a thin wall (plan 2026-12-30-inside-climb-plan.md) ----
+
+// The layers of a chain are finished one after another from the bottom up. Each starts where the path of the layer
+// below ends, and only then does that layer give its end up to it. A start is moved only where the change is joined:
+// else the layer is planned with its own seam, and a chain begins again with it.
+
+bool has_fills(const Layer &layer)
+{
+    return std::any_of(layer.regions().begin(), layer.regions().end(),
+        [](const LayerRegion *region) { return !region->fills().flatten().entities.empty(); });
+}
+
+// Whether the method is chosen for a wall of the layer.
+bool chain_chosen(const PrintObject &object, const Layer &layer)
+{
+    bool result{false};
+    for_each_walls(layer,
+        [&](const LayerIsland &, const LayerRegion &holder, const ExtrusionEntityCollection &lines) {
+            result = result || chains(object, choice_of(layer, holder, lines));
+        });
+    return result;
+}
+
+// The thin wall of a layer inside which its layer changes are made.
+struct ChainWall
+{
+    std::vector<const ExtrusionLoop *> loops; // the hole's line H, the middle line M, the outer face line E
+    std::vector<LoopLine> lines;              // the same, going round as plan_wall() builds from them
+    SeamStart seam;                           // of E, as the seam setting puts it
+    WallChoice choice;
+    const LayerRegion *holder;
+};
+
+std::optional<ChainWall> chain_wall(const PrintObject &object, const std::size_t layer_index,
+    const Seams::Placer &seam_placer, const bool prefer_clockwise_movements)
+{
+    const Layer &layer{*object.layers()[layer_index]};
+    for (const Wall &wall : find_thin_walls(object, layer_index, seam_placer).walls) {
+        if (wall.loops.size() != 3)
+            continue;
+        const ExtrusionLoop *external{wall.loops.back()};
+        std::optional<ChainWall> result;
+        for_each_walls(layer,
+            [&](const LayerIsland &, const LayerRegion &holder, const ExtrusionEntityCollection &lines) {
+                if (std::find(lines.entities.begin(), lines.entities.end(), external) != lines.entities.end())
+                    result = ChainWall{wall.loops, {}, {}, choice_of(layer, holder, lines), &holder};
+            });
+        if (!result || !chains(object, result->choice))
+            continue;
+        result->seam =
+            seam_start(layer, result->holder->region(), *external, seam_placer, prefer_clockwise_movements);
+        for (const ExtrusionLoop *loop : wall.loops)
+            result->lines.push_back(loop_line(*loop, result->seam.clockwise));
+        return result;
+    }
+    return std::nullopt;
+}
+
+// The finished path of a route, as join_inside() takes it.
+Built built_of(const Route &route, const Draft &draft)
+{
+    Built result{draft.samples, route.tightest_bend};
+    result.start_to = draft.start_to;
+    result.head_to = draft.head_to;
+    result.end_from = draft.end_from;
+    return result;
+}
+
+// Puts the pieces of join_inside() into the route and its draft.
+void put_together(Route &route, Draft &draft, const Built &built, const double layer_height)
+{
+    draft.samples = built.samples;
+    draft.start_to = built.start_to;
+    draft.head_to = built.head_to;
+    draft.end_from = built.end_from;
+    route.steepest_rise = built.steepest_rise * layer_height;
+    route.steepest_climb = built.steepest_climb * layer_height;
+    finish(route, draft, layer_height);
+}
+
+// What a finished layer of a chain hands to the one above.
+struct ChainEnd
+{
+    std::size_t route{0};               // of its thin wall, in the layer's result
+    std::optional<ClimbOutcome> stop{}; // why the layer above cannot start on it; nothing: it can
+};
+
+// Where the path of the thin wall `wall` of a finished layer ends, which its route then carries. A layer above can
+// start there only if nothing of the walls is printed after that path and it is in the crossing order.
+ChainEnd end_of(const Layer &layer, const ChainWall &wall, LayerResult &result)
+{
+    const auto found{std::find_if(result.routes.begin(), result.routes.end(),
+        [&wall](const Route &route) { return route.members.back() == wall.loops.back(); })};
+    if (found == result.routes.end())
+        return {0, stopped(JoinedPath::Reason::NoLowStart)};
+    const std::size_t k{std::size_t(found - result.routes.begin())};
+    Draft &draft{result.drafts[k]};
+    if (result.notes[k].hole_last)
+        return {k, no_crossing(*result.notes[k].hole_last)};
+    if (!draft.end_from)
+        return {k, stopped(JoinedPath::Reason::NoLowStart)};
+    bool all{result.visits.empty()};
+    for_each_walls(layer,
+        [&](const LayerIsland &, const LayerRegion &, const ExtrusionEntityCollection &lines) {
+            for (const ExtrusionEntity *line : lines.entities)
+                all = all &&
+                    (std::find(found->members.begin(), found->members.end(), line) != found->members.end() ||
+                        std::find(found->joined.begin(), found->joined.end(), line) != found->joined.end());
+        });
+    if (!all)
+        return {k, stopped(JoinedPath::Reason::OtherFirst)};
+    found->end_inside = inside_end(built_of(*found, draft), draft.lines, layer.height);
+    if (!found->end_inside)
+        return {k, stopped(JoinedPath::Reason::NoLowStart)};
+    return {k, {}};
+}
+
+// The layer below, as the layer above needs it.
+struct ChainBelow
+{
+    ChainWall wall;
+    ChainEnd end;
+};
+
+// Whether the bead model has read the walls at these samples of a path of `lines`: the widths of the three lines there.
+bool judged_at(const std::vector<Sample> &samples, const std::vector<LoopLine> &lines, const double layer_height,
+    const Shape &shape)
+{
+    return std::all_of(samples.begin(), samples.end(), [&](const Sample &sample) {
+        return JoinedPath::inside_climb_model(layer_height, attributes_beside(lines[2], sample.point).width,
+                   attributes_beside(lines[1], sample.point).width, attributes_beside(lines[0], sample.point).width,
+                   shape.link, shape.steepness) == JoinedPath::ClimbVerdict::Joins;
+    });
+}
+
+// Whether a move of the climbing head, up to the sample `to`, has less plastic than `least` of a full line of the hole.
+bool thinner_than(const std::vector<Sample> &samples, const std::size_t to, const LoopLine &hole, const double least)
+{
+    for (std::size_t i = 1; i <= to; ++i)
+        if ((samples[i].point - samples[i - 1].point).norm() > ExtrusionOrder::min_gcode_segment_length &&
+            samples[i].section < least * attributes_beside(hole, samples[i].point).mm3_per_mm)
+            return true;
+    return false;
+}
+
+// Layer `layer_index` with its thin wall `wall` starting where the layer below ends, and `below`, that layer's result,
+// cut there. Nothing: it cannot; `outcome` says why, and `below_result` is as it was.
+std::optional<LayerResult> start_on_below(
+    const Print &print,
+    const PrintObject &object,
+    const std::size_t layer_index,
+    const ChainWall &wall,
+    const ChainBelow &below,
+    LayerResult &below_result,
+    const Seams::Placer &seam_placer,
+    const bool prefer_clockwise_movements,
+    const LoweredChecks &checks,
+    const LayerResult &plain,
+    HoleWalls::Report &counted,
+    ClimbOutcome &outcome
+)
+{
+    using Stop = JoinedPath::Reason;
+    const Layer &layer{*object.layers()[layer_index]}, &under{*object.layers()[layer_index - 1]};
+    const auto refuse = [&outcome](const Stop why) {
+        outcome = stopped(why);
+        return std::nullopt;
+    };
+    // Everything which can be told without the path, before the start is moved.
+    Route &under_route{below_result.routes[below.end.route]};
+    const InsideEnd &end{*under_route.end_inside};
+    const Shape shape{shape_of(wall.choice)};
+    const std::optional<Vec2d> place{inside_seam(end, wall.lines, shape)};
+    if (!place)
+        return refuse(Stop::ShortLoop);
+    const PrintRegion &region{wall.holder->region()};
+    const ExtrusionLoop &hole{*wall.loops.front()};
+    if (wall.seam.painted ||
+        seam_placer.painted_seam(&layer, &region, hole, Seams::Offset::prints_reversed(hole, prefer_clockwise_movements)))
+        return refuse(Stop::PaintedSeam);
+    const LoopLine &outer{wall.lines.back()};
+    if (std::abs(std::remainder(nearest_on(outer, *place).second - nearest_on(outer, wall.seam.point).second,
+            outer.arc.back())) > wall.choice.limits.seam + 1e-6)
+        return refuse(Stop::SeamLimit);
+
+    LayerJoins joins;
+    HeldSeam &held{joins.held[wall.loops.back()]};
+    held.place = *place;
+    held.tries = {*place};
+    held.only_joined = true;
+    LayerResult result{plan_layer(
+        object, layer_index, seam_placer, prefer_clockwise_movements, &checks, LayerResult{plain}, joins)};
+    HoleWalls::Report visits;
+    if (HoleWalls::any_hole_walls(object))
+        if (std::optional<LayerResult> visited{plan_visits(print, object, layer_index, seam_placer,
+                prefer_clockwise_movements, &checks, result, &joins, visits)})
+            result = std::move(*visited);
+
+    // Accepted from the finished layer only: what is done behind plan_wall() can give the held seam up, too.
+    if (result.inside_refused) {
+        outcome = *result.inside_refused;
+        return std::nullopt;
+    }
+    const ChainEnd finished{end_of(layer, wall, result)};
+    if (finished.stop) {
+        outcome = *finished.stop;
+        return std::nullopt;
+    }
+    Route &route{result.routes[finished.route]};
+    // Given up in plan_layer(), as a line would be lost: the wall has its own seam there.
+    if (!route.seam || (*route.seam - *place).norm() > HoldSame)
+        return refuse(Stop::OtherFirst);
+    Draft &draft{result.drafts[finished.route]};
+    const std::optional<Built> joined{join_inside(built_of(route, draft), draft.lines, shape, &end, false)};
+    if (!joined)
+        return refuse(end.clockwise != wall.seam.clockwise ? Stop::WallMoved : Stop::ShortLoop);
+    if (!judged_at({joined->samples.begin(), joined->samples.begin() + *joined->head_to + 1}, wall.lines,
+            layer.height, shape) ||
+        !judged_at(end.tail, below.wall.lines, under.height, shape))
+        return refuse(Stop::NoResultForJoin);
+    if (thinner_than(joined->samples, *joined->head_to, wall.lines.front(), wall.choice.min_joint_flow_percent / 100.))
+        return refuse(Stop::ThinFlow);
+    Draft &under_draft{below_result.drafts[below.end.route]};
+    const std::optional<Built> cut{
+        join_inside(built_of(under_route, under_draft), under_draft.lines, under_draft.shape, nullptr, true)};
+    if (!cut)
+        return refuse(Stop::NoLowStart);
+
+    under_route.tail = to_smooth_path({under_draft.samples.begin() + *under_draft.end_from, under_draft.samples.end()},
+        under_draft.lines, under.height, nullptr, under_draft.thread_flow);
+    under_route.retreat.clear();
+    put_together(under_route, under_draft, *cut, under.height);
+    put_together(route, draft, *joined, layer.height);
+    route.climbs = true;
+    route.climbs_after = PrintedLast::Wall;
+    outcome = ClimbOutcome{};
+    outcome.inside = true;
+    if (under_route.seam) {
+        outcome.lap = outer.arc.back();
+        outcome.moved = std::fmod(nearest_on(outer, *route.seam).second -
+            nearest_on(outer, *under_route.seam).second + outcome.lap, outcome.lap);
+    }
+    if (HoleWalls::any_hole_walls(object))
+        HoleWalls::merge(counted, visits);
+    return result;
+}
+
+// An object with such walls: its layers from the bottom up, one after another, as each starts where the one below
+// ends. Layers without such a wall are finished as without it, from where the one below ends.
+void plan_chain_layers(
+    const Print &print,
+    const PrintObject &object,
+    const Seams::Placer &seam_placer,
+    const bool prefer_clockwise_movements,
+    const LoweredChecks &checks,
+    std::vector<LayerResult> &results,
+    std::vector<HoleWalls::Report> &counted,
+    const std::function<void()> &throw_if_canceled
+)
+{
+    const auto layers{object.layers()};
+    // 'Same as the layer below' on some layers: they hold from the finished layer below, a chain's one too.
+    const bool holding{any_held_seam(object)}, waiting{HoleWalls::any_hole_walls(object)};
+    std::vector<LayerOuter> outer(holding ? layers.size() : 0);
+    for (std::size_t i = 0; i < outer.size(); ++i) {
+        throw_if_canceled();
+        outer[i] = outer_lines(*layers[i], checks);
+    }
+    std::optional<Vec2d> position;
+    ArrivalUnknown unknown{ArrivalUnknown::Before};
+    std::optional<ChainBelow> below;
+    bool chosen_below{chain_chosen(object, *layers.front())};
+    for (std::size_t i = 1; i < layers.size(); ++i) {
+        throw_if_canceled();
+        const Layer &layer{*layers[i]};
+        LayerHeld held;
+        if (holding && std::any_of(outer[i].of.begin(), outer[i].of.end(), [](const OuterAt &of) { return of.holds; }))
+            held = held_on_layer(object, i, outer[i], outer[i - 1], overlapping(outer[i].lines, outer[i - 1].lines),
+                seams_of(*layers[i - 1], outer[i - 1], results[i - 1], seam_placer, prefer_clockwise_movements),
+                seam_placer, prefer_clockwise_movements);
+        const bool chosen{chain_chosen(object, layer)};
+        // A change inside the thin wall, from a layer without infill to climb from, where the method is chosen on
+        // either of the two layers.
+        const bool inside{(chosen || chosen_below) && !has_fills(*layers[i - 1])};
+        chosen_below = chosen;
+        if (inside)
+            results[i].ask = false;
+        LayerJoins joins{choose_on_layer(print, object, i, results[i], position, unknown, held.held)};
+        joins.held = std::move(held.held);
+        joins.failed = std::move(held.failed);
+        if (Planner::change_held_for_test)
+            Planner::change_held_for_test(object, i, joins.held);
+
+        const std::optional<ChainWall> wall{
+            chosen ? chain_wall(object, i, seam_placer, prefer_clockwise_movements) : std::nullopt};
+        ClimbOutcome outcome{stopped(JoinedPath::Reason::NoLowStart)};
+        std::optional<LayerResult> on_below;
+        if (inside) {
+            if (const std::optional<JoinedPath::Reason> stop{
+                    checks.climbs ? checks.climbs(object, i) : std::nullopt})
+                outcome = stopped(*stop);
+            else if (!chosen)
+                outcome = stopped(JoinedPath::Reason::RangeBorder);
+            else if (!wall)
+                outcome = stopped(JoinedPath::Reason::NoLowStart, CrossingUnfit::NotOneInternal);
+            else if (below && below->end.stop)
+                outcome = *below->end.stop;
+            else if (below)
+                on_below = start_on_below(print, object, i, *wall, *below, results[i - 1], seam_placer,
+                    prefer_clockwise_movements, checks, results[i], counted[i], outcome);
+        }
+        if (on_below) {
+            results[i] = std::move(*on_below);
+        } else {
+            results[i] = plan_layer(object, i, seam_placer, prefer_clockwise_movements, &checks,
+                std::move(results[i]), joins);
+            if (waiting)
+                if (std::optional<LayerResult> visited{plan_visits(print, object, i, seam_placer,
+                        prefer_clockwise_movements, &checks, results[i], &joins, counted[i])})
+                    results[i] = std::move(*visited);
+            if (holding)
+                hold_lines_on_their_own(layer, outer[i], joins, seam_placer, prefer_clockwise_movements, results[i]);
+        }
+        if (inside) {
+            results[i].ask = true;
+            results[i].climb = outcome;
+        }
+        below.reset();
+        if (wall) {
+            below = ChainBelow{*wall, end_of(layer, *wall, results[i])};
+            // Where the nozzle is after the layer, for the one above: where the finished path ends.
+            if (below->end.route < results[i].routes.size()) {
+                const Route &route{results[i].routes[below->end.route]};
+                if (route.members.back() == wall->loops.back() && !route.path.empty()) {
+                    position = unscaled(route.path.back().path.back().point);
+                    unknown = ArrivalUnknown::Before;
+                }
+            }
+        }
+    }
+}
+
 // Adds what one layer, the one at `index` in PrintObject::layers(), found to the report of its object and route.
 void add_layer(Report &report, const Findings &found, const Layer &layer, const std::size_t index)
 {
@@ -4659,7 +5080,9 @@ void Planner::init(
             continue;
         // The joins at the infill start are chosen from what the layers print without them, then from the layer
         // below up, as each one starts where the one below it ended.
-        const bool joining{lowered && (any_join(*object) || climbs)};
+        // The layer changes inside a thin wall: such an object has its layers finished one after another.
+        const bool chaining{lowered && any_chain(*object)};
+        const bool joining{lowered && (any_join(*object) || climbs || chaining)};
         const bool holding{joining && any_held_seam(*object)};
         std::vector<LayerResult> results(layers.size());
         tbb::parallel_for(tbb::blocked_range<std::size_t>(1, layers.size()),
@@ -4674,10 +5097,11 @@ void Planner::init(
         // 'Hole walls': what the planned sets of each layer add to the report.
         std::vector<HoleWalls::Report> holes(layers.size());
         // With held seams each layer needs the finished one below it; the hole sets which wait are planned with it.
-        if (holding) {
+        // So does each layer of a chain.
+        if (holding || chaining) {
             std::vector<HoleWalls::Report> counted(layers.size());
-            plan_held_layers(print, *object, seam_placer, config.prefer_clockwise_movements.value, *lowered, results,
-                counted, throw_if_canceled);
+            (chaining ? plan_chain_layers : plan_held_layers)(print, *object, seam_placer,
+                config.prefer_clockwise_movements.value, *lowered, results, counted, throw_if_canceled);
             if (HoleWalls::any_hole_walls(*object))
                 holes = std::move(counted);
         } else if (joining) {
@@ -4695,7 +5119,7 @@ void Planner::init(
                 });
         }
         // 'Hole walls': the layers with sets which can wait are planned again without them in the orders.
-        if (!holding && HoleWalls::any_hole_walls(*object)) {
+        if (!holding && !chaining && HoleWalls::any_hole_walls(*object)) {
             std::vector<HoleWalls::Report> counted(layers.size());
             tbb::parallel_for(tbb::blocked_range<std::size_t>(1, layers.size()),
                 [&](const tbb::blocked_range<std::size_t> &range) {

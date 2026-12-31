@@ -1461,13 +1461,15 @@ void GCodeGenerator::_do_export(Print& print, GCodeOutputStream &file, Thumbnail
         m_routes.init(print, m_seam_placer, print.config(), throw_if_canceled_func, climbs);
     };
     if (relay_acts)
-        plan_routes([](const PrintObject &, std::size_t) { return false; });
+        plan_routes([](const PrintObject &, std::size_t) {
+            return std::optional<GCode::JoinedPath::Reason>{GCode::JoinedPath::Reason::Other}; // no climb is asked
+        });
     m_relay.init(print, m_routes, interpolation_parameters(print.config()));
     m_planners.list.push_back(&m_relay);
     m_joins.init(print, m_planners);
     // The routes climb onto their first wall where 'Join layers' asks for it, and tell what became of it.
     if (!relay_acts || m_joins.asks_climbs())
-        plan_routes([this](const PrintObject &object, const std::size_t index) { return m_joins.may_climb(object, index); });
+        plan_routes([this](const PrintObject &object, const std::size_t index) { return m_joins.climb_stop(object, index); });
     m_joins.take(m_routes);
     m_planners.list.push_back(&m_joins);
     // What a planner orders is printed by it: the reports of the routes and of 'Hole walls' tell only of the rest.
@@ -1641,6 +1643,11 @@ void GCodeGenerator::_do_export(Print& print, GCodeOutputStream &file, Thumbnail
     for (const std::string &warning : m_joins.warnings()) {
         BOOST_LOG_TRIVIAL(warning) << warning;
         print.active_step_add_warning(PrintStateBase::WarningLevel::NON_CRITICAL, warning);
+    }
+    // A join which was planned and could not be written: a fault of the program.
+    for (const std::string &fault : m_joins.errors()) {
+        BOOST_LOG_TRIVIAL(error) << fault;
+        print.active_step_add_warning(PrintStateBase::WarningLevel::CRITICAL, fault);
     }
     // Which holes are printed before the infill although their walls were to wait, and why.
     for (const std::string &warning : GCode::HoleWalls::hole_walls_warnings(print, m_hole_walls)) {
@@ -3374,9 +3381,19 @@ LayerResult GCodeGenerator::process_layer(
     const double first_depth{lowered_first ? 0. : (first->segment.height_fraction - 1.0) * height};
     const Vec3crd first_point{to_3d(first->segment.point, scaled(print_z + first_depth))};
     const PrintInstance* first_instance{get_first_instance(extrusions, instances_to_print)};
-    m_label_objects.update(first_instance);
 
-    std::string gcode;
+    // 'Join layers': the first path of the layer climbs from where the infill of the layer below ended (CL-01), or,
+    // inside a thin wall, goes on where the path of that layer was cut. Decided before anything of this layer is
+    // written: the end which was cut off is laid by the climb, or it is printed now, before the layer change.
+    const GCode::Routes::Route *climbing{first->perimeter != nullptr ? m_routes_view.find(first->perimeter) : nullptr};
+    const bool climbs{climbing != nullptr && climbing->climbs &&
+        this->climb_can_start(layer, first->segment.point, climbing->climbs_after, extrusions, instances_to_print)};
+    const bool climbs_inside{climbs && climbing->climbs_after == GCode::Routes::PrintedLast::Wall};
+    if (climbs_inside)
+        m_left_end.reset();
+    std::string gcode{this->print_left_end()};
+
+    m_label_objects.update(first_instance);
 
     assert(is_decimal_separator_point()); // for the sprintfs
 
@@ -3389,10 +3406,6 @@ LayerResult GCodeGenerator::process_layer(
     gcode += std::string(";") + GCodeProcessor::reserved_tag(GCodeProcessor::ETags::Height)
         + float_to_string_decimal_point(height) + "\n";
 
-    // 'Join layers' (CL-01): the first path of the layer climbs from where the infill of the layer below ended.
-    const GCode::Routes::Route *climbing{first->perimeter != nullptr ? m_routes_view.find(first->perimeter) : nullptr};
-    const bool climbs{climbing != nullptr && climbing->climbs &&
-        this->climb_can_start(first->segment.point, climbing->climbs_after, extrusions, instances_to_print)};
     m_climb_pending = climbs;
     // update caches
     const coordf_t previous_layer_z{m_last_layer_z};
@@ -3526,10 +3539,11 @@ LayerResult GCodeGenerator::process_layer(
             this->m_moved_to_first_layer_point = true;
         } else if (!this->m_moved_to_first_layer_point && climbs) {
             // From the end of the infill to the start of the climb: without plastic, without retraction, at the
-            // height of the layer below.
+            // height of the layer below. Inside a thin wall the nozzle is there already.
             gcode += m_label_objects.maybe_change_instance(m_writer);
-            gcode += m_writer.travel_to_xy(
-                this->point_to_gcode(first->segment.point), "to the start of the climb");
+            if (!climbs_inside)
+                gcode += m_writer.travel_to_xy(
+                    this->point_to_gcode(first->segment.point), "to the start of the climb");
             this->last_position = first->segment.point;
             this->m_moved_to_first_layer_point = true;
         } else if (!this->m_moved_to_first_layer_point) {
@@ -4109,6 +4123,10 @@ std::string GCodeGenerator::extrude_perimeters(
             const bool from_infill{route->climbs && m_climb_pending};
             if (route->climbs && !from_infill && m_layer != nullptr)
                 m_joins.not_climbed(*m_layer);
+            // Inside a thin wall the climb begins where the nozzle is (climb_can_start()): no travel to it, not
+            // even one over the last digit of the instance's place.
+            if (from_infill && route->climbs_after == GCode::Routes::PrintedLast::Wall)
+                this->last_position = perimeter.smooth_path.front().path.front().point;
             gcode += this->extrude_smooth_path(perimeter.smooth_path, false, comment_perimeter, -1.0, 0, motion,
                                                false, false, {}, (arrives_low && index == 0) || from_infill);
             if (from_infill)
@@ -4125,6 +4143,11 @@ std::string GCodeGenerator::extrude_perimeters(
                 }
                 m_wipe.reset_path();
                 gcode += this->retract_and_wipe();
+            }
+            // Cut where the layer above starts on it: the nozzle stays, and nothing is wiped along the path.
+            if (!route->tail.empty()) {
+                m_wipe.reset_path();
+                m_left_end = LeftEnd{route, m_layer, applied, m_current_instance, m_origin};
             }
             for (const std::vector<const ExtrusionLoop *> *loops : {&route->members, &route->joined})
                 for (const ExtrusionLoop *loop : *loops)
@@ -4398,6 +4421,7 @@ double GCodeGenerator::acceleration_of_role(const ExtrusionRole role) const
 }
 
 bool GCodeGenerator::climb_can_start(
+    const Layer &layer,
     const Point &start,
     const GCode::Routes::PrintedLast last,
     const std::vector<GCode::ExtrusionOrder::ExtruderExtrusions> &extrusions,
@@ -4419,8 +4443,52 @@ bool GCodeGenerator::climb_can_start(
         return false;
     const GCode::PrintObjectInstance next{
         &instances_to_print.front().print_object, int(instances_to_print.front().instance_id)};
-    return m_current_instance == next && std::abs(m_writer.get_position().z() - m_last_layer_z) < 1e-3 &&
-        (this->point_to_gcode(*this->last_position) - unscaled(start)).norm() < EXTRUDER_CONFIG(retract_before_travel);
+    if (m_current_instance != next || std::abs(m_writer.get_position().z() - m_last_layer_z) >= 1e-3)
+        return false;
+    if (last == GCode::Routes::PrintedLast::Infill)
+        return (this->point_to_gcode(*this->last_position) - this->point_to_gcode(start)).norm() <
+            EXTRUDER_CONFIG(retract_before_travel);
+    // Inside a thin wall all was decided before the export: the end of the layer below, of this copy, was cut, and
+    // the climb begins at that very point, as far as the G-code tells points apart.
+    if (!m_left_end || m_left_end->layer != layer.lower_layer || m_left_end->instance != next ||
+        (this->point_to_gcode(*this->last_position) - this->point_to_gcode(start)).norm() >
+            std::max(m_config.gcode_resolution.value, GCodeFormatter::XYZ_EPSILON))
+        return false;
+    return !(GCode::PrintOrder3D::refuse_inside_climb_for_test &&
+        GCode::PrintOrder3D::refuse_inside_climb_for_test(layer));
+}
+
+std::string GCodeGenerator::print_left_end()
+{
+    if (!m_left_end)
+        return {};
+    const LeftEnd left{*m_left_end};
+    m_left_end.reset();
+
+    // With the settings of its own layer, on its own copy; what was set for the next layer is set again behind it.
+    const FullPrintConfig config{m_config};
+    const bool topmost{m_is_topmost_object_layer};
+    const Layer *current{m_layer};
+    const Vec2d origin{m_origin};
+    m_config.apply(left.layer->object_config(), true);
+    m_config.apply(left.region->config());
+    m_is_topmost_object_layer = false;
+    m_layer = left.layer;
+    this->set_origin(left.origin);
+
+    GCode::Routes::Route end{*left.route};
+    end.path = left.route->tail;
+    end.limits.clear(); // at the speed of its line
+    bool slowed{false};
+    std::optional<std::pair<double, double>> on_climb;
+    std::string gcode{this->extrude_smooth_path(end.path, false, comment_perimeter, -1.0, 0,
+        this->route_motion(end, slowed, on_climb))};
+
+    this->set_origin(origin);
+    m_layer = current;
+    m_is_topmost_object_layer = topmost;
+    m_config = config;
+    return gcode;
 }
 
 std::vector<GCodeGenerator::RouteMotion> GCodeGenerator::route_motion(

@@ -615,7 +615,11 @@ struct Mark
 {
     bool link;
     Keep keep;
+    // The places at which a path of the crossing order can be cut (Built), as bits: CutStartEnd and CutEnd. A sample
+    // which is merged away hands them on.
+    unsigned cuts{0};
 };
+constexpr unsigned CutStartEnd{1}, CutEnd{2};
 
 // The samples of a path as they are built, each with its mark.
 struct Points
@@ -629,6 +633,7 @@ struct Points
             if ((sample.point - samples.back().point).norm() < ExtrusionOrder::min_gcode_segment_length) {
                 marks.back().link = marks.back().link || mark.link;
                 marks.back().keep = std::max(marks.back().keep, mark.keep);
+                marks.back().cuts |= mark.cuts;
                 return;
             }
             sample.t = std::max(sample.t, samples.back().t);
@@ -685,7 +690,10 @@ struct Span
 // overhanging piece. Where moves of a link longer than usual are asked for (`link_step`), those inside a link are
 // merged further, in the ratio of MinLinkStep to LinkStep: the vertices of a finely faceted wall would else cut a
 // link short whatever the value.
-std::vector<Sample> merge_short(const Points &points, const std::vector<LoopLine> &loops, const double link_step)
+// `kept`: set to the mark of each sample which is left.
+std::vector<Sample> merge_short(
+    const Points &points, const std::vector<LoopLine> &loops, const double link_step, std::vector<Mark> &kept
+)
 {
     const double in_link{MinLinkStep * std::max(1., link_step / LinkStep)};
     std::vector<Sample> samples{points.samples.front()};
@@ -709,12 +717,15 @@ std::vector<Sample> merge_short(const Points &points, const std::vector<LoopLine
             if (marks.back().keep == Keep::Corner)
                 break;
             span.add(pieces.back());
+            mark.cuts |= marks.back().cuts;
             samples.pop_back();
             marks.pop_back();
             pieces.pop_back();
         }
-        if (dropped)
+        if (dropped) {
+            marks.back().cuts |= mark.cuts;
             continue;
+        }
         samples.push_back(sample);
         samples.back().section = span.volume / span.length;
         samples.back().bend = span.bend;
@@ -724,6 +735,7 @@ std::vector<Sample> merge_short(const Points &points, const std::vector<LoopLine
         pieces.push_back(span);
         span = {};
     }
+    kept = std::move(marks);
     return samples;
 }
 
@@ -1935,7 +1947,8 @@ double follow_crossing(Points &points, const std::vector<Ring> &rings, const Pla
             });
     }
 
-    // Its end narrows to nothing beside its own start, inside the wall.
+    // Its end narrows to nothing beside its own start, inside the wall. It starts at B, where the path can be cut.
+    points.marks.back().cuts |= CutEnd;
     {
         const double bend{bend_of(1, span.x0, k3, spacing_at(1, span.x0) / 2., across(span.x0, outer_y(span.x0)), true,
             steepness, back_lag)};
@@ -1954,6 +1967,203 @@ double follow_crossing(Points &points, const std::vector<Ring> &rings, const Pla
             });
     }
     return tightest;
+}
+
+// The places at which a path of the crossing order can be cut (Built), read off its finished samples. `middle`: the
+// internal; `onto`: the link onto the outer line, whose middle is that of the start.
+void mark_cuts(Built &built, const std::vector<Mark> &marks, const Ring &middle, const Trace &onto,
+    const CrossingSpan &span)
+{
+    for (std::size_t i = 0; i < marks.size(); ++i) {
+        if ((marks[i].cuts & CutStartEnd) != 0)
+            built.start_to = i;
+        if ((marks[i].cuts & CutEnd) != 0)
+            built.end_from = i;
+    }
+    // P': as far behind the middle of the start as the end of a layer below lies, on which it starts.
+    const double centre{sides(onto, onto.stations[onto.middle]).from_arc};
+    const double behind{(span.x1 - span.x0) / 2. - JoinedPath::Inside::StartPlace};
+    double arc{middle.nearest(built.samples.front().point)};
+    double way{middle.shortest(centre, arc)};
+    for (std::size_t i = 1; i < built.samples.size() && !built.head_to; ++i) {
+        const double next{middle.nearest(built.samples[i].point)};
+        way += middle.shortest(arc, next);
+        arc = next;
+        if (way >= behind - ArcTolerance)
+            built.head_to = i;
+    }
+}
+
+// The steepest rises of a path, in layer heights per mm of it.
+void measure_rises(Built &built)
+{
+    built.steepest_rise = built.steepest_climb = 0.;
+    for (std::size_t i = 1; i < built.samples.size(); ++i) {
+        const double run{(built.samples[i].point - built.samples[i - 1].point).norm()};
+        double &steepest{built.samples[i].climb ? built.steepest_climb : built.steepest_rise};
+        if (run > 0.)
+            steepest = std::max(steepest, (built.samples[i].z - built.samples[i - 1].z) / run);
+    }
+}
+
+bool is_clockwise(const LoopLine &loop)
+{
+    double area{0.}; // twice, positive counter-clockwise
+    for (std::size_t i = 0; i + 1 < loop.points.size(); ++i)
+        area += cross2(loop.points[i], loop.points[i + 1]);
+    return area < 0.;
+}
+
+// The y at x of the line through `curve`, whose x do not fall; held beyond its ends.
+using Curve = std::vector<std::pair<double, double>>;
+double at_x(const Curve &curve, const double x)
+{
+    const auto after{std::upper_bound(curve.begin(), curve.end(), x,
+        [](const double value, const std::pair<double, double> &knot) { return value < knot.first; })};
+    if (after == curve.begin())
+        return curve.front().second;
+    if (after == curve.end())
+        return curve.back().second;
+    const std::pair<double, double> &a{*std::prev(after)}, &b{*after};
+    return a.second + (b.second - a.second) * (x - a.first) / (b.first - a.first);
+}
+
+// The head of a layer which starts on the end of the one below (join_inside()), and the sample of the layer's path at
+// which it ends.
+struct Head
+{
+    std::vector<Sample> samples;
+    std::size_t to;
+};
+
+std::optional<Head> climbing_head(
+    const Built &built, const std::vector<LoopLine> &loops, const Shape &shape, const InsideEnd &below
+)
+{
+    const std::vector<Sample> &today{built.samples};
+    // Small loops which the path takes along (RoutePickup) stand behind the three lines of the wall.
+    if (!built.start_to || loops.size() < 3 || below.tail.size() < 2 || is_clockwise(loops[1]) != below.clockwise)
+        return std::nullopt;
+    const Ring hole{loops[0]}, own{loops[1]}, under{below.middle};
+    // Places are x mm of this layer's M behind B.
+    const double b{own.nearest(below.b)};
+    const double p{own.shortest(b, own.nearest(below.p))};
+
+    // Of the path's own head: its plastic and its wall coordinate along x. The plastic is per mm of M: the start bead,
+    // which comes in from the side today, lies straight on M here.
+    Curve mine, wall;
+    double arc{own.nearest(today.front().point)}, x{own.shortest(b, arc)}, volume{0.};
+    const double start{x};
+    double start_end{x};
+    mine.emplace_back(x, volume);
+    wall.emplace_back(x, today.front().t);
+    std::size_t to{0};
+    for (std::size_t i = 1; i < today.size() && to == 0; ++i) {
+        const double next{own.nearest(today[i].point)};
+        const double on{std::max(0., own.shortest(arc, next))};
+        arc = next;
+        x += on;
+        volume += today[i].section * on;
+        mine.emplace_back(x, volume);
+        wall.emplace_back(x, today[i].t);
+        if (i == *built.start_to)
+            start_end = x;
+        if (i >= *built.head_to && x >= p - ArcTolerance)
+            to = i;
+    }
+    // The start lies on the end, its middle where RESULTS-01 has it.
+    if (to == 0 || !(start > 0. && start_end > start && start_end < p) ||
+        std::abs((start + start_end) / 2. - p / 2. - JoinedPath::Inside::StartPlace) > HoldSame)
+        return std::nullopt;
+    const double end{x};
+
+    // The plastic of the end below, along x of this layer's M.
+    Curve tail{{0., 0.}};
+    {
+        double tail_arc{b}, at{0.}, sum{0.};
+        for (std::size_t k = 1; k < below.tail.size(); ++k) {
+            const double next{own.nearest(below.tail[k].point)};
+            at += std::max(0., own.shortest(tail_arc, next));
+            tail_arc = next;
+            sum += below.tail[k].section * (below.tail[k].point - below.tail[k - 1].point).norm();
+            tail.emplace_back(std::min(at, end), sum);
+        }
+    }
+
+    // Where the moves end: at the vertices of M and where something changes; behind P, on today's lap, at the vertices.
+    std::vector<double> vertices;
+    for (double at = own.to_vertex(b, 1); at < end - ArcTolerance; at += own.to_vertex(b + at, 1))
+        vertices.push_back(at);
+    const double fine{end - p < MinLinkStep ? end : p};
+    std::vector<double> first{start, start_end};
+    first.insert(first.end(), vertices.begin(), vertices.end());
+    const double aside_over{shape.tuning.inside_aside_length};
+    std::vector<double> others{aside_over, p - aside_over};
+    for (const Curve *curve : {&tail, &mine})
+        for (const std::pair<double, double> &knot : *curve)
+            others.push_back(knot.first);
+    std::vector<double> ends{piece_ends(0., fine, first, others, shape.tuning.link_step)};
+    if (fine < end) {
+        const std::vector<double> rest{
+            piece_ends(fine, end, vertices, {}, std::numeric_limits<double>::infinity())};
+        ends.insert(ends.end(), rest.begin(), rest.end());
+    }
+
+    const auto shape_at = [&](const double at) {
+        return JoinedPath::inside_at(
+            at, start, start_end, p, shape.steepness, shape.tuning.inside_aside, aside_over);
+    };
+    const auto place = [&](const double at) {
+        const JoinedPath::InsideAt of{shape_at(at)};
+        const Vec2d on{own.point(b + at)};
+        const double side{cross2(own.direction(b + at), Vec2d{hole.point(hole.nearest(on)) - on}) >= 0. ? 1. : -1.};
+        Vec2d point{own.beside(b + at, side * of.aside).point};
+        if (of.own < 1.) // over from the M of the layer below
+            point += (under.point(under.nearest(on)) - on) * (1. - of.own);
+        return point;
+    };
+    const auto coordinate = [&](const double at) { // the slicer's wall coordinate
+        return std::min(today[to].t, at < start ? today.front().t - (start - at) : at_x(wall, at));
+    };
+    const Bead bead{bead_of(Level::Lower)};
+
+    Head head{{}, to};
+    Vec2d previous{below.b};
+    double at{0.};
+    for (const double next : ends) {
+        const bool last{next >= end - ArcTolerance};
+        const Vec2d point{last ? today[to].point : place(next)};
+        const double length{(point - previous).norm()};
+        if (!last && !(length > ExtrusionOrder::min_gcode_segment_length))
+            continue;
+        const double plastic{at_x(tail, next) - at_x(tail, at) + at_x(mine, next) - at_x(mine, at)};
+        Sample sample{today[to]};
+        if (!last) {
+            sample = Sample{point, coordinate(next), 0., shape_at(next).rise, 1, own.segment(b + (at + next) / 2.),
+                bead.height};
+            for (double from = at; from < next - ArcTolerance;) {
+                const double step{std::min(next, from + own.to_vertex(b + from, 1))};
+                sample.overhang =
+                    most_of(sample.overhang, own.attributes(b + (from + step) / 2.).overhang_attributes);
+                from = step;
+            }
+        }
+        sample.section = plastic / std::max(length, ExtrusionOrder::min_gcode_segment_length);
+        sample.climb = next > start + ArcTolerance && at < start_end - ArcTolerance;
+        head.samples.push_back(sample);
+        previous = point;
+        at = next;
+    }
+    if (head.samples.empty())
+        return std::nullopt;
+    // The first point is the last one of the layer below: no segment ends here.
+    Sample opening{head.samples.front()};
+    opening.point = below.b;
+    opening.t = coordinate(0.);
+    opening.z = 0.;
+    opening.climb = false;
+    head.samples.insert(head.samples.begin(), opening);
+    return head;
 }
 
 // The loops of a wall prepared for the builder, each but the reference external with the corners beside those of it.
@@ -2548,6 +2758,7 @@ std::optional<Built> build(
 
     if (starts_beside) {
         const double span{add_ramp(*starts_beside, End::Start)};
+        points.marks.back().cuts |= CutStartEnd;
         const Trace &way{ways[*starts_beside]};
         from = rings[loop].wrap(sides(way, way.stations.back()).from_arc);
         ahead = half_way(rings[loop], way, true, centre, true);
@@ -2775,7 +2986,8 @@ std::optional<Built> build(
     if (points.samples.size() < 2)
         return std::nullopt;
     points.marks.front().keep = points.marks.back().keep = Keep::Corner;
-    built.samples = merge_short(points, loops, shape.tuning.link_step);
+    std::vector<Mark> marks;
+    built.samples = merge_short(points, loops, shape.tuning.link_step, marks);
     if (plan.crossing)
         keep_clear(built.samples, rings.back(), plan.crossing->flat, plan.crossing->margin);
     // After the merging, which gives a segment the mean section of its pieces.
@@ -2783,12 +2995,9 @@ std::optional<Built> build(
         if (sample.across)
             sample.height = height_of_bead(sample.section, *sample.across) /
                 loops[sample.loop].attributes[sample.segment].height;
-    for (std::size_t i = 1; i < built.samples.size(); ++i) {
-        const double run{(built.samples[i].point - built.samples[i - 1].point).norm()};
-        double &steepest{built.samples[i].climb ? built.steepest_climb : built.steepest_rise};
-        if (run > 0.)
-            steepest = std::max(steepest, (built.samples[i].z - built.samples[i - 1].z) / run);
-    }
+    measure_rises(built);
+    if (plan.crossing)
+        mark_cuts(built, marks, rings[1], ways.front(), *plan.crossing);
     return built;
 }
 
@@ -2831,6 +3040,61 @@ SmoothPath to_smooth_path(
             height_fraction(sample.z), float(flow)});
     }
     return path;
+}
+
+std::optional<InsideEnd> inside_end(const Built &built, const std::vector<LoopLine> &loops, const double layer_height)
+{
+    if (!built.end_from || *built.end_from + 1 >= built.samples.size() || loops.size() < 3)
+        return std::nullopt;
+    const Ring middle{loops[1]};
+    const Vec2d b{built.samples[*built.end_from].point}, p{built.samples.back().point};
+    return InsideEnd{b, p, middle.nearest(b), middle.nearest(p),
+        {built.samples.begin() + *built.end_from, built.samples.end()}, loops[1], layer_height, is_clockwise(loops[1])};
+}
+
+std::optional<Vec2d> inside_seam(const InsideEnd &below, const std::vector<LoopLine> &loops, const Shape &shape)
+{
+    const Ring under{below.middle}, middle{loops[1]}, outer{loops[2]};
+    // The middle of the start on the M below, and beside it on M and on E above.
+    const double length{under.wrap(below.p_arc - below.b_arc)};
+    const Vec2d start{under.point(below.b_arc + length / 2. + JoinedPath::Inside::StartPlace)};
+    const double centre{outer.nearest(middle.point(middle.nearest(start)))};
+    // The link onto E ends half of it on, measured on the line between the two, as build() anchors it. on_external()
+    // has the ratio of the whole loops, which along the side of a square is 0.4 % off.
+    const std::optional<std::vector<Station>> half{
+        half_link(outer, middle, station(outer, middle, centre), shape.link / 2., 1, shape.tuning.link_step)};
+    if (!half)
+        return std::nullopt;
+    return outer.point(half->back().walk);
+}
+
+std::optional<Built> join_inside(const Built &built, const std::vector<LoopLine> &loops, const Shape &shape,
+    const InsideEnd *below, const bool cut)
+{
+    const std::vector<Sample> &today{built.samples};
+    if (!built.head_to || !built.end_from || *built.end_from < *built.head_to || *built.end_from >= today.size() ||
+        (cut && *built.end_from + 1 == today.size()))
+        return std::nullopt;
+    std::size_t head_to{*built.head_to}; // of today's samples
+    Built result{built};
+    if (below != nullptr) {
+        std::optional<Head> head{climbing_head(built, loops, shape, *below)};
+        if (!head || head->to > *built.end_from)
+            return std::nullopt;
+        head_to = head->to;
+        result.samples = std::move(head->samples);
+        result.start_to.reset(); // the start bead is in the one bead: no second climbing head
+    } else {
+        result.samples.assign(today.begin(), today.begin() + head_to + 1);
+    }
+    result.head_to = result.samples.size() - 1;
+    result.end_from = *result.head_to + (*built.end_from - head_to);
+    const std::size_t last{cut ? *built.end_from : today.size() - 1};
+    result.samples.insert(result.samples.end(), today.begin() + head_to + 1, today.begin() + last + 1);
+    if (cut)
+        result.retreat.clear();
+    measure_rises(result);
+    return result;
 }
 
 } // namespace Slic3r::GCode::Routes

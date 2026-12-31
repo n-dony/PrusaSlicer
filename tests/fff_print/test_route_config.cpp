@@ -67,6 +67,9 @@ const std::vector<std::pair<std::string, std::string>> route_defaults = {
     {"continuous_route_crossing_fade_lag", "0.83"},
     {"continuous_route_crossing_back_lag", "0.56"},
     {"continuous_route_crossing_descent", "10.7"},
+    {"continuous_route_inside_aside", "0.06"},
+    {"continuous_route_inside_aside_length", "1"},
+    {"continuous_route_inside_wall_move", "0.05"},
     // No route setting, but read where the route settings are (WallChoice).
     {"hole_walls_order", "before_infill"},
 };
@@ -114,6 +117,9 @@ const std::vector<std::pair<std::string, std::string>> route_changes = {
     {"continuous_route_crossing_fade_lag", "1"},
     {"continuous_route_crossing_back_lag", "0.7"},
     {"continuous_route_crossing_descent", "15"},
+    {"continuous_route_inside_aside", "0.1"},
+    {"continuous_route_inside_aside_length", "1.5"},
+    {"continuous_route_inside_wall_move", "0.1"},
     {"hole_walls_order", "at_sparse_infill"},
 };
 
@@ -223,7 +229,19 @@ TEST_CASE("Route seam without infill values", "[Routes][Config]")
 {
     require_route_keys();
     // In the order of the enum values.
-    const std::vector<std::string> values{"seam_settings", "nozzle_arrival", "layer_below"};
+    const std::vector<std::string> values{"seam_settings", "nozzle_arrival", "layer_below", "layer_end"};
+    const ConfigOptionDef *def{print_config_def.get("continuous_route_seam_without_infill")};
+    CHECK(def->enum_def->values() == values);
+    CHECK(def->enum_def->label(3) == "Where the layer below ends, and go on without a stop");
+    CHECK(def->default_value->serialize() == "seam_settings");
+    // A file from before the setting, or before its last entry, keeps what it has.
+    for (const std::string older : {"", "continuous_route_seam_without_infill = layer_below\n"}) {
+        DynamicPrintConfig loaded = DynamicPrintConfig::full_print_config();
+        REQUIRE_NOTHROW(loaded.load_from_ini_string(older + "layer_height = 0.2\n",
+            ForwardCompatibilitySubstitutionRule::Disable));
+        CHECK(loaded.opt_serialize("continuous_route_seam_without_infill") ==
+            (older.empty() ? "seam_settings" : "layer_below"));
+    }
     for (std::size_t i = 0; i < values.size(); ++i) {
         INFO(values[i]);
         DynamicPrintConfig cfg = DynamicPrintConfig::full_print_config();
@@ -311,6 +329,9 @@ TEST_CASE("The fine tuning keys are Expert settings", "[Routes][Config][Tuning]"
         {"continuous_route_crossing_fade_lag", 0, 2},
         {"continuous_route_crossing_back_lag", 0, 2},
         {"continuous_route_crossing_descent", 10.7, 50},
+        {"continuous_route_inside_aside", 0, 0.2},
+        {"continuous_route_inside_aside_length", 0.1, 3},
+        {"continuous_route_inside_wall_move", 0.01, 0.5},
     };
     for (const auto &[key, least, most] : limits) {
         INFO(key);
@@ -379,6 +400,9 @@ TEST_CASE("Route values are validated", "[Routes][Config]")
         {"continuous_route_crossing_fade_lag", {"-0.1", "2.1"}},
         {"continuous_route_crossing_back_lag", {"-0.1", "2.1"}},
         {"continuous_route_crossing_descent", {"10.6", "50.1"}},
+        {"continuous_route_inside_aside", {"-0.01", "0.21"}},
+        {"continuous_route_inside_aside_length", {"0", "0.09", "3.1"}},
+        {"continuous_route_inside_wall_move", {"0", "0.009", "0.51"}},
     };
     for (const auto &[key, values] : rejected)
         for (const std::string &value : values) {
@@ -425,6 +449,9 @@ TEST_CASE("Route values are validated", "[Routes][Config]")
         {"continuous_route_crossing_fade_lag", {"0", "2"}},
         {"continuous_route_crossing_back_lag", {"0", "2"}},
         {"continuous_route_crossing_descent", {"10.7", "50"}},
+        {"continuous_route_inside_aside", {"0", "0.2"}},
+        {"continuous_route_inside_aside_length", {"0.1", "3"}},
+        {"continuous_route_inside_wall_move", {"0.01", "0.5"}},
     };
     for (const auto &[key, values] : accepted)
         for (const std::string &value : values) {
@@ -692,6 +719,7 @@ TEST_CASE("The new route settings are checked per object before slicing", "[Rout
         {{"continuous_route_ramp_step", "0.05"}, "'Continuous route: ramp piece length'"},
         {{"continuous_route_join_reach", "0.4"}, "'Continuous route: join, reach of the infill start'"},
         {{"continuous_route_crossing_descent", "9"}, "'Continuous route: crossing order, descent'"},
+        {{"continuous_route_inside_aside_length", "0"}, "'Continuous route: climb inside the wall, way aside'"},
     };
     for (const auto &[setting, label] : bad) {
         INFO(setting.first << " = " << setting.second);

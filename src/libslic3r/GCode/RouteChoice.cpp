@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <limits>
 
+#include "libslic3r/Arachne3D/Selection.hpp"
 #include "libslic3r/ClipperUtils.hpp"
 #include "libslic3r/ExtrusionEntityCollection.hpp"
 #include "libslic3r/GCode/RouteOrder.hpp"
@@ -84,8 +85,11 @@ WallChoice choice_from(const PrintRegionConfig &config)
         config.continuous_route_crossing_fade_lag.value,
         config.continuous_route_crossing_back_lag.value,
         config.continuous_route_crossing_descent.value,
+        config.continuous_route_inside_aside.value,
+        config.continuous_route_inside_aside_length.value,
+        config.continuous_route_inside_wall_move.value,
     };
-    return {
+    WallChoice result{
         config.continuous_route.value,
         config.continuous_route_protection.value,
         config.continuous_route_link_length.value,
@@ -99,10 +103,34 @@ WallChoice choice_from(const PrintRegionConfig &config)
         config.continuous_route_seam_without_infill.value,
         config.continuous_route_thin_wall_order.value,
         config.continuous_route_min_joint_flow.value,
+        false,
+        false,
         config.hole_walls_order.value,
         tuning,
         route_tuning_outside_limits(config) != nullptr,
     };
+    result.inside_possible = result.route == ContinuousRoute::HalfHeight &&
+        result.thin_wall_order == RouteThinWallOrder::Crossing && config.arachne_3d_in_range.value &&
+        config.arachne_3d_join_layers.value;
+    result.inside_climb = result.inside_possible && result.seam_without_infill == RouteSeamWithoutInfill::LayerEnd;
+    return result;
+}
+
+bool chains(const PrintObject &object, const WallChoice &choice)
+{
+    return choice.inside_climb && Arachne3D::selected(object.config());
+}
+
+bool could_chain(const PrintObject &object, const WallChoice &choice)
+{
+    return choice.inside_possible && Arachne3D::selected(object.config());
+}
+
+bool any_chain(const PrintObject &object)
+{
+    const auto regions{object.all_regions()};
+    return std::any_of(regions.begin(), regions.end(),
+        [&object](const PrintRegion &region) { return chains(object, choice_from(region.config())); });
 }
 
 bool any_route(const PrintObject &object)

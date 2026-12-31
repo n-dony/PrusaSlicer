@@ -134,6 +134,12 @@ TEST_CASE("The default tuning is today's numbers", "[Routes][Tuning]")
     CHECK(values.crossing_fade_lag == CrossingFadeLag);
     CHECK(values.crossing_back_lag == CrossingBackLag);
     CHECK(values.crossing_descent == CrossingDescent);
+    CHECK(values.inside_aside == InsideAside);
+    CHECK(values.inside_aside_length == InsideAsideLength);
+    CHECK(values.inside_wall_move == InsideWallMove);
+    CHECK(values.inside_aside == 0.06);
+    CHECK(values.inside_aside_length == 1.);
+    CHECK(values.inside_wall_move == 0.05);
     CHECK(Tuning{} == values);
     // The percent settings are read as percent / 100, which is to give the very same double.
     CHECK(DefaultJointExtraFlowPercent / 100. == JointReserve);
@@ -864,7 +870,10 @@ TEST_CASE("Every fine tuning key gives a valid print at both ends of its range",
         {"crossing_back_lag", "0", "2", crossing, {"thin wall with a hole"}},
         {"crossing_descent", "10.7", "50", crossing, {"thin wall with a hole"}},
     };
-    REQUIRE(swept.size() == route_tuning_keys().size());
+    // The three numbers of the climb inside a thin wall act with that method only: their ends are tried in
+    // test_inside_export.cpp.
+    constexpr std::size_t SweptElsewhere{3};
+    REQUIRE(swept.size() + SweptElsewhere == route_tuning_keys().size());
 
     for (const Swept &s : swept) {
         const std::string key{"continuous_route_" + s.key};
