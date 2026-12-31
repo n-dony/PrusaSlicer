@@ -360,7 +360,7 @@ std::pair<double, double> near_line(
 void cut(
     std::vector<Sample> &samples, const std::vector<double> &arcs, const Pass &pass, const Place &place,
     const Track &small, const std::size_t number, const PickupShape shape, const Track &beside,
-    const double thread_flow
+    const double thread_flow, const std::vector<std::size_t *> &marks
 )
 {
     const double begin{pass.at - place.spacing / 2.}, end{pass.at + place.spacing / 2.};
@@ -488,6 +488,9 @@ void cut(
     }
     samples.erase(samples.begin() + first, samples.begin() + rest);
     samples.insert(samples.begin() + first, detour.begin(), detour.end());
+    for (std::size_t *mark : marks)
+        if (*mark >= rest)
+            *mark = *mark - (rest - first) + detour.size();
 }
 
 // Any piece of an outer perimeter, which is a face of the print: a path never leaves it or cuts into it.
@@ -502,7 +505,8 @@ bool has_external(const LoopLine &line)
 PickupResult pick_up(
     std::vector<Sample> &samples, std::vector<LoopLine> &lines, const LoopLine &small,
     const std::vector<std::size_t> &hosts, const PickupShape shape,
-    const std::function<bool(const Vec2d &)> &closed, const double thread_flow
+    const std::function<bool(const Vec2d &)> &closed, const double thread_flow,
+    const std::vector<std::size_t *> &marks
 )
 {
     if (small.attributes.empty())
@@ -547,6 +551,16 @@ PickupResult pick_up(
                     continue;
                 std::vector<Pass> passes{passes_of(samples, arcs, number, place->centre)};
                 leave_out_empty(passes, samples, host, thread_flow);
+                // No mark of the path may go with the pieces which the steps replace.
+                if (std::any_of(passes.begin(), passes.end(), [&](const Pass &pass) {
+                        const auto first{std::upper_bound(arcs.begin(), arcs.end(), pass.at - place->spacing / 2.)};
+                        const auto last{std::upper_bound(arcs.begin(), arcs.end(), pass.at + place->spacing / 2.)};
+                        return std::any_of(marks.begin(), marks.end(), [&](const std::size_t *mark) {
+                            return *mark + 1 >= std::size_t(first - arcs.begin()) &&
+                                *mark <= std::size_t(last - arcs.begin());
+                        });
+                    }))
+                    continue;
                 if (!is_whole(samples, passes) ||
                     !std::all_of(passes.begin(), passes.end(), [&](const Pass &pass) {
                         return is_clean(samples, arcs, pass, *place, host, number);
@@ -554,7 +568,7 @@ PickupResult pick_up(
                     continue;
                 // The last pass first: what is put in does not move the others.
                 for (auto pass{passes.rbegin()}; pass != passes.rend(); ++pass)
-                    cut(samples, arcs, *pass, *place, loop, lines.size(), shape, host, thread_flow);
+                    cut(samples, arcs, *pass, *place, loop, lines.size(), shape, host, thread_flow, marks);
                 lines.push_back(small); // moves the lines the tracks of the hosts look at
                 return {true, PickupFailure::None};
             }

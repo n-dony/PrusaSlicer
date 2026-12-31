@@ -2041,7 +2041,8 @@ std::optional<Head> climbing_head(
 )
 {
     const std::vector<Sample> &today{built.samples};
-    if (!built.start_to || loops.size() != 3 || below.tail.size() < 2 || is_clockwise(loops[1]) != below.clockwise)
+    // Small loops which the path takes along (RoutePickup) stand behind the three lines of the wall.
+    if (!built.start_to || loops.size() < 3 || below.tail.size() < 2 || is_clockwise(loops[1]) != below.clockwise)
         return std::nullopt;
     const Ring hole{loops[0]}, own{loops[1]}, under{below.middle};
     // Places are x mm of this layer's M behind B.
@@ -3041,7 +3042,7 @@ SmoothPath to_smooth_path(
 
 std::optional<InsideEnd> inside_end(const Built &built, const std::vector<LoopLine> &loops, const double layer_height)
 {
-    if (!built.end_from || *built.end_from + 1 >= built.samples.size() || loops.size() != 3)
+    if (!built.end_from || *built.end_from + 1 >= built.samples.size() || loops.size() < 3)
         return std::nullopt;
     const Ring middle{loops[1]};
     const Vec2d b{built.samples[*built.end_from].point}, p{built.samples.back().point};
@@ -3051,7 +3052,7 @@ std::optional<InsideEnd> inside_end(const Built &built, const std::vector<LoopLi
 
 std::optional<Vec2d> inside_seam(const InsideEnd &below, const std::vector<LoopLine> &loops, const Shape &shape)
 {
-    const Ring under{below.middle}, middle{loops[1]}, outer{loops.back()};
+    const Ring under{below.middle}, middle{loops[1]}, outer{loops[2]};
     // The middle of the start on the M below, and beside it on M and on E above.
     const double length{under.wrap(below.p_arc - below.b_arc)};
     const Vec2d start{under.point(below.b_arc + length / 2. + JoinedPath::Inside::StartPlace)};

@@ -1454,7 +1454,7 @@ void GCodeGenerator::_do_export(Print& print, GCodeOutputStream &file, Thumbnail
     m_joins.init(print, m_planners);
     // The routes climb onto their first wall where 'Join layers' asks for it, and tell what became of it.
     m_routes.init(print, m_seam_placer, print.config(), throw_if_canceled_func,
-        [this](const PrintObject &object, const std::size_t index) { return m_joins.may_climb(object, index); });
+        [this](const PrintObject &object, const std::size_t index) { return m_joins.climb_stop(object, index); });
     m_joins.take(m_routes);
     m_planners.list.push_back(&m_joins);
     // 'Hole walls': what the planner of the routes did not let wait is told with what the export does not.

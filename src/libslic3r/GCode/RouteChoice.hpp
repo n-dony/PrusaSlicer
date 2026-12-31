@@ -1,6 +1,7 @@
 #ifndef libslic3r_RouteChoice_hpp_
 #define libslic3r_RouteChoice_hpp_
 
+#include <functional>
 #include <optional>
 #include <vector>
 
@@ -37,6 +38,10 @@ struct WallChoice
     // Half height, a thin wall of three lines: the order of its path, and the least flow of the crossing order's joint.
     RouteThinWallOrder thin_wall_order{RouteThinWallOrder::HoleLast};
     double min_joint_flow_percent{DefaultJointFlowPercent};
+    // The layer change inside a thin wall (plan 2026-12-30-inside-climb-plan.md): Half height, the crossing order,
+    // 'Join layers' of Arachne 3D and the method chosen. Each layer then starts where the one below ended. Whether the
+    // object has Arachne 3D is asked by chains().
+    bool inside_climb{false};
     // When the walls of its holes are printed (GCode/HoleWalls); no route setting, read here with them.
     HoleWallsOrder hole_walls{HoleWallsOrder::BeforeInfill};
     Tuning tuning{};
@@ -50,13 +55,21 @@ struct WallChoice
             steepness == other.steepness && limits == other.limits &&
             max_overhang_percent == other.max_overhang_percent && join_at_infill == other.join_at_infill &&
             seam_without_infill == other.seam_without_infill && thin_wall_order == other.thin_wall_order &&
-            min_joint_flow_percent == other.min_joint_flow_percent && hole_walls == other.hole_walls &&
-            tuning == other.tuning && tuning_outside_limits == other.tuning_outside_limits;
+            min_joint_flow_percent == other.min_joint_flow_percent && inside_climb == other.inside_climb &&
+            hole_walls == other.hole_walls && tuning == other.tuning && tuning_outside_limits == other.tuning_outside_limits;
     }
     bool operator!=(const WallChoice &other) const { return !(*this == other); }
 };
 
+// Until the method has its entry in the settings (STEP-02d), only a test chooses it, with this.
+inline std::function<bool(const PrintRegionConfig &)> choose_inside_climb_for_test{};
+
 WallChoice choice_from(const PrintRegionConfig &config);
+
+// Whether walls of this object with these settings are printed in chains of layer changes inside the thin wall. And
+// whether a region of the object has such settings.
+bool chains(const PrintObject &object, const WallChoice &choice);
+bool any_chain(const PrintObject &object);
 
 // Whether any region of the object has a route on, and one of them a Half height.
 bool any_route(const PrintObject &object);

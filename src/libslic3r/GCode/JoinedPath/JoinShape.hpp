@@ -99,13 +99,16 @@ struct InsideAt
 // `start`, `end`: S and T, mm of M behind B; `length`: from B to P; `steepness`: of the curve of the rise.
 InsideAt inside_at(double x, double start, double end, double length, double steepness);
 
-// The walls the bead model has read (RESULTS-01, W1 to W4), outside which it says nothing. The range rows of STEP-01
-// are not in it.
+// The walls the bead model has read (RESULTS-01: W1 to W4 and its range rows, one value at a time on W1), outside
+// which it says nothing.
 namespace InsideRange {
-constexpr double LowestLayer{0.15}, HighestLayer{0.20};     // mm
-constexpr double NarrowestMiddle{0.61}, WidestMiddle{0.67}; // mm of M
-constexpr double NarrowestFace{0.45}, WidestFace{0.48};     // mm of the outer face line E and the hole's line H
-constexpr double Link{5.}, Steepness{12.};                  // mm of the link and curve steepness: read at these alone
+constexpr double LowestLayer{0.14}, HighestLayer{0.30};     // mm
+constexpr double NarrowestMiddle{0.55}, WidestMiddle{0.70}; // mm of M
+constexpr double NarrowestFace{0.42}, WidestFace{0.50};     // mm of the outer face line E and the hole's line H
+constexpr double ShortestLink{3.}, LongestLink{5.};         // mm
+constexpr double Flattest{12.}, Steepest{20.};              // curve steepness
+// mm: M moved this far sideways from one layer to the next reads as failing.
+constexpr double FailingMove{0.1};
 } // namespace InsideRange
 
 // Joins or NoResult; `outer`, `middle`, `hole`: widths of E, M and H.

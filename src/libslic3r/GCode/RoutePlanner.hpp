@@ -64,11 +64,19 @@ struct Route
     bool climbs{false};
     double steepest_climb{0.};
     PrintedLast climbs_after{PrintedLast::Infill}; // what it climbs from
+    // The layer change inside a thin wall (plan 2026-12-30-inside-climb-plan.md). Of a layer of a chain: where its
+    // path ends, so that the layer above can start there (B and P, InsideEnd); nothing: it cannot.
+    std::optional<InsideEnd> end_inside{};
+    // Where the layer above starts on it: `path` ends at B, and this is what it printed from there on. The export
+    // writes it only where the layer above does not start where the nozzle is.
+    SmoothPath tail{};
 };
 
-// 'Join layers' of Arachne 3D: whether the first path of the layer `index` of PrintObject::layers() may climb from the
-// layer below (plan of the order, CL-01). The climb is that of the settings of its wall's region.
-using ClimbAsks = std::function<bool(const PrintObject &object, std::size_t index)>;
+// 'Join layers' of Arachne 3D, of the layer `index` of PrintObject::layers(): nothing, its first path may be joined to
+// the layer below as far as the order of the print says: it climbs from the infill of that layer (plan of the order,
+// CL-01), or, where that layer has none, it starts inside the thin wall where that one ends. Else what stops it;
+// Other: nothing is asked of that layer. The climb is that of the settings of its wall's region.
+using ClimbAsks = std::function<std::optional<JoinedPath::Reason>(const PrintObject &object, std::size_t index)>;
 
 // What became of such a layer.
 struct ClimbOutcome
@@ -81,6 +89,10 @@ struct ClimbOutcome
     // Of InfillAway and ShortLoop: the climb length at which this one would be joined, where the length set keeps it
     // away, mm, and the rise of that climb, mm per mm. 0: it would not.
     double joins_shorter{0.}, shorter_rise{0.};
+    // Of a layer of a chain: it is, or was to be, joined inside its thin wall; and of NoLowStart there, why the wall
+    // has no crossing.
+    bool inside{false};
+    std::optional<CrossingUnfit> unfit{};
 };
 
 // Why a seam on a layer without infill is not that of the layer below.
@@ -101,6 +113,9 @@ struct HeldSeam
     std::vector<Vec2d> tries; // the best first (held_tries()); not empty
     // Why the first of them is not the held place, and of the seam move limit the way which that would need, mm.
     std::optional<std::pair<HoldFailure, double>> off{};
+    // Of a chain of layer changes inside a thin wall: the seam is put at `place`, the one of `tries`, with the path in
+    // the crossing order, or the wall keeps the seam of the seam setting. It is not reported as held.
+    bool only_joined{false};
 };
 // By the outer line.
 using HeldSeams = std::unordered_map<const ExtrusionLoop *, HeldSeam>;

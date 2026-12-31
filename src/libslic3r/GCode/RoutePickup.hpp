@@ -53,10 +53,13 @@ struct PickupResult
 // Several small loops of a wall are picked up one call after the other.
 // Nothing is picked up where `closed` says so of a point of the host, as on the joint of the crossing order.
 // `thread_flow`: Tuning::thread_flow of the path.
+// `marks`: indices of samples (Built::start_to and the like) which stay with their samples. Where a pick-up would
+// take one of them away, no pick-up is made there.
 PickupResult pick_up(
     std::vector<Sample> &samples, std::vector<LoopLine> &lines, const LoopLine &small,
     const std::vector<std::size_t> &hosts, PickupShape shape,
-    const std::function<bool(const Vec2d &)> &closed = {}, double thread_flow = MinFlowFraction
+    const std::function<bool(const Vec2d &)> &closed = {}, double thread_flow = MinFlowFraction,
+    const std::vector<std::size_t *> &marks = {}
 );
 
 } // namespace Slic3r::GCode::Routes

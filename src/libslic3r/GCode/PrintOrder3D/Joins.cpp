@@ -15,6 +15,7 @@
 #include "libslic3r/ExtrusionEntityCollection.hpp"
 #include "libslic3r/GCode/JoinedPath/JoinShape.hpp"
 #include "libslic3r/GCode/JoinedPath/PathExport.hpp"
+#include "libslic3r/GCode/RouteChoice.hpp"
 #include "libslic3r/GCode/TemperatureSettings.hpp"
 #include "libslic3r/Layer.hpp"
 #include "libslic3r/LayerRegion.hpp"
@@ -282,6 +283,128 @@ bool waits_at_climb(const Layer &lower, const Layer &upper, const std::size_t in
     return false;
 }
 
+// Whether the method of the layer change inside a thin wall is chosen for a wall of this layer.
+bool inside_chosen(const Layer &layer)
+{
+    const PrintObject &object{*layer.object()};
+    return std::any_of(layer.regions().begin(), layer.regions().end(), [&object](const LayerRegion *region) {
+        return !region->perimeters().empty() &&
+            Routes::chains(object, Routes::choice_from(region->region().config()));
+    });
+}
+
+bool has_fills(const Layer &layer)
+{
+    return std::any_of(layer.regions().begin(), layer.regions().end(),
+        [](const LayerRegion *region) { return !region->fills().flatten().entities.empty(); });
+}
+
+std::size_t parts_of(const Layer &layer)
+{
+    std::size_t parts{0};
+    for (const LayerSlice &slice : layer.lslices_ex) {
+        parts += slice.islands.size();
+    }
+    return parts;
+}
+
+// The hidden middle line of a thin wall of a layer: the longest closed line of its walls which is no outer perimeter.
+// Nullptr: it has none.
+const ExtrusionLoop *middle_line(const Layer &layer)
+{
+    std::vector<const ExtrusionEntity *> lines;
+    for (const LayerRegion *region : layer.regions()) {
+        collect(region->perimeters(), lines);
+    }
+    const ExtrusionLoop *result{nullptr};
+    for (const ExtrusionEntity *line : lines) {
+        const auto *loop{dynamic_cast<const ExtrusionLoop *>(line)};
+        if (loop != nullptr && !loop->role().is_external_perimeter() &&
+            (result == nullptr || loop->length() > result->length())) {
+            result = loop;
+        }
+    }
+    return result;
+}
+
+// Whether a stretch of the walls of a layer hangs in the air: bridge flow is round and as high as the nozzle is wide.
+bool wall_in_air(const Layer &layer)
+{
+    std::vector<const ExtrusionEntity *> lines;
+    for (const LayerRegion *region : layer.regions()) {
+        collect(region->perimeters(), lines);
+    }
+    return std::any_of(lines.begin(), lines.end(), [&layer](const ExtrusionEntity *line) {
+        const auto *loop{dynamic_cast<const ExtrusionLoop *>(line)};
+        return loop != nullptr && std::any_of(loop->paths.begin(), loop->paths.end(), [&layer](const ExtrusionPath &path) {
+            return path.role().is_bridge() || std::abs(path.height() - layer.height) > EPSILON;
+        });
+    });
+}
+
+// The temperature offset of the line M of a layer: none on the first layer, on the topmost one with 'skip topmost' and
+// with offsets off.
+int middle_offset(const ExtrusionLoop &middle, const GCode::TemperatureSettings &settings, const std::size_t index,
+    const bool topmost)
+{
+    if (index == 0 || !settings.enabled || (topmost && settings.layers == TemperatureOffsetLayers::SkipTopmost)) {
+        return 0;
+    }
+    // By their place in TemperatureSettings::offset_keys.
+    const ExtrusionRole role{middle.paths.front().role()};
+    return settings.offsets[role.is_bridge() ? 10 : role == ExtrusionRole::FirstInternalPerimeter ? 1 :
+                            role == ExtrusionRole::SecondInternalPerimeter ? 2 : 3];
+}
+
+// What stops the change into `upper` inside its thin wall which is known without a path, G-code between the layers and
+// temperatures aside.
+std::optional<Reason> inside_stop(const Print &print, const PrintObject &object, const std::size_t index,
+    const Layer &under, const Layer &upper)
+{
+    if (index == 1) {
+        return Reason::FirstOrLast;
+    }
+    if (parts_of(under) > 1 || parts_of(upper) > 1) {
+        return Reason::OtherPart;
+    }
+    if (const std::optional<Reason> why{comes_first(print, object, index, under, upper)}) {
+        return why;
+    }
+    if (wall_in_air(upper)) {
+        return Reason::OverAir;
+    }
+    // Nothing but the walls on either layer: the bead is not to be left, and it goes on over the layer change.
+    for (const Layer *layer : {&under, &upper}) {
+        for (const LayerRegion *region : layer->regions()) {
+            if (!region->external_sub_passes().empty()) {
+                return Reason::OtherFirst;
+            }
+            for (const ExtrusionEntity *fill : region->fills().flatten().entities) {
+                if (fill->role() == ExtrusionRole::Ironing) {
+                    return Reason::Ironing;
+                }
+                if (fill->role() == ExtrusionRole::GapFill) {
+                    return Reason::OtherFirst;
+                }
+            }
+        }
+    }
+    if (has_foundation_pass(under) || (print.config().infill_first && has_fills(upper))) {
+        return Reason::OtherFirst;
+    }
+    const ExtrusionLoop *below{middle_line(under)}, *above{middle_line(upper)};
+    if (below == nullptr || above == nullptr) {
+        return std::nullopt; // no thin wall of three lines: the planner says so
+    }
+    const Points before{below->as_polyline().points}, after{above->as_polyline().points};
+    const double limit{scaled<double>(JoinedPath::InsideRange::FailingMove)};
+    if (below->is_clockwise() != above->is_clockwise() || farthest(after, before) >= limit ||
+        farthest(before, after) >= limit) {
+        return Reason::WallMoved;
+    }
+    return std::nullopt;
+}
+
 // Whether the bead model has judged the climb of a wall of one line at this length, layer height and line width.
 bool judged_one_line(const double length, const Layer &upper, const ExtrusionLoop &below, const ExtrusionLoop &above)
 {
@@ -445,6 +568,9 @@ std::string in_words(const Reason why)
     case Reason::Skirt: return "the skirt is printed in between";
     case Reason::CustomGcode: return "a colour change, pause or custom G-code comes first";
     case Reason::TemperatureWait: return "a temperature which is waited for";
+    case Reason::PaintedSeam: return "the seam paint does not allow it";
+    case Reason::SeamLimit: return "the seam would move further than its limit";
+    case Reason::ThinFlow: return "the joint would have less than its minimum flow";
     case Reason::Other: return "planned and not made";
     default: return JoinedPath::name_of(why);
     }
@@ -459,6 +585,8 @@ void Joins::init(const Print &print, const JoinedPath::Planners &before)
     m_ordered.clear();
     m_counts.clear();
     m_climbs.clear();
+    m_inside_stops.clear();
+    m_inside.clear();
     m_unmade.clear();
     m_bead = {};
     m_resolution = scaled<double>(std::max(print.config().gcode_resolution.value, 0.001));
@@ -519,14 +647,21 @@ void Joins::init(const Print &print, const JoinedPath::Planners &before)
             const bool on{asks(upper) && asks(under)};
             const GCode::TemperatureSettings was{GCode::TemperatureSettings::from_config(under.object_config())};
             const GCode::TemperatureSettings is{GCode::TemperatureSettings::from_config(upper.object_config())};
-            // What stops any join between the two layers, from the G-code between them.
-            const auto in_between = [&]() -> std::optional<Reason> {
+            // The G-code between the two layers.
+            const auto commands = [&]() -> std::optional<Reason> {
                 if (in_layer_gcode) {
                     count.command = in_layer_gcode->command;
                     return in_layer_gcode->why;
                 }
                 if (has_custom_gcode(print, under, upper)) {
                     return Reason::CustomGcode;
+                }
+                return std::nullopt;
+            };
+            // What stops any join between the two layers, from the G-code between them.
+            const auto in_between = [&]() -> std::optional<Reason> {
+                if (const std::optional<Reason> why{commands()}) {
+                    return why;
                 }
                 // A temperature command is not waited for inside a bead.
                 const bool top_differs{is.enabled && is.layers == TemperatureOffsetLayers::SkipTopmost &&
@@ -546,6 +681,9 @@ void Joins::init(const Print &print, const JoinedPath::Planners &before)
             // Where another planner orders a wall, that order holds.
             if (taken || under_taken) {
                 stop(Reason::OrderRule);
+                if (above.line == nullptr && !has_fills(under) && (inside_chosen(upper) || inside_chosen(under))) {
+                    m_inside_stops.emplace(&upper, Reason::OrderRule);
+                }
                 continue;
             }
             if (above.line == nullptr) {
@@ -559,6 +697,28 @@ void Joins::init(const Print &print, const JoinedPath::Planners &before)
                     why = above.why == Reason::OtherPart ? Reason::OtherPart : Reason::NoLowStart;
                 } else if (has_foundation_pass(upper)) {
                     why = Reason::OtherFirst;
+                } else if (!has_fills(under) && (inside_chosen(upper) || inside_chosen(under))) {
+                    // Inside the thin wall, from where the layer below ends (the routes' planner says the rest).
+                    why = inside_chosen(upper) && inside_chosen(under) ?
+                        inside_stop(print, *object, index, under, upper) : std::optional<Reason>{Reason::RangeBorder};
+                    if (!why) {
+                        why = commands();
+                    }
+                    const ExtrusionLoop *below_middle{middle_line(under)}, *above_middle{middle_line(upper)};
+                    // The offset M ends with below against the one M starts with above.
+                    if (!why && below_middle != nullptr && above_middle != nullptr &&
+                        print.config().autoemit_temperature_commands && (is.wait || (was.enabled && was.wait)) &&
+                        middle_offset(*below_middle, was, index - 1, false) !=
+                            middle_offset(*above_middle, is, index, index + 1 == layers.size())) {
+                        why = Reason::TemperatureWait;
+                    }
+                    if (why) {
+                        stop(*why);
+                        m_inside_stops.emplace(&upper, *why);
+                    } else {
+                        m_climbs.emplace(&upper, object);
+                    }
+                    continue;
                 } else if (why = nothing_to_climb_from(print, under); !why) {
                     why = comes_first(print, *object, index, under, upper);
                 }
@@ -657,9 +817,17 @@ void Joins::init(const Print &print, const JoinedPath::Planners &before)
     }
 }
 
-bool Joins::may_climb(const PrintObject &object, const std::size_t index) const
+std::optional<JoinedPath::Reason> Joins::climb_stop(const PrintObject &object, const std::size_t index) const
 {
-    return index < object.layers().size() && m_climbs.count(object.layers()[index]) > 0;
+    if (index >= object.layers().size()) {
+        return Reason::Other;
+    }
+    const Layer *layer{object.layers()[index]};
+    if (m_climbs.count(layer) > 0) {
+        return std::nullopt;
+    }
+    const auto found{m_inside_stops.find(layer)};
+    return found == m_inside_stops.end() ? Reason::Other : found->second;
 }
 
 void Joins::take(const Routes::Planner &routes)
@@ -669,8 +837,13 @@ void Joins::take(const Routes::Planner &routes)
         const Routes::ClimbOutcome *outcome{routes.climb_of(*layer)};
         if (outcome != nullptr && !outcome->stop) {
             ++count.joined;
-            ++count.climbed;
-            count.corners += outcome->corner ? 1 : 0;
+            if (outcome->inside) {
+                ++count.inside;
+                m_inside.insert(layer);
+            } else {
+                ++count.climbed;
+                count.corners += outcome->corner ? 1 : 0;
+            }
             continue;
         }
         // No route was planned at all.
@@ -793,7 +966,7 @@ std::vector<std::string> Joins::warnings() const
         for (const Layer *layer : m_unmade) {
             if (layer->object() == object) {
                 ++unmade;
-                unclimbed += m_climbs.count(layer);
+                unclimbed += m_climbs.count(layer) - m_inside.count(layer);
             }
         }
         const std::size_t joined{count.joined - unmade}, climbed{count.climbed - unclimbed};

@@ -278,8 +278,8 @@ ClimbVerdict inside_climb_model(const double layer_height, const double outer, c
     };
     const bool read{within(layer_height, LowestLayer, HighestLayer, Height) &&
         within(middle, NarrowestMiddle, WidestMiddle, Width) && within(outer, NarrowestFace, WidestFace, Width) &&
-        within(hole, NarrowestFace, WidestFace, Width) && within(link, Link, Link, EPSILON) &&
-        within(steepness, Steepness, Steepness, EPSILON)};
+        within(hole, NarrowestFace, WidestFace, Width) && within(link, ShortestLink, LongestLink, EPSILON) &&
+        within(steepness, Flattest, Steepest, EPSILON)};
     return read ? ClimbVerdict::Joins : ClimbVerdict::NoResult;
 }
 

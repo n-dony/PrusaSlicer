@@ -1416,17 +1416,23 @@ TEST_CASE("The climb inside a thin wall says nothing outside what the model has 
     CHECK(verdict(0.2, 0.48, 0.61, 0.48, 5., 12.) == ClimbVerdict::Joins);
     CHECK(verdict(0.15, 0.45, 0.65, 0.45, 5., 12.) == ClimbVerdict::Joins);
     CHECK(verdict(0.2, 0.45, 0.67, 0.45, 5., 12.) == ClimbVerdict::Joins);
+    // The ends of RESULTS-01's range rows.
+    for (const double h : {0.14, 0.30})
+        CHECK(verdict(h, 0.48, 0.61, 0.48, 5., 12.) == ClimbVerdict::Joins);
+    for (const double m : {0.55, 0.70})
+        CHECK(verdict(0.2, 0.48, m, 0.48, 5., 12.) == ClimbVerdict::Joins);
+    CHECK(verdict(0.2, 0.42, 0.61, 0.50, 3., 20.) == ClimbVerdict::Joins);
     // One value out of range at a time.
-    for (const double h : {0.14, 0.21})
+    for (const double h : {0.13, 0.31})
         CHECK(verdict(h, 0.48, 0.61, 0.48, 5., 12.) == ClimbVerdict::NoResult);
-    for (const double m : {0.60, 0.68})
+    for (const double m : {0.54, 0.71})
         CHECK(verdict(0.2, 0.48, m, 0.48, 5., 12.) == ClimbVerdict::NoResult);
-    for (const double face : {0.44, 0.49}) {
+    for (const double face : {0.41, 0.51}) {
         CHECK(verdict(0.2, face, 0.61, 0.48, 5., 12.) == ClimbVerdict::NoResult);
         CHECK(verdict(0.2, 0.48, 0.61, face, 5., 12.) == ClimbVerdict::NoResult);
     }
-    for (const double link : {4., 6.})
+    for (const double link : {2.9, 5.1})
         CHECK(verdict(0.2, 0.48, 0.61, 0.48, link, 12.) == ClimbVerdict::NoResult);
-    for (const double k : {11., 13.})
+    for (const double k : {11.9, 20.1})
         CHECK(verdict(0.2, 0.48, 0.61, 0.48, 5., k) == ClimbVerdict::NoResult);
 }

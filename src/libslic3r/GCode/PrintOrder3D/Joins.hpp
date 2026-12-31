@@ -24,14 +24,17 @@ class PrintObject;
 // 'Join layers' of the perimeter generator 'Arachne 3D' (plan Arachne3D2, SH-S2): which layer changes of a print are
 // joined, and, for walls of one line, the paths which do it.
 //
-// In this build two kinds of layer change are joined, from the infill onto the wall and along a wall of one line:
+// In this build three kinds of layer change are joined, from the infill onto the wall, along a wall of one line, and
+// inside a thin wall:
 //  - the first wall of a layer with 'Continuous route: Half height' starts where the infill of the layer below ends and
 //    climbs there by half a layer (CL-01). The routes' planner shapes it (GCode/RoutePlanner); this class says of which
 //    layers it may be asked, and counts.
 //  - a part of a layer which is one closed line and nothing else, above one like it, moved sideways by no more than
 //    'Continuous route: largest overhang', from the second layer up: its bead goes on over the layer change (W4),
 //    starts from nothing (W5) and ends fading (W5).
-// Both need that nothing is printed between the two. Every other layer prints as it does without this option, and every
+//  - where its method is chosen: a layer of a thin wall which starts inside it where the layer below ended (plan
+//    2026-12-30-inside-climb-plan.md). The routes' planner shapes it; this class says what stops it without a path.
+// All need that nothing is printed between the two. Every other layer prints as it does without this option, and every
 // other change is a stop with its reason.
 namespace Slic3r::GCode::PrintOrder3D {
 
@@ -40,6 +43,7 @@ struct Count
 {
     std::size_t joined{0};
     std::size_t climbed{0}; // of them from the infill onto the wall
+    std::size_t inside{0};  // of them inside a thin wall
     std::map<JoinedPath::Reason, std::size_t> stops;
     bool route_set{false};    // a continuous route is set on a joined wall of one line
     bool length_differs{false}; // a change is a stop since the two layers have other climb lengths
@@ -62,9 +66,10 @@ public:
     // At export, once per print. `before`: the planners which are asked before this one; walls of which one of them
     // orders a line are not joined.
     void init(const Print &print, const JoinedPath::Planners &before = {});
-    // Whether the first wall of the layer `index` of PrintObject::layers() may climb from the infill of the layer
-    // below, as far as this class can say: the routes' planner says the rest.
-    bool may_climb(const PrintObject &object, std::size_t index) const;
+    // Of the layer `index` of PrintObject::layers(): nothing, its first wall may climb from the infill of the layer
+    // below, or start inside its thin wall where that one ends, as far as this class can say: the routes' planner says
+    // the rest. Else what stops it; Reason::Other where the planner is not asked.
+    std::optional<JoinedPath::Reason> climb_stop(const PrintObject &object, std::size_t index) const;
     // What the routes' planner made of those layers: call it once the routes are planned. Without it no climb counts.
     void take(const Routes::Planner &routes);
     // The export, of a climbing path: it is written at `speed` mm/s, its line at `line_speed`; or it is not written as
@@ -115,6 +120,8 @@ private:
     std::unordered_map<const ExtrusionEntity *, const Layer *> m_lines;
     std::unordered_set<const ExtrusionEntity *> m_ordered; // orders()
     std::map<const Layer *, const PrintObject *> m_climbs; // of which a climb may be asked
+    std::map<const Layer *, JoinedPath::Reason> m_inside_stops; // of changes inside a thin wall, known without a path
+    std::set<const Layer *> m_inside;                           // of m_climbs, joined inside a thin wall
     std::map<const PrintObject *, Count> m_counts;
     std::set<const Layer *> m_unmade; // planned as joined to the layer below, and not written so
     Bead m_bead;

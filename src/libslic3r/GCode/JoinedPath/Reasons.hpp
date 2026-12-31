@@ -56,6 +56,9 @@
     X(OrderRule, "order: a rule keeps it")                                            \
     X(NoResultForJoin, "join: no result for it")                                      \
     X(ShortLoop, "join: loop too short for its stretch")                              \
+    X(PaintedSeam, "join: the seam paint")                                            \
+    X(SeamLimit, "join: the seam move limit")                                         \
+    X(ThinFlow, "join: below the minimum joint flow")                                 \
     X(OtherPart, "layer: another part which does not touch")                          \
     X(PlateTurn, "plate: turn to another object")                                     \
     X(OtherFirst, "order: something else comes first")                                \

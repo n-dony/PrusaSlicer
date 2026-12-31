@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <limits>
 
+#include "libslic3r/Arachne3D/Selection.hpp"
 #include "libslic3r/ClipperUtils.hpp"
 #include "libslic3r/ExtrusionEntityCollection.hpp"
 #include "libslic3r/GCode/RouteOrder.hpp"
@@ -85,7 +86,7 @@ WallChoice choice_from(const PrintRegionConfig &config)
         config.continuous_route_crossing_back_lag.value,
         config.continuous_route_crossing_descent.value,
     };
-    return {
+    WallChoice result{
         config.continuous_route.value,
         config.continuous_route_protection.value,
         config.continuous_route_link_length.value,
@@ -99,10 +100,30 @@ WallChoice choice_from(const PrintRegionConfig &config)
         config.continuous_route_seam_without_infill.value,
         config.continuous_route_thin_wall_order.value,
         config.continuous_route_min_joint_flow.value,
+        false,
         config.hole_walls_order.value,
         tuning,
         route_tuning_outside_limits(config) != nullptr,
     };
+    result.inside_climb = result.route == ContinuousRoute::HalfHeight &&
+        result.thin_wall_order == RouteThinWallOrder::Crossing && config.arachne_3d_in_range.value &&
+        config.arachne_3d_join_layers.value && choose_inside_climb_for_test && choose_inside_climb_for_test(config);
+    // The method takes the place of what else would put the seam of a layer without infill.
+    if (result.inside_climb)
+        result.seam_without_infill = RouteSeamWithoutInfill::SeamSettings;
+    return result;
+}
+
+bool chains(const PrintObject &object, const WallChoice &choice)
+{
+    return choice.inside_climb && Arachne3D::selected(object.config());
+}
+
+bool any_chain(const PrintObject &object)
+{
+    const auto regions{object.all_regions()};
+    return std::any_of(regions.begin(), regions.end(),
+        [&object](const PrintRegion &region) { return chains(object, choice_from(region.config())); });
 }
 
 bool any_route(const PrintObject &object)
