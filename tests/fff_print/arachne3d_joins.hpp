@@ -1622,8 +1622,50 @@ inline std::vector<InsideMove> moves_of(const ThinThree &wall, const std::vector
     return moves;
 }
 
+// The path without extra plastic, sample for sample of `built`, where the two paths are not sample for sample the same:
+// each sample gets the plastic which `meant` lays over its segment.
+inline std::vector<Routes::Sample> meant_along(const std::vector<Routes::Sample> &built,
+    const std::vector<Routes::Sample> &meant)
+{
+    using Slic3r::Vec2d;
+    std::vector<double> at{0.}, volume{0.}; // mm along `meant` and mm3 up to there
+    for (std::size_t i = 1; i < meant.size(); ++i) {
+        const double length{(meant[i].point - meant[i - 1].point).norm()};
+        at.push_back(at.back() + length);
+        volume.push_back(volume.back() + meant[i].section * length);
+    }
+    const auto volume_at = [&](const double s) {
+        const std::size_t j{std::size_t(std::clamp<std::ptrdiff_t>(
+            std::upper_bound(at.begin(), at.end(), s) - at.begin(), 1, std::ptrdiff_t(at.size()) - 1))};
+        const double u{at[j] > at[j - 1] ? std::clamp((s - at[j - 1]) / (at[j] - at[j - 1]), 0., 1.) : 1.};
+        return volume[j - 1] + u * (volume[j] - volume[j - 1]);
+    };
+    std::vector<Routes::Sample> result{built};
+    std::size_t near{1};
+    double before{0.}; // mm along `meant` of the sample before
+    for (std::size_t i = 1; i < built.size(); ++i) {
+        const Vec2d &point{built[i].point};
+        const double length{(point - built[i - 1].point).norm()};
+        double best{1e9}, found{before};
+        for (std::size_t j = near; j < meant.size() && at[j - 1] <= before + 2. * length + 0.5; ++j) {
+            const Vec2d way{meant[j].point - meant[j - 1].point};
+            const double u{way.squaredNorm() > 0. ?
+                    std::clamp((point - meant[j - 1].point).dot(way) / way.squaredNorm(), 0., 1.) :
+                    0.};
+            if (const double distance{(meant[j - 1].point + way * u - point).norm()}; distance < best - 1e-9)
+                best = distance, found = at[j - 1] + u * way.norm(), near = j;
+        }
+        if (best > 0.01)
+            throw std::logic_error("the path without extra plastic is another one");
+        found = std::max(found, before);
+        result[i].section = length > 0. ? (volume_at(found) - volume_at(before)) / length : 0.;
+        before = found;
+    }
+    return result;
+}
+
 // The slicer's path of one layer of the wall, its seam at `seam` mm of s. Built twice: as the slicer lays it and
-// without any extra plastic, which moves nothing.
+// without any extra plastic, which moves nothing but may merge short pieces otherwise.
 inline InsideLayer product_layer(const ThinThree &wall, const double seam, const int layer)
 {
     const InsidePlanned planned{inside_planned(wall)};
@@ -1638,10 +1680,14 @@ inline InsideLayer product_layer(const ThinThree &wall, const double seam, const
     bare.tuning.joint_extra = bare.tuning.last_step_extra = bare.tuning.last_step_behind_extra =
         bare.tuning.crossing_extra = 0.;
     const std::optional<Routes::Built> meant{Routes::build(planned.loops, planned.plan, bare, seam_arc)};
-    if (!built || !meant || built->samples.size() != meant->samples.size())
+    if (!built || !meant)
         throw std::logic_error("the path cannot be built, refusal " + std::to_string(int(refusal)) + ", link " +
             std::to_string(failed_link));
-    result.moves = moves_of(wall, built->samples, meant->samples, result, layer);
+    bool same{built->samples.size() == meant->samples.size()};
+    for (std::size_t i = 0; same && i < built->samples.size(); ++i)
+        same = (built->samples[i].point - meant->samples[i].point).norm() <= 1e-9;
+    result.moves = moves_of(wall, built->samples, same ? meant->samples : meant_along(built->samples, meant->samples),
+        result, layer);
     return result;
 }
 

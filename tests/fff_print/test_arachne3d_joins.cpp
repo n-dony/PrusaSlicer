@@ -1926,7 +1926,8 @@ TEST_CASE("Arachne 3D joins: what is refused of the climb inside a thin wall", "
 // The range on W1 with form A, one value at a time, at gaps of 0 and 8.7, and the late extruder; run with A3D_WIDE set.
 // Form A is at the bar at both gaps with E and H .42 and .50, M .55, layers of .14 and .30. Below it: M .70 at a gap
 // of 0, K 10 and k 6 at 8.7 (today's print is at the bar there), and a sideways move of 0.1 mm, where today's print
-// reads as low or lower: the model lets a bead which overhangs fall. At K 3 and k 20 the slicer builds no path.
+// reads as low or lower: the model lets a bead which overhangs fall. K 3 and k 20, once recorded here as without a path,
+// have one (product_layer()); form A was not read at them.
 TEST_CASE("Arachne 3D joins: the climb inside a thin wall over its range", "[.][Arachne3D][Inside][Wide]")
 {
     if (std::getenv("A3D_WIDE") == nullptr)
@@ -1948,10 +1949,8 @@ TEST_CASE("Arachne 3D joins: the climb inside a thin wall over its range", "[.][
         {"M .70", {0.9876, 0.9949}, {"bump line", "bump line"}, [](ThinThree &w, InsideClimb &) { w.middle = 0.70; }},
         {"h .14", {0.9915, 0.9958}, {"bump line", "bump line"}, [](ThinThree &w, InsideClimb &) { w.layer = 0.14; }},
         {"h .30", {0.9923, 0.9967}, {"line", "line"}, [](ThinThree &w, InsideClimb &) { w.layer = 0.30; }},
-        {"K 3", {NoPath, NoPath}, {}, [](ThinThree &w, InsideClimb &) { w.link = 3.; }},
         {"K 10", {0.9979, 0.9820}, {"line", "line"}, [](ThinThree &w, InsideClimb &) { w.link = 10.; }},
         {"k 6", {0.9969, 0.9805}, {"bump line", "bump line"}, [](ThinThree &w, InsideClimb &) { w.steepness = 6.; }},
-        {"k 20", {NoPath, NoPath}, {}, [](ThinThree &w, InsideClimb &) { w.steepness = 20.; }},
         {"wall beside +0.1", {0.8465, 0.8476}, {"bump dent layer line", "bump dent layer line"},
             [](ThinThree &, InsideClimb &c) { c.aside = 0.1; }},
         {"wall beside -0.1", {0.8465, 0.8465}, {"bump dent layer line", "bump dent layer line"},
@@ -1987,12 +1986,6 @@ TEST_CASE("Arachne 3D joins: the climb inside a thin wall over its range", "[.][
             CHECK(broken_of(made->read.broken) == one.broken[i]);
         }
     }
-    // At K 3 and at k 20 the slicer builds no path on the round wall either.
-    ThinThree short_link{InsideW4}, steep{InsideW4};
-    short_link.link = 3.;
-    steep.steepness = 20.;
-    CHECK_THROWS_AS(product_layer(short_link, 0., 0), std::logic_error);
-    CHECK_THROWS_AS(product_layer(steep, 0., 0), std::logic_error);
     // Today's print with the same values where the climb reads below the bar, at a gap of 8.7.
     struct Beside
     {
@@ -2494,5 +2487,170 @@ TEST_CASE("Arachne 3D joins: the product's climb inside a thin wall reads as RES
         CHECK(placed.lowest == Approx(recorded.lowest).margin(ErrorFloor));
         for (std::size_t i = 0; i < 4; ++i)
             CHECK(placed.bump[i] == Approx(recorded.bump[i]).margin(0.002));
+    }
+}
+
+// ---- STEP-01's range rows, on W1 ----
+
+namespace {
+
+// The low half of M of layer n+1 `aside` mm beside its place, towards the hole, the link onto E taking it back as it
+// leaves M. In form O it is in the one bead with layer n's end, which goes with it.
+std::vector<InsideMove> low_moved(const ThinThree &wall, std::vector<InsideMove> moves, const InsideLayer &above,
+    const double aside)
+{
+    const double n_m{wall.wall().n(1)}, lap{above.lap_t};
+    for (InsideMove &move : moves) {
+        const bool bead{move.tag == 1};
+        if (!bead && !(move.brought[1] > 0.))
+            continue;
+        const bool link{!bead && move.t0 >= lap - above.onto - 1e-6 && move.t1 <= lap + 1e-6};
+        const bool low{bead || (move.line == 1 && std::max(move.z0, move.z1) <= 1.5 * wall.layer + 1e-6)};
+        const auto shift = [&](const double n) {
+            if (link)
+                return n + aside * std::clamp(n / n_m, 0., 1.);
+            return low ? n + aside : n;
+        };
+        move.n0 = shift(move.n0), move.n1 = shift(move.n1);
+    }
+    return moves;
+}
+
+struct RangeSide
+{
+    Placed placed;
+    std::array<double, 2> sum{1., 1.}; // the two passes over one low half; form O alone
+    std::string none;                  // why there is no path
+    double largest() const { return *std::max_element(placed.bump.begin(), placed.bump.end()); }
+    const char *face() const
+    {
+        static const char *names[]{"En", "En1", "Hn", "Hn1"};
+        return names[std::max_element(placed.bump.begin(), placed.bump.end()) - placed.bump.begin()];
+    }
+};
+
+struct RangeRow
+{
+    std::string name;
+    ThinThree wall;
+    double low_aside{0.};
+    RangeSide over{}, today{};
+    std::string samples{}; // of the path as laid and of the one without extra plastic
+
+    // No bar is moved: 0.99 and 0.030 mm. A face over it where today's print reads as much is today's.
+    std::string verdict() const
+    {
+        if (!over.none.empty())
+            return "no path";
+        std::string result;
+        if (over.placed.lowest < Bar)
+            result += " fill";
+        for (std::size_t i = 0; i < 4; ++i)
+            if (over.placed.bump[i] > FaceLimit + 1e-6 &&
+                (!today.none.empty() || over.placed.bump[i] > today.placed.bump[i] + 5e-4)) {
+                result += " bump";
+                break;
+            }
+        return result.empty() ? "pass" : "fail:" + result;
+    }
+};
+
+void read_row(RangeRow &row)
+{
+    const ThinThree &wall{row.wall};
+    try {
+        const InsidePlanned planned{inside_planned(wall)};
+        Routes::Refusal refusal{Routes::Refusal::None};
+        const std::optional<Routes::Built> built{
+            Routes::build(planned.loops, planned.plan, planned.shape, 0., &refusal)};
+        Routes::Shape bare{planned.shape};
+        bare.tuning.joint_extra = bare.tuning.last_step_extra = bare.tuning.last_step_behind_extra =
+            bare.tuning.crossing_extra = 0.;
+        const std::optional<Routes::Built> meant{Routes::build(planned.loops, planned.plan, bare, 0.)};
+        row.samples = (built ? std::to_string(built->samples.size()) : "none, refusal " + std::to_string(int(refusal))) +
+            "/" + (meant ? std::to_string(meant->samples.size()) : std::string{"none"});
+    } catch (const std::logic_error &error) {
+        row.samples = error.what();
+    }
+    try {
+        const InsidePrint print{build_over(wall, false, 1., {0.06})};
+        const InsidePlanned planned{inside_planned(wall)};
+        const InsideLayer above{inside_layer(wall, planned, print.t)};
+        const std::vector<InsideMove> moves{
+            row.low_aside != 0. ? low_moved(wall, print.moves, above, row.low_aside) : print.moves};
+        row.over.sum = {print.share_low, print.share_high};
+        row.over.placed = read_placed(wall, moves, print.lap_s, print.b - 5., print.b - 5., print.t + 5., 100.);
+    } catch (const std::logic_error &error) {
+        row.over.none = error.what();
+    }
+    try {
+        const TodayPrint today{today_print(wall, 0.)};
+        const std::vector<InsideMove> moves{
+            row.low_aside != 0. ? low_moved(wall, today.moves, today.above, row.low_aside) : today.moves};
+        row.today.placed =
+            read_placed(wall, moves, today.below.lap_s, today.b - 5., today.b - 5., today.t + 5., 100.);
+    } catch (const std::logic_error &error) {
+        row.today.none = error.what();
+    }
+}
+
+} // namespace
+
+// STEP-01's range rows: form O with M moved 0.06 mm, and today's print beside it, both read with one window over the
+// joint, one value of W1 changed at a time. Run with A3D_WIDE and A3D_PRINT set. Read so, InsideRange may hold layers
+// .14 to .30, M .55 to .70, E and H .42 to .50, K 3 to 5 and k 12 to 20: K 10 and k 6 are short of fill where today's
+// print is not. M's low half 0.1 mm beside its place fails, as today's print does. No two values were changed at once.
+TEST_CASE("Arachne 3D joins: the range of the climb inside a thin wall on W1", "[.][Arachne3D][Inside][Range]")
+{
+    if (std::getenv("A3D_WIDE") == nullptr)
+        return;
+    const auto with = [](const char *name, const std::function<void(ThinThree &)> &set) {
+        ThinThree wall{InsideW1};
+        set(wall);
+        return RangeRow{name, wall};
+    };
+    std::vector<RangeRow> rows{
+        with("W1 as it is", [](ThinThree &) {}),
+        with("E and H .42", [](ThinThree &wall) { wall.outer = wall.hole = 0.42; }),
+        with("E and H .50", [](ThinThree &wall) { wall.outer = wall.hole = 0.50; }),
+        with("M .55", [](ThinThree &wall) { wall.middle = 0.55; }),
+        with("M .565", [](ThinThree &wall) { wall.middle = 0.565; }),
+        with("M .60", [](ThinThree &wall) { wall.middle = 0.60; }),
+        with("M .70", [](ThinThree &wall) { wall.middle = 0.70; }),
+        with("layer .14", [](ThinThree &wall) { wall.layer = 0.14; }),
+        with("layer .30", [](ThinThree &wall) { wall.layer = 0.30; }),
+        with("K 3", [](ThinThree &wall) { wall.link = 3.; }),
+        with("K 10", [](ThinThree &wall) { wall.link = 10.; }),
+        with("k 6", [](ThinThree &wall) { wall.steepness = 6.; }),
+        with("k 20", [](ThinThree &wall) { wall.steepness = 20.; }),
+        RangeRow{"M low +0.1", InsideW1, 0.1},
+        RangeRow{"M low -0.1", InsideW1, -0.1},
+    };
+    tbb::task_arena arena{2};
+    arena.execute([&] { tbb::parallel_for(std::size_t{0}, rows.size(), [&](const std::size_t i) { read_row(rows[i]); }); });
+    struct Recorded
+    {
+        const char *verdict;
+        double over, today; // the lowest fill
+    };
+    const std::vector<Recorded> recorded{{"pass", 0.9979, 0.9972}, {"pass", 0.9975, 0.9962}, {"pass", 0.9980, 0.9973},
+        {"pass", 0.9979, 0.9972}, {"pass", 0.9979, 0.9972}, {"pass", 0.9979, 0.9972}, {"pass", 0.9979, 0.9951},
+        {"pass", 0.9994, 0.9958}, {"pass", 0.9968, 0.9951}, {"pass", 0.9979, 0.9972}, {"fail: fill", 0.9687, 0.9972},
+        {"fail: fill", 0.9562, 0.9972}, {"pass", 0.9979, 0.9972}, {"fail: fill bump", 0.9043, 0.9175},
+        {"fail: fill bump", 0.9183, 0.8998}};
+    REQUIRE(recorded.size() == rows.size());
+    for (std::size_t i = 0; i < rows.size(); ++i) {
+        const RangeRow &row{rows[i]};
+        INFO(row.name);
+        CHECK(row.verdict() == recorded[i].verdict);
+        CHECK(row.over.placed.lowest == Approx(recorded[i].over).margin(0.0015));
+        CHECK(row.today.placed.lowest == Approx(recorded[i].today).margin(0.0015));
+        char text[512];
+        std::snprintf(text, sizeof(text),
+            "RANGE|%s|%s|O %.4f bump %.4f %s|today %.4f bump %.4f %s|sum %.4f %.4f|samples %s|%s|%s|", row.name.c_str(),
+            row.verdict().c_str(), row.over.placed.lowest, row.over.largest(), row.over.face(), row.today.placed.lowest,
+            row.today.largest(), row.today.face(), row.over.sum[0], row.over.sum[1], row.samples.c_str(),
+            row.over.none.c_str(), row.today.none.c_str());
+        WARN(text);
     }
 }
