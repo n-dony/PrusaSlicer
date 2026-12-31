@@ -1009,3 +1009,55 @@ TEST_CASE("Routes warnings: the overhang line names the setting of the longest o
     CHECK(has(text, "outside the layer below for more than 'Continuous route: longest overhang' allows"));
     CHECK_FALSE(has(text, "1 mm,"));
 }
+
+// The selector's entry 'Where the layer below ends' (plan 2026-12-30-inside-climb-plan.md, STEP-02d): where something
+// it needs is not set, that is named, so that the selected entry never does nothing without saying so.
+TEST_CASE("Routes warnings: what the selected layer change inside a thin wall needs and misses is named once",
+    "[Routes][Warnings][Inside]")
+{
+    const std::string start{"Continuous route: 'Seam on layers without infill' is 'Where the layer below ends, and go "
+                            "on without a stop', but it needs what is not set here: "};
+    const std::string generator{"the perimeter generator 'Arachne 3D'"}, here{"'Arachne 3D acts here'"},
+        joins{"'Arachne 3D: join layers'"}, route{"'Continuous route' at 'Half height'"},
+        order{"'Continuous route: thin wall order' at 'Hole part way (crossing)'"};
+    const Items chosen{{"perimeter_generator", "arachne_3d"}, {"continuous_route", "half_height"},
+        {"continuous_route_thin_wall_order", "crossing"}, {"continuous_route_seam_without_infill", "layer_end"}};
+
+    // The sentences of the export which name what is missing.
+    const auto told = [&start](const Items &items) {
+        const auto sliced{Parts::processed(items, make_cylinder(10., 1.))};
+        Test::gcode(sliced->print);
+        std::vector<std::string> result;
+        for (const auto &warning : sliced->print.step_state_with_warnings(psGCodeExport).warnings)
+            if (has(warning.message, start))
+                result.push_back(warning.message.substr(warning.message.find(start) + start.size()));
+        return result;
+    };
+    const auto rest{std::string{". There nothing goes on inside a wall, and the seams stay where the seam settings "
+                                "put them."}};
+    CHECK(told(chosen).empty());
+
+    const std::vector<std::pair<Items, std::string>> cases{
+        {{{"perimeter_generator", "arachne"}}, generator},
+        {{{"perimeter_generator", "classic"}}, generator},
+        {{{"arachne_3d_in_range", "0"}}, here},
+        {{{"arachne_3d_join_layers", "0"}}, joins},
+        {{{"continuous_route", "half_height_half_loops"}}, route},
+        {{{"continuous_route", "off"}}, route},
+        {{{"continuous_route_thin_wall_order", "hole_last"}}, order},
+        {{{"arachne_3d_join_layers", "0"}, {"continuous_route", "one_crossing"},
+             {"continuous_route_thin_wall_order", "hole_last"}},
+            joins + ", " + route + ", " + order},
+    };
+    for (const auto &[changes, missing] : cases) {
+        Items items{chosen};
+        items.insert(items.end(), changes.begin(), changes.end());
+        INFO(changes.front().first << " = " << changes.front().second);
+        const std::vector<std::string> sentences{told(items)};
+        REQUIRE(sentences.size() == 1);
+        CHECK(sentences.front() == missing + rest);
+        // Not selected, nothing is said of it.
+        items.emplace_back("continuous_route_seam_without_infill", "seam_settings");
+        CHECK(told(items).empty());
+    }
+}

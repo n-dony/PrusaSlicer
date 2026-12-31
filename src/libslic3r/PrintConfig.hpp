@@ -157,9 +157,11 @@ enum class RouteProtection { NoOpening, Strict };
 // Half height, a thin wall of three lines: the order of its path. HoleLast: the line of the hole last. Crossing: the
 // hole's line part way, from low to full height, and the path ends inside the wall.
 enum class RouteThinWallOrder { HoleLast, Crossing };
-// With the join at the infill: what places the seam of a wall on a layer without infill. SeamSettings: the seam
-// position setting. NozzleArrival: it goes where the nozzle comes from.
-enum class RouteSeamWithoutInfill { SeamSettings, NozzleArrival, LayerBelow };
+// What places the seam of a wall on a layer without infill. SeamSettings: the seam position setting. With the join at
+// the infill only: NozzleArrival: it goes where the nozzle comes from; LayerBelow: where the layer below has it.
+// LayerEnd, with Arachne 3D's 'Join layers' and the crossing order of thin walls: each layer of such a wall starts
+// inside it, where the one below ended (plan 2026-12-30-inside-climb-plan.md).
+enum class RouteSeamWithoutInfill { SeamSettings, NozzleArrival, LayerBelow, LayerEnd };
 // STEP-51: how a small loop beside a route is printed: a closed inner line with no room inside it.
 enum class RouteSmallLoops { After, UTurn, Crossing, CrossingHalf, Halves };
 // Whether the loop is to be joined to the path beside it.
@@ -977,6 +979,9 @@ PRINT_CONFIG_CLASS_DEFINE(
     ((ConfigOptionFloat,                  continuous_route_crossing_fade_lag))
     ((ConfigOptionFloat,                  continuous_route_crossing_back_lag))
     ((ConfigOptionFloat,                  continuous_route_crossing_descent))
+    ((ConfigOptionFloat,                  continuous_route_inside_aside))
+    ((ConfigOptionFloat,                  continuous_route_inside_aside_length))
+    ((ConfigOptionFloat,                  continuous_route_inside_wall_move))
     ((ConfigOptionBool,                 extra_perimeters))
     ((ConfigOptionBool,                 extra_perimeters_on_overhangs))
     ((ConfigOptionFloat,                fill_angle))

@@ -258,6 +258,12 @@ constexpr double RegionLengthTie = 0.1;
 enum class UnjoinedLines { IfNeeded, AllInHalves, AllOnce };
 constexpr UnjoinedLines UnjoinedLinesPrinted{UnjoinedLines::IfNeeded};
 
+// The climb inside a thin wall (plan 2026-12-30-inside-climb-plan.md, RESULTS-01), mm: the climbing bead lies
+// InsideAside beside M's middle, towards the hole, goes there over InsideAsideLength behind B and back over as many
+// before P. Where M lies InsideWallMove or further beside M of the layer below, the two are not joined: from 0.05 on a
+// move reads as failing in the bead model.
+constexpr double InsideAside{0.06}, InsideAsideLength{1.}, InsideWallMove{0.05};
+
 // The fine tuning settings are percent where the numbers above are shares: a share is its percent / 100.
 constexpr double DefaultJointExtraFlowPercent = 2.;           // JointReserve, JointBehindRampReserve, JointOverStartReserve
 constexpr double DefaultLastStepExtraFlowPercent = 5.;        // JointLastStepReserve
@@ -279,6 +285,7 @@ struct Tuning
         join_min_gain{JoinGain}, seam_below_reach{HoldReach};
     double crossing_extra{CrossingReserve}, crossing_fade_lag{CrossingFadeLag}, crossing_back_lag{CrossingBackLag},
         crossing_descent{CrossingDescent};
+    double inside_aside{InsideAside}, inside_aside_length{InsideAsideLength}, inside_wall_move{InsideWallMove};
 
     bool operator==(const Tuning &o) const
     {
@@ -293,7 +300,8 @@ struct Tuning
             join_min_gain == o.join_min_gain && seam_below_reach == o.seam_below_reach &&
             crossing_extra == o.crossing_extra &&
             crossing_fade_lag == o.crossing_fade_lag && crossing_back_lag == o.crossing_back_lag &&
-            crossing_descent == o.crossing_descent;
+            crossing_descent == o.crossing_descent && inside_aside == o.inside_aside &&
+            inside_aside_length == o.inside_aside_length && inside_wall_move == o.inside_wall_move;
     }
     bool operator!=(const Tuning &o) const { return !(*this == o); }
 };

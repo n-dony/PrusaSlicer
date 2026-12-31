@@ -1,9 +1,11 @@
 #include "RouteWarnings.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <utility>
 
+#include "libslic3r/Arachne3D/Selection.hpp"
 #include "libslic3r/GCode/RouteChoice.hpp"
 #include "libslic3r/GCode/RouteDefaults.hpp"
 #include "libslic3r/GCode/RoutePlanner.hpp"
@@ -312,6 +314,42 @@ std::string hole_last_text(const CrossingUnfit cause)
     return {};
 }
 
+// 'Seam on layers without infill' at 'Where the layer below ends' where something which it needs is not set: each such
+// thing named once, so that the selected entry never does nothing without saying so. Empty: nothing is missing.
+std::string missing_for_layer_end(const PrintObject &object)
+{
+    const bool arachne_3d{Arachne3D::selected(object.config())};
+    std::array<bool, 5> missing{};
+    for (const PrintRegion &region : object.all_regions()) {
+        const PrintRegionConfig &config{region.config()};
+        if (config.continuous_route_seam_without_infill.value != RouteSeamWithoutInfill::LayerEnd)
+            continue;
+        missing[0] = missing[0] || !arachne_3d;
+        missing[1] = missing[1] || (arachne_3d && !config.arachne_3d_in_range.value);
+        missing[2] = missing[2] || !config.arachne_3d_join_layers.value;
+        missing[3] = missing[3] || config.continuous_route.value != ContinuousRoute::HalfHeight;
+        missing[4] = missing[4] || config.continuous_route_thin_wall_order.value != RouteThinWallOrder::Crossing;
+    }
+    const std::array<std::string, 5> names{
+        _u8L("the perimeter generator 'Arachne 3D'"),
+        _u8L("'Arachne 3D acts here'"),
+        _u8L("'Arachne 3D: join layers'"),
+        _u8L("'Continuous route' at 'Half height'"),
+        _u8L("'Continuous route: thin wall order' at 'Hole part way (crossing)'"),
+    };
+    std::string list;
+    for (std::size_t i = 0; i < names.size(); ++i)
+        if (missing[i])
+            list += (list.empty() ? "" : ", ") + names[i];
+    if (list.empty())
+        return {};
+    return Slic3r::format(_u8L("Object name: %1%"), object.model_object()->name) + "\n" +
+        Slic3r::format(_u8L("Continuous route: 'Seam on layers without infill' is 'Where the layer below ends, and go "
+                            "on without a stop', but it needs what is not set here: %1%. There nothing goes on inside "
+                            "a wall, and the seams stay where the seam settings put them."),
+            list);
+}
+
 } // namespace
 
 std::string warning_text(const std::string &object_name, const Report &report, const WarningSettings &settings)
@@ -591,6 +629,9 @@ std::vector<std::string> route_warnings(const Print &print, const Planner &plann
 
     std::vector<std::string> result;
     for (const PrintObject *object : print.objects()) {
+        // Before the objects without a route are left out: a route which is off is one of the things missing.
+        if (std::string text{missing_for_layer_end(*object)}; !text.empty())
+            result.push_back(std::move(text));
         if (!any_route(*object))
             continue;
         const auto add = [&](const ContinuousRoute route, const Report &report, const bool name_route) {

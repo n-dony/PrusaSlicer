@@ -4407,7 +4407,7 @@ bool GCodeGenerator::climb_can_start(
     if (m_current_instance != next || std::abs(m_writer.get_position().z() - m_last_layer_z) >= 1e-3)
         return false;
     if (last == GCode::Routes::PrintedLast::Infill)
-        return (this->point_to_gcode(*this->last_position) - unscaled(start)).norm() <
+        return (this->point_to_gcode(*this->last_position) - this->point_to_gcode(start)).norm() <
             EXTRUDER_CONFIG(retract_before_travel);
     // Inside a thin wall all was decided before the export: the end of the layer below, of this copy, was cut, and
     // the climb begins at that very point, as far as the G-code tells points apart.

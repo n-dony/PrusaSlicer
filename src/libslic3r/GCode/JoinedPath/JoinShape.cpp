@@ -259,12 +259,13 @@ ClimbModel climb_model(const double length, const double layer_height, const dou
     return result;
 }
 
-InsideAt inside_at(const double x, const double start, const double end, const double length, const double steepness)
+InsideAt inside_at(const double x, const double start, const double end, const double length, const double steepness,
+    const double aside, const double aside_over)
 {
     // Smoothly aside behind B and back before P.
-    const double u{std::clamp(std::min(x, length - x) / Inside::AsideOver, 0., 1.)};
+    const double u{std::clamp(std::min(x, length - x) / std::max(aside_over, EPSILON), 0., 1.)};
     return {std::clamp(x / start, 0., 1.), Routes::sigmoid((x - start) / (end - start), steepness) / 2.,
-        Inside::Aside * u * u * (3. - 2. * u)};
+        aside * u * u * (3. - 2. * u)};
 }
 
 ClimbVerdict inside_climb_model(const double layer_height, const double outer, const double middle, const double hole,

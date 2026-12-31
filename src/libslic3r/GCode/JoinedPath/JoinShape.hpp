@@ -85,8 +85,6 @@ ClimbModel climb_model(double length, double layer_height, double narrowest, dou
 // climbs half a layer. Both are today's plastic (Routes::join_inside()).
 namespace Inside {
 constexpr double StartPlace{0.}; // mm of M by which the start's middle lies behind the middle of B to P
-constexpr double Aside{0.06};    // mm: the bead lies this far beside M's middle, towards the hole ...
-constexpr double AsideOver{1.};  // ... goes there over this many mm behind B and back over as many before P
 } // namespace Inside
 
 // Of that bead, at x mm of M behind B.
@@ -96,8 +94,12 @@ struct InsideAt
     double rise;  // how far the nozzle is above the top of the layer below, in layers: 0 to S, 0.5 from T on
     double aside; // mm towards the hole beside M
 };
-// `start`, `end`: S and T, mm of M behind B; `length`: from B to P; `steepness`: of the curve of the rise.
-InsideAt inside_at(double x, double start, double end, double length, double steepness);
+// `start`, `end`: S and T, mm of M behind B; `length`: from B to P; `steepness`: of the curve of the rise. The bead
+// lies `aside` mm beside M's middle, towards the hole, goes there over `aside_over` mm behind B and back over as many
+// before P.
+InsideAt inside_at(
+    double x, double start, double end, double length, double steepness, double aside, double aside_over
+);
 
 // The walls the bead model has read (RESULTS-01: W1 to W4 and its range rows, one value at a time on W1), outside
 // which it says nothing.
@@ -107,8 +109,6 @@ constexpr double NarrowestMiddle{0.55}, WidestMiddle{0.70}; // mm of M
 constexpr double NarrowestFace{0.42}, WidestFace{0.50};     // mm of the outer face line E and the hole's line H
 constexpr double ShortestLink{3.}, LongestLink{5.};         // mm
 constexpr double Flattest{12.}, Steepest{20.};              // curve steepness
-// mm: M moved this far sideways from one layer to the next reads as failing. 0.05 is the smallest move read.
-constexpr double FailingMove{0.05};
 } // namespace InsideRange
 
 // Joins or NoResult; `outer`, `middle`, `hole`: widths of E, M and H.

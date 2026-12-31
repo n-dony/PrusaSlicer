@@ -85,6 +85,9 @@ WallChoice choice_from(const PrintRegionConfig &config)
         config.continuous_route_crossing_fade_lag.value,
         config.continuous_route_crossing_back_lag.value,
         config.continuous_route_crossing_descent.value,
+        config.continuous_route_inside_aside.value,
+        config.continuous_route_inside_aside_length.value,
+        config.continuous_route_inside_wall_move.value,
     };
     WallChoice result{
         config.continuous_route.value,
@@ -101,22 +104,26 @@ WallChoice choice_from(const PrintRegionConfig &config)
         config.continuous_route_thin_wall_order.value,
         config.continuous_route_min_joint_flow.value,
         false,
+        false,
         config.hole_walls_order.value,
         tuning,
         route_tuning_outside_limits(config) != nullptr,
     };
-    result.inside_climb = result.route == ContinuousRoute::HalfHeight &&
+    result.inside_possible = result.route == ContinuousRoute::HalfHeight &&
         result.thin_wall_order == RouteThinWallOrder::Crossing && config.arachne_3d_in_range.value &&
-        config.arachne_3d_join_layers.value && choose_inside_climb_for_test && choose_inside_climb_for_test(config);
-    // The method takes the place of what else would put the seam of a layer without infill.
-    if (result.inside_climb)
-        result.seam_without_infill = RouteSeamWithoutInfill::SeamSettings;
+        config.arachne_3d_join_layers.value;
+    result.inside_climb = result.inside_possible && result.seam_without_infill == RouteSeamWithoutInfill::LayerEnd;
     return result;
 }
 
 bool chains(const PrintObject &object, const WallChoice &choice)
 {
     return choice.inside_climb && Arachne3D::selected(object.config());
+}
+
+bool could_chain(const PrintObject &object, const WallChoice &choice)
+{
+    return choice.inside_possible && Arachne3D::selected(object.config());
 }
 
 bool any_chain(const PrintObject &object)

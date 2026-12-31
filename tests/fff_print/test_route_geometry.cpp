@@ -1216,7 +1216,8 @@ TEST_CASE("A climbing head starts where the layer below is cut and comes over to
                 // Over from the layer below's line by its share of the way, then on its own with the bead's place
                 // beside it.
                 const double side{beside(middle, sample.point)};
-                const double aside{Joined::inside_at(x, s, t, p, change.upper.shape.steepness).aside};
+                const double aside{Joined::inside_at(x, s, t, p, change.upper.shape.steepness,
+                    change.upper.shape.tuning.inside_aside, change.upper.shape.tuning.inside_aside_length).aside};
                 CHECK(std::abs(side - previous_beside) <=
                     std::abs(lean) * std::max(0., std::min(x, s) - previous_x) / s + std::abs(aside - previous_aside) +
                         0.002);

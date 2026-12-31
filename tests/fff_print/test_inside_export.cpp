@@ -1,5 +1,5 @@
 // The layer change inside a thin wall (plan 2026-12-30-inside-climb-plan.md, STEP-02c) in the G-code, read back move
-// by move. The method is chosen by its test hook.
+// by move.
 
 #include <catch2/catch_approx.hpp>
 #include <catch2/catch_test_macros.hpp>
@@ -9,6 +9,8 @@
 #include <cmath>
 #include <cstddef>
 #include <functional>
+#include <limits>
+#include <map>
 #include <memory>
 #include <set>
 #include <sstream>
@@ -26,13 +28,6 @@ using Catch::Approx;
 using Joins = Slic3r::GCode::PrintOrder3D::Joins;
 
 namespace {
-
-// The method chosen as long as this lives.
-struct Method
-{
-    Method() { choose_inside_climb_for_test = [](const PrintRegionConfig &) { return true; }; }
-    ~Method() { choose_inside_climb_for_test = {}; }
-};
 
 // The export refuses the climb into these layers as long as this lives.
 struct Refused
@@ -52,8 +47,16 @@ Items thin(const Items &more = {})
         {"continuous_route_thin_wall_order", "crossing"}, {"external_perimeter_extrusion_width", "0.48"},
         {"enable_temperature_offsets", "0"}, {"use_relative_e_distances", "1"}, {"layer_gcode", "G92 E0"},
         {"retract_length", "0.8"}, {"retract_before_travel", "1.5"}, {"retract_layer_change", "1"}, {"wipe", "1"},
-        {"retract_lift", "0.2"}, {"machine_max_jerk_z", "2"}, {"gcode_resolution", "0.008"}};
+        {"retract_lift", "0.2"}, {"machine_max_jerk_z", "2"}, {"gcode_resolution", "0.008"},
+        {"continuous_route_seam_without_infill", "layer_end"}};
     items.insert(items.end(), more.begin(), more.end());
+    return items;
+}
+
+// The same without the method.
+Items off(Items items)
+{
+    items.emplace_back("continuous_route_seam_without_infill", "seam_settings");
     return items;
 }
 
@@ -185,11 +188,7 @@ std::unique_ptr<Printed> printed(const Items &items, const unsigned copies = 1)
 
 std::unique_ptr<Printed> without(const Items &items, const unsigned copies = 1)
 {
-    const std::function<bool(const PrintRegionConfig &)> method{choose_inside_climb_for_test};
-    choose_inside_climb_for_test = {};
-    auto result{printed(items, copies)};
-    choose_inside_climb_for_test = method;
-    return result;
+    return printed(off(items), copies);
 }
 
 // The routes as the export of this print plans them, with 'Join layers'.
@@ -314,7 +313,6 @@ Common longest_common(const std::vector<Move> &a, const std::vector<Move> &b)
 
 TEST_CASE("Inside export: a joined change is one climbing move", "[Routes][InsideExport]")
 {
-    const Method method;
     const auto joined{printed(thin())};
     const auto today{without(thin())};
     const Chain chain{joined->print()};
@@ -351,7 +349,6 @@ TEST_CASE("Inside export: a joined change is one climbing move", "[Routes][Insid
 
 TEST_CASE("Inside export: relative and absolute E, arcs, offset, ramped lift, labels", "[Routes][InsideExport]")
 {
-    const Method method;
     const char *relative{GENERATE("1", "0")};
     const char *arcs{GENERATE("emit_center", "disabled")};
     const char *offset{GENERATE("0x0", "2x1.5")};
@@ -372,7 +369,6 @@ TEST_CASE("Inside export: relative and absolute E, arcs, offset, ramped lift, la
 // The pressure equalizer splits and slows lines: it must neither lift nor break the climbing one.
 TEST_CASE("Inside export: the pressure equalizer leaves the climb whole", "[Routes][InsideExport]")
 {
-    const Method method;
     const auto joined{printed(thin({{"max_volumetric_extrusion_rate_slope_positive", "2"},
         {"max_volumetric_extrusion_rate_slope_negative", "2"}}))};
     INFO(joined->report);
@@ -383,7 +379,6 @@ TEST_CASE("Inside export: the pressure equalizer leaves the climb whole", "[Rout
 
 TEST_CASE("Inside export: where every change is refused the G-code is that without the method", "[Routes][InsideExport]")
 {
-    const Method method;
     const Items refusal = GENERATE(Items{{"continuous_route_max_seam_move", "0.01"}},
         Items{{"continuous_route_min_joint_flow", "150%"}}, Items{{"layer_gcode", "G92 E0\nM400"}});
     CAPTURE(refusal.front().first);
@@ -404,8 +399,7 @@ TEST_CASE("Inside export: outside the climb the print is that of the same seams"
     std::unique_ptr<Printed> joined;
     std::vector<Vec2d> seams(Layers, Vec2d::Zero());
     {
-        const Method method;
-        joined = printed(items);
+            joined = printed(items);
         const Chain chain{joined->print()};
         for (std::size_t layer = 2; layer < Layers; ++layer) {
             REQUIRE(chain.route(layer).seam);
@@ -433,7 +427,7 @@ TEST_CASE("Inside export: outside the climb the print is that of the same seams"
         ~Hook() { Planner::change_held_for_test = {}; }
     };
     const Hook hook{seams};
-    const auto held{printed(items)};
+    const auto held{without(items)};
     const Chain chain{held->print()};
     for (std::size_t layer = 2; layer < Layers; ++layer) {
         REQUIRE(chain.route(layer).seam);
@@ -473,7 +467,6 @@ TEST_CASE("Inside export: outside the climb the print is that of the same seams"
 
 TEST_CASE("Inside export: a climb which cannot be made leaves no line out and is told", "[Routes][InsideExport]")
 {
-    const Method method;
     constexpr std::size_t At{6};
     const auto made{printed(thin())};
     CHECK(made->faults.empty());
@@ -530,7 +523,6 @@ TEST_CASE("Inside export: a climb which cannot be made leaves no line out and is
 
 TEST_CASE("Inside export: objects printed one after the other have their own chains", "[Routes][InsideExport]")
 {
-    const Method method;
     const auto of{printed(thin({{"complete_objects", "1"}}), 2)};
     INFO(of->report);
     CHECK(of->faults.empty());
@@ -560,11 +552,54 @@ TEST_CASE("Inside export: objects printed one after the other have their own cha
 
 TEST_CASE("Inside export: two copies printed layer by layer are not joined", "[Routes][InsideExport]")
 {
-    const Method method;
     const auto of{printed(thin(), 2)};
     const auto today{without(thin(), 2)};
     INFO(of->report);
     CHECK(of->faults.empty());
     CHECK(of->report.find("0 of 14 layer changes") != std::string::npos);
     CHECK(body_of(of->sliced->gcode) == body_of(today->sliced->gcode));
+}
+
+// The numbers of the climb are Expert settings (STEP-02d). Their defaults are the values it was built with; here the
+// ends of the two which shape it are tried, the third in test_joined_layers.cpp.
+TEST_CASE("Inside export: the numbers of the climb are settings", "[Routes][InsideExport]")
+{
+    const auto unset{printed(thin())};
+    const auto set{printed(thin({{"continuous_route_inside_aside", "0.06"},
+        {"continuous_route_inside_aside_length", "1"}, {"continuous_route_inside_wall_move", "0.05"}}))};
+    CHECK(body_of(unset->sliced->gcode) == body_of(set->sliced->gcode));
+
+    // How near the climbing bead comes to the middle of the ring: of each joined layer the moves from its start to
+    // where it has climbed its half layer.
+    const auto nearest = [](const Printed &of) {
+        const Chain chain{of.print()};
+        const Vec2d middle{chain.in_gcode(Vec2d::Zero())};
+        double result{std::numeric_limits<double>::max()};
+        for (std::size_t layer = 2; layer < Layers; ++layer) {
+            const double top{of.print_z(layer - 1) + Height / 2.};
+            for (std::size_t i = of.first_of(layer); i < of.moves.size() && of.moves[i].z0 < top - 1e-3; ++i)
+                if (of.moves[i].extrudes())
+                    result = std::min(result, (of.moves[i].to() - middle).norm());
+        }
+        return result;
+    };
+    const std::vector<std::pair<std::string, std::string>> ends{{"continuous_route_inside_aside", "0"},
+        {"continuous_route_inside_aside", "0.2"}, {"continuous_route_inside_aside_length", "0.1"},
+        {"continuous_route_inside_aside_length", "3"}};
+    std::map<std::string, double> radius;
+    for (const auto &[key, value] : ends) {
+        INFO(key << " = " << value);
+        const auto of{printed(thin({{key, value}}))};
+        INFO(of->report);
+        CHECK(of->faults.empty());
+        CHECK(of->report.find("13 of 14 layer changes") != std::string::npos);
+        CHECK(body_of(of->sliced->gcode) != body_of(unset->sliced->gcode));
+        for (std::size_t layer = 2; layer < Layers; ++layer)
+            check_joined_change(*of, layer, of->print_z(layer - 1));
+        CHECK(plastic_of(*of) == Approx(plastic_of(*unset)).epsilon(0.001));
+        if (key == "continuous_route_inside_aside")
+            radius[value] = nearest(*of);
+    }
+    // Towards the hole by what is set.
+    CHECK(radius.at("0") - radius.at("0.2") == Approx(0.2).margin(0.02));
 }

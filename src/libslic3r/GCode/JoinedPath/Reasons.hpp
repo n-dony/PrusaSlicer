@@ -59,6 +59,7 @@
     X(PaintedSeam, "join: the seam paint")                                            \
     X(SeamLimit, "join: the seam move limit")                                         \
     X(ThinFlow, "join: below the minimum joint flow")                                 \
+    X(OtherStart, "join: the next layer starts elsewhere")                            \
     X(OtherPart, "layer: another part which does not touch")                          \
     X(PlateTurn, "plate: turn to another object")                                     \
     X(OtherFirst, "order: something else comes first")                                \

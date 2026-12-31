@@ -1,6 +1,5 @@
 // The layer change inside a thin wall (plan 2026-12-30-inside-climb-plan.md, STEP-02b): which changes the planner
-// joins, where each layer of a chain starts, and what stops one. Routes and counts are read, not G-code. The method is
-// chosen by its test hook.
+// joins, where each layer of a chain starts, and what stops one. Routes and counts are read, not G-code.
 
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/catch_approx.hpp>
@@ -37,16 +36,6 @@ using Joins = Slic3r::GCode::PrintOrder3D::Joins;
 
 namespace {
 
-// The method chosen, for the walls whose settings `on` takes, as long as this lives.
-struct Method
-{
-    explicit Method(std::function<bool(const PrintRegionConfig &)> on = [](const PrintRegionConfig &) { return true; })
-    {
-        choose_inside_climb_for_test = std::move(on);
-    }
-    ~Method() { choose_inside_climb_for_test = {}; }
-};
-
 // A thin wall of three lines as the owner's pot has it: E and H 0.48, M about 0.6, layers of 0.2.
 constexpr double Outer{15.}, Thick{1.45};
 
@@ -54,8 +43,15 @@ Items thin(const Items &more = {})
 {
     Items items{{"perimeter_generator", "arachne_3d"}, {"continuous_route", "half_height"},
         {"continuous_route_thin_wall_order", "crossing"}, {"external_perimeter_extrusion_width", "0.48"},
-        {"enable_temperature_offsets", "0"}};
+        {"enable_temperature_offsets", "0"}, {"continuous_route_seam_without_infill", "layer_end"}};
     items.insert(items.end(), more.begin(), more.end());
+    return items;
+}
+
+// The same without the method.
+Items off(Items items)
+{
+    items.emplace_back("continuous_route_seam_without_infill", "seam_settings");
     return items;
 }
 
@@ -261,18 +257,13 @@ void check_chain(const Chained &of, const Chained &today, const std::map<std::si
 std::unique_ptr<Chained> without(const Items &items, const TriangleMesh &mesh, const Change &change = {},
     const unsigned copies = 1)
 {
-    const std::function<bool(const PrintRegionConfig &)> method{choose_inside_climb_for_test};
-    choose_inside_climb_for_test = {};
-    auto result{planned(items, mesh, change, copies)};
-    choose_inside_climb_for_test = method;
-    return result;
+    return planned(off(items), mesh, change, copies);
 }
 
 } // namespace
 
 TEST_CASE("Inside chain: each layer of a thin wall starts where the one below ended", "[Routes][InsideChain]")
 {
-    const Method method;
     for (const std::string join : {"0", "1"}) {
         INFO("join where the infill starts " << join);
         const Items items{thin({{"continuous_route_join_at_infill", join}})};
@@ -298,7 +289,6 @@ TEST_CASE("Inside chain: each layer of a thin wall starts where the one below en
 
 TEST_CASE("Inside chain: a start which cannot be joined is not moved", "[Routes][InsideChain]")
 {
-    const Method method;
     SECTION("the seam move limit allows no move") {
         const Items items{thin({{"continuous_route_max_seam_move", "0.01"}})};
         const auto chain{planned(items, ring())};
@@ -310,20 +300,19 @@ TEST_CASE("Inside chain: a start which cannot be joined is not moved", "[Routes]
         CHECK(chain->count().joined == 0);
     }
     SECTION("the method off") {
-        choose_inside_climb_for_test = {};
-        const auto chain{planned(thin(), ring())};
+        const auto chain{planned(off(thin()), ring())};
         for (std::size_t i = 1; i < chain->layers(); ++i) {
             CHECK_FALSE(chain->joined(i));
             CHECK(chain->outcome(i) == nullptr);
             CHECK(chain->route(i)->tail.empty());
         }
-        CHECK(chain->count().stops.at(Stop::NoInfillBelow) == chain->layers() - 1);
+        CHECK(chain->count().stops.at(Stop::FirstOrLast) == 1);
+        CHECK(chain->count().stops.at(Stop::OtherStart) == chain->layers() - 2);
     }
 }
 
 TEST_CASE("Inside chain: the stops known without a path", "[Routes][InsideChain]")
 {
-    const Method method;
     const auto first{std::pair{std::size_t{1}, Stop::FirstOrLast}};
 
     SECTION("the topmost layer has no crossing") {
@@ -436,11 +425,10 @@ TEST_CASE("Inside chain: the stops known without a path", "[Routes][InsideChain]
         check_chain(*chain, *today, {first, {8, Stop::WallMoved}});
     }
     SECTION("the method is not chosen on both layers") {
-        const Method outside{[](const PrintRegionConfig &region) { return region.perimeter_speed.value != 44.; }};
         const Change ranged{[](ModelObject &object) {
             ModelConfig &config{object.layer_config_ranges[{1.0, 2.0}]};
             config.set_deserialize_strict("layer_height", "0.2");
-            config.set_deserialize_strict("perimeter_speed", "44");
+            config.set_deserialize_strict("continuous_route_seam_without_infill", "seam_settings");
         }};
         const auto chain{planned(thin(), ring(), ranged)};
         CHECK(named(chain->stop(5)) == named(Stop::RangeBorder));
@@ -454,7 +442,6 @@ TEST_CASE("Inside chain: the stops known without a path", "[Routes][InsideChain]
 
 TEST_CASE("Inside chain: paint and the seam move limit stop a change", "[Routes][InsideChain]")
 {
-    const Method method;
     SECTION("a painted seam on the outer face") {
         const Items items{thin()};
         auto sliced{painted_where(items, ring(), TriangleStateType::ENFORCER,
@@ -474,8 +461,7 @@ TEST_CASE("Inside chain: paint and the seam move limit stop a change", "[Routes]
         };
         auto sliced{painted_where(items, ring(), TriangleStateType::BLOCKER, blocker)};
         const auto chain{planned(std::move(sliced))};
-        choose_inside_climb_for_test = {};
-        const auto today{planned(painted_where(items, ring(), TriangleStateType::BLOCKER, blocker))};
+        const auto today{planned(painted_where(off(items), ring(), TriangleStateType::BLOCKER, blocker))};
         std::size_t painted{0}, joined{0};
         for (std::size_t i = 2; i < chain->layers(); ++i) {
             INFO("layer " << i);
@@ -519,7 +505,6 @@ TEST_CASE("Inside chain: paint and the seam move limit stop a change", "[Routes]
 
 TEST_CASE("Inside chain: the stops found on the path", "[Routes][InsideChain]")
 {
-    const Method method;
     const auto all_stopped = [](const Chained &chain, const Stop why) {
         CHECK(chain.count().joined == 0);
         for (std::size_t i = 2; i < chain.layers(); ++i) {
@@ -570,7 +555,6 @@ TEST_CASE("Inside chain: the stops found on the path", "[Routes][InsideChain]")
 
 TEST_CASE("Inside chain: a start which would lie on a corner is not moved", "[Routes][InsideChain]")
 {
-    const Method method;
     const TriangleMesh edged{tube(Outer, Outer - Thick, 4., 12)};
     const auto chain{planned(thin(), edged)};
     const auto today{without(thin(), edged)};
@@ -585,7 +569,6 @@ TEST_CASE("Inside chain: a start which would lie on a corner is not moved", "[Ro
 
 TEST_CASE("Inside chain: a leaning wall with facets is joined at its place", "[Routes][InsideChain]")
 {
-    const Method method;
     // 0.03 mm a layer, as the owner's pot leans, on 24 sides.
     TriangleMesh leaning{ring(4.)};
     {
@@ -603,7 +586,6 @@ TEST_CASE("Inside chain: a leaning wall with facets is joined at its place", "[R
 
 TEST_CASE("Inside chain: the seam settings place only where a chain begins", "[Routes][InsideChain]")
 {
-    const Method method;
     std::map<std::string, std::vector<double>> ways;
     for (const std::string seam : {"nearest", "aligned", "rear", "rotating"}) {
         INFO(seam);
@@ -631,7 +613,6 @@ TEST_CASE("Inside chain: the seam settings place only where a chain begins", "[R
 
 TEST_CASE("Inside chain: one thread and four give the same routes", "[Routes][InsideChain]")
 {
-    const Method method;
     const auto one = [&]() {
         const tbb::global_control threads{tbb::global_control::max_allowed_parallelism, 1};
         return planned(thin(), ring());
@@ -651,7 +632,6 @@ TEST_CASE("Inside chain: one thread and four give the same routes", "[Routes][In
 // Audit 078, finding 16.
 TEST_CASE("Inside chain: an object with held seams and chains", "[Routes][InsideChain]")
 {
-    const Method method{[](const PrintRegionConfig &region) { return region.perimeter_speed.value != 44.; }};
     // Layers 6 to 10 are outside the method: the range's settings hold there.
     const auto ranged = [](const std::string &without_infill) {
         return [without_infill](ModelObject &object) {
@@ -687,7 +667,7 @@ TEST_CASE("Inside chain: an object with held seams and chains", "[Routes][Inside
 // The five places which read HeldSeam::only_joined, each by itself, in a print without the method.
 TEST_CASE("Inside chain: a seam held only for a change is put at its place or nowhere", "[Routes][InsideChain]")
 {
-    const Items items{thin({{"continuous_route_join_at_infill", "1"}, {"seam_position", "rear"}})};
+    const Items items{off(thin({{"continuous_route_join_at_infill", "1"}, {"seam_position", "rear"}}))};
     struct Hook
     {
         explicit Hook(std::function<void(const PrintObject &, std::size_t, HeldSeams &)> hook)
@@ -745,11 +725,10 @@ TEST_CASE("Inside chain: a seam held only for a change is put at its place or no
     }
     // A wall which has no path keeps its own start: it is not started at the place. One so small that it has none,
     // in an object which holds seams and has the method on other layers: there the hook reaches such a wall.
-    const Method method{[](const PrintRegionConfig &region) { return region.perimeter_speed.value == 44.; }};
     const Change ranged{[](ModelObject &object) {
         ModelConfig &config{object.layer_config_ranges[{2.0, 2.4}]};
         config.set_deserialize_strict("layer_height", "0.2");
-        config.set_deserialize_strict("perimeter_speed", "44");
+        config.set_deserialize_strict("continuous_route_seam_without_infill", "layer_end");
     }};
     Items holding{items};
     holding.emplace_back("continuous_route_seam_without_infill", "layer_below");
@@ -775,15 +754,14 @@ TEST_CASE("Inside chain: time and stops on a project", "[.][InsideTiming]")
     };
 
     for (const bool chosen : {false, true}) {
-        std::optional<Method> method;
-        if (chosen)
-            method.emplace();
         auto sliced{std::make_unique<Sliced>()};
         ConfigSubstitutionContext context{ForwardCompatibilitySubstitutionRule::Disable};
         boost::optional<Semver> version;
         REQUIRE(load_3mf(path, sliced->config, context, &sliced->model, false, version));
         for (const std::string &script : sliced->config.option<ConfigOptionStrings>("post_process", true)->values)
             REQUIRE(script.empty());
+        sliced->config.set_deserialize_strict(
+            "continuous_route_seam_without_infill", chosen ? "layer_end" : "layer_below");
         Test::init_print(std::vector<TriangleMesh>{}, sliced->print, sliced->model, sliced->config);
         const Clock::time_point processing{Clock::now()};
         sliced->print.process();

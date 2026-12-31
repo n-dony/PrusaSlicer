@@ -9,6 +9,7 @@
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
+#include <utility>
 #include <vector>
 
 #include "libslic3r/GCode/JoinedPath/PathExport.hpp"
@@ -21,6 +22,10 @@ class Layer;
 class Print;
 class PrintObject;
 } // namespace Slic3r
+
+namespace Slic3r::GCode::Routes {
+enum class CrossingUnfit;
+} // namespace Slic3r::GCode::Routes
 
 // 'Join layers' of the perimeter generator 'Arachne 3D' (plan Arachne3D2, SH-S2): which layer changes of a print are
 // joined, and, for walls of one line, the paths which do it.
@@ -38,6 +43,18 @@ class PrintObject;
 // All need that nothing is printed between the two. Every other layer prints as it does without this option, and every
 // other change is a stop with its reason.
 namespace Slic3r::GCode::PrintOrder3D {
+
+// What is printed between the two layers of a change whose stop is OtherFirst.
+enum class ComesFirst { LineApart, Copies, OtherObject, Extruders, GapFill, SubLayers, BridgePass, InfillFirst };
+
+// A change into a layer inside its thin wall which is not made.
+struct InsideStop
+{
+    JoinedPath::Reason why;
+    double z{0.};                                   // mm, the print height of the layer
+    ComesFirst first{ComesFirst::LineApart};        // of OtherFirst
+    std::optional<Routes::CrossingUnfit> unfit{};   // of NoLowStart: why there is no crossing
+};
 
 // The layer changes of one object at which the option acts.
 struct Count
@@ -59,6 +76,13 @@ struct Count
     std::map<double, std::pair<std::size_t, double>> shorter;
     // Of the climbs from the infill which are slower than their line: the slowest of them and the speed of its line.
     double climb_speed{0.}, line_speed{0.}; // mm/s
+    // The same of the climbs inside a thin wall.
+    double inside_speed{0.}, inside_line_speed{0.}; // mm/s
+    // Of the changes inside a thin wall those which are not made, in no order; with the method not chosen, those
+    // which are OtherStart could be joined as far as is known without a path.
+    std::vector<InsideStop> inside_stops;
+    // The settings which the stops name: 'seam move limit' and the largest wall move, mm, and the least joint flow, %.
+    double seam_limit{0.}, wall_move{0.}, joint_flow{0.};
 };
 
 // For tests only: when set and true, the export refuses the climb into this layer inside its thin wall, as it would
@@ -130,6 +154,8 @@ private:
     std::map<const Layer *, const PrintObject *> m_climbs; // of which a climb may be asked
     std::map<const Layer *, JoinedPath::Reason> m_inside_stops; // of changes inside a thin wall, known without a path
     std::set<const Layer *> m_inside;                           // of m_climbs, joined inside a thin wall
+    // Of each of m_inside: how far its seam moved on, and the length of its lap, mm.
+    std::map<const Layer *, std::pair<double, double>> m_moves;
     std::map<const PrintObject *, Count> m_counts;
     std::set<const Layer *> m_unmade; // planned as joined to the layer below, and not written so
     Bead m_bead;

@@ -281,7 +281,8 @@ CONFIG_OPTION_ENUM_DEFINE_STATIC_MAPS(RouteThinWallOrder)
 static const t_config_enum_values s_keys_map_RouteSeamWithoutInfill {
     { "seam_settings",  int(RouteSeamWithoutInfill::SeamSettings) },
     { "nozzle_arrival", int(RouteSeamWithoutInfill::NozzleArrival) },
-    { "layer_below",    int(RouteSeamWithoutInfill::LayerBelow) }
+    { "layer_below",    int(RouteSeamWithoutInfill::LayerBelow) },
+    { "layer_end",      int(RouteSeamWithoutInfill::LayerEnd) }
 };
 CONFIG_OPTION_ENUM_DEFINE_STATIC_MAPS(RouteSeamWithoutInfill)
 
@@ -3764,8 +3765,9 @@ void PrintConfigDef::init_fff_params()
     def = this->add("continuous_route_seam_without_infill", coEnum);
     def->label = L("Continuous route: seam on layers without infill");
     def->category = L("Layers and Perimeters");
-    def->tooltip = L("Both Half heights with 'Continuous route: join where the infill starts' on; otherwise this "
-                     "does nothing. It says where the seam of a wall goes on a layer without infill.\n"
+    def->tooltip = L("Both Half heights. It says where the seam of a wall goes on a layer without infill. 'Where the "
+                     "nozzle arrives' and 'Same as the layer below' act only with 'Continuous route: join where the "
+                     "infill starts' on.\n"
                      "As the seam settings say: the seam stays where 'Seam position' and the other seam settings put "
                      "it.\n"
                      "Where the nozzle arrives: the seam goes to where the nozzle comes from, on thin walls with two "
@@ -3783,11 +3785,21 @@ void PrintConfigDef::init_fff_params()
                      "where the seam settings put it. An outer perimeter without an unbroken path is held too, without "
                      "a scarf seam. The seam move limit and painted seams hold here too, and a warning says on how "
                      "many layers the seam settings are not followed, and on how many, and why, a seam is not that of "
-                     "the layer below.");
+                     "the layer below.\n"
+                     "Where the layer below ends, and go on without a stop: each layer of a thin wall of three lines "
+                     "starts inside the wall, on its inner perimeter, where the layer below ended, and the nozzle "
+                     "climbs there by half a layer: no retraction and no travel between such layers. It needs the "
+                     "perimeter generator 'Arachne 3D', 'Arachne 3D: join layers', 'Continuous route: Half height' and "
+                     "the thin wall order 'Hole part way (crossing)', and it does nothing in 'Half height + half "
+                     "loops'. 'Join where the infill starts' is not needed for it. The seam winds round the part: the "
+                     "seam settings only say where a chain of joined layers begins. A painted seam wins: there the "
+                     "layers are not joined. 'Arachne 3D: climb length' is not used here. The export tells how many "
+                     "layer changes are joined, and why the others are not.");
     def->set_enum<RouteSeamWithoutInfill>({
         { "seam_settings",  L("As the seam settings say") },
         { "nozzle_arrival", L("Where the nozzle arrives") },
-        { "layer_below", L("Same as the layer below") }
+        { "layer_below", L("Same as the layer below") },
+        { "layer_end", L("Where the layer below ends, and go on without a stop") }
     });
     def->mode = comAdvanced;
     def->set_default_value(new ConfigOptionEnum<RouteSeamWithoutInfill>(RouteSeamWithoutInfill::SeamSettings));
@@ -4087,6 +4099,19 @@ void PrintConfigDef::init_fff_params()
         L("The same order: the length on which the nozzle goes down beside the perimeter of the hole. Longer "
           "is gentler and needs a longer wall. Not below 10.7 mm: shorter, the rear edge of the nozzle would "
           "press into the line just laid."));
+    add_tuning("continuous_route_inside_aside", L("Continuous route: climb inside the wall, bead aside"),
+        new ConfigOptionFloat(GCode::Routes::InsideAside), 0, 0.2, L("mm"),
+        L("'Seam on layers without infill', 'Where the layer below ends, and go on without a stop': the climbing "
+          "bead lies this far beside the middle of the inner perimeter, towards the hole. 0: on the middle."));
+    add_tuning("continuous_route_inside_aside_length", L("Continuous route: climb inside the wall, way aside"),
+        new ConfigOptionFloat(GCode::Routes::InsideAsideLength), 0.1, 3, L("mm"),
+        L("The same climb: the length over which the bead goes aside at its start, and comes back before its "
+          "end."));
+    add_tuning("continuous_route_inside_wall_move", L("Continuous route: climb inside the wall, largest wall move"),
+        new ConfigOptionFloat(GCode::Routes::InsideWallMove), 0.01, 0.5, L("mm"),
+        L("The same climb: where the inner perimeter of a layer lies this far or further beside that of the layer "
+          "below, the two are not joined, and the export tells it. In a bead model (not yet a print) a move of "
+          "0.05 mm already reads as failing. A higher value joins leaning walls too and has not been judged."));
 
     def = this->add("seam_rotation_define_by", coEnum);
     def->label = L("Seam rotation defined by");
@@ -5286,10 +5311,12 @@ void PrintConfigDef::init_fff_params()
                      "the infill to the start, without plastic, is at most 'Minimum travel after retraction'. Also, where "
                      "a part of a layer is one closed line and nothing else, above one like it, the bead goes on over the "
                      "layer change over the same length; it starts from nothing where a chain of such layers begins and "
-                     "fades out where it ends, and may move sideways by 'Continuous route: largest overhang' at most. Thin "
-                     "walls of two or more lines without infill, such as a pot's, are not covered yet. All other layers "
-                     "print as without this option, and the export tells how many layer changes are joined "
-                     "and why the others are not. Only with the perimeter generator 'Arachne 3D'.");
+                     "fades out where it ends, and may move sideways by 'Continuous route: largest overhang' at most. Of "
+                     "walls of two or more lines without infill below, such as a pot's, only thin walls of three lines "
+                     "are joined, inside the wall, where 'Continuous route: seam on layers without infill' is 'Where the "
+                     "layer below ends, and go on without a stop'. All other layers print as without this option, and "
+                     "the export tells how many layer changes are joined and why the others are not. Only with the "
+                     "perimeter generator 'Arachne 3D'.");
     def->mode = comExpert;
     def->set_default_value(new ConfigOptionBool(true));
 
@@ -7138,6 +7165,7 @@ const std::vector<std::string>& route_tuning_keys()
         "continuous_route_join_min_gain", "continuous_route_seam_below_reach",
         "continuous_route_crossing_extra_flow", "continuous_route_crossing_fade_lag",
         "continuous_route_crossing_back_lag", "continuous_route_crossing_descent",
+        "continuous_route_inside_aside", "continuous_route_inside_aside_length", "continuous_route_inside_wall_move",
     };
     return keys;
 }

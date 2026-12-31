@@ -93,6 +93,9 @@ struct ClimbOutcome
     // has no crossing.
     bool inside{false};
     std::optional<CrossingUnfit> unfit{};
+    // Of a layer joined inside its thin wall: how far its seam lies on from that of the layer below, in print
+    // direction, and the length of its outer line there, mm.
+    double moved{0.}, lap{0.};
 };
 
 // Why a seam on a layer without infill is not that of the layer below.

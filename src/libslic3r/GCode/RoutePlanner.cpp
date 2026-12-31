@@ -4794,6 +4794,11 @@ std::optional<LayerResult> start_on_below(
     route.climbs_after = PrintedLast::Wall;
     outcome = ClimbOutcome{};
     outcome.inside = true;
+    if (under_route.seam) {
+        outcome.lap = outer.arc.back();
+        outcome.moved = std::fmod(nearest_on(outer, *route.seam).second -
+            nearest_on(outer, *under_route.seam).second + outcome.lap, outcome.lap);
+    }
     if (HoleWalls::any_hole_walls(object))
         HoleWalls::merge(counted, visits);
     return result;

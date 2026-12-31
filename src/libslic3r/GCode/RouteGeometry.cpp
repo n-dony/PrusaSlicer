@@ -2097,7 +2097,8 @@ std::optional<Head> climbing_head(
     const double fine{end - p < MinLinkStep ? end : p};
     std::vector<double> first{start, start_end};
     first.insert(first.end(), vertices.begin(), vertices.end());
-    std::vector<double> others{JoinedPath::Inside::AsideOver, p - JoinedPath::Inside::AsideOver};
+    const double aside_over{shape.tuning.inside_aside_length};
+    std::vector<double> others{aside_over, p - aside_over};
     for (const Curve *curve : {&tail, &mine})
         for (const std::pair<double, double> &knot : *curve)
             others.push_back(knot.first);
@@ -2109,7 +2110,8 @@ std::optional<Head> climbing_head(
     }
 
     const auto shape_at = [&](const double at) {
-        return JoinedPath::inside_at(at, start, start_end, p, shape.steepness);
+        return JoinedPath::inside_at(
+            at, start, start_end, p, shape.steepness, shape.tuning.inside_aside, aside_over);
     };
     const auto place = [&](const double at) {
         const JoinedPath::InsideAt of{shape_at(at)};
