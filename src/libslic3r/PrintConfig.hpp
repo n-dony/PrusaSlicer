@@ -908,7 +908,10 @@ PRINT_CONFIG_CLASS_DEFINE(
 
     // Arachne 3D: where the perimeter generator of that name acts. Elsewhere it is plain Arachne.
     ((ConfigOptionBool,                 arachne_3d_in_range))
-    // Arachne 3D: a wall of one line runs as one bead over its layer changes (GCode/PrintOrder3D).
+    // Arachne 3D: the length over which the bead climbs where 'join layers' joins (GCode/JoinedPath/JoinShape).
+    ((ConfigOptionFloat,                arachne_3d_climb_length))
+    // Arachne 3D: a wall of one line runs as one bead over its layer changes (GCode/PrintOrder3D), and the first wall
+    // of a Half height climbs from the infill of the layer below.
     ((ConfigOptionBool,                 arachne_3d_join_layers))
     ((ConfigOptionFloat,                arachne_3d_neighbour_tolerance))
     ((ConfigOptionFloat,                arachne_3d_station_spacing))

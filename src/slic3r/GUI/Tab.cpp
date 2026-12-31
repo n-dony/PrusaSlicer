@@ -1571,6 +1571,7 @@ void TabPrint::build()
         optgroup->append_single_option_line("perimeter_generator");
         optgroup->append_single_option_line("arachne_3d_in_range");
         optgroup->append_single_option_line("arachne_3d_join_layers");
+        optgroup->append_single_option_line("arachne_3d_climb_length");
         optgroup->append_single_option_line("arachne_3d_neighbour_tolerance");
         optgroup->append_single_option_line("arachne_3d_station_spacing");
         optgroup->append_single_option_line("print_path");

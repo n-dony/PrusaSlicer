@@ -26,6 +26,7 @@
 #include "libslic3r/GCode/ExtrusionProcessor.hpp"
 #include "I18N.hpp"
 #include "GCode.hpp"
+#include "libslic3r/Arachne3D2/Selection.hpp"
 #include "Exception.hpp"
 #include "ExtrusionEntity.hpp"
 #include "Geometry/ConvexHull.hpp"
@@ -1447,14 +1448,27 @@ void GCodeGenerator::_do_export(Print& print, GCodeOutputStream &file, Thumbnail
 
     const Seams::Params params{Seams::Placer::get_params(print.full_print_config())};
     m_seam_placer.init(print.objects(), params, throw_if_canceled_func);
-    m_routes.init(print, m_seam_placer, print.config(), throw_if_canceled_func);
     // The planners in the order in which they are asked. 'Join layers' leaves the walls of those before it.
     m_planners.list.clear();
     if (GCode::JoinedPath::planner_for_test != nullptr)
         m_planners.list.push_back(GCode::JoinedPath::planner_for_test);
+    // The relay of Arachne3D² reads the plan of the routes, 'Join layers' asks the relay what it orders, and the routes
+    // ask 'Join layers' where to climb. A climb is asked only of layers of which the relay orders nothing, so what the
+    // relay reads in a plan without climbs stays true; where a climb is asked, the routes are planned again.
+    const bool relay_acts{std::any_of(print.objects().begin(), print.objects().end(),
+        [](const PrintObject *object) { return Arachne3D2::selected(object->config()); })};
+    const auto plan_routes = [&](const GCode::Routes::ClimbAsks &climbs) {
+        m_routes.init(print, m_seam_placer, print.config(), throw_if_canceled_func, climbs);
+    };
+    if (relay_acts)
+        plan_routes([](const PrintObject &, std::size_t) { return false; });
     m_relay.init(print, m_routes, interpolation_parameters(print.config()));
     m_planners.list.push_back(&m_relay);
     m_joins.init(print, m_planners);
+    // The routes climb onto their first wall where 'Join layers' asks for it, and tell what became of it.
+    if (!relay_acts || m_joins.asks_climbs())
+        plan_routes([this](const PrintObject &object, const std::size_t index) { return m_joins.may_climb(object, index); });
+    m_joins.take(m_routes);
     m_planners.list.push_back(&m_joins);
     // What a planner orders is printed by it: the reports of the routes and of 'Hole walls' tell only of the rest.
     m_routes.recount([this](const Layer &layer) { return planned(layer); });
@@ -3375,6 +3389,11 @@ LayerResult GCodeGenerator::process_layer(
     gcode += std::string(";") + GCodeProcessor::reserved_tag(GCodeProcessor::ETags::Height)
         + float_to_string_decimal_point(height) + "\n";
 
+    // 'Join layers' (CL-01): the first path of the layer climbs from where the infill of the layer below ended.
+    const GCode::Routes::Route *climbing{first->perimeter != nullptr ? m_routes_view.find(first->perimeter) : nullptr};
+    const bool climbs{climbing != nullptr && climbing->climbs &&
+        this->climb_can_start(first->segment.point, climbing->climbs_after, extrusions, instances_to_print)};
+    m_climb_pending = climbs;
     // update caches
     const coordf_t previous_layer_z{m_last_layer_z};
     m_last_layer_z = static_cast<float>(print_z);
@@ -3413,7 +3432,8 @@ LayerResult GCodeGenerator::process_layer(
         }
     }
 
-    gcode += this->change_layer(previous_layer_z, print_z, result.spiral_vase_enable, first_point.head<2>(), first_layer, goes_on); // this will increase m_layer_index
+    gcode += this->change_layer(previous_layer_z, print_z, result.spiral_vase_enable, first_point.head<2>(), first_layer,
+        goes_on || climbs); // this will increase m_layer_index
     m_layer = &layer;
     m_bridge_pass_z_offset = 0.; // discard bridge-pass Z offset from previous layer
     if (this->line_distancer_is_required(layer_tools.extruders) && this->m_layer != nullptr && this->m_layer->lower_layer != nullptr)
@@ -3503,6 +3523,14 @@ LayerResult GCodeGenerator::process_layer(
         if (!this->m_moved_to_first_layer_point && goes_on) {
             // No travel: the nozzle is where the bead goes on, at the height of the layer below.
             gcode += m_label_objects.maybe_change_instance(m_writer);
+            this->m_moved_to_first_layer_point = true;
+        } else if (!this->m_moved_to_first_layer_point && climbs) {
+            // From the end of the infill to the start of the climb: without plastic, without retraction, at the
+            // height of the layer below.
+            gcode += m_label_objects.maybe_change_instance(m_writer);
+            gcode += m_writer.travel_to_xy(
+                this->point_to_gcode(first->segment.point), "to the start of the climb");
+            this->last_position = first->segment.point;
             this->m_moved_to_first_layer_point = true;
         } else if (!this->m_moved_to_first_layer_point) {
             const Point shift{first_instance->shift};
@@ -4071,11 +4099,20 @@ std::string GCodeGenerator::extrude_perimeters(
         // no move inwards.
         if (const GCode::Routes::Route *route{m_routes_view.find(perimeter.extrusion_entity)}) {
             bool slowed{false};
-            const std::vector<RouteMotion> motion{this->route_motion(*route, slowed)};
+            std::optional<std::pair<double, double>> on_climb;
+            const std::vector<RouteMotion> motion{this->route_motion(*route, slowed, on_climb)};
             if (slowed)
                 m_routes.count_slowed(perimeter.extrusion_entity);
+            if (on_climb && m_layer != nullptr)
+                m_joins.climbs_at(*m_layer, on_climb->first, on_climb->second);
+            // A climb from the infill starts where the nozzle already is, without a move to the height of the layer.
+            const bool from_infill{route->climbs && m_climb_pending};
+            if (route->climbs && !from_infill && m_layer != nullptr)
+                m_joins.not_climbed(*m_layer);
             gcode += this->extrude_smooth_path(perimeter.smooth_path, false, comment_perimeter, -1.0, 0, motion,
-                                               false, false, {}, arrives_low && index == 0);
+                                               false, false, {}, (arrives_low && index == 0) || from_infill);
+            if (from_infill)
+                m_climb_pending = false;
             // A route ends at the height of its layer. Should one not, the head must not wipe or travel
             // from below it.
             gcode += m_writer.travel_to_z(m_last_layer_z, "back to the height of the layer");
@@ -4360,7 +4397,34 @@ double GCodeGenerator::acceleration_of_role(const ExtrusionRole role) const
     return acceleration;
 }
 
-std::vector<GCodeGenerator::RouteMotion> GCodeGenerator::route_motion(const GCode::Routes::Route &route, bool &slowed) const
+bool GCodeGenerator::climb_can_start(
+    const Point &start,
+    const GCode::Routes::PrintedLast last,
+    const std::vector<GCode::ExtrusionOrder::ExtruderExtrusions> &extrusions,
+    const std::vector<GCode::InstanceToPrint> &instances_to_print
+) const
+{
+    const GCodeExtrusionRole role{m_last_processor_extrusion_role};
+    const bool as_planned{last == GCode::Routes::PrintedLast::Infill ?
+        role == GCodeExtrusionRole::InternalInfill || role == GCodeExtrusionRole::SolidInfill ||
+            role == GCodeExtrusionRole::TopSolidInfill || role == GCodeExtrusionRole::BridgeInfill ||
+            role == GCodeExtrusionRole::GapFill :
+        role == GCodeExtrusionRole::Perimeter || role == GCodeExtrusionRole::ExternalPerimeter ||
+            role == GCodeExtrusionRole::OverhangPerimeter || role == GCodeExtrusionRole::FirstInternalPerimeter ||
+            role == GCodeExtrusionRole::SecondInternalPerimeter};
+    const bool alone{instances_to_print.size() == 1 && extrusions.size() == 1 &&
+        extrusions.front().extruder_id == m_writer.extruder()->id() && extrusions.front().skirt.empty() &&
+        extrusions.front().brim.empty()};
+    if (!as_planned || !alone || !this->last_position)
+        return false;
+    const GCode::PrintObjectInstance next{
+        &instances_to_print.front().print_object, int(instances_to_print.front().instance_id)};
+    return m_current_instance == next && std::abs(m_writer.get_position().z() - m_last_layer_z) < 1e-3 &&
+        (this->point_to_gcode(*this->last_position) - unscaled(start)).norm() < EXTRUDER_CONFIG(retract_before_travel);
+}
+
+std::vector<GCodeGenerator::RouteMotion> GCodeGenerator::route_motion(
+    const GCode::Routes::Route &route, bool &slowed, std::optional<std::pair<double, double>> &on_climb) const
 {
     const unsigned extruder{m_writer.extruder()->id()};
     const auto automatic = [this](const double speed, const double mm3_per_mm) {
@@ -4433,10 +4497,18 @@ std::vector<GCodeGenerator::RouteMotion> GCodeGenerator::route_motion(const GCod
                 bend_acceleration = std::min(acceleration, highest);
             if (bend_acceleration > 0)
                 speed = std::min(speed, std::sqrt(bend_acceleration * limit.bend)); // no link: infinite
-            if (limit.climbs && jerk > 0)
+            // The climb from the layer below has its own steepest rise: it does not slow the ramp, nor is it told as
+            // a slowed link or ramp ('Join layers' tells it).
+            if (limit.climb && jerk > 0 && route.steepest_climb > 0) {
+                const double line{speed};
+                speed = std::min(speed, jerk / route.steepest_climb);
+                if (speed < line && (!on_climb || speed < on_climb->first))
+                    on_climb = {speed, line};
+            } else if (limit.climbs && !limit.climb && jerk > 0) {
                 speed = std::min(speed, jerk / route.steepest_rise);
+            }
             // A pick-up of a small loop is slowed at its steps: no longer link and no lower steepness would help.
-            slowed = slowed || (!limit.pickup && speed < unlimited);
+            slowed = slowed || (!limit.pickup && !limit.climb && speed < unlimited);
         }
 
         // The section of a move is that of its element times its flow, which is above 1 on the steps of a small loop
@@ -4587,8 +4659,11 @@ std::string GCodeGenerator::_extrude(
         // settings differ, it may follow lines of another object at their offset.
         if (m_layer->id() != 0 || (m_temperature_settings_differ && !on_first_print_layer(*m_layer))) {
             bool waits{false};
-            const std::string temperature{
-                this->set_region_temperature(role, !emit_modifiers.route || emit_modifiers.route_start, &waits)};
+            // Nothing is waited for at the start of a climb from the infill: the nozzle is on the part and was not
+            // retracted. There is no climb where the temperature would have to change there (Joins::init()); what
+            // is sent is what the nozzle has, sent again since the layer G-code may set temperatures.
+            const bool may_wait{!emit_modifiers.route || (emit_modifiers.route_start && !m_climb_pending)};
+            const std::string temperature{this->set_region_temperature(role, may_wait, &waits)};
             if (down_already && waits) {
                 gcode += m_writer.travel_to_z(m_last_layer_z, "up to wait for the temperature");
                 down_already = false;

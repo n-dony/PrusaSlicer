@@ -327,8 +327,13 @@ std::optional<Landing> landing_of(const Plan &plan, const Request &request)
     // the flow has risen over one link length there.
     const auto [first, last]{end_centres(plan, request)};
     const double from{wrapped(last + span(request, 0) / 2., length)};
-    const double latest{first - span(request, 0) / 2. -
-        on_external(request.shape.link, length, innermost, innermost) - LandingSlack};
+    // A climb takes its own length in place of the link length.
+    const double rise{on_external(
+        request.climb ? request.climb->length : request.shape.link, length, innermost, innermost)};
+    const double latest{first - span(request, 0) / 2. - rise - LandingSlack};
+    // It may be long for the wall, and there may be no room for it.
+    if (request.climb && wrapped(first - span(request, 0) / 2. - from, length) < rise + LandingSlack)
+        return std::nullopt;
     return Landing{from, from + wrapped(latest - from, length)};
 }
 
@@ -348,6 +353,7 @@ void land(Plan &plan, const Request &request)
     // The place of the start itself. `start` is not after the first link's `at`, as for every plan.
     plan.start = plan.links.front().at - wrapped(plan.links.front().at - (room->from + way), length);
     plan.lands = true;
+    plan.climb = request.climb;
 }
 
 bool hole_join_asked_elsewhere(const Request &request, const std::optional<double> reach)

@@ -16,6 +16,8 @@
 #include <oneapi/tbb/task_arena.h>
 
 #include "arachne3d_joins.hpp"
+#include "libslic3r/GCode/RouteGeometry.hpp"
+#include "libslic3r/GCode/RouteHalfHeight.hpp"
 
 using namespace RouteTest::A3d;
 using Catch::Approx;
@@ -1073,6 +1075,142 @@ TEST_CASE("Arachne 3D joins: a line across the wall is read like a line along it
     CHECK(std::string{name_of(climb.result)} != name_of(Result::NotJudged));
 }
 
+namespace {
+
+// The climb from the infill at the lengths, layers, widths and curve steepness the product has a result for: from the
+// case 10 mm, 0.15 mm layer, lines of 0.42, steepness 12, one value at a time (plan of the order, CL-01).
+std::vector<InfillCase> climb_ranges()
+{
+    std::vector<InfillCase> result;
+    const auto climb = [&result](const Wall &wall, const double d, const double angle, const double layer = 0.15,
+                           const double steepness = Today.steepness) {
+        Form form{Today};
+        form.steepness = steepness;
+        InfillCase made{infill_case("F4 (i)", Infill::ClimbWhole, wall, {2}, form, d, false, 0.25, layer)};
+        made.angle = angle;
+        result.push_back(made);
+    };
+    // Every length from the shortest the setting allows: below what bound the climb is ruled out.
+    for (const Wall *wall : {&Three, &Pot})
+        for (const double d : {0.5, 0.75, 1., 1.5, 3.75})
+            climb(*wall, d, 90.);
+    climb(Three, 7.5, 90.);
+    for (const Wall *wall : {&Three, &Pot})
+        for (const double d : {10., 30.})
+            for (const double angle : {90., 45., 10., 170.})
+                climb(*wall, d, angle);
+    for (const double layer : {0.10, 0.30})
+        climb(Three, 10., 90., layer);
+    for (const double innermost : {0.34, 0.68}) {
+        static const Wall narrow{"3x.42 I2 .34", {0.42, 0.42, 0.34}, false};
+        static const Wall wide{"3x.42 I2 .68", {0.42, 0.42, 0.68}, false};
+        climb(innermost < 0.42 ? narrow : wide, 10., 90.);
+    }
+    for (const double steepness : {6., 20.})
+        climb(Three, 10., 90., 0.15, steepness);
+    // The shortest length with a result, at each end of the other ranges: a value which holds at 10 mm alone would say
+    // nothing about the shortest climb.
+    for (const double layer : {0.10, 0.24, 0.30})
+        climb(Three, 1.5, 90., layer);
+    for (const double innermost : {0.34, 0.68}) {
+        static const Wall narrow{"3x.42 I2 .34", {0.42, 0.42, 0.34}, false};
+        static const Wall wide{"3x.42 I2 .68", {0.42, 0.42, 0.68}, false};
+        climb(innermost < 0.42 ? narrow : wide, 1.5, 90.);
+    }
+    for (const double steepness : {6., 20.})
+        climb(Three, 1.5, 90., 0.15, steepness);
+    // A wider innermost line asks for a longer climb.
+    static const Wall broader{"3x.42 I2 .52", {0.42, 0.42, 0.52}, false};
+    static const Wall broadest{"3x.42 I2 .68", {0.42, 0.42, 0.68}, false};
+    for (const double d : {1.5, 2.5})
+        climb(broader, d, 90.);
+    for (const double d : {2.5, 3.75, 5.})
+        climb(broadest, d, 90.);
+    return result;
+}
+
+} // namespace
+
+// BEGIN recorded climbs
+const std::vector<Recorded> RecordedClimbs{
+    {"F4 (i) 3x.42 2, layout 1, R 0.5c", Result::RuledOut, 0.9694},
+    {"F4 (i) 3x.42 2, layout 1, R 0.75c", Result::RuledOut, 0.9749},
+    {"F4 (i) 3x.42 2, layout 1, R 1c", Result::RuledOut, 0.9782},
+    {"F4 (i) 3x.42 2, layout 1, R 1.5c", Result::AtBar, 0.9886},
+    {"F4 (i) 3x.42 2, layout 1, R 3.75c", Result::Meets, 1.0000},
+    {"F4 (i) pot 2, layout 1, R 0.5c", Result::RuledOut, 0.9694},
+    {"F4 (i) pot 2, layout 1, R 0.75c", Result::RuledOut, 0.9749},
+    {"F4 (i) pot 2, layout 1, R 1c", Result::RuledOut, 0.9782},
+    {"F4 (i) pot 2, layout 1, R 1.5c", Result::AtBar, 0.9886},
+    {"F4 (i) pot 2, layout 1, R 3.75c", Result::Meets, 1.0000},
+    {"F4 (i) 3x.42 2, layout 1, R 7.5c", Result::Meets, 1.0000},
+    {"F4 (i) 3x.42 2, layout 1, R 10c", Result::Meets, 1.0000},
+    {"F4 (i) 3x.42 2, layout 1, R 10c, line at 45 deg", Result::Meets, 1.0000},
+    {"F4 (i) 3x.42 2, layout 1, R 10c, line at 10 deg", Result::Meets, 1.0000},
+    {"F4 (i) 3x.42 2, layout 1, R 10c, line at 170 deg", Result::Meets, 1.0000},
+    {"F4 (i) 3x.42 2, layout 1, R 30c", Result::Meets, 1.0000},
+    {"F4 (i) 3x.42 2, layout 1, R 30c, line at 45 deg", Result::Meets, 1.0000},
+    {"F4 (i) 3x.42 2, layout 1, R 30c, line at 10 deg", Result::Meets, 1.0000},
+    {"F4 (i) 3x.42 2, layout 1, R 30c, line at 170 deg", Result::Meets, 1.0000},
+    {"F4 (i) pot 2, layout 1, R 10c", Result::Meets, 1.0000},
+    {"F4 (i) pot 2, layout 1, R 10c, line at 45 deg", Result::Meets, 1.0000},
+    {"F4 (i) pot 2, layout 1, R 10c, line at 10 deg", Result::Meets, 1.0000},
+    {"F4 (i) pot 2, layout 1, R 10c, line at 170 deg", Result::Meets, 1.0000},
+    {"F4 (i) pot 2, layout 1, R 30c", Result::Meets, 1.0000},
+    {"F4 (i) pot 2, layout 1, R 30c, line at 45 deg", Result::Meets, 1.0000},
+    {"F4 (i) pot 2, layout 1, R 30c, line at 10 deg", Result::Meets, 1.0000},
+    {"F4 (i) pot 2, layout 1, R 30c, line at 170 deg", Result::Meets, 1.0000},
+    {"F4 (i) 3x.42 2, layout 1, R 10c, h 0.1", Result::Meets, 1.0000},
+    {"F4 (i) 3x.42 2, layout 1, R 10c, h 0.3", Result::Meets, 1.0000},
+    {"F4 (i) 3x.42 I2 .34 2, layout 1, R 10c", Result::Meets, 1.0000},
+    {"F4 (i) 3x.42 I2 .68 2, layout 1, R 10c", Result::Meets, 1.0000},
+    {"F4 (i) 3x.42 2, layout 1, R 10c, steepness 6", Result::Meets, 1.0000},
+    {"F4 (i) 3x.42 2, layout 1, R 10c, steepness 20", Result::Meets, 1.0000},
+    {"F4 (i) 3x.42 2, layout 1, R 1.5c, h 0.1", Result::AtBar, 0.9886},
+    {"F4 (i) 3x.42 2, layout 1, R 1.5c, h 0.24", Result::AtBar, 0.9886},
+    {"F4 (i) 3x.42 2, layout 1, R 1.5c, h 0.3", Result::AtBar, 0.9886},
+    {"F4 (i) 3x.42 I2 .34 2, layout 1, R 1.5c", Result::Meets, 0.9963},
+    {"F4 (i) 3x.42 I2 .68 2, layout 1, R 1.5c", Result::RuledOut, 0.9779},
+    {"F4 (i) 3x.42 2, layout 1, R 1.5c, steepness 6", Result::AtBar, 0.9881},
+    {"F4 (i) 3x.42 2, layout 1, R 1.5c, steepness 20", Result::AtBar, 0.9881},
+    {"F4 (i) 3x.42 I2 .52 2, layout 1, R 1.5c", Result::RuledOut, 0.9817},
+    {"F4 (i) 3x.42 I2 .52 2, layout 1, R 2.5c", Result::Meets, 0.9976},
+    {"F4 (i) 3x.42 I2 .68 2, layout 1, R 2.5c", Result::AtBar, 0.9914},
+    {"F4 (i) 3x.42 I2 .68 2, layout 1, R 3.75c", Result::Meets, 0.9999},
+    {"F4 (i) 3x.42 I2 .68 2, layout 1, R 5c", Result::Meets, 1.0000},
+};
+// END recorded climbs
+
+TEST_CASE("Arachne 3D joins: the climb from the infill over its ranges", "[Arachne3D][Joins][Climb]")
+{
+    const std::vector<InfillCase> cases{climb_ranges()};
+    std::vector<std::string> keys{keys_of(cases)};
+    std::vector<Verdict> verdicts{judged_infill(cases)};
+    check_recorded(keys, verdicts, RecordedClimbs);
+
+    // The one-line wall climbs over the same setting, as the product lays it (climb_over()): a straight slope without
+    // extra plastic. Every case is to meet the bar: the lengths at the usual layer and width, and the ends of the
+    // length at the ends of both, together as well.
+    static const Wall thin{"1x.34", {0.34}, false}, broad{"1x.68", {0.68}, false};
+    std::vector<Join> walls;
+    const auto wall = [&walls](const Wall &of, const double layer, const double length) {
+        Join join{join_of("W4", Kind::OneLine, of, {0}, Layout::Same, Straight)};
+        join.link = length, join.layer = layer;
+        walls.push_back(join);
+    };
+    for (const double length : {0.5, 1., 1.5, 2., 3., 10., 15., 20., 30.})
+        wall(OneWall, 0.15, length);
+    for (const Wall *of : {&thin, &broad})
+        for (const double layer : {0.10, 0.30})
+            for (const double length : {0.5, 3., 30.})
+                wall(*of, layer, length);
+    const std::vector<std::string> of_walls{keys_of(walls)};
+    std::vector<Recorded> all_meet;
+    for (const std::string &key : of_walls)
+        all_meet.push_back({key.c_str(), Result::Meets, 1.});
+    check_recorded(of_walls, judged(walls), all_meet);
+}
+
 void write_infill(const std::vector<std::string> &keys, const std::vector<Verdict> &verdicts, const std::string &file)
 {
     std::FILE *out{std::fopen(file.c_str(), "w")};
@@ -1100,4 +1238,137 @@ TEST_CASE("Arachne 3D joins: the wide table of the joins with infill", "[.][Arac
     REQUIRE(out != nullptr);
     const std::vector<InfillCase> cases{infill_wide()};
     write_infill(keys_of(cases), judged_infill(cases), std::string{out} + "/infill-wide.tsv");
+}
+
+// ---- CL-01: the climb which the product lays, in the model.
+
+namespace {
+
+namespace Rt = Slic3r::GCode::Routes;
+
+// Along the first `d` mm of the climb of a route on a square wall of three lines: per piece the way from the start at
+// which it ends, with the share of a half bead it lays; and the height of the nozzle there, in layers.
+struct ProductClimb
+{
+    std::vector<std::pair<double, double>> lower, upper, height;
+};
+
+double at_way(const std::vector<std::pair<double, double>> &pieces, const double s)
+{
+    for (const auto &[end, value] : pieces)
+        if (s <= end + 1e-9)
+            return value;
+    return pieces.back().second;
+}
+
+double height_at(const std::vector<std::pair<double, double>> &points, const double s)
+{
+    for (std::size_t i = 1; i < points.size(); ++i)
+        if (s <= points[i].first) {
+            const auto &[a, low]{points[i - 1]};
+            const auto &[b, high]{points[i]};
+            return b > a ? low + (high - low) * (s - a) / (b - a) : high;
+        }
+    return points.back().second;
+}
+
+ProductClimb product_climb(const double d)
+{
+    using Slic3r::Vec2d;
+    const float width{0.42f}, layer{0.15f};
+    const Slic3r::ExtrusionFlow flow{double(width) * double(layer), width, layer};
+    const auto square = [&](const double inset, const Slic3r::ExtrusionRole role) {
+        const double low{inset}, high{100. - inset};
+        std::vector<Vec2d> points{{low, low}, {high, low}, {high, high}, {low, high}, {low, low}};
+        return Rt::make_loop_line(points,
+            std::vector<Slic3r::ExtrusionAttributes>(points.size() - 1, Slic3r::ExtrusionAttributes{role, flow}));
+    };
+    const std::vector<Rt::LoopLine> loops{square(0.84, Slic3r::ExtrusionRole::Perimeter),
+        square(0.42, Slic3r::ExtrusionRole::Perimeter), square(0., Slic3r::ExtrusionRole::ExternalPerimeter)};
+    std::vector<double> lengths;
+    for (const Rt::LoopLine &loop : loops)
+        lengths.push_back(loop.arc.back());
+    Rt::Request request{lengths, 0.5 * lengths.back(), Rt::Shape{2., 1.68, 3., 0., 12.}};
+    request.climb = Rt::Climbing{d, request.shape.steepness, Routes::JointReserve};
+    // The wall coordinate 0 is at `seam` mm of the outer line, on the first side, so that no link is at a corner; the
+    // climb is on the second side.
+    constexpr double seam{50.};
+    request.lands = 70.;
+    const Rt::PlanResult planned{Rt::half_height(request)};
+    REQUIRE(planned.plan.has_value());
+    REQUIRE(planned.plan->lands);
+    INFO("climb " << d);
+    const std::optional<Rt::Built> built{Rt::build(loops, *planned.plan, request.shape, seam, nullptr, lengths)};
+    REQUIRE(built.has_value());
+    const auto &samples{built->samples};
+    const double half{0.5 * flow.mm3_per_mm};
+
+    ProductClimb result;
+    const Vec2d start{samples.front().point};
+    REQUIRE(samples.front().climb);
+    result.height.push_back({0., samples.front().z});
+    double way{0.};
+    std::size_t end{1};
+    for (; end < samples.size() && samples[end].climb; ++end) {
+        way += (samples[end].point - samples[end - 1].point).norm();
+        result.lower.push_back({way, samples[end].section / half});
+        result.height.push_back({way, samples[end].z});
+    }
+    REQUIRE(way == Approx(d).margin(0.02));
+    const Vec2d along{(samples[end - 1].point - start).normalized()};
+    // The upper pass over the same stretch, on the same line.
+    for (std::size_t i = end; i < samples.size(); ++i) {
+        const Vec2d to{samples[i].point - start};
+        const double s{to.dot(along)};
+        if (samples[i].z == 1. && samples[i].loop == 0 && std::abs(to.x() * along.y() - to.y() * along.x()) < 0.01 &&
+            s > 0. && s < d + 0.3)
+            result.upper.push_back({s, samples[i].section / half});
+    }
+    REQUIRE_FALSE(result.upper.empty());
+    std::sort(result.upper.begin(), result.upper.end());
+    return result;
+}
+
+} // namespace
+
+TEST_CASE("Arachne 3D joins: the climb of the routes is the one the model judges", "[Arachne3D][Joins][Climb]")
+{
+    std::vector<InfillCase> cases;
+    for (const double d : {1.5, 2.5, 5., 10., 30.}) {
+        InfillCase made{infill_case("F4 (i)", Infill::ClimbWhole, Three, {2}, Today, d)};
+        cases.push_back(made);
+    }
+    std::vector<Verdict> verdicts(cases.size());
+    for (std::size_t c = 0; c < cases.size(); ++c) {
+        const InfillCase &made{cases[c]};
+        const double d{made.join.link}, h{made.join.layer}, line{made.join.wall.widths[2] * h / 2.};
+        const ProductClimb product{product_climb(d)};
+        Built built{build_infill(made.join, made.kind, made.angle, made.hole)};
+        // The wall's pass of the climb, behind the 20 pieces of its slide, and the last pass, the upper lap of the
+        // line.
+        std::size_t climbing{40};
+        for (Pass &pass : built.passes) {
+            const bool climb_pass{&pass == &built.passes[1]}, upper_pass{&pass == &built.passes.back()};
+            if (!climb_pass && !upper_pass)
+                continue;
+            for (std::size_t i = climb_pass ? climbing : 0; i + 1 < pass.nodes.size(); i += 2) {
+                Node &a{pass.nodes[i]}, &b{pass.nodes[i + 1]};
+                const double s{(a.x + b.x) / 2.};
+                if (s <= 0. || s >= d)
+                    continue;
+                a.section = b.section = at_way(climb_pass ? product.lower : product.upper, s) * line;
+                if (climb_pass) {
+                    // Layer heights of the product count from the top of the layer below.
+                    a.z = h + h * height_at(product.height, a.x);
+                    b.z = h + h * height_at(product.height, b.x);
+                }
+            }
+        }
+        verdicts[c] = judge(made.join, built);
+    }
+    // As the model's own cases: at the bar at 1.5 mm, met from 2.5 mm on.
+    for (std::size_t c = 0; c < cases.size(); ++c) {
+        INFO(cases[c].key() << ": " << verdicts[c].plan.value);
+        CHECK(verdicts[c].result == (cases[c].join.link < 2. ? Result::AtBar : Result::Meets));
+    }
 }

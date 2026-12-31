@@ -910,6 +910,23 @@ TEST_CASE("Arachne3D2 relay: the outer lines of rows beside each other are print
     check_lowered_clear(made.gcode, 0.825);
 }
 
+TEST_CASE("Arachne3D2 relay: where the path is switched off, Arachne 3D climbs as without it",
+    "[Arachne3D2][Relay][Climb]")
+{
+    // The relay reads the plan of the routes, and the routes ask 'Join layers' where to climb.
+    const Items climbing{{"perimeters", "3"}, {"perimeter_generator", "arachne_3d"},
+        {"continuous_route", "half_height"}, {"layer_height", "0.15"}, {"first_layer_height", "0.2"},
+        {"fill_density", "20%"}, {"bottom_solid_layers", "2"}, {"use_relative_e_distances", "1"},
+        {"layer_gcode", "G92 E0"}, {"arc_fitting", "emit_center"}, {"retract_length", "0.8"},
+        {"retract_before_travel", "1.5"}, {"retract_layer_change", "0"}, {"gcode_resolution", "0.008"},
+        {"seam_position", "aligned"}, {"external_perimeter_speed", "30"}, {"machine_max_jerk_z", "2"}};
+    const Made without{print_of(climbing, make_cylinder(10., 2.))};
+    const Made switched_off{print_of(
+        with(climbing, {{"print_path", "arachne3d2"}, {"arachne_3d2_in_range", "0"}}), make_cylinder(10., 2.))};
+    REQUIRE(count_with(without.warnings, "of them from the infill onto the wall") == 1);
+    CHECK(RouteTest::body_of(switched_off.gcode) == RouteTest::body_of(without.gcode));
+}
+
 TEST_CASE("Arachne3D2 relay: a line missing from a layer's path stops the export", "[Arachne3D2][Relay]")
 {
     struct Hook

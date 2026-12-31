@@ -69,6 +69,10 @@ constexpr double BlockedStep{0.4};
 constexpr double LoneLinkLag{0.5};
 // STEP-07, mm: a path takes the short form where that starts at least this much nearer to the nozzle.
 constexpr double ShortGain{0.1};
+// 'Join layers' of Arachne 3D: a climb from the infill which turns by more than this many degrees within this length of
+// path lies across a corner, which the bead model does not judge. The report counts them; nothing else acts on it.
+constexpr double ClimbCorner{40.};
+constexpr double ClimbCornerWithin{0.5};
 // Where the seam goes where the nozzle arrives ('Continuous route: seam on layers without infill'): it is moved for
 // the travel only, not for less than this, mm.
 constexpr double JoinGain{1.};

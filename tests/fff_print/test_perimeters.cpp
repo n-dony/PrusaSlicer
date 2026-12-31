@@ -1668,17 +1668,39 @@ static TriangleMesh make_plus(float len, float w, float top_scale, float h)
     return a;
 }
 
+// A square frame of 30 mm with walls of 1.45 mm whose right side is `move` further out in the upper half: in the group
+// which straddles that, this side has moved and the left one has not.
+static TriangleMesh make_frame_with_moved_side(float move, float h)
+{
+    auto bar = [h](float x0, float y0, float x1, float y1, float z) {
+        TriangleMesh mesh = make_polygon_loft({ Vec2f(x0, y0), Vec2f(x1, y0), Vec2f(x1, y1), Vec2f(x0, y1) }, 1.f, h / 2.f);
+        mesh.translate(0.f, 0.f, z);
+        return mesh;
+    };
+    TriangleMesh frame;
+    for (const auto &[z, x1] : { std::pair<float, float>{ 0.f, 30.f }, std::pair<float, float>{ h / 2.f, 30.f + move } }) {
+        frame.merge(bar(0.f, 0.f, x1, 1.45f, z));
+        frame.merge(bar(0.f, 28.55f, x1, 30.f, z));
+        frame.merge(bar(0.f, 0.f, 1.45f, 30.f, z));
+        frame.merge(bar(x1 - 1.45f, 0.f, x1, 30.f, z));
+    }
+    return frame;
+}
+
 SCENARIO("Fork: combine_perimeters atomic fragments", "[Perimeters]")
 {
     // A plus sign of thin arms: Arachne splits its inner walls into several open fragments per island and
     // depth. With the option off a wall line can be partly combined; with it on, the fragments of one
     // (island, depth) group are combined all together or not at all.
-    struct Shape { float w, top_scale; };
+    // Walls which are the same on every layer are all combined, the fragments of a plus sign too: a wall line is partly
+    // combined only where a part of it has moved, as on the frame.
+    const std::vector<TriangleMesh> shapes{ make_plus(15.f, 1.1f, 1.f, 8.f), make_plus(15.f, 1.1f, 0.85f, 8.f),
+                                            make_plus(15.f, 0.8f, 0.85f, 8.f), make_frame_with_moved_side(0.3f, 8.f) };
     size_t mixed_off_strict_tolerant = 0;
-    for (const Shape &shape : { Shape{ 1.1f, 1.f }, Shape{ 1.1f, 0.85f }, Shape{ 0.8f, 0.85f } }) {
-        const TriangleMesh plus = make_plus(15.f, shape.w, shape.top_scale, 8.f);
+    for (size_t shape = 0; shape < shapes.size(); ++ shape) {
+        const TriangleMesh &plus = shapes[shape];
         for (const char *method : { "loop_strict", "loop_tolerant", "legacy_mask_v3" }) {
-            CAPTURE(shape.w, shape.top_scale, method);
+            CAPTURE(shape, method);
             const std::string shift = std::string(method) == "legacy_mask_v3" ? "50%" : "20%";
             const auto off = cp_slice(plus, cp_config(method, 0.1, 2, shift, "arachne"));
             const auto on  = cp_slice(plus, cp_config(method, 0.1, 2, shift, "arachne", { { "combine_perimeters_atomic_fragments", "1" } }));

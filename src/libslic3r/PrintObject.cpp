@@ -966,6 +966,7 @@ bool PrintObject::invalidate_state_by_config_options(
             || opt_key == "hole_walls_order"
             || opt_key == "continuous_route"
             || opt_key == "arachne_3d_join_layers"
+            || opt_key == "arachne_3d_climb_length"
             || opt_key == "continuous_route_protection"
             || opt_key == "continuous_route_link_length"
             || opt_key == "continuous_route_overlap"
@@ -3441,6 +3442,8 @@ struct RoleLoop {
     BoundingBox            bbox;
     double                 min_spacing_path { 0. };     // scaled; min of width - height * (1 - pi/4)
     double                 length           { 0. };     // scaled
+    size_t                 line_begin       { 0 };      // its segments among those of its index
+    size_t                 line_end         { 0 };
 };
 
 // Per-island loop counts, so that two layers can be compared for equal topology.
@@ -3514,6 +3517,7 @@ public:
                 if (pts.size() < 2)
                     continue;
                 rl.bbox = BoundingBox(pts);
+                rl.line_begin = lines.size();
                 const uint32_t loop_idx = uint32_t(m_loops.size());
                 for (size_t i = 0; i + 1 < pts.size(); ++ i) {
                     lines.emplace_back(pts[i], pts[i + 1]);
@@ -3529,6 +3533,7 @@ public:
                     depth_owner[rl.perimeter_index].emplace_back(loop_idx);
                     rl.length += lines.back().length();
                 }
+                rl.line_end = lines.size();
                 m_loops.emplace_back(std::move(rl));
             }
         }
@@ -3581,6 +3586,32 @@ public:
         line_dir   = len > 0. ? Vec2d(dir / len) : Vec2d(1., 0.);
         nearest_pt = np;
         return true;
+    }
+
+    // The nearest segment of one loop which is within max_dist of pt and whose direction is within ~60 degrees of t.
+    bool nearest_along(const Point &pt, size_t loop_idx, double max_dist, const Vec2d &t, Vec2d &line_dir,
+                       Vec2d &nearest_pt) const
+    {
+        const RoleLoop &loop  = m_loops[loop_idx];
+        const Vec2d     p     = pt.cast<double>();
+        bool            found = false;
+        for (size_t i = loop.line_begin; i < loop.line_end; ++ i) {
+            const Line  &l   = m_distancer.get_line(i);
+            const Vec2d  a   = l.a.cast<double>();
+            const Vec2d  ab  = l.b.cast<double>() - a;
+            const double len = ab.norm();
+            if (len <= 0. || std::abs(t.dot(ab)) < 0.5 * len)
+                continue;
+            const Vec2d  np = a + ab * std::clamp((p - a).dot(ab) / (len * len), 0., 1.);
+            const double d  = (p - np).norm();
+            if (d <= max_dist) {
+                max_dist   = d;
+                line_dir   = ab / len;
+                nearest_pt = np;
+                found      = true;
+            }
+        }
+        return found;
     }
 
     RoleIslandTopology topology() const
@@ -3724,10 +3755,53 @@ static void apply_atomic_fragment_filter(std::vector<size_t> &combinable, size_t
     }), combinable.end());
 }
 
+// The walls of an inner role which the combine report counts: the loops and open lines of a layer region with a
+// path of that role, bridging parts included. fn(wall, paths).
+template<typename HasRole, typename Fn>
+static void for_each_role_wall(const LayerRegion &layerm, HasRole &&has_role, Fn &&fn)
+{
+    for (const ExtrusionEntity *ee : layerm.perimeters().entities) {
+        const auto *island = dynamic_cast<const ExtrusionEntityCollection*>(ee);
+        if (island == nullptr)
+            continue;
+        for (const ExtrusionEntity *child : island->entities) {
+            const ExtrusionPaths *paths = nullptr;
+            if (const auto *loop = dynamic_cast<const ExtrusionLoop*>(child))
+                paths = &loop->paths;
+            else if (const auto *mpath = dynamic_cast<const ExtrusionMultiPath*>(child))
+                paths = &mpath->paths;
+            if (paths != nullptr && std::any_of(paths->begin(), paths->end(),
+                    [&has_role](const ExtrusionPath &p) { return has_role(p.role()); }))
+                fn(child, *paths);
+        }
+    }
+}
+
+// A line of this width and height which the combine test refuses for a bead H tall (mm): into the report's numbers
+// of the too narrow lines, with the width which the test asks of it.
+static void note_narrow_line(CombineReport::Role &report, const double H, const double width, const double height)
+{
+    const double need = H * M_PI / (0.95 * 4.) + height * (1. - 0.25 * M_PI);
+    if (report.narrowest == 0.) {
+        report.narrowest  = width;
+        report.height_min = report.height_max = H;
+        report.need_min   = report.need_max   = need;
+    } else {
+        report.narrowest  = std::min(report.narrowest, width);
+        report.height_min = std::min(report.height_min, H);
+        report.height_max = std::max(report.height_max, H);
+        report.need_min   = std::min(report.need_min, need);
+        report.need_max   = std::max(report.need_max, need);
+    }
+}
+
 struct RoleLoopProbe {
     int    target      { -1 };  // loop of the other index that received >= 98% of the usable samples
     double max_lateral { 0. };  // worst normal-projected distance over the usable samples (scaled)
     double p90_lateral { 0. };  // 90th percentile of the same distances (the max when fewer than 10 usable samples)
+    // For the combine report only.
+    bool   split        { false }; // usable samples enough, but no loop received 98% of them
+    double max_distance { 0. };    // farthest sample from its nearest segment, usable or not (scaled)
 };
 
 // Sample a loop at vertices, segment midpoints and every <= 1 mm, and cast every sample onto the
@@ -3739,21 +3813,23 @@ static RoleLoopProbe probe_role_loop(const RoleLoop &loop, const RoleLoopIndex &
     const Points  pts = role_loop_points(loop);
     if (pts.size() < 2)
         return result;
+    struct Sample { Point p; Vec2d t; double dist; size_t target; double lateral; };
+    std::vector<Sample>      used; // the samples which count
     std::map<size_t, size_t> counts;
-    size_t total = 0, usable = 0;
-    double max_lat = 0.;
-    std::vector<double> laterals;
+    size_t total = 0;
+    auto lateral_of = [](const Point &p, const Vec2d &line_dir, const Vec2d &np) {
+        return std::abs((p.cast<double>() - np).dot(Vec2d(- line_dir.y(), line_dir.x())));
+    };
     auto sample = [&](const Point &p, const Vec2d &t) {
         ++ total;
         double d; size_t lid; Vec2d line_dir, np;
-        if (! other.nearest(p, loop.perimeter_index, d, lid, line_dir, np) || std::abs(t.dot(line_dir)) < 0.5)
+        if (! other.nearest(p, loop.perimeter_index, d, lid, line_dir, np))
             return;
-        ++ usable;
+        result.max_distance = std::max(result.max_distance, d);
+        if (std::abs(t.dot(line_dir)) < 0.5)
+            return;
+        used.push_back({ p, t, d, lid, lateral_of(p, line_dir, np) });
         ++ counts[lid];
-        const Vec2d n(- line_dir.y(), line_dir.x());
-        const double lat = std::abs((p.cast<double>() - np).dot(n));
-        max_lat = std::max(max_lat, lat);
-        laterals.emplace_back(lat);
     };
     const size_t n_pts = pts.size();
     const size_t n_seg = (loop.is_open || n_pts < 3) ? n_pts - 1 : n_pts;
@@ -3777,6 +3853,7 @@ static RoleLoopProbe probe_role_loop(const RoleLoop &loop, const RoleLoopIndex &
             sample(Point(coord_t(std::llround(q.x())), coord_t(std::llround(q.y()))), t);
         }
     }
+    const size_t usable = used.size();
     if (total == 0 || usable < 2 || usable * 2 < total)
         return result; // too few usable samples
     size_t best = 0, best_count = 0;
@@ -3785,12 +3862,35 @@ static RoleLoopProbe probe_role_loop(const RoleLoop &loop, const RoleLoopIndex &
             best       = kv.first;
             best_count = kv.second;
         }
-    if (best_count * 100 < usable * 98)
+    // Where walls meet, a sample is as near to a second wall as to the dominant one (the end of a line which stops on
+    // the loop of a corner), and the search keeps either: it counts for the dominant one. Only asked where the probe
+    // would refuse, so that a match found without it is not touched.
+    if (best_count * 100 < usable * 98) {
+        size_t nearer_others = 0; // samples which are strictly nearer to another wall
+        for (Sample &s : used) {
+            if (s.target == best)
+                continue;
+            Vec2d line_dir, np;
+            if (other.nearest_along(s.p, best, s.dist + SCALED_EPSILON, s.t, line_dir, np)) {
+                s.target  = best;
+                s.lateral = lateral_of(s.p, line_dir, np);
+                ++ best_count;
+            } else if ((usable - ++ nearer_others) * 100 < usable * 98)
+                break; // refused whatever the other samples are
+        }
+    }
+    if (best_count * 100 < usable * 98) {
+        result.split = true;
         return result; // no dominant target
-    result.target      = int(best);
-    result.max_lateral = max_lat;
+    }
+    result.target = int(best);
+    std::vector<double> laterals;
+    laterals.reserve(usable);
+    for (const Sample &s : used)
+        laterals.emplace_back(s.lateral);
+    result.max_lateral = *std::max_element(laterals.begin(), laterals.end());
     if (laterals.size() < 10)
-        result.p90_lateral = max_lat;
+        result.p90_lateral = result.max_lateral;
     else {
         const size_t k = (laterals.size() * 9) / 10;
         std::nth_element(laterals.begin(), laterals.begin() + k, laterals.end());
@@ -3799,18 +3899,16 @@ static RoleLoopProbe probe_role_loop(const RoleLoop &loop, const RoleLoopIndex &
     return result;
 }
 
-// Match the loops of a sub-layer to the loops of the top layer. Returns, for every top loop,
-// the matched sub loop index or -1.
-static std::vector<int> match_role_loops(const RoleLoopIndex &sub, const RoleLoopIndex &top,
-                                         double shift_scaled, double nominal_spacing, bool tolerant, CombineStats &stats)
+// The tests of one pair: the loop `s` of `own`, the loop of `other` which it is cast on, and that one cast back.
+// Returns the index of that loop, or -1. `refusal` is written where -1 is returned, and only then.
+static int match_role_pair(const RoleLoopIndex &own, size_t s, const RoleLoopIndex &other,
+                           double shift_scaled, double nominal_spacing, bool tolerant,
+                           CombineReport::Reason *refusal = nullptr)
 {
-    const size_t ns = sub.loop_count(), nt = top.loop_count();
-    std::vector<int> sub_to_top(ns, -1);
-    auto half_spacing = [&](const RoleLoop &a, const RoleLoop &b) {
-        const double sa = a.min_spacing_path > 0. ? a.min_spacing_path : nominal_spacing;
-        const double sb = b.min_spacing_path > 0. ? b.min_spacing_path : nominal_spacing;
-        return 0.5 * std::min(sa, sb);
-    };
+    using Reason = CombineReport::Reason;
+    const RoleLoop &S = own.loop(s);
+    auto spacing = [&](const RoleLoop &l) { return l.min_spacing_path > 0. ? l.min_spacing_path : nominal_spacing; };
+    auto half_spacing = [&](const RoleLoop &a, const RoleLoop &b) { return 0.5 * std::min(spacing(a), spacing(b)); };
     // Lateral acceptance. Strict: worst usable sample <= e_max (capped at half a spacing).
     // Tolerant: 90th percentile <= shift AND worst usable sample <= e_hard (half a spacing).
     auto lateral_ok = [&](const RoleLoopProbe &pr, const RoleLoop &a, const RoleLoop &b) {
@@ -3820,25 +3918,48 @@ static std::vector<int> match_role_loops(const RoleLoopIndex &sub, const RoleLoo
         // e_hard is half a spacing, NOT capped by the shift
         return pr.p90_lateral <= std::max(shift_scaled, 5.) && pr.max_lateral <= std::max(half, 5.);
     };
+    auto refuse = [&](Reason reason) {
+        if (refusal != nullptr)
+            *refusal = reason;
+        return -1;
+    };
+    // A probe which refuses: where a part of the wall probed is more than a line away from every wall of the other
+    // layer, the wall is not there; else `near`.
+    auto refuse_probe = [&](const RoleLoopProbe &pr, const RoleLoop &probed, Reason near) {
+        return refuse(pr.max_distance > spacing(probed) ? Reason::NoWall : near);
+    };
+    if (S.mixed)
+        return refuse(Reason::MixedKinds);
+    const RoleLoopProbe fwd = probe_role_loop(S, other);
+    if (fwd.target < 0)
+        return refuse_probe(fwd, S, fwd.split ? Reason::Unassigned : Reason::NoWall);
+    const RoleLoop &T = other.loop(size_t(fwd.target));
+    if (T.mixed)
+        return refuse(Reason::MixedKinds);
+    if (T.perimeter_index != S.perimeter_index || T.is_open != S.is_open ||
+        (! S.is_open && T.clockwise != S.clockwise))
+        return refuse_probe(fwd, S, Reason::Unassigned);
+    if (! lateral_ok(fwd, S, T))
+        return refuse_probe(fwd, S, Reason::Moved);
+    const RoleLoopProbe rev = probe_role_loop(T, own);
+    if (rev.target != int(s))
+        return refuse_probe(rev, T, rev.split || rev.target >= 0 ? Reason::Unassigned : Reason::NoWall);
+    if (! lateral_ok(rev, S, T))
+        return refuse_probe(rev, T, Reason::Moved);
+    return fwd.target;
+}
+
+// Match the loops of a sub-layer to the loops of the top layer. Returns, for every top loop,
+// the matched sub loop index or -1.
+static std::vector<int> match_role_loops(const RoleLoopIndex &sub, const RoleLoopIndex &top,
+                                         double shift_scaled, double nominal_spacing, bool tolerant, CombineStats &stats)
+{
+    const size_t ns = sub.loop_count(), nt = top.loop_count();
+    std::vector<int> sub_to_top(ns, -1);
     // Proposal (sub -> top) and identity check (top -> sub).
     for (size_t s = 0; s < ns; ++ s) {
-        const RoleLoop &S = sub.loop(s);
         ++ stats.sub_loops;
-        if (S.mixed)
-            continue;
-        const RoleLoopProbe fwd = probe_role_loop(S, top);
-        if (fwd.target < 0)
-            continue;
-        const RoleLoop &T = top.loop(size_t(fwd.target));
-        if (T.mixed || T.perimeter_index != S.perimeter_index || T.is_open != S.is_open ||
-            (! S.is_open && T.clockwise != S.clockwise))
-            continue;
-        if (! lateral_ok(fwd, S, T))
-            continue;
-        const RoleLoopProbe rev = probe_role_loop(T, sub);
-        if (rev.target != int(s) || ! lateral_ok(rev, S, T))
-            continue;
-        sub_to_top[s] = fwd.target;
+        sub_to_top[s] = match_role_pair(sub, s, top, shift_scaled, nominal_spacing, tolerant);
     }
     // One-to-one: a top loop proposed by several sub loops stays unmatched.
     {
@@ -4370,6 +4491,9 @@ static std::vector<double> arc_cut_positions(const ArcEntity &e, const std::vect
 // original thin-layer offsets from PerimeterGenerator (a geometric approximation).
 void PrintObject::combine_perimeters()
 {
+    // What the run before did not combine holds no longer.
+    m_combine_report = {};
+
     if (this->print()->config().spiral_vase)
         return;
 
@@ -4392,6 +4516,9 @@ void PrintObject::combine_perimeters()
         ExtrusionRole role;
         int           every_layers;
     };
+
+    // Per role, over all regions: the layers on which a wall is left uncombined.
+    std::array<std::set<size_t>, 2> uncombined_layers;
 
     for (size_t region_id = 0; region_id < this->num_printing_regions(); ++region_id) {
         m_print->throw_if_canceled();
@@ -4447,6 +4574,41 @@ void PrintObject::combine_perimeters()
             // Per-spec role loop index cache (not used for decisions yet).
             RoleIndexCache role_index_cache(m_layers.size());
             CombineStats   stats;
+
+            // The combine report: what of this role is left uncombined, and why. Nothing is decided by it.
+            using Reason = CombineReport::Reason;
+            const size_t         role_idx = spec.role == ExtrusionRole::FirstInternalPerimeter ? 0 : 1;
+            CombineReport::Role &report   = m_combine_report.roles[role_idx];
+            auto has_role = [role_idx](ExtrusionRole r) {
+                return role_idx == 0 ? r.is_first_internal_perimeter() : r.is_second_internal_perimeter();
+            };
+            // Reasons are recorded by the loop methods only. A wall is known by its address: those methods empty
+            // and delete entities, but make no new ones.
+            const bool record_reasons = m_combine_reasons_recorded &&
+                (cfg.combine_perimeters_method == cpmLoopStrict || cfg.combine_perimeters_method == cpmLoopTolerant);
+            std::unordered_map<const ExtrusionEntity*, Reason> reasons;
+            // Every wall of the role on a layer gets `reason`; one with paths of more than one kind is told as that.
+            auto note_layer = [&](size_t idx, Reason reason) {
+                for_each_role_wall(*m_layers[idx]->m_regions[region_id], has_role,
+                    [&](const ExtrusionEntity *wall, const ExtrusionPaths &paths) {
+                        const bool mixed = std::any_of(paths.begin(), paths.end(),
+                            [&](const ExtrusionPath &p) { return ! role_matches(p.role()); });
+                        reasons[wall] = mixed ? Reason::MixedKinds : reason;
+                    });
+            };
+            // What a window is evaluated for, beside its plan: nothing, the reasons of all its layers, or only
+            // those of its top layer, which the automatic mode leaves alone.
+            enum class Record { Off, Window, TopOnly };
+            // The length of the walls of the role on the layers covered, before any of them is combined. The report
+            // leaves out the layers which take no part: the first, and those of Arachne 3D, whose own message tells it.
+            for (size_t idx = 0; idx < m_layers.size(); ++ idx)
+                if (! takes_no_part(idx))
+                    for_each_role_wall(*m_layers[idx]->m_regions[region_id], has_role,
+                        [&](const ExtrusionEntity *, const ExtrusionPaths &paths) {
+                            for (const ExtrusionPath &p : paths)
+                                if (has_role(p.role()))
+                                    report.length += unscale<double>(p.length());
+                        });
 
             // Stage 1: height-based grouping (mirrors combine_infill stage 1).
             std::vector<size_t> combine(m_layers.size(), 0);
@@ -5260,9 +5422,15 @@ void PrintObject::combine_perimeters()
             // Stage 2: per-loop matching and apply. The body is a lambda so the automatic
             // mode can trial smaller windows: each every-N-layers value is the maximum
             // group size, and the geometry decides the actual size.
-            auto evaluate_loop = [&](size_t group_start, size_t top_idx) -> WindowPlan {
+            auto evaluate_loop = [&](size_t group_start, size_t top_idx, Record record = Record::Off) -> WindowPlan {
                 m_print->throw_if_canceled();
                 ++ stats.windows;
+
+                // Until something else is found below, a wall of the window has no match on the other layers.
+                const size_t first_noted = record == Record::TopOnly ? top_idx : group_start;
+                if (record != Record::Off)
+                    for (size_t i = first_noted; i <= top_idx; ++ i)
+                        note_layer(i, Reason::NoWall);
 
                 // Only proceed when the top layer has perimeters for this region.
                 LayerRegion *top_rm = m_layers[top_idx]->m_regions[region_id];
@@ -5305,8 +5473,40 @@ void PrintObject::combine_perimeters()
                 // Global height cap: the nozzle diameter (as in Stage 1 and combine_infill). The
                 // extruder max_layer_height limits layers, not a merged bead, so it is not used here;
                 // the automatic mode limit is automatic_internal_perimeters_combination_max_layer_height.
-                if (H > window_h_cap + EPSILON)
+                if (H > window_h_cap + EPSILON) {
+                    if (record != Record::Off)
+                        for (size_t i = first_noted; i <= top_idx; ++ i)
+                            note_layer(i, Reason::NoGroup);
                     return WindowPlan();
+                }
+
+                // Why the loop `s` of `own`, which was given no partner in `other`, has none. Where it passes the tests
+                // of its pair, a test over all walls refused it: the two layers have not the same number of walls.
+                auto refusal_of = [&](const RoleLoopIndex &own, size_t s, const RoleLoopIndex &other) {
+                    Reason reason = Reason::CountChanges;
+                    match_role_pair(own, s, other, shift_scaled, double(top_flow.scaled_spacing()),
+                                    cfg.combine_perimeters_method != cpmLoopStrict, &reason);
+                    return reason;
+                };
+                if (record == Record::Window)
+                    for (size_t k = 0; k < n_sub; ++ k) {
+                        std::vector<bool> matched(sub_indices[k]->loop_count(), false);
+                        for (const int s : top_to_sub[k])
+                            if (s >= 0)
+                                matched[size_t(s)] = true;
+                        for (size_t s = 0; s < matched.size(); ++ s)
+                            if (! matched[s])
+                                reasons[sub_indices[k]->loop(s).entity] = refusal_of(*sub_indices[k], s, top_index);
+                    }
+
+                // A top loop and the loops matched to it share one fate (TopOnly: the top loop alone).
+                auto note_matched = [&](size_t t, Reason reason) {
+                    reasons[top_index.loop(t).entity] = reason;
+                    if (record == Record::Window)
+                        for (size_t k = 0; k < n_sub; ++ k)
+                            if (top_to_sub[k][t] >= 0)
+                                reasons[sub_indices[k]->loop(size_t(top_to_sub[k][t])).entity] = reason;
+                };
 
                 // A top loop is combinable iff it is matched on every sub-layer and every
                 // role-matching path satisfies H <= 0.95 * 4 * s_p / pi, i.e. the merged
@@ -5324,18 +5524,40 @@ void PrintObject::combine_perimeters()
                             if (! (H <= 0.95 * 4. * s_p / M_PI))
                                 all = false;
                         });
+                        // Matched everywhere, yet a path does not fit: too narrow for H.
+                        if (! all && record != Record::Off) {
+                            note_matched(t, Reason::TooNarrow);
+                            for_each_loop_path(const_cast<ExtrusionEntity*>(top_index.loop(t).entity), [&](ExtrusionPath &path) {
+                                const double width = path.attributes().width, height = path.attributes().height;
+                                if (role_matches(path.role()) && ! (H <= 0.95 * 4. * (width - height * (1. - 0.25 * M_PI)) / M_PI))
+                                    note_narrow_line(report, H, width, height);
+                            });
+                        }
+                    } else if (record != Record::Off) {
+                        size_t k = 0;
+                        while (top_to_sub[k][t] >= 0)
+                            ++ k;
+                        note_matched(t, refusal_of(top_index, t, *sub_indices[k]));
                     }
                     if (all)
                         combinable.push_back(t);
                 }
                 if (cfg.combine_perimeters_atomic_fragments &&
                     (cfg.combine_perimeters_method == cpmLoopStrict || cfg.combine_perimeters_method == cpmLoopTolerant)) {
+                    const std::vector<size_t> unfiltered = record != Record::Off ? combinable : std::vector<size_t>{};
                     // Filter after matching (the pair caches hold the unfiltered matches).
                     apply_atomic_fragment_filter(combinable, top_index.loop_count(), [&](size_t t) {
                         const RoleLoop &l = top_index.loop(t);
                         return std::make_tuple(l.island_idx, l.perimeter_index, l.is_open, l.mixed);
                     }, stats);
+                    for (size_t t : unfiltered)
+                        if (! std::binary_search(combinable.begin(), combinable.end(), t))
+                            note_matched(t, Reason::Fragments);
                 }
+                // These could be combined with the layer below, but the groups chosen leave their layer alone.
+                if (record == Record::TopOnly)
+                    for (size_t t : combinable)
+                        note_matched(t, Reason::NoGroup);
                 if (combinable.empty()) return WindowPlan();
 
                 WindowPlan plan;
@@ -5691,9 +5913,9 @@ void PrintObject::combine_perimeters()
                 return true;
             };
 
-            auto evaluate_window = [&](size_t group_start, size_t top_idx) -> WindowPlan {
+            auto evaluate_window = [&](size_t group_start, size_t top_idx, Record record = Record::Off) -> WindowPlan {
                 return cfg.combine_perimeters_method == cpmArcCoverage ? evaluate_arc(group_start, top_idx) :
-                                                                         evaluate_loop(group_start, top_idx);
+                                                                         evaluate_loop(group_start, top_idx, record);
             };
             auto apply_window = [&](const WindowPlan &plan) {
                 if (cfg.combine_perimeters_method == cpmArcCoverage)
@@ -5708,7 +5930,8 @@ void PrintObject::combine_perimeters()
                     return try_combine_window_v3(group_start, top_idx);
                 if (is_legacy_method)
                     return try_combine_window_legacy(group_start, top_idx);
-                const WindowPlan plan = evaluate_window(group_start, top_idx);
+                // Each window of a fixed group is evaluated once, just before it is applied: record there.
+                const WindowPlan plan = evaluate_window(group_start, top_idx, record_reasons ? Record::Window : Record::Off);
                 if (! plan.valid)
                     return false;
                 apply_window(plan);
@@ -5764,6 +5987,9 @@ void PrintObject::combine_perimeters()
                 for (size_t top_idx = 0; top_idx < m_layers.size(); ++top_idx) {
                     m_print->throw_if_canceled();
                     const size_t n = combine[top_idx];
+                    // A group of one: the next layer made it too tall, or it was left over.
+                    if (n == 1 && record_reasons)
+                        note_layer(top_idx, Reason::NoGroup);
                     if (n <= 1)
                         continue;
                     try_combine_window(top_idx + 1 - n, top_idx);
@@ -5836,6 +6062,26 @@ void PrintObject::combine_perimeters()
                     i -= s;
                 }
                 std::reverse(chosen.begin(), chosen.end());
+                // Why walls stay uncombined. Before the first apply: the indexes of the layers are still those of
+                // the unchanged walls, and a layer left alone is tried with the layer below, which may be the top
+                // of a chosen group.
+                if (record_reasons) {
+                    const CombineStats saved = stats;
+                    std::vector<char> grouped(n_layers, 0);
+                    for (const auto &[start, s] : chosen) {
+                        std::fill_n(grouped.begin() + start, s, char(1));
+                        evaluate_loop(start, start + s - 1, Record::Window);
+                    }
+                    for (size_t i = 0; i < n_layers; ++ i) {
+                        if (grouped[i] || takes_no_part(i))
+                            continue;
+                        if (i == 0 || takes_no_part(i - 1) || m_layers[i - 1]->height + m_layers[i]->height > H_max + EPSILON)
+                            note_layer(i, Reason::NoGroup);
+                        else
+                            evaluate_loop(i - 1, i, Record::TopOnly);
+                    }
+                    stats = saved; // nothing is decided by these, they are not counted
+                }
                 // Chosen windows are disjoint (each layer belongs to exactly one group), so applying
                 // one never invalidates another one's inputs. A plan is re-evaluated just before its
                 // apply (cheap, and keeps memory at O(1) plans instead of O(L * N_max)); the cached
@@ -5925,6 +6171,34 @@ void PrintObject::combine_perimeters()
                     << " fragment_groups_seen=" << stats.atomic_groups << " groups_made_non_combinable=" << stats.atomic_groups_dropped
                     << " fragments_dropped=" << stats.atomic_fragments_dropped;
             BOOST_LOG_TRIVIAL(trace) << "combine_perimeters: built " << role_index_cache.builds() << " role loop indexes";
+
+            // The walls of this role which are left at the height of their own layer. A bridging path is never
+            // combined.
+            report.sub_loops        += stats.sub_loops;
+            report.matched_loops    += stats.matched_loops;
+            report.windows          += stats.windows;
+            report.windows_combined += stats.windows_combined;
+            report.loops_combined   += stats.loops_combined;
+            for (size_t idx = 0; idx < m_layers.size(); ++ idx) {
+                if (takes_no_part(idx))
+                    continue;
+                const Layer &layer = *m_layers[idx];
+                for_each_role_wall(*layer.m_regions[region_id], has_role, [&](const ExtrusionEntity *wall, const ExtrusionPaths &paths) {
+                    double left = 0.;
+                    for (const ExtrusionPath &p : paths)
+                        if (has_role(p.role()) && (p.role().is_bridge() || p.height() <= layer.height + EPSILON))
+                            left += unscale<double>(p.length());
+                    if (left <= 0.)
+                        return;
+                    if (report.walls ++ == 0 || layer.print_z < report.first_z)
+                        report.first_z = layer.print_z;
+                    report.uncombined_length += left;
+                    uncombined_layers[role_idx].insert(idx);
+                    const auto found = reasons.find(wall);
+                    ++ report.reasons[size_t(found == reasons.end() ? Reason::NotRecorded : found->second)];
+                });
+            }
+            report.layers = uncombined_layers[role_idx].size();
         }
     }
 }

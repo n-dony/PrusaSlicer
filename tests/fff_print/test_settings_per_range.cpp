@@ -325,12 +325,14 @@ std::string moves_of(const std::string &gcode)
     return gcode.substr(begin, end - begin);
 }
 
-// Those of the last export.
+// Those of the last export, without those which tell the walls left uncombined (test_combine_report.cpp): a layer
+// left over at the top of these cubes is one of them.
 std::vector<std::string> warnings_of(Print &print)
 {
     std::vector<std::string> out;
     for (const auto &warning : print.step_state_with_warnings(psGCodeExport).warnings)
-        out.push_back(warning.message);
+        if (warning.message.find(" % of the length not combined over layers (") == std::string::npos)
+            out.push_back(warning.message);
     return out;
 }
 

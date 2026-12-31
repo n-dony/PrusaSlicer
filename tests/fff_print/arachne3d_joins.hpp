@@ -76,7 +76,14 @@ struct Wall
 struct Form
 {
     bool lags{false}, s_curve{false};
+    double steepness{Routes::DefaultSigmoidSteepness}; // of the S-curve
     char letter() const { return s_curve ? 'c' : lags ? 'b' : 'a'; }
+    // The steepest part of the curve against its average: 3.0148 at a steepness of 12.
+    double slope() const
+    {
+        const double half{1. / (1. + std::exp(steepness / 2.))};
+        return s_curve ? steepness / 4. / (1. - 2. * half) : 1.;
+    }
 };
 constexpr Form Straight{false, false}, Lagged{true, false}, Today{true, true};
 
@@ -131,6 +138,10 @@ struct Join
         }
         if (radius > 0.) {
             std::snprintf(text, sizeof(text), ", circle %g", radius);
+            result += text;
+        }
+        if (form.steepness != Routes::DefaultSigmoidSteepness) {
+            std::snprintf(text, sizeof(text), ", steepness %g", form.steepness);
             result += text;
         }
         return result;
@@ -205,7 +216,7 @@ inline double sigmoid(const double u, const double steepness)
 
 inline double curve(const Form &form, const double u)
 {
-    return form.s_curve ? sigmoid(share(u), Routes::DefaultSigmoidSteepness) : share(u);
+    return form.s_curve ? sigmoid(share(u), form.steepness) : share(u);
 }
 
 // lag_share() and behind() of RouteGeometry.cpp: the u the place has reached when the plastic has reached u.
@@ -1272,7 +1283,7 @@ inline Built build_infill(const Join &join, const Infill kind, const double angl
         const Place ends{0., along ? stop.y : edge};
         if (thinned)
             built.across = {{{ends.x + back * (start.x - ends.x), ends.y + back * (start.y - ends.y)}, ends, width, 0.}};
-        built.climb_slope = join.form.s_curve ? rise / d * 3.0148 : rise / d;
+        built.climb_slope = rise / d * join.form.slope();
         break;
     }
     case Infill::SolidAtHole: {

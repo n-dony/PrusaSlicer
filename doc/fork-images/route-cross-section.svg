@@ -1,0 +1,77 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="998" height="272" viewBox="0 0 998 272" role="img">
+<title>Cross-section of a wall: normal perimeters and a Half height route</title>
+<rect width="998" height="272" rx="8" fill="#ffffff" stroke="#d8d8d8"/>
+<text x="44.0" y="28.0" font-size="15" fill="#191919" text-anchor="start" font-weight="600" font-family="system-ui, -apple-system, 'Segoe UI', sans-serif">Continuous route: Off</text>
+<line x1="44.0" y1="190.0" x2="479.0" y2="190.0" stroke="#c2c2c2" stroke-width="1" stroke-dasharray="3 4"/>
+<text x="36.0" y="194.0" font-size="11" fill="#666666" text-anchor="end" font-weight="400" font-family="system-ui, -apple-system, 'Segoe UI', sans-serif">0.6</text>
+<line x1="44.0" y1="130.0" x2="479.0" y2="130.0" stroke="#c2c2c2" stroke-width="1" stroke-dasharray="3 4"/>
+<text x="36.0" y="134.0" font-size="11" fill="#666666" text-anchor="end" font-weight="400" font-family="system-ui, -apple-system, 'Segoe UI', sans-serif">0.8</text>
+<line x1="44.0" y1="70.0" x2="479.0" y2="70.0" stroke="#c2c2c2" stroke-width="1" stroke-dasharray="3 4"/>
+<text x="36.0" y="74.0" font-size="11" fill="#666666" text-anchor="end" font-weight="400" font-family="system-ui, -apple-system, 'Segoe UI', sans-serif">1</text>
+<rect x="317.1" y="131.0" width="133.0" height="58.0" rx="29.0" fill="#257de0" stroke="none" stroke-width="1" fill-opacity="0.92"/>
+<circle cx="383.6" cy="160.0" r="9.0" fill="#ffffff" stroke="none" stroke-width="1"/>
+<text x="383.6" y="164.5" font-size="12.5" fill="#191919" text-anchor="middle" font-weight="600" font-family="system-ui, -apple-system, 'Segoe UI', sans-serif">1</text>
+<rect x="195.0" y="131.0" width="133.0" height="58.0" rx="29.0" fill="#257de0" stroke="none" stroke-width="1" fill-opacity="0.92"/>
+<circle cx="261.5" cy="160.0" r="9.0" fill="#ffffff" stroke="none" stroke-width="1"/>
+<text x="261.5" y="164.5" font-size="12.5" fill="#191919" text-anchor="middle" font-weight="600" font-family="system-ui, -apple-system, 'Segoe UI', sans-serif">2</text>
+<rect x="72.9" y="131.0" width="133.0" height="58.0" rx="29.0" fill="#257de0" stroke="none" stroke-width="1" fill-opacity="0.92"/>
+<circle cx="139.4" cy="160.0" r="9.0" fill="#ffffff" stroke="none" stroke-width="1"/>
+<text x="139.4" y="164.5" font-size="12.5" fill="#191919" text-anchor="middle" font-weight="600" font-family="system-ui, -apple-system, 'Segoe UI', sans-serif">3</text>
+<rect x="317.1" y="71.0" width="133.0" height="58.0" rx="29.0" fill="#257de0" stroke="none" stroke-width="1" fill-opacity="0.92"/>
+<circle cx="383.6" cy="100.0" r="9.0" fill="#ffffff" stroke="none" stroke-width="1"/>
+<text x="383.6" y="104.5" font-size="12.5" fill="#191919" text-anchor="middle" font-weight="600" font-family="system-ui, -apple-system, 'Segoe UI', sans-serif">1</text>
+<rect x="195.0" y="71.0" width="133.0" height="58.0" rx="29.0" fill="#257de0" stroke="none" stroke-width="1" fill-opacity="0.92"/>
+<circle cx="261.5" cy="100.0" r="9.0" fill="#ffffff" stroke="none" stroke-width="1"/>
+<text x="261.5" y="104.5" font-size="12.5" fill="#191919" text-anchor="middle" font-weight="600" font-family="system-ui, -apple-system, 'Segoe UI', sans-serif">2</text>
+<rect x="72.9" y="71.0" width="133.0" height="58.0" rx="29.0" fill="#257de0" stroke="none" stroke-width="1" fill-opacity="0.92"/>
+<circle cx="139.4" cy="100.0" r="9.0" fill="#ffffff" stroke="none" stroke-width="1"/>
+<text x="139.4" y="104.5" font-size="12.5" fill="#191919" text-anchor="middle" font-weight="600" font-family="system-ui, -apple-system, 'Segoe UI', sans-serif">3</text>
+<text x="71.9" y="60.0" font-size="11" fill="#666666" text-anchor="start" font-weight="400" font-family="system-ui, -apple-system, 'Segoe UI', sans-serif">outside</text>
+<text x="451.1" y="60.0" font-size="11" fill="#666666" text-anchor="end" font-weight="400" font-family="system-ui, -apple-system, 'Segoe UI', sans-serif">inside</text>
+<text x="539.0" y="28.0" font-size="15" fill="#191919" text-anchor="start" font-weight="600" font-family="system-ui, -apple-system, 'Segoe UI', sans-serif">Continuous route: Half height</text>
+<line x1="539.0" y1="190.0" x2="974.0" y2="190.0" stroke="#c2c2c2" stroke-width="1" stroke-dasharray="3 4"/>
+<text x="531.0" y="194.0" font-size="11" fill="#666666" text-anchor="end" font-weight="400" font-family="system-ui, -apple-system, 'Segoe UI', sans-serif">0.6</text>
+<line x1="539.0" y1="130.0" x2="974.0" y2="130.0" stroke="#c2c2c2" stroke-width="1" stroke-dasharray="3 4"/>
+<text x="531.0" y="134.0" font-size="11" fill="#666666" text-anchor="end" font-weight="400" font-family="system-ui, -apple-system, 'Segoe UI', sans-serif">0.8</text>
+<line x1="539.0" y1="70.0" x2="974.0" y2="70.0" stroke="#c2c2c2" stroke-width="1" stroke-dasharray="3 4"/>
+<text x="531.0" y="74.0" font-size="11" fill="#666666" text-anchor="end" font-weight="400" font-family="system-ui, -apple-system, 'Segoe UI', sans-serif">1</text>
+<rect x="816.8" y="161.0" width="126.7" height="28.0" rx="14.0" fill="#f47230" stroke="none" stroke-width="1" fill-opacity="0.92"/>
+<circle cx="880.2" cy="175.0" r="9.0" fill="#ffffff" stroke="none" stroke-width="1"/>
+<text x="880.2" y="179.5" font-size="12.5" fill="#191919" text-anchor="middle" font-weight="600" font-family="system-ui, -apple-system, 'Segoe UI', sans-serif">1</text>
+<rect x="694.7" y="161.0" width="126.7" height="28.0" rx="14.0" fill="#f47230" stroke="none" stroke-width="1" fill-opacity="0.92"/>
+<circle cx="758.1" cy="175.0" r="9.0" fill="#ffffff" stroke="none" stroke-width="1"/>
+<text x="758.1" y="179.5" font-size="12.5" fill="#191919" text-anchor="middle" font-weight="600" font-family="system-ui, -apple-system, 'Segoe UI', sans-serif">2</text>
+<rect x="569.5" y="131.0" width="133.0" height="58.0" rx="29.0" fill="#257de0" stroke="none" stroke-width="1" fill-opacity="0.92"/>
+<circle cx="636.0" cy="160.0" r="9.0" fill="#ffffff" stroke="none" stroke-width="1"/>
+<text x="636.0" y="164.5" font-size="12.5" fill="#191919" text-anchor="middle" font-weight="600" font-family="system-ui, -apple-system, 'Segoe UI', sans-serif">3</text>
+<rect x="694.7" y="131.0" width="126.7" height="28.0" rx="14.0" fill="#00b894" stroke="none" stroke-width="1" fill-opacity="0.92"/>
+<circle cx="758.1" cy="145.0" r="9.0" fill="#ffffff" stroke="none" stroke-width="1"/>
+<text x="758.1" y="149.5" font-size="12.5" fill="#191919" text-anchor="middle" font-weight="600" font-family="system-ui, -apple-system, 'Segoe UI', sans-serif">4</text>
+<rect x="816.8" y="131.0" width="126.7" height="28.0" rx="14.0" fill="#00b894" stroke="none" stroke-width="1" fill-opacity="0.92"/>
+<circle cx="880.2" cy="145.0" r="9.0" fill="#ffffff" stroke="none" stroke-width="1"/>
+<text x="880.2" y="149.5" font-size="12.5" fill="#191919" text-anchor="middle" font-weight="600" font-family="system-ui, -apple-system, 'Segoe UI', sans-serif">5</text>
+<rect x="816.8" y="101.0" width="126.7" height="28.0" rx="14.0" fill="#f47230" stroke="none" stroke-width="1" fill-opacity="0.92"/>
+<circle cx="880.2" cy="115.0" r="9.0" fill="#ffffff" stroke="none" stroke-width="1"/>
+<text x="880.2" y="119.5" font-size="12.5" fill="#191919" text-anchor="middle" font-weight="600" font-family="system-ui, -apple-system, 'Segoe UI', sans-serif">1</text>
+<rect x="694.7" y="101.0" width="126.7" height="28.0" rx="14.0" fill="#f47230" stroke="none" stroke-width="1" fill-opacity="0.92"/>
+<circle cx="758.1" cy="115.0" r="9.0" fill="#ffffff" stroke="none" stroke-width="1"/>
+<text x="758.1" y="119.5" font-size="12.5" fill="#191919" text-anchor="middle" font-weight="600" font-family="system-ui, -apple-system, 'Segoe UI', sans-serif">2</text>
+<rect x="569.5" y="71.0" width="133.0" height="58.0" rx="29.0" fill="#257de0" stroke="none" stroke-width="1" fill-opacity="0.92"/>
+<circle cx="636.0" cy="100.0" r="9.0" fill="#ffffff" stroke="none" stroke-width="1"/>
+<text x="636.0" y="104.5" font-size="12.5" fill="#191919" text-anchor="middle" font-weight="600" font-family="system-ui, -apple-system, 'Segoe UI', sans-serif">3</text>
+<rect x="694.7" y="71.0" width="126.7" height="28.0" rx="14.0" fill="#00b894" stroke="none" stroke-width="1" fill-opacity="0.92"/>
+<circle cx="758.1" cy="85.0" r="9.0" fill="#ffffff" stroke="none" stroke-width="1"/>
+<text x="758.1" y="89.5" font-size="12.5" fill="#191919" text-anchor="middle" font-weight="600" font-family="system-ui, -apple-system, 'Segoe UI', sans-serif">4</text>
+<rect x="816.8" y="71.0" width="126.7" height="28.0" rx="14.0" fill="#00b894" stroke="none" stroke-width="1" fill-opacity="0.92"/>
+<circle cx="880.2" cy="85.0" r="9.0" fill="#ffffff" stroke="none" stroke-width="1"/>
+<text x="880.2" y="89.5" font-size="12.5" fill="#191919" text-anchor="middle" font-weight="600" font-family="system-ui, -apple-system, 'Segoe UI', sans-serif">5</text>
+<text x="568.5" y="60.0" font-size="11" fill="#666666" text-anchor="start" font-weight="400" font-family="system-ui, -apple-system, 'Segoe UI', sans-serif">outside</text>
+<text x="944.5" y="60.0" font-size="11" fill="#666666" text-anchor="end" font-weight="400" font-family="system-ui, -apple-system, 'Segoe UI', sans-serif">inside</text>
+<rect x="44.0" y="214.0" width="12.0" height="12.0" rx="3.0" fill="#257de0" stroke="none" stroke-width="1" />
+<text x="62.0" y="224.0" font-size="13" fill="#191919" text-anchor="start" font-weight="400" font-family="system-ui, -apple-system, 'Segoe UI', sans-serif">full layer height</text>
+<rect x="199.3" y="214.0" width="12.0" height="12.0" rx="3.0" fill="#f47230" stroke="none" stroke-width="1" />
+<text x="217.3" y="224.0" font-size="13" fill="#191919" text-anchor="start" font-weight="400" font-family="system-ui, -apple-system, 'Segoe UI', sans-serif">lower half</text>
+<rect x="305.5" y="214.0" width="12.0" height="12.0" rx="3.0" fill="#00b894" stroke="none" stroke-width="1" />
+<text x="323.5" y="224.0" font-size="13" fill="#191919" text-anchor="start" font-weight="400" font-family="system-ui, -apple-system, 'Segoe UI', sans-serif">upper half</text>
+<text x="44.0" y="248.0" font-size="12" fill="#666666" text-anchor="start" font-weight="400" font-family="system-ui, -apple-system, 'Segoe UI', sans-serif">Axis: height above the bed, mm. Numbers: order of the passes at this place, per layer.</text>
+</svg>
