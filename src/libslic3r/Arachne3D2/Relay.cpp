@@ -60,6 +60,7 @@ struct IslandInfo
     std::optional<Reason>    refused;      // why it is printed as the normal print has it; none: it is ordered
     std::vector<std::size_t> walls, fills; // lanes of the layer
     bool                     infill{false}; // it has infill: its walls are printed in laps
+    bool                     later{false};  // infill of it is printed with a later layer (infill combination)
     bool empty() const { return walls.empty() && fills.empty(); }
     bool ordered() const { return !empty() && !refused; }
 };
@@ -87,6 +88,9 @@ struct Counts
     std::map<Reason, std::set<std::tuple<double, int, int>>> full; // rows at full height: z, island, ring
     std::map<Reason, std::size_t> stops;
     std::set<double>    far; // layers on which a move between two laps retracts
+    // Walls without infill of their own which are no thin walls, as their infill comes with a later layer.
+    std::size_t         later_islands{0};
+    std::set<double>    later_layers;
 };
 
 std::vector<const ExtrusionPath *> paths_of(const ExtrusionEntity &entity)
@@ -121,6 +125,34 @@ Points points_of(const ExtrusionEntity &entity)
             if (out.empty() || out.back() != point)
                 out.push_back(point);
     return out;
+}
+
+// Whether a fill line of `entity`, on a layer at `top` mm, reaches down below `below` mm and crosses `area`. Bridges are
+// round and tall without holding the infill of a lower layer.
+bool reaches_down(const ExtrusionEntity &entity, const double top, const double below, const ExPolygons &area)
+{
+    if (const auto *collection{dynamic_cast<const ExtrusionEntityCollection *>(&entity)})
+        return std::any_of(collection->entities.begin(), collection->entities.end(),
+            [&](const ExtrusionEntity *of) { return reaches_down(*of, top, below, area); });
+    const ExtrusionRole role{entity.role()};
+    if (!role.is_infill() || role.is_bridge())
+        return false;
+    const std::vector<const ExtrusionPath *> paths{paths_of(entity)};
+    return std::any_of(paths.begin(), paths.end(), [&](const ExtrusionPath *path) {
+        return top - path->height() < below - EPSILON && !intersection_pl(path->polyline, area).empty();
+    });
+}
+
+// Whether infill of the layer `index` of `object` inside `area` is printed with a later layer (infill combination): a
+// line of one, as tall as to reach down into this layer, crosses the area. `tallest`: the height of the tallest line.
+bool infill_comes_later(const PrintObject &object, const std::size_t index, const ExPolygons &area, const double tallest)
+{
+    const double print_z{object.layers()[index]->print_z};
+    for (std::size_t up{index + 1}; up < object.layers().size() && object.layers()[up]->print_z < print_z + tallest; ++up)
+        for (const LayerRegion *region : object.layers()[up]->regions())
+            if (reaches_down(region->fills(), object.layers()[up]->print_z, print_z, area))
+                return true;
+    return false;
 }
 
 // The extruder of a line, from 0, as LayerTools::extruder() chooses it.
@@ -312,9 +344,16 @@ void Relay::State::read(const Routes::Planner &routes, const PrintObject &object
             append(switched_off, to_expolygons(region->slices().surfaces));
     switched_off = offset_ex(switched_off, -scaled<float>(0.01)); // a border in common is no overlap
 
-    // A thin wall: walls without infill (gap fill is none). Where selected it is left to the normal print, with its
-    // continuous route, its walls of holes and the joins of its layer changes.
+    // A thin wall: walls without infill (gap fill is none), on this layer and with no later one. Where selected it is
+    // left to the normal print, with its continuous route, its walls of holes and the joins of its layer changes.
     const bool keep_thin{object.config().arachne_3d2_keep_thin_walls.value};
+    // Where infill of this layer may be printed with a later one: combine_infill() leaves a void there, and nothing
+    // else does. No line of a combination is taller than the nozzle is wide.
+    ExPolygons voids;
+    for (const LayerRegion *region : source.regions())
+        append(voids, to_expolygons(region->fill_surfaces().filter_by_type(stInternalVoid)));
+    const std::vector<double> &nozzles{print->config().nozzle_diameter.values};
+    const double tallest{*std::max_element(nozzles.begin(), nozzles.end()) + EPSILON};
     for (std::size_t s{0}; s < info.islands.size(); ++s) {
         IslandInfo &island{info.islands[s]};
         if (island.empty())
@@ -333,13 +372,17 @@ void Relay::State::read(const Routes::Planner &routes, const PrintObject &object
             }
         off = off || (!switched_off.empty() &&
             !intersection_ex(ExPolygons{layer.islands[s].outline}, switched_off).empty());
+        // A void alone is not enough: room which no infill line reaches stays without.
+        if (keep_thin && !island.walls.empty() && !island.infill && !voids.empty())
+            if (const ExPolygons area{intersection_ex(ExPolygons{layer.islands[s].outline}, voids)}; !area.empty())
+                island.later = infill_comes_later(object, std::size_t(layer.object_layer), area, tallest);
         if (layer.object_layer == 0)
             island.refused = Reason::FirstOrLast;
         else if (off)
             island.refused = Reason::RangeBorder;
         else if (extruders.size() > 1 || sub_passes || wiped)
             island.refused = Reason::OtherFirst;
-        else if (keep_thin && !island.walls.empty() && !island.infill)
+        else if (keep_thin && !island.walls.empty() && !island.infill && !island.later)
             island.refused = Reason::ThinWallLeft;
     }
 
@@ -361,8 +404,8 @@ void Relay::State::read(const Routes::Planner &routes, const PrintObject &object
                 if (!info.islands[s].refused) {
                     // An island with infill is no thin wall itself: it is told as the one beside it.
                     const Reason why{*info.islands[*refused].refused};
-                    info.islands[s].refused =
-                        why == Reason::ThinWallLeft && info.islands[s].infill ? Reason::BesideThinWall : why;
+                    info.islands[s].refused = why == Reason::ThinWallLeft &&
+                        (info.islands[s].infill || info.islands[s].later) ? Reason::BesideThinWall : why;
                     again = true;
                 }
         }
@@ -434,6 +477,10 @@ void Relay::State::read(const Routes::Planner &routes, const PrintObject &object
         any = true;
         ++told.islands;
         told.layers.insert(print_z);
+        if (keep_thin && !island.walls.empty() && !island.infill && island.later) {
+            ++told.later_islands;
+            told.later_layers.insert(print_z);
+        }
         std::set<int> regions;
         for (const std::vector<std::size_t> *of : {&island.walls, &island.fills})
             for (const std::size_t l : *of) {
@@ -1257,6 +1304,9 @@ std::vector<std::string> Relay::warnings() const
             }
             text << '.';
         }
+        if (told.later_islands > 0)
+            text << " No thin walls, so ordered: " << told.later_islands << " islands on " << told.later_layers.size()
+                 << " layers whose infill is printed with a later layer (infill combination).";
         if (told.islands > 0) {
             text << " Lines: " << std::setprecision(1) << "0.0 m laid anew, " << told.kept / 1000.
                  << " m kept; 0.0 m of them are not a line of the slicer: every line lies where the normal print has "

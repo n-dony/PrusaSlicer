@@ -1172,3 +1172,77 @@ TEST_CASE("Arachne3D2 relay: the layer change above a layer which the path order
     CHECK(joins_told(left).find("4 x the print path Arachne3D\xC2\xB2 orders that layer or the one below") !=
         std::string::npos);
 }
+
+// STEP-02: infill which is printed with a later layer is infill.
+TEST_CASE("Arachne3D2 relay: a wall whose infill comes with a later layer is no thin wall",
+    "[Arachne3D2][Relay][ThinWalls]")
+{
+    const std::pair<std::string, std::string> combined = GENERATE(
+        std::pair<std::string, std::string>{"infill_every_layers", "3"},
+        std::pair<std::string, std::string>{"automatic_infill_combination", "1"});
+    CAPTURE(combined.first);
+    const Items        items{with(with(base, half_height), {combined})};
+    const TriangleMesh box{make_cube(20., 20., 3.)};
+    const Made         today{print_of(items, box)}, ordered{print_of(with(items, relay), box)};
+    const Made         kept{print_of(with(with(items, relay), keep_thin), box)};
+    // There are layers without infill of their own.
+    const auto of_today{by_layer(today.gcode)};
+    REQUIRE(std::any_of(of_today.begin(), of_today.end(), [](const auto &layer) {
+        return std::none_of(layer.second.begin(), layer.second.end(), [](const Stroke &s) { return s.infill(); });
+    }));
+    CHECK(tells(kept, "of 14 layers of part.stl are ordered (14 islands)"));
+    CHECK_FALSE(tells(kept, left_thin));
+    CHECK(tells(kept, "infill is printed with a later layer"));
+    CHECK(RouteTest::body_of(kept.gcode) == RouteTest::body_of(ordered.gcode));
+    CHECK_FALSE(tells(ordered, "infill is printed with a later layer"));
+
+    // A thin wall beside it is still left.
+    TriangleMesh both{thin_ring()};
+    TriangleMesh beside{cube(10., 3.)};
+    beside.translate(40.f, -5.f, 0.f);
+    both.merge(beside);
+    const Made mixed{print_of(with(with(items, relay), keep_thin), both)};
+    CHECK(tells(mixed, "of 14 layers of part.stl are ordered (14 islands)"));
+    CHECK(tells(mixed, "14 islands on 14 layers from 0.40 mm " + left_thin));
+
+    // Around it: one order of Half height, so it is left too, and not told as a thin wall.
+    TriangleMesh around{thin_ring()};
+    around.merge(make_cylinder(13.25, 3.));
+    const Made tied{print_of(with(with(items, relay), keep_thin), around)};
+    CHECK(tells(tied, "14 islands on 14 layers from 0.40 mm " + left_thin));
+    CHECK(tells(tied, "14 islands on 14 layers from 0.40 mm (beside a thin wall left to Half height)"));
+}
+
+// With 0 % infill there is none to come, whatever the combination says.
+TEST_CASE("Arachne3D2 relay: without sparse infill a combination keeps no wall from being a thin wall",
+    "[Arachne3D2][Relay][ThinWalls]")
+{
+    const Items items{with(base, {{"fill_density", "0"}, {"infill_every_layers", "3"}})};
+    const Made  made{print_of(with(with(items, relay), keep_thin), make_cube(20., 20., 3.))};
+    INFO(told(made));
+    // Six layers above the first are solid, at the bottom and the top; the eight between hold walls alone.
+    CHECK(tells(made, "of 6 layers of part.stl are ordered (6 islands)"));
+    CHECK(tells(made, "8 islands on 8 layers from 0.80 mm " + left_thin));
+}
+
+// Combination marks the room inside the walls as to be filled later; where no line is ever laid there, it is a thin wall
+// all the same.
+TEST_CASE("Arachne3D2 relay: room inside a wall which no infill line reaches keeps it a thin wall",
+    "[Arachne3D2][Relay][ThinWalls]")
+{
+    // Two posts of two perimeters with about 4 x 4 mm inside, and lines of the infill 90 mm apart, one of which crosses
+    // the middle of the object, between the two.
+    const Items items{with(base, {{"perimeters", "2"}, {"fill_density", "1%"}, {"solid_infill_below_area", "0"},
+        {"infill_every_layers", "3"}})};
+    TriangleMesh posts{make_cube(5.6, 5.6, 3.)};
+    TriangleMesh other{make_cube(5.6, 5.6, 3.)};
+    other.translate(40.f, 0.f, 0.f);
+    posts.merge(other);
+    const Made today{print_of(items, posts)};
+    const Made kept{print_of(with(with(items, relay), keep_thin), posts)};
+    INFO(told(kept));
+    REQUIRE(today.gcode.find(";TYPE:Internal infill") == std::string::npos);
+    REQUIRE(today.gcode.find(";TYPE:Solid infill") != std::string::npos);
+    CHECK(tells(kept, left_thin));
+    CHECK_FALSE(tells(kept, "infill is printed with a later layer"));
+}

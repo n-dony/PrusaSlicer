@@ -5049,11 +5049,13 @@ void PrintConfigDef::init_fff_params()
     def->category = L("Layers and Perimeters");
     def->tooltip = L("Where 'Print path' is Arachne3D², a wall without infill (gap fill does not count) is not ordered "
                      "by Arachne3D²; it is printed as the normal print prints it, so 'Continuous route', 'Hole walls' "
-                     "and 'Arachne 3D: join layers' act there; Arachne3D² orders only the parts with infill. It goes by "
-                     "each layer: where infill is combined, a wall whose infill comes with a later layer counts as "
-                     "without. A layer change to or from a layer which Arachne3D² orders is not joined. A part with "
-                     "infill close beside such a wall can be left to the normal print with it. The export tells both. "
-                     "Off: Arachne3D² orders walls with and without infill.");
+                     "and 'Arachne 3D: join layers' act there; Arachne3D² orders only the parts with infill. A wall "
+                     "whose infill is printed with a later layer (infill combination) has infill and is ordered; a "
+                     "wall with nothing inside it, with 0 % infill, or with so little room inside that no infill line "
+                     "is laid there, has none. A layer change to or from a layer "
+                     "which Arachne3D² orders is not joined. A part with infill close beside a wall without can be "
+                     "left to the normal print with it. The export tells both. Off: Arachne3D² orders walls with and "
+                     "without infill.");
     def->mode = comExpert;
     def->set_default_value(new ConfigOptionBool(false));
 
